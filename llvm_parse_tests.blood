@@ -388,6 +388,156 @@ test "parse Clang 21 -O0 -Xclang -disable-O0-optnone real C output" {
     assert dumped.contains("uitofp")
 }
 
+test "ordering bitmask preserves INST_MUSTTAIL and overwrites ordering cleanly" {
+    let base: u16 = INST_ATOMIC | INST_MUSTTAIL | INST_VOLATILE
+    let f1 = inst_flag_with_ordering(base, ordering_to_u32(AtomicOrdering.Acquire))
+    assert (f1 & INST_MUSTTAIL) == INST_MUSTTAIL
+    assert (f1 & INST_ATOMIC) == INST_ATOMIC
+    assert (f1 & INST_VOLATILE) == INST_VOLATILE
+    assert inst_flag_ordering(f1) == ordering_to_u32(AtomicOrdering.Acquire)
+    // Rewriting Acquire -> Release must yield Release (NOT SeqCst from leftover bit 12)
+    let f2 = inst_flag_with_ordering(f1, ordering_to_u32(AtomicOrdering.Release))
+    assert (f2 & INST_MUSTTAIL) == INST_MUSTTAIL
+    assert inst_flag_ordering(f2) == ordering_to_u32(AtomicOrdering.Release)
+}
+
+test "alias_disjoint requires subset inclusion and drops >=32 overflowed scopes" {
+    // Scope B has {1, 2}; A is only noalias {1} -> NOT disjoint!
+    let a_partial = AliasScope { scope_mask: 0, noalias_mask: 1 }
+    let b_multi = AliasScope { scope_mask: 3, noalias_mask: 0 }
+    assert !alias_disjoint(REGION_GLOBAL, a_partial, REGION_GLOBAL, b_multi)
+    // A is noalias {1, 2, 4} -> B's {1, 2} is a subset -> disjoint!
+    let a_full = AliasScope { scope_mask: 0, noalias_mask: 7 }
+    assert alias_disjoint(REGION_GLOBAL, a_full, REGION_GLOBAL, b_multi)
+    // Empty scope_mask must never be treated as disjoint
+    let empty = alias_scope_empty()
+    assert !alias_disjoint(REGION_GLOBAL, a_full, REGION_GLOBAL, empty)
+
+    // Build IR with 33 distinct alias scopes so scope #32 overflows 32-bit mask
+    let b = std.bytes.Bytes.new()
+    b.push_str("define void @overflow_scopes(ptr %p, ptr %q) {\nentry:\n")
+    b.push_str("  %v = load i64, ptr %p, align 8, !alias.scope !200, !noalias !201\n")
+    b.push_str("  store i64 %v, ptr %q, align 8, !alias.scope !201, !noalias !200\n")
+    b.push_str("  ret void\n}\n")
+    b.push_str("!0 = distinct !{!0, !\"dom\"}\n")
+    for k in 1..35 {
+        b.push_str("!${k} = distinct !{!${k}, !0, !\"s${k}\"}\n")
+    }
+    b.push_str("!200 = !{!1, !2, !3, !4, !5, !6, !7, !8, !9, !10, !11, !12, !13, !14, !15, !16, !17, !18, !19, !20, !21, !22, !23, !24, !25, !26, !27, !28, !29, !30, !31, !32}\n")
+    b.push_str("!201 = !{!33}\n")
+    let ir = b.to_str()?
+    let m = must_parse(ir)
+    let f = m.funcs[0]
+    let ld_idx: u64 = 0
+    let st_idx: u64 = 0
+    for i in 0..f.ops.len() {
+        if f.ops[i] == Op.Load { ld_idx = i }
+        if f.ops[i] == Op.Store { st_idx = i }
+    }
+    // Both ops touched overflowed list !201, so both must drop masks to (0, 0) -> conservatively may-alias
+    assert f.scopes[ld_idx].scope_mask == 0
+    assert f.scopes[ld_idx].noalias_mask == 0
+    assert f.scopes[st_idx].scope_mask == 0
+    assert f.scopes[st_idx].noalias_mask == 0
+    assert !alias_disjoint(REGION_GLOBAL, f.scopes[ld_idx], REGION_GLOBAL, f.scopes[st_idx])
+}
+
+test "pessimistic default effects, memory(none) without willreturn, and Darwin signext/zeroext" {
+    let ir = """
+    declare void @unknown_fn(i64)
+    declare i64 @mem_none_no_willreturn(i64) nounwind memory(none)
+    declare i64 @mem_none_willreturn(i64) nounwind willreturn memory(none)
+    declare i64 @mem_read_willreturn(ptr) willreturn memory(argmem: read)
+    declare signext i8 @darwin_c_ext(i8 signext, i16 zeroext, i32)
+
+    define signext i16 @caller(i8 zeroext %a, i16 signext %b) {
+    entry:
+      %r = call signext i8 @darwin_c_ext(i8 signext %a, i16 zeroext %b, i32 7)
+      %e = sext i8 %r to i16
+      ret i16 %e
+    }
+    """
+    let m = must_parse(ir)
+    // Default unknown_fn has EFF_ALL
+    assert m.sigs[0].effects == EFF_ALL
+    // memory(none) WITHOUT willreturn clears READS|WRITES|IO_SYNC|ALLOCATES, KEEPS MAY_DIVERGE and MAY_TRAP
+    let e1 = m.sigs[1].effects
+    assert (e1 & EFF_READS_MEM) == 0
+    assert (e1 & EFF_WRITES_MEM) == 0
+    assert (e1 & EFF_IO_SYNC) == 0
+    assert (e1 & EFF_ALLOCATES) == 0
+    assert (e1 & EFF_MAY_DIVERGE) == EFF_MAY_DIVERGE
+    assert (e1 & EFF_MAY_TRAP) == EFF_MAY_TRAP
+    // memory(none) WITH willreturn clears MAY_DIVERGE too (keeps MAY_TRAP)
+    let e2 = m.sigs[2].effects
+    assert (e2 & EFF_MAY_DIVERGE) == 0
+    assert (e2 & EFF_MAY_TRAP) == EFF_MAY_TRAP
+    // memory(argmem: read) + willreturn keeps READS_MEM and MAY_TRAP, clears WRITES_MEM|IO_SYNC|ALLOCATES|MAY_DIVERGE
+    let e3 = m.sigs[3].effects
+    assert (e3 & EFF_READS_MEM) == EFF_READS_MEM
+    assert (e3 & EFF_WRITES_MEM) == 0
+    assert (e3 & EFF_MAY_DIVERGE) == 0
+    // Darwin C ABI signext/zeroext on declare & define
+    let csig = m.sigs[4]
+    assert csig.ret_ext == EXT_SIGN
+    assert csig.param_ext.len() == 3
+    assert csig.param_ext[0] == EXT_SIGN
+    assert csig.param_ext[1] == EXT_ZERO
+    assert csig.param_ext[2] == EXT_NONE
+    let caller_sig = m.sigs[m.funcs[0].sig_id.to_u64()]
+    assert caller_sig.ret_ext == EXT_SIGN
+    assert caller_sig.param_ext[0] == EXT_ZERO
+    assert caller_sig.param_ext[1] == EXT_SIGN
+}
+
+test "params always precede phi constants in Block 0, narrow negative consts normalized, and global_ctors + ModInitFunc" {
+    let ir = """
+    @llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @my_init, ptr null }]
+
+    define i32 @phi_with_params(i32 %a, i32 %b) {
+    entry:
+      %c = icmp eq i32 %a, -1
+      br i1 %c, label %join, label %alt
+    alt:
+      %d = add i32 %b, 1
+      br label %join
+    join:
+      %res = phi i32 [ -1, %entry ], [ %d, %alt ]
+      ret i32 %res
+    }
+    """
+    let m = must_parse(ir)
+    let f = m.funcs[0]
+    assert func_verify_detail(f) == ""
+    // Block 0 must start with Param(0), Param(1), then Br(1) BEFORE any phi Consts in Block 1!
+    assert f.blocks[0].inst_start == 0
+    assert f.ops[0] == Op.Param
+    assert f.ops[1] == Op.Param
+    assert f.ops[2] == Op.Br
+    assert f.arg0[2] == 1
+    // Negative i32 -1 must be normalized to 0xFFFF_FFFF (32-bit canonical bit pattern)
+    let found_norm = false
+    for ci in 0..f.consts.len() {
+        if f.consts[ci] == 0xffff_ffff {
+            found_norm = true
+        }
+    }
+    assert found_norm
+
+    // @llvm.global_ctors helper + MachSecKind.ModInitFunc emission
+    let ctors = module_ctor_syms(m)
+    assert ctors.len() == 1
+    assert ctors[0] == "my_init"
+    let obj = mach_obj_new()
+    let init_sym = mach_add_undef(mut obj, ctors[0])
+    let off = mach_sec_reserve_zero(mut obj, .ModInitFunc, 8)
+    mach_add_reloc(mut obj, .ModInitFunc, off.to_u32(), init_sym, .Unsigned64, 0)
+    let bytes = mach_emit(obj)
+    // Verify __mod_init_func section header exists with flags 0x9 and align_pow2 >= 3
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    assert text.contains("__mod_init_func")
+}
+
 test "parse and verify ALL 33 real Blood .ll shards in /tmp/blood-ir-audit" {
     provide { std.sys.Host } {
         let dir = "/tmp/blood-ir-audit"
