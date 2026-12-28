@@ -1,0 +1,4522 @@
+/// LLVM IR textual parser and adapter into flat SoA OzoIR.
+/// Supports Blood's emitted LLVM IR subset (all 33 shards, fastcc, sret, atomics,
+/// vectors <16 x i8>/<32 x i8>, __TEXT,__blood_blame subtractor relocs, metadata)
+/// as well as standard Clang -emit-llvm -O0/-O3 textual IR.
+namespace oxozone
+
+pub struct ParseError {
+    pub line: u32
+    pub col: u32
+    pub message: str
+}
+
+// ============================================================================
+// Internal LLVM Type System & AArch64 ABI Layout
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum LlvmTyKind {
+    Void
+    Int
+    Ptr
+    F32
+    F64
+    VecTy
+    Array
+    Struct
+    Named
+    FuncTy
+}
+
+priv struct LlvmTy {
+    kind: LlvmTyKind
+    bits: u32          // Int width, or Vec lane count, or packed flag (0/1) for Struct
+    count: u64         // Array element count
+    elem: u32          // Vec/Array elem TypeId, or Struct field_start in type_fields
+    field_len: u32     // Struct field count
+    name: str          // Named type key (without leading '%')
+}
+
+@derive(Copy, Eq)
+priv struct TypeLayout {
+    size: u64
+    align: u64
+}
+
+@derive(Copy, Eq)
+priv struct ScalarLeaf {
+    ty: Ty
+    byte_off: u64
+    llvm_tid: u32
+}
+
+@derive(Copy)
+priv struct AttrGroup {
+    is_cold: bool
+    is_noreturn: bool
+    is_alwaysinline: bool
+    is_noinline: bool
+    has_memory: bool
+    effects: u32
+    is_willreturn: bool
+}
+
+@derive(Copy)
+priv struct ProfWeights {
+    w0: u64
+    w1: u64
+}
+
+@derive(Copy)
+priv struct RangeMeta {
+    min_s: i64
+    max_s: i64
+}
+
+// ============================================================================
+// Parser State (Module-level)
+// ============================================================================
+
+priv struct Parser {
+    src: str
+    bytes: Vec<u8>
+    pos: u64
+    len: u64
+    // Type arena
+    types: Vec<LlvmTy>
+    type_fields: Vec<u32>
+    named_types: Map<str, u32>
+    // Pre-interned common TypeIds
+    tid_void: u32
+    tid_i1: u32
+    tid_i8: u32
+    tid_i16: u32
+    tid_i32: u32
+    tid_i64: u32
+    tid_ptr: u32
+    tid_f32: u32
+    tid_f64: u32
+    // Module output
+    mod_out: Module
+    sig_map: Map<str, u32>
+    const_globals: Set<str>
+    // Attribute groups (#0, #1, ...) and post-pass references
+    attr_groups: Map<u32, AttrGroup>
+    sig_attr_refs: Vec<(u32, u32)>   // (sig_id, attr_group_id)
+    func_attr_refs: Vec<(u32, u32)>  // (func_idx, attr_group_id)
+    // Metadata tables (!0, !1, ...)
+    prof_meta: Map<u32, ProfWeights>
+    range_meta: Map<u32, RangeMeta>
+    alias_scope_bits: Map<u32, u32>
+    alias_scope_lists: Map<u32, u32>
+    next_scope_bit: u32
+    // Deferred block/inst metadata fixups (for !prof / !range / !alias.scope / !noalias defined at bottom of file)
+    pending_prof_br: Vec<(u32, u32, u32, u32)>      // (func_idx, t_blk, f_blk, meta_id)
+    pending_range_inst: Vec<(u32, u32, u32)>        // (func_idx, inst_id, meta_id)
+    pending_scope_inst: Vec<(u32, u32, u32, bool)>  // (func_idx, inst_id, meta_id, is_noalias)
+}
+
+priv fn parser_new(src: str) -> Parser {
+    let bytes = std.bytes.of_str(src)
+    let len = bytes.len()
+    let p = Parser {
+        src: src.clone()
+        bytes: move bytes
+        pos: 0
+        len: len
+        types: []
+        type_fields: []
+        named_types: Map.new()
+        tid_void: 0
+        tid_i1: 1
+        tid_i8: 2
+        tid_i16: 3
+        tid_i32: 4
+        tid_i64: 5
+        tid_ptr: 6
+        tid_f32: 7
+        tid_f64: 8
+        mod_out: module_new()
+        sig_map: Map.new()
+        const_globals: Set.new()
+        attr_groups: Map.new()
+        sig_attr_refs: []
+        func_attr_refs: []
+        prof_meta: Map.new()
+        range_meta: Map.new()
+        alias_scope_bits: Map.new()
+        alias_scope_lists: Map.new()
+        next_scope_bit: 0
+        pending_prof_br: []
+        pending_range_inst: []
+        pending_scope_inst: []
+    }
+    p.types.push(LlvmTy { kind: LlvmTyKind.Void, bits: 0, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 1, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 8, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 16, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 32, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 64, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.Ptr, bits: 64, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.F32, bits: 32, count: 0, elem: 0, field_len: 0, name: "" })
+    p.types.push(LlvmTy { kind: LlvmTyKind.F64, bits: 64, count: 0, elem: 0, field_len: 0, name: "" })
+    p
+}
+
+// ============================================================================
+// Byte Lexer & Cursor Helpers
+// ============================================================================
+
+priv fn compute_line_col(bytes: [u8], pos: u64) -> (u32, u32) {
+    let line: u32 = 1
+    let col: u32 = 1
+    let limit = if pos < bytes.len() { pos } else { bytes.len() }
+    for i in 0..limit {
+        if bytes[i] == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+priv fn err_at(p: Parser, msg: str) -> ParseError {
+    let (line, col) = compute_line_col(p.bytes.view_of(), p.pos)
+    let end = if p.pos + 40 < p.len { p.pos + 40 } else { p.len }
+    let snippet = slice_ascii(p, p.pos, end)
+    ParseError { line: line, col: col, message: "${msg} (near `${snippet}`)" }
+}
+
+priv fn slice_ascii(p: Parser, start: u64, end: u64) -> str {
+    if start >= end || end > p.len {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(p.bytes[i])
+    }
+    b.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn peek(p: Parser) -> u8 {
+    if p.pos < p.len { p.bytes[p.pos] } else { 0 }
+}
+
+priv fn peek_at(p: Parser, off: u64) -> u8 {
+    let idx = p.pos + off
+    if idx < p.len { p.bytes[idx] } else { 0 }
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn is_hws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 13
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else {
+        0
+    }
+}
+
+priv fn is_ident_char(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36 || c == 45
+}
+
+priv fn is_word_char(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46
+}
+
+/// Skip all whitespace (including newlines) and `; ...` line comments.
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.len {
+        let c = p.bytes[p.pos]
+        if is_ws(c) {
+            p.pos += 1
+        } else if c == 59 { // ';'
+            while p.pos < p.len && p.bytes[p.pos] != 10 {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Skip horizontal whitespace and `; ...` comment up to (but NOT consuming) `\n`.
+priv fn skip_hws(mut p: Parser) {
+    while p.pos < p.len {
+        let c = p.bytes[p.pos]
+        if is_hws(c) {
+            p.pos += 1
+        } else if c == 59 { // ';'
+            while p.pos < p.len && p.bytes[p.pos] != 10 {
+                p.pos += 1
+            }
+            break
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_to_eol(mut p: Parser) {
+    while p.pos < p.len && p.bytes[p.pos] != 10 {
+        p.pos += 1
+    }
+    if p.pos < p.len && p.bytes[p.pos] == 10 {
+        p.pos += 1
+    }
+}
+
+priv fn span_eq(p: Parser, start: u64, end: u64, lit: str) -> bool {
+    let n = lit.len()
+    if end - start != n {
+        return false
+    }
+    for i in 0..n {
+        if p.bytes[start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_kw(p: Parser, lit: str) -> bool {
+    let n = lit.len()
+    if p.pos + n > p.len {
+        return false
+    }
+    for i in 0..n {
+        if p.bytes[p.pos + i] != lit.byte(i) {
+            return false
+        }
+    }
+    if p.pos + n < p.len && is_word_char(p.bytes[p.pos + n]) {
+        return false
+    }
+    true
+}
+
+priv fn consume_kw(mut p: Parser, lit: str) -> bool {
+    if starts_with_kw(p, lit) {
+        p.pos += lit.len()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_byte(mut p: Parser, ch: u8) fails { ParseError } {
+    skip_ws(mut p)
+    if p.pos >= p.len || p.bytes[p.pos] != ch {
+        fail err_at(p, "expected character byte ${ch}")
+    }
+    p.pos += 1
+}
+
+/// Scan a raw word [a-zA-Z0-9_.]+ returning (start, end).
+priv fn scan_word(mut p: Parser) -> (u64, u64) {
+    let start = p.pos
+    while p.pos < p.len && is_word_char(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    (start, p.pos)
+}
+
+/// Parse a double-quoted string `"..."`, returning raw interior text (unquoted).
+priv fn parse_quoted_str(mut p: Parser) -> str fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) != 34 {
+        fail err_at(p, "expected '\"'")
+    }
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.len && p.bytes[p.pos] != 34 {
+        if p.bytes[p.pos] == 92 && p.pos + 1 < p.len {
+            p.pos += 2
+        } else {
+            p.pos += 1
+        }
+    }
+    if p.pos >= p.len {
+        fail err_at(p, "unterminated string literal")
+    }
+    let end = p.pos
+    p.pos += 1
+    slice_ascii(p, start, end)
+}
+
+/// Parse an LLVM c"..." byte string literal, decoding `\XX` hex escapes.
+priv fn parse_c_string_bytes(mut p: Parser, mut out: Vec<u8>) fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) != 99 || peek_at(p, 1) != 34 { // c"
+        fail err_at(p, "expected c\"...\"")
+    }
+    p.pos += 2
+    while p.pos < p.len && p.bytes[p.pos] != 34 {
+        let c = p.bytes[p.pos]
+        if c == 92 { // '\'
+            if p.pos + 1 < p.len && p.bytes[p.pos + 1] == 92 {
+                out.push(92)
+                p.pos += 2
+            } else if p.pos + 2 < p.len && is_hex_digit(p.bytes[p.pos + 1]) && is_hex_digit(p.bytes[p.pos + 2]) {
+                let b = (hex_val(p.bytes[p.pos + 1]) << 4) | hex_val(p.bytes[p.pos + 2])
+                out.push(b)
+                p.pos += 3
+            } else {
+                out.push(c)
+                p.pos += 1
+            }
+        } else {
+            out.push(c)
+            p.pos += 1
+        }
+    }
+    if p.pos >= p.len {
+        fail err_at(p, "unterminated c\"...\" literal")
+    }
+    p.pos += 1
+}
+
+/// Parse an identifier after `%` or `@` (supports bare ident, numeric, or `"quoted"`).
+priv fn parse_sigil_name(mut p: Parser, sigil: u8) -> str fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) != sigil {
+        fail err_at(p, "expected sigil ${sigil}")
+    }
+    p.pos += 1
+    if peek(p) == 34 {
+        return parse_quoted_str(mut p)?
+    }
+    let start = p.pos
+    while p.pos < p.len && is_ident_char(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail err_at(p, "empty identifier after sigil")
+    }
+    slice_ascii(p, start, p.pos)
+}
+
+/// Parse an unsigned decimal integer (u64).
+priv fn parse_u64_tok(mut p: Parser) -> u64 fails { ParseError } {
+    skip_ws(mut p)
+    let start = p.pos
+    let acc: u64 = 0
+    while p.pos < p.len && is_digit(p.bytes[p.pos]) {
+        acc = acc.wrapping_mul(10).wrapping_add((p.bytes[p.pos] - 48).to_u64())
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail err_at(p, "expected integer")
+    }
+    acc
+}
+
+/// Parse a signed or unsigned integer as 64-bit two's complement bit pattern.
+priv fn parse_int_bits_tok(mut p: Parser) -> u64 fails { ParseError } {
+    skip_ws(mut p)
+    let neg = false
+    if peek(p) == 45 { // '-'
+        neg = true
+        p.pos += 1
+    }
+    let start = p.pos
+    let acc: u64 = 0
+    while p.pos < p.len && is_digit(p.bytes[p.pos]) {
+        acc = acc.wrapping_mul(10).wrapping_add((p.bytes[p.pos] - 48).to_u64())
+        p.pos += 1
+    }
+    if p.pos == start {
+        fail err_at(p, "expected integer literal")
+    }
+    if neg {
+        let zero: u64 = 0
+        zero.wrapping_sub(acc)
+    } else {
+        acc
+    }
+}
+
+/// Parse a floating-point literal (hex `0x...` or decimal) into IEEE-754 bit pattern.
+priv fn parse_float_bits_tok(mut p: Parser, is_f32: bool) -> u64 fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) == 48 && (peek_at(p, 1) == 120 || peek_at(p, 1) == 88) { // 0x
+        p.pos += 2
+        // Optional prefix like 0xK/0xL/0xM/0xH/0xR skipped if ever present
+        let acc: u64 = 0
+        while p.pos < p.len && is_hex_digit(p.bytes[p.pos]) {
+            acc = (acc << 4) | hex_val(p.bytes[p.pos]).to_u64()
+            p.pos += 1
+        }
+        if is_f32 {
+            let f64_v = std.f64.from_bits(acc)
+            return std.f32.to_bits(f64_v.to_f32()).to_u64()
+        }
+        return acc
+    }
+    let start = p.pos
+    while p.pos < p.len {
+        let c = p.bytes[p.pos]
+        if is_digit(c) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    let s = slice_ascii(p, start, p.pos)
+    let v = std.num.parse_f64(s) catch { _ => fail err_at(p, "invalid float literal `${s}`") }
+    if is_f32 {
+        std.f32.to_bits(v.to_f32()).to_u64()
+    } else {
+        std.f64.to_bits(v)
+    }
+}
+
+/// Skip balanced parentheses `(...)`, brackets `[...]`, or braces `{...}`.
+priv fn skip_balanced(mut p: Parser, open_ch: u8, close_ch: u8) fails { ParseError } {
+    if peek(p) != open_ch {
+        fail err_at(p, "expected opening delimiter")
+    }
+    let depth: u32 = 0
+    while p.pos < p.len {
+        let c = p.bytes[p.pos]
+        if c == 34 {
+            let _ = parse_quoted_str(mut p)?
+            continue
+        }
+        if c == 59 {
+            while p.pos < p.len && p.bytes[p.pos] != 10 {
+                p.pos += 1
+            }
+            continue
+        }
+        p.pos += 1
+        if c == open_ch {
+            depth += 1
+        } else if c == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return
+            }
+        }
+    }
+    fail err_at(p, "unbalanced delimiter")
+}
+
+// ============================================================================
+// Type Parsing & AArch64 ABI Layout
+// ============================================================================
+
+priv fn resolve_named_ty(p: Parser, tid: u32) -> u32 {
+    let cur = tid
+    let steps: u32 = 0
+    while steps < 32 {
+        let t = p.types[cur.to_u64()]
+        if t.kind != LlvmTyKind.Named {
+            return cur
+        }
+        let .Some(resolved) = p.named_types.lookup(t.name) else {
+            return cur
+        }
+        if resolved == cur {
+            return cur
+        }
+        cur = resolved
+        steps += 1
+    }
+    cur
+}
+
+priv fn align_up(v: u64, a: u64) -> u64 {
+    if a <= 1 {
+        return v
+    }
+    let rem = v % a
+    if rem == 0 { v } else { v + (a - rem) }
+}
+
+priv fn next_pow2_clamped(v: u64, cap: u64) -> u64 {
+    let a: u64 = 1
+    while a < v && a < cap {
+        a = a * 2
+    }
+    if a > cap { cap } else { a }
+}
+
+priv fn ty_layout(p: Parser, tid: u32) -> TypeLayout {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.Void | LlvmTyKind.Named | LlvmTyKind.FuncTy => TypeLayout { size: 0, align: 1 }
+        LlvmTyKind.Ptr => TypeLayout { size: 8, align: 8 }
+        LlvmTyKind.F32 => TypeLayout { size: 4, align: 4 }
+        LlvmTyKind.F64 => TypeLayout { size: 8, align: 8 }
+        LlvmTyKind.Int => {
+            if t.bits <= 8 {
+                TypeLayout { size: 1, align: 1 }
+            } else if t.bits <= 16 {
+                TypeLayout { size: 2, align: 2 }
+            } else if t.bits <= 32 {
+                TypeLayout { size: 4, align: 4 }
+            } else if t.bits <= 64 {
+                TypeLayout { size: 8, align: 8 }
+            } else {
+                let sz = ((t.bits + 7) / 8).to_u64()
+                TypeLayout { size: sz, align: 16 }
+            }
+        }
+        LlvmTyKind.VecTy => {
+            let elem_r = resolve_named_ty(p, t.elem)
+            let elem_t = p.types[elem_r.to_u64()]
+            let elem_bits: u64 = match elem_t.kind {
+                LlvmTyKind.Int => elem_t.bits.to_u64()
+                LlvmTyKind.F32 => 32
+                LlvmTyKind.F64 | LlvmTyKind.Ptr => 64
+                _ => 8
+            }
+            let total_bits = t.bits.to_u64() * elem_bits
+            let sz = (total_bits + 7) / 8
+            let al = next_pow2_clamped(sz, 32)
+            TypeLayout { size: sz, align: al }
+        }
+        LlvmTyKind.Array => {
+            let el = ty_layout(p, t.elem)
+            let stride = align_up(el.size, el.align)
+            TypeLayout { size: stride * t.count, align: el.align }
+        }
+        LlvmTyKind.Struct => {
+            if t.field_len == 0 {
+                return TypeLayout { size: 0, align: 1 }
+            }
+            let packed = t.bits != 0
+            let off: u64 = 0
+            let max_al: u64 = 1
+            for i in 0..t.field_len.to_u64() {
+                let ftid = p.type_fields[t.elem.to_u64() + i]
+                let fl = ty_layout(p, ftid)
+                if !packed {
+                    off = align_up(off, fl.align)
+                    if fl.align > max_al {
+                        max_al = fl.align
+                    }
+                }
+                off += fl.size
+            }
+            if packed {
+                TypeLayout { size: off, align: 1 }
+            } else {
+                TypeLayout { size: align_up(off, max_al), align: max_al }
+            }
+        }
+    }
+}
+
+priv fn struct_field_offset(p: Parser, tid: u32, idx: u64) -> (u64, u32) {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    let packed = t.bits != 0
+    let off: u64 = 0
+    let limit = if idx < t.field_len.to_u64() { idx } else { t.field_len.to_u64() }
+    for i in 0..limit {
+        let ftid = p.type_fields[t.elem.to_u64() + i]
+        let fl = ty_layout(p, ftid)
+        if !packed {
+            off = align_up(off, fl.align)
+        }
+        off += fl.size
+    }
+    if idx < t.field_len.to_u64() {
+        let ftid = p.type_fields[t.elem.to_u64() + idx]
+        let fl = ty_layout(p, ftid)
+        if !packed {
+            off = align_up(off, fl.align)
+        }
+        (off, ftid)
+    } else {
+        (off, p.tid_void)
+    }
+}
+
+/// Map a scalar/vector LLVM type to concrete OzoIR Ty.
+priv fn llvm_ty_to_ozo(p: Parser, tid: u32) -> Ty {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.Void => Ty.Void
+        LlvmTyKind.Ptr => Ty.Ptr
+        LlvmTyKind.F32 => Ty.F32
+        LlvmTyKind.F64 => Ty.F64
+        LlvmTyKind.Int => {
+            if t.bits == 1 {
+                Ty.Bool
+            } else if t.bits <= 8 {
+                Ty.I8
+            } else if t.bits <= 16 {
+                Ty.I16
+            } else if t.bits <= 32 {
+                Ty.I32
+            } else {
+                Ty.I64
+            }
+        }
+        LlvmTyKind.VecTy => {
+            let l = ty_layout(p, r)
+            if l.size <= 16 { Ty.V128 } else { Ty.V256 }
+        }
+        _ => Ty.Ptr
+    }
+}
+
+priv fn vec_elem_bits(p: Parser, tid: u32) -> u32 {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    if t.kind != LlvmTyKind.VecTy {
+        return 0
+    }
+    let er = resolve_named_ty(p, t.elem)
+    let et = p.types[er.to_u64()]
+    match et.kind {
+        LlvmTyKind.Int => et.bits
+        LlvmTyKind.F32 => 32
+        LlvmTyKind.F64 | LlvmTyKind.Ptr => 64
+        _ => 8
+    }
+}
+
+priv fn is_aggregate_ty(p: Parser, tid: u32) -> bool {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.Struct | LlvmTyKind.Array => true
+        LlvmTyKind.Int => t.bits > 64
+        _ => false
+    }
+}
+
+/// Flatten an LLVM type into scalar leaves (returns false if > max_leaves).
+priv fn flatten_leaves(p: Parser, tid: u32, base_off: u64, max_leaves: u64, mut out: Vec<ScalarLeaf>) -> bool {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.Void => true
+        LlvmTyKind.Ptr | LlvmTyKind.F32 | LlvmTyKind.F64 | LlvmTyKind.VecTy => {
+            if out.len() >= max_leaves {
+                return false
+            }
+            out.push(ScalarLeaf { ty: llvm_ty_to_ozo(p, r), byte_off: base_off, llvm_tid: r })
+            true
+        }
+        LlvmTyKind.Int => {
+            if t.bits <= 64 {
+                if out.len() >= max_leaves {
+                    return false
+                }
+                out.push(ScalarLeaf { ty: llvm_ty_to_ozo(p, r), byte_off: base_off, llvm_tid: r })
+                true
+            } else {
+                // Legalize i128 into 2x I64 pair
+                if out.len() + 2 > max_leaves {
+                    return false
+                }
+                out.push(ScalarLeaf { ty: Ty.I64, byte_off: base_off, llvm_tid: p.tid_i64 })
+                out.push(ScalarLeaf { ty: Ty.I64, byte_off: base_off + 8, llvm_tid: p.tid_i64 })
+                true
+            }
+        }
+        LlvmTyKind.Array => {
+            if t.count > max_leaves {
+                return false
+            }
+            let el = ty_layout(p, t.elem)
+            let stride = align_up(el.size, el.align)
+            for i in 0..t.count {
+                if !flatten_leaves(p, t.elem, base_off + i * stride, max_leaves, mut out) {
+                    return false
+                }
+            }
+            true
+        }
+        LlvmTyKind.Struct => {
+            let packed = t.bits != 0
+            let off = base_off
+            for i in 0..t.field_len.to_u64() {
+                let ftid = p.type_fields[t.elem.to_u64() + i]
+                let fl = ty_layout(p, ftid)
+                if !packed {
+                    off = align_up(off, fl.align)
+                }
+                if !flatten_leaves(p, ftid, off, max_leaves, mut out) {
+                    return false
+                }
+                off += fl.size
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Count scalar leaves of a type (used to locate sub-aggregates in extractvalue/insertvalue).
+priv fn count_leaves(p: Parser, tid: u32) -> u64 {
+    let tmp: Vec<ScalarLeaf> = []
+    if flatten_leaves(p, tid, 0, 64, mut tmp) {
+        tmp.len()
+    } else {
+        999
+    }
+}
+
+/// Parse an LLVM type (including function type suffixes if allow_fn_suffix is true).
+priv fn parse_type(mut p: Parser) -> u32 fails { ParseError } {
+    skip_ws(mut p)
+    let c = peek(p)
+    // Pointer: `ptr` or `ptr addrspace(N)`
+    if consume_kw(mut p, "ptr") {
+        skip_hws(mut p)
+        if consume_kw(mut p, "addrspace") {
+            skip_ws(mut p)
+            skip_balanced(mut p, 40, 41)?
+        }
+        return p.tid_ptr
+    }
+    if consume_kw(mut p, "void") {
+        return p.tid_void
+    }
+    if consume_kw(mut p, "float") {
+        return p.tid_f32
+    }
+    if consume_kw(mut p, "double") {
+        return p.tid_f64
+    }
+    if consume_kw(mut p, "half") || consume_kw(mut p, "bfloat") {
+        return p.tid_i16
+    }
+    if consume_kw(mut p, "fp128") || consume_kw(mut p, "x86_fp80") {
+        return p.tid_f64
+    }
+    if consume_kw(mut p, "opaque") || consume_kw(mut p, "metadata") || consume_kw(mut p, "label") || consume_kw(mut p, "token") {
+        return p.tid_void
+    }
+    // Integer: i1, i8, i16, i32, i64, i128, ...
+    if c == 105 && is_digit(peek_at(p, 1)) {
+        p.pos += 1
+        let bits = parse_u64_tok(mut p)?.to_u32()
+        // Optional pointer suffix (old typed pointers like i8* just in case)
+        while peek(p) == 42 {
+            p.pos += 1
+            return p.tid_ptr
+        }
+        if bits == 1 { return p.tid_i1 }
+        if bits == 8 { return p.tid_i8 }
+        if bits == 16 { return p.tid_i16 }
+        if bits == 32 { return p.tid_i32 }
+        if bits == 64 { return p.tid_i64 }
+        let id = p.types.len().to_u32()
+        p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: bits, count: 0, elem: 0, field_len: 0, name: "" })
+        return id
+    }
+    // Named struct type: %Name
+    if c == 37 {
+        let name = parse_sigil_name(mut p, 37)?
+        let mut_tid: u32 = if p.named_types.lookup(name) is .Some(existing) {
+            existing
+        } else {
+            let id = p.types.len().to_u32()
+            p.types.push(LlvmTy { kind: LlvmTyKind.Named, bits: 0, count: 0, elem: 0, field_len: 0, name: name.clone() })
+            id
+        }
+        if peek(p) == 42 {
+            while peek(p) == 42 { p.pos += 1 }
+            return p.tid_ptr
+        }
+        return mut_tid
+    }
+    // Array type: [N x T]
+    if c == 91 {
+        p.pos += 1
+        let count = parse_u64_tok(mut p)?
+        skip_ws(mut p)
+        if !consume_kw(mut p, "x") {
+            fail err_at(p, "expected 'x' in array type")
+        }
+        let elem = parse_type(mut p)?
+        expect_byte(mut p, 93)? // ']'
+        let id = p.types.len().to_u32()
+        p.types.push(LlvmTy { kind: LlvmTyKind.Array, bits: 0, count: count, elem: elem, field_len: 0, name: "" })
+        return id
+    }
+    // Struct type: { T0, T1, ... }
+    if c == 123 {
+        return parse_struct_type(mut p, false)?
+    }
+    // Packed struct `<{ ... }>` OR Vector `<N x T>` or `<vscale x N x T>`
+    if c == 60 {
+        if peek_at(p, 1) == 123 {
+            p.pos += 1
+            let st = parse_struct_type(mut p, true)?
+            expect_byte(mut p, 62)? // '>'
+            return st
+        }
+        p.pos += 1
+        skip_ws(mut p)
+        if consume_kw(mut p, "vscale") {
+            skip_ws(mut p)
+            let _ = consume_kw(mut p, "x")
+        }
+        let count = parse_u64_tok(mut p)?.to_u32()
+        skip_ws(mut p)
+        if !consume_kw(mut p, "x") {
+            fail err_at(p, "expected 'x' in vector type")
+        }
+        let elem = parse_type(mut p)?
+        expect_byte(mut p, 62)? // '>'
+        let id = p.types.len().to_u32()
+        p.types.push(LlvmTy { kind: LlvmTyKind.VecTy, bits: count, count: 0, elem: elem, field_len: 0, name: "" })
+        return id
+    }
+    fail err_at(p, "unexpected token while parsing LLVM type")
+}
+
+priv fn parse_struct_type(mut p: Parser, packed: bool) -> u32 fails { ParseError } {
+    expect_byte(mut p, 123)? // '{'
+    skip_ws(mut p)
+    let fields: Vec<u32> = []
+    if peek(p) != 125 {
+        loop {
+            let ft = parse_type(mut p)?
+            fields.push(ft)
+            skip_ws(mut p)
+            if peek(p) == 44 {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    expect_byte(mut p, 125)? // '}'
+    let start = p.type_fields.len().to_u32()
+    let flen = fields.len().to_u32()
+    for i in 0..fields.len() {
+        p.type_fields.push(fields[i])
+    }
+    let id = p.types.len().to_u32()
+    p.types.push(LlvmTy {
+        kind: LlvmTyKind.Struct
+        bits: if packed { 1 } else { 0 }
+        count: 0
+        elem: start
+        field_len: flen
+        name: ""
+    })
+    id
+}
+
+// ============================================================================
+// Attribute & Metadata Helpers
+// ============================================================================
+
+@derive(Copy)
+priv struct ParsedAttrs {
+    is_cold: bool
+    is_noreturn: bool
+    is_alwaysinline: bool
+    is_noinline: bool
+    has_memory: bool
+    effects: u32
+    is_willreturn: bool
+    sret_size: u32
+    attr_group: u32
+    has_attr_group: bool
+    is_noalias: bool
+    is_nonnull: bool
+}
+
+priv fn parsed_attrs_new() -> ParsedAttrs {
+    ParsedAttrs {
+        is_cold: false
+        is_noreturn: false
+        is_alwaysinline: false
+        is_noinline: false
+        has_memory: false
+        effects: 0
+        is_willreturn: false
+        sret_size: 0
+        attr_group: 0
+        has_attr_group: false
+        is_noalias: false
+        is_nonnull: false
+    }
+}
+
+/// Parse `memory(...)` clause and return effect mask bits.
+priv fn parse_memory_attr(mut p: Parser) -> u32 fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) != 40 {
+        return EFF_READS_MEM | EFF_WRITES_MEM
+    }
+    let start = p.pos
+    skip_balanced(mut p, 40, 41)?
+    let inner = slice_ascii(p, start, p.pos)
+    if inner.contains("readwrite") {
+        return EFF_READS_MEM | EFF_WRITES_MEM
+    }
+    let eff: u32 = EFF_PURE
+    if inner.contains("read") && !inner.contains("none") {
+        eff = eff | EFF_READS_MEM
+    }
+    if inner.contains("write") && !inner.contains("none") {
+        eff = eff | EFF_WRITES_MEM
+    }
+    // Note: memory(argmem: read, inaccessiblemem: write) has both read & write
+    if inner.contains("read") {
+        eff = eff | EFF_READS_MEM
+    }
+    if inner.contains("write") {
+        eff = eff | EFF_WRITES_MEM
+    }
+    if inner == "(none)" {
+        return EFF_PURE
+    }
+    eff
+}
+
+/// Consume parameter or return attributes (like `noundef`, `noalias`, `sret(T)`, `align 8`, `dereferenceable(N)`).
+priv fn parse_param_or_ret_attrs(mut p: Parser, mut attrs: ParsedAttrs) fails { ParseError } {
+    loop {
+        skip_ws(mut p)
+        if consume_kw(mut p, "noundef") || consume_kw(mut p, "zeroext") || consume_kw(mut p, "signext") || consume_kw(mut p, "inreg") || consume_kw(mut p, "nocapture") || consume_kw(mut p, "readonly") || consume_kw(mut p, "writeonly") || consume_kw(mut p, "readnone") || consume_kw(mut p, "immarg") || consume_kw(mut p, "returned") || consume_kw(mut p, "nest") || consume_kw(mut p, "swiftself") || consume_kw(mut p, "swifterror") || consume_kw(mut p, "swiftasync") || consume_kw(mut p, "inalloca") || consume_kw(mut p, "preallocated") || consume_kw(mut p, "nofree") || consume_kw(mut p, "dead_on_unwind") || consume_kw(mut p, "writable") {
+            continue
+        }
+        if consume_kw(mut p, "noalias") {
+            attrs.is_noalias = true
+            continue
+        }
+        if consume_kw(mut p, "nonnull") {
+            attrs.is_nonnull = true
+            continue
+        }
+        if consume_kw(mut p, "sret") {
+            skip_ws(mut p)
+            if peek(p) == 40 {
+                p.pos += 1
+                let stid = parse_type(mut p)?
+                expect_byte(mut p, 41)?
+                attrs.sret_size = ty_layout(p, stid).size.to_u32()
+            }
+            continue
+        }
+        if consume_kw(mut p, "byval") || consume_kw(mut p, "byref") || consume_kw(mut p, "elementtype") || consume_kw(mut p, "dereferenceable") || consume_kw(mut p, "dereferenceable_or_null") || consume_kw(mut p, "range") || consume_kw(mut p, "captures") || consume_kw(mut p, "initializes") || consume_kw(mut p, "allocalign") || consume_kw(mut p, "allocptr") {
+            skip_ws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            }
+            continue
+        }
+        if consume_kw(mut p, "align") {
+            skip_ws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            } else {
+                let _ = parse_u64_tok(mut p)?
+            }
+            continue
+        }
+        break
+    }
+}
+
+/// Consume trailing function attributes (on `declare`, `define`, or `call`).
+priv fn parse_fn_attrs(mut p: Parser, mut attrs: ParsedAttrs, stop_at_eol: bool) fails { ParseError } {
+    loop {
+        if stop_at_eol {
+            skip_hws(mut p)
+            let c = peek(p)
+            if c == 0 || c == 10 || c == 44 || c == 125 {
+                break
+            }
+        } else {
+            skip_ws(mut p)
+            let c = peek(p)
+            if c == 0 || c == 123 || c == 125 {
+                break
+            }
+        }
+        let c = peek(p)
+        // Attribute group reference `#0`, `#1`
+        if c == 35 {
+            p.pos += 1
+            let gid = parse_u64_tok(mut p)?.to_u32()
+            attrs.attr_group = gid
+            attrs.has_attr_group = true
+            continue
+        }
+        // Quoted attribute `"foo"="bar"`
+        if c == 34 {
+            let _ = parse_quoted_str(mut p)?
+            skip_hws(mut p)
+            if peek(p) == 61 {
+                p.pos += 1
+                skip_hws(mut p)
+                let _ = parse_quoted_str(mut p)?
+            }
+            continue
+        }
+        if consume_kw(mut p, "cold") {
+            attrs.is_cold = true
+            continue
+        }
+        if consume_kw(mut p, "noreturn") {
+            attrs.is_noreturn = true
+            continue
+        }
+        if consume_kw(mut p, "alwaysinline") {
+            attrs.is_alwaysinline = true
+            continue
+        }
+        if consume_kw(mut p, "noinline") {
+            attrs.is_noinline = true
+            continue
+        }
+        if consume_kw(mut p, "willreturn") {
+            attrs.is_willreturn = true
+            continue
+        }
+        if consume_kw(mut p, "memory") {
+            attrs.has_memory = true
+            attrs.effects = attrs.effects | parse_memory_attr(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "readnone") {
+            attrs.has_memory = true
+            continue
+        }
+        if consume_kw(mut p, "readonly") {
+            attrs.has_memory = true
+            attrs.effects = attrs.effects | EFF_READS_MEM
+            continue
+        }
+        if consume_kw(mut p, "writeonly") {
+            attrs.has_memory = true
+            attrs.effects = attrs.effects | EFF_WRITES_MEM
+            continue
+        }
+        if consume_kw(mut p, "nounwind") || consume_kw(mut p, "inlinehint") || consume_kw(mut p, "nofree") || consume_kw(mut p, "nosync") || consume_kw(mut p, "nocallback") || consume_kw(mut p, "mustprogress") || consume_kw(mut p, "optnone") || consume_kw(mut p, "optsize") || consume_kw(mut p, "minsize") || consume_kw(mut p, "speculatable") || consume_kw(mut p, "convergent") || consume_kw(mut p, "argmemonly") || consume_kw(mut p, "inaccessiblememonly") || consume_kw(mut p, "inaccessiblemem_or_argmemonly") || consume_kw(mut p, "local_unnamed_addr") || consume_kw(mut p, "unnamed_addr") || consume_kw(mut p, "noduplicate") || consume_kw(mut p, "nosanitize_coverage") || consume_kw(mut p, "nosanitize_bounds") || consume_kw(mut p, "nomerge") || consume_kw(mut p, "ssp") || consume_kw(mut p, "sspstrong") || consume_kw(mut p, "sspreq") || consume_kw(mut p, "sanitize_address") || consume_kw(mut p, "sanitize_thread") || consume_kw(mut p, "sanitize_memory") || consume_kw(mut p, "hot") || consume_kw(mut p, "returns_twice") || consume_kw(mut p, "null_pointer_is_valid") || consume_kw(mut p, "noredzone") || consume_kw(mut p, "naked") || consume_kw(mut p, "nobuiltin") || consume_kw(mut p, "strictfp") || consume_kw(mut p, "presplitcoroutine") || consume_kw(mut p, "immarg") {
+            continue
+        }
+        if consume_kw(mut p, "uwtable") || consume_kw(mut p, "allocsize") || consume_kw(mut p, "allockind") || consume_kw(mut p, "vscale_range") || consume_kw(mut p, "denormal_fpenv") || consume_kw(mut p, "comdat") {
+            skip_hws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            }
+            continue
+        }
+        if consume_kw(mut p, "section") || consume_kw(mut p, "gc") {
+            let _ = parse_quoted_str(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "align") {
+            let _ = parse_u64_tok(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "personality") {
+            // Skip until `{` or EOL
+            while p.pos < p.len && p.bytes[p.pos] != 123 && p.bytes[p.pos] != 10 {
+                p.pos += 1
+            }
+            break
+        }
+        if c == 33 { // `!dbg !1` on define header
+            p.pos += 1
+            let _ = scan_word(mut p)
+            skip_hws(mut p)
+            if peek(p) == 33 {
+                p.pos += 1
+                if peek(p) == 123 {
+                    skip_balanced(mut p, 123, 125)?
+                } else {
+                    let _ = scan_word(mut p)
+                }
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn finalize_effects(attrs: ParsedAttrs) -> u32 {
+    let eff = if attrs.has_memory {
+        attrs.effects
+    } else {
+        EFF_READS_MEM | EFF_WRITES_MEM
+    }
+    if !attrs.is_willreturn && eff != EFF_PURE {
+        eff = eff | EFF_MAY_DIVERGE
+    }
+    eff
+}
+
+priv fn parse_attr_group_def(mut p: Parser) fails { ParseError } {
+    skip_ws(mut p)
+    expect_byte(mut p, 35)? // '#'
+    let gid = parse_u64_tok(mut p)?.to_u32()
+    expect_byte(mut p, 61)? // '='
+    expect_byte(mut p, 123)? // '{'
+    let attrs = parsed_attrs_new()
+    parse_fn_attrs(mut p, mut attrs, false)?
+    expect_byte(mut p, 125)? // '}'
+    p.attr_groups.insert(gid, AttrGroup {
+        is_cold: attrs.is_cold
+        is_noreturn: attrs.is_noreturn
+        is_alwaysinline: attrs.is_alwaysinline
+        is_noinline: attrs.is_noinline
+        has_memory: attrs.has_memory
+        effects: attrs.effects
+        is_willreturn: attrs.is_willreturn
+    })
+}
+
+priv fn parse_metadata_def(mut p: Parser) fails { ParseError } {
+    skip_ws(mut p)
+    if peek(p) != 33 {
+        skip_to_eol(mut p)
+        return
+    }
+    p.pos += 1
+    // Named metadata `!llvm.ident = ...` -> skip line
+    if !is_digit(peek(p)) {
+        skip_to_eol(mut p)
+        return
+    }
+    let mid = parse_u64_tok(mut p)?.to_u32()
+    skip_ws(mut p)
+    if peek(p) != 61 {
+        skip_to_eol(mut p)
+        return
+    }
+    p.pos += 1
+    skip_ws(mut p)
+    let _ = consume_kw(mut p, "distinct")
+    skip_ws(mut p)
+    if peek(p) != 33 || peek_at(p, 1) != 123 {
+        // !DI... or other specialized metadata
+        skip_to_eol(mut p)
+        return
+    }
+    p.pos += 1 // skip '!'
+    let start = p.pos
+    skip_balanced(mut p, 123, 125)?
+    let body = slice_ascii(p, start, p.pos)
+    // Check for branch_weights: !{!"branch_weights", i32 W0, i32 W1}
+    if body.contains("\"branch_weights\"") {
+        let sub = parser_new(body)
+        sub.pos = 1 // skip '{'
+        while sub.pos < sub.len && sub.bytes[sub.pos] != 44 {
+            sub.pos += 1
+        }
+        if sub.pos < sub.len {
+            sub.pos += 1
+            let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+            let w0 = parse_u64_tok(mut sub) catch { ParseError { .. } => 1 }
+            skip_ws(mut sub)
+            let w1: u64 = 1
+            if peek(sub) == 44 {
+                sub.pos += 1
+                let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+                w1 = parse_u64_tok(mut sub) catch { ParseError { .. } => 1 }
+            }
+            p.prof_meta.insert(mid, ProfWeights { w0: w0, w1: w1 })
+        }
+        return
+    }
+    // Check for alias scope list: !{!A, !B} or single alias scope node
+    if body.contains("!") && !body.contains("\"") {
+        let sub = parser_new(body)
+        sub.pos = 1
+        let mask: u32 = 0
+        let count: u32 = 0
+        while sub.pos < sub.len {
+            skip_ws(mut sub)
+            if peek(sub) == 33 && is_digit(peek_at(sub, 1)) {
+                sub.pos += 1
+                let ref_id = parse_u64_tok(mut sub) catch { ParseError { .. } => 0 }
+                let rid = ref_id.to_u32()
+                let bit_idx = if p.alias_scope_bits.lookup(rid) is .Some(b) {
+                    b
+                } else {
+                    let nb = p.next_scope_bit & 31
+                    p.next_scope_bit += 1
+                    p.alias_scope_bits.insert(rid, nb)
+                    nb
+                }
+                mask = mask | (1 << bit_idx)
+                count += 1
+            } else if peek(sub) == 44 {
+                sub.pos += 1
+            } else {
+                break
+            }
+        }
+        if count > 0 {
+            p.alias_scope_lists.insert(mid, mask)
+        }
+        return
+    }
+    // Check for !range: !{i64 LO, i64 HI} (must not contain strings like module flags)
+    if (body.starts_with("{i") || body.starts_with("{ i")) && !body.contains("\"") {
+        let sub = parser_new(body)
+        sub.pos = 1
+        let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+        let lo_u = parse_int_bits_tok(mut sub) catch { ParseError { .. } => 0 }
+        skip_ws(mut sub)
+        if peek(sub) == 44 {
+            sub.pos += 1
+            let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+            let hi_u = parse_int_bits_tok(mut sub) catch { ParseError { .. } => 0 }
+            p.range_meta.insert(mid, RangeMeta {
+                min_s: std.u64.cast_signed(lo_u)
+                max_s: std.u64.cast_signed(hi_u)
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Global Definitions & Constant Initializers
+// ============================================================================
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8 {
+        out.push(((v >> (i * 8)) & 255).to_u8())
+    }
+}
+
+priv fn push_zeros(mut out: Vec<u8>, n: u64) {
+    for _i in 0..n {
+        out.push(0)
+    }
+}
+
+/// Evaluate a constant pointer expression in a global initializer -> (sym, addend).
+priv fn parse_const_ptr_expr(mut p: Parser) -> (str, i64) fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "null") || consume_kw(mut p, "undef") || consume_kw(mut p, "poison") {
+        return ("", 0)
+    }
+    if peek(p) == 64 { // @sym
+        let sym = parse_sigil_name(mut p, 64)?
+        return (sym, 0)
+    }
+    if consume_kw(mut p, "getelementptr") {
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "inbounds")
+        let _ = consume_kw(mut p, "nusw")
+        let _ = consume_kw(mut p, "nuw")
+        expect_byte(mut p, 40)? // '('
+        let base_ty = parse_type(mut p)?
+        expect_byte(mut p, 44)?
+        let _ptr_ty = parse_type(mut p)?
+        let (sym, base_off) = parse_const_ptr_expr(mut p)?
+        let cur_ty = base_ty
+        let off = base_off
+        let first_idx = true
+        skip_ws(mut p)
+        while peek(p) == 44 {
+            p.pos += 1
+            let _ity = parse_type(mut p)?
+            let iv_u = parse_int_bits_tok(mut p)?
+            let iv = std.u64.cast_signed(iv_u)
+            if first_idx {
+                let bl = ty_layout(p, cur_ty)
+                off = off.wrapping_add(iv.wrapping_mul(bl.size.to_i64()))
+                first_idx = false
+            } else {
+                let r = resolve_named_ty(p, cur_ty)
+                let t = p.types[r.to_u64()]
+                match t.kind {
+                    LlvmTyKind.Struct => {
+                        let (foff, fty) = struct_field_offset(p, r, iv_u)
+                        off = off.wrapping_add(foff.to_i64())
+                        cur_ty = fty
+                    }
+                    LlvmTyKind.Array | LlvmTyKind.VecTy => {
+                        let el = ty_layout(p, t.elem)
+                        let stride = align_up(el.size, el.align)
+                        off = off.wrapping_add(iv.wrapping_mul(stride.to_i64()))
+                        cur_ty = t.elem
+                    }
+                    _ => {}
+                }
+            }
+            skip_ws(mut p)
+        }
+        expect_byte(mut p, 41)? // ')'
+        return (sym, off)
+    }
+    if consume_kw(mut p, "bitcast") || consume_kw(mut p, "addrspacecast") {
+        expect_byte(mut p, 40)?
+        let _src_ty = parse_type(mut p)?
+        let res = parse_const_ptr_expr(mut p)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let _dst_ty = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        return res
+    }
+    if consume_kw(mut p, "inttoptr") {
+        expect_byte(mut p, 40)?
+        let _src_ty = parse_type(mut p)?
+        let v = parse_int_bits_tok(mut p)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let _dst_ty = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        return ("", std.u64.cast_signed(v))
+    }
+    fail err_at(p, "unsupported constant pointer expression")
+}
+
+/// Evaluate a constant integer expression (handling Blood's PC-relative blame subtractor!).
+/// Returns (value_bits, has_subtractor, plus_sym, minus_sym, addend).
+priv fn parse_const_int_expr(mut p: Parser) -> (u64, bool, str, str, i64) fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "undef") || consume_kw(mut p, "poison") || consume_kw(mut p, "zeroinitializer") || consume_kw(mut p, "false") {
+        return (0, false, "", "", 0)
+    }
+    if consume_kw(mut p, "true") {
+        return (1, false, "", "", 0)
+    }
+    let c = peek(p)
+    if is_digit(c) || c == 45 {
+        let v = parse_int_bits_tok(mut p)?
+        return (v, false, "", "", 0)
+    }
+    if consume_kw(mut p, "trunc") || consume_kw(mut p, "zext") || consume_kw(mut p, "sext") || consume_kw(mut p, "bitcast") {
+        expect_byte(mut p, 40)?
+        let _src_ty = parse_type(mut p)?
+        let (v, has_sub, ps, ms, add) = parse_const_int_expr(mut p)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let _dst_ty = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        return (v, has_sub, ps, ms, add)
+    }
+    if consume_kw(mut p, "ptrtoint") {
+        expect_byte(mut p, 40)?
+        let _src_ty = parse_type(mut p)?
+        let (sym, off) = parse_const_ptr_expr(mut p)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let _dst_ty = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        return (0, true, sym, "", off)
+    }
+    if consume_kw(mut p, "sub") || consume_kw(mut p, "add") {
+        let is_sub = p.bytes[p.pos - 3] == 115 // 's' of "sub"
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "nsw")
+        let _ = consume_kw(mut p, "nuw")
+        expect_byte(mut p, 40)?
+        let _t0 = parse_type(mut p)?
+        let (v0, hs0, ps0, ms0, ad0) = parse_const_int_expr(mut p)?
+        expect_byte(mut p, 44)?
+        let _t1 = parse_type(mut p)?
+        let (v1, hs1, ps1, _ms1, ad1) = parse_const_int_expr(mut p)?
+        expect_byte(mut p, 41)?
+        if is_sub && hs0 && hs1 && !ps0.is_empty() && !ps1.is_empty() {
+            return (0, true, ps0, ps1, ad0.wrapping_sub(ad1))
+        }
+        if hs0 && !hs1 {
+            let delta = std.u64.cast_signed(v1)
+            let new_ad = if is_sub { ad0.wrapping_sub(delta) } else { ad0.wrapping_add(delta) }
+            return (0, true, ps0, ms0, new_ad)
+        }
+        let val = if is_sub { v0.wrapping_sub(v1) } else { v0.wrapping_add(v1) }
+        return (val, false, "", "", 0)
+    }
+    fail err_at(p, "unsupported constant integer expression")
+}
+
+/// Emit bytes + relocations for a global initializer value of type `tid`.
+priv fn emit_global_init(mut p: Parser, tid: u32, mut bytes: Vec<u8>, mut relocs: Vec<GlobalReloc>) fails { ParseError } {
+    skip_ws(mut p)
+    let r = resolve_named_ty(p, tid)
+    let t_kind = p.types[r.to_u64()].kind
+    let t_bits = p.types[r.to_u64()].bits
+    let lay = ty_layout(p, r)
+
+    if consume_kw(mut p, "zeroinitializer") || consume_kw(mut p, "undef") || consume_kw(mut p, "poison") {
+        push_zeros(mut bytes, lay.size)
+        return
+    }
+
+    match t_kind {
+        LlvmTyKind.Int => {
+            let (v, has_sym, ps, ms, addend) = parse_const_int_expr(mut p)?
+            let off = bytes.len().to_u32()
+            if t_bits <= 8 {
+                bytes.push((v & 255).to_u8())
+            } else if t_bits <= 16 {
+                push_u16_le(mut bytes, (v & 65535).to_u16())
+            } else if t_bits <= 32 {
+                if has_sym && !ps.is_empty() && !ms.is_empty() {
+                    relocs.push(GlobalReloc {
+                        offset: off
+                        kind: GlobalRelocKind.Subtractor32
+                        sym: ps
+                        minus_sym: ms
+                        addend: addend
+                    })
+                    push_u32_le(mut bytes, 0)
+                } else {
+                    push_u32_le(mut bytes, (v & 4294967295).to_u32())
+                }
+            } else if t_bits <= 64 {
+                if has_sym && !ps.is_empty() {
+                    relocs.push(GlobalReloc {
+                        offset: off
+                        kind: GlobalRelocKind.Unsigned64
+                        sym: ps
+                        minus_sym: ms
+                        addend: addend
+                    })
+                    push_u64_le(mut bytes, 0)
+                } else {
+                    push_u64_le(mut bytes, v)
+                }
+            } else {
+                push_u64_le(mut bytes, v)
+                push_zeros(mut bytes, lay.size - 8)
+            }
+        }
+        LlvmTyKind.Ptr => {
+            let (sym, addend) = parse_const_ptr_expr(mut p)?
+            let off = bytes.len().to_u32()
+            if !sym.is_empty() {
+                relocs.push(GlobalReloc {
+                    offset: off
+                    kind: GlobalRelocKind.Unsigned64
+                    sym: sym
+                    minus_sym: ""
+                    addend: addend
+                })
+                push_u64_le(mut bytes, 0)
+            } else {
+                push_u64_le(mut bytes, std.i64.cast_unsigned(addend))
+            }
+        }
+        LlvmTyKind.F32 => {
+            let bits = parse_float_bits_tok(mut p, true)?
+            push_u32_le(mut bytes, bits.to_u32())
+        }
+        LlvmTyKind.F64 => {
+            let bits = parse_float_bits_tok(mut p, false)?
+            push_u64_le(mut bytes, bits)
+        }
+        LlvmTyKind.Array => {
+            if peek(p) == 99 && peek_at(p, 1) == 34 { // c"..."
+                parse_c_string_bytes(mut p, mut bytes)?
+                return
+            }
+            expect_byte(mut p, 91)? // '['
+            skip_ws(mut p)
+            if peek(p) != 93 {
+                loop {
+                    let elem_ty = parse_type(mut p)?
+                    emit_global_init(mut p, elem_ty, mut bytes, mut relocs)?
+                    skip_ws(mut p)
+                    if peek(p) == 44 {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            expect_byte(mut p, 93)? // ']'
+        }
+        LlvmTyKind.VecTy => {
+            expect_byte(mut p, 60)? // '<'
+            skip_ws(mut p)
+            if peek(p) != 62 {
+                loop {
+                    let elem_ty = parse_type(mut p)?
+                    emit_global_init(mut p, elem_ty, mut bytes, mut relocs)?
+                    skip_ws(mut p)
+                    if peek(p) == 44 {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            expect_byte(mut p, 62)? // '>'
+        }
+        LlvmTyKind.Struct => {
+            let packed = t_bits != 0
+            if packed && peek(p) == 60 {
+                p.pos += 1
+            }
+            expect_byte(mut p, 123)? // '{'
+            let base = bytes.len()
+            skip_ws(mut p)
+            if peek(p) != 125 {
+                let fi: u64 = 0
+                loop {
+                    let ftid = parse_type(mut p)?
+                    let fl = ty_layout(p, ftid)
+                    if !packed {
+                        let cur_rel = bytes.len() - base
+                        let aligned = align_up(cur_rel, fl.align)
+                        if aligned > cur_rel {
+                            push_zeros(mut bytes, aligned - cur_rel)
+                        }
+                    }
+                    emit_global_init(mut p, ftid, mut bytes, mut relocs)?
+                    fi += 1
+                    skip_ws(mut p)
+                    if peek(p) == 44 {
+                        p.pos += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            expect_byte(mut p, 125)? // '}'
+            if packed && peek(p) == 62 {
+                p.pos += 1
+            }
+            let cur_sz = bytes.len() - base
+            if lay.size > cur_sz {
+                push_zeros(mut bytes, lay.size - cur_sz)
+            }
+        }
+        _ => {
+            push_zeros(mut bytes, lay.size)
+        }
+    }
+}
+
+priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool) fails { ParseError } {
+    let link = Linkage.Global
+    let has_hidden = false
+    let is_extern = false
+    let is_tls = false
+    loop {
+        skip_ws(mut p)
+        if consume_kw(mut p, "private") || consume_kw(mut p, "internal") {
+            link = Linkage.Internal
+            continue
+        }
+        if consume_kw(mut p, "weak_odr") || consume_kw(mut p, "weak") {
+            link = Linkage.WeakOdr
+            continue
+        }
+        if consume_kw(mut p, "linkonce_odr") || consume_kw(mut p, "linkonce") {
+            link = Linkage.LinkonceOdr
+            continue
+        }
+        if consume_kw(mut p, "available_externally") {
+            link = Linkage.AvailableExternally
+            continue
+        }
+        if consume_kw(mut p, "appending") {
+            link = Linkage.Appending
+            continue
+        }
+        if consume_kw(mut p, "external") || consume_kw(mut p, "extern_weak") || consume_kw(mut p, "common") {
+            is_extern = true
+            continue
+        }
+        if consume_kw(mut p, "hidden") {
+            has_hidden = true
+            continue
+        }
+        if consume_kw(mut p, "default") || consume_kw(mut p, "protected") || consume_kw(mut p, "dso_local") || consume_kw(mut p, "dso_preemptable") || consume_kw(mut p, "unnamed_addr") || consume_kw(mut p, "local_unnamed_addr") || consume_kw(mut p, "externally_initialized") || consume_kw(mut p, "dllimport") || consume_kw(mut p, "dllexport") {
+            continue
+        }
+        if consume_kw(mut p, "thread_local") {
+            is_tls = true
+            skip_ws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            }
+            continue
+        }
+        if consume_kw(mut p, "addrspace") {
+            skip_ws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            }
+            continue
+        }
+        break
+    }
+    if has_hidden && link == Linkage.Global {
+        link = Linkage.Hidden
+    }
+    (link, is_extern, is_tls)
+}
+
+priv fn parse_global_def(mut p: Parser) fails { ParseError } {
+    let name = parse_sigil_name(mut p, 64)?
+    expect_byte(mut p, 61)? // '='
+    let (link, is_extern_kw, is_tls) = parse_linkage_vis(mut p)?
+    skip_ws(mut p)
+    let is_const = false
+    if consume_kw(mut p, "constant") {
+        is_const = true
+    } else if consume_kw(mut p, "global") {
+        is_const = false
+    } else if consume_kw(mut p, "alias") {
+        skip_to_eol(mut p)
+        return
+    } else {
+        fail err_at(p, "expected 'global' or 'constant' in global @${name}")
+    }
+    let tid = parse_type(mut p)?
+    let lay = ty_layout(p, tid)
+    let init_bytes: Vec<u8> = []
+    let init_relocs: Vec<GlobalReloc> = []
+    let is_zeroinit = false
+    let is_extern = is_extern_kw
+
+    skip_hws(mut p)
+    let nc = peek(p)
+    if nc != 0 && nc != 10 && nc != 44 {
+        is_extern = false
+        if consume_kw(mut p, "zeroinitializer") {
+            is_zeroinit = true
+        } else {
+            emit_global_init(mut p, tid, mut init_bytes, mut init_relocs)?
+        }
+    }
+
+    let section = ""
+    let align = lay.align.to_u32()
+    loop {
+        skip_hws(mut p)
+        if peek(p) != 44 {
+            break
+        }
+        p.pos += 1
+        skip_ws(mut p)
+        if consume_kw(mut p, "align") {
+            align = parse_u64_tok(mut p)?.to_u32()
+        } else if consume_kw(mut p, "section") || consume_kw(mut p, "partition") {
+            section = parse_quoted_str(mut p)?
+        } else if consume_kw(mut p, "comdat") {
+            skip_hws(mut p)
+            if peek(p) == 40 {
+                skip_balanced(mut p, 40, 41)?
+            }
+        } else if peek(p) == 33 { // !dbg / !meta
+            p.pos += 1
+            let _ = scan_word(mut p)
+            skip_ws(mut p)
+            if peek(p) == 33 {
+                p.pos += 1
+                if peek(p) == 123 {
+                    skip_balanced(mut p, 123, 125)?
+                } else {
+                    let _ = scan_word(mut p)
+                }
+            }
+        } else {
+            // Skip unknown trailing comma clause
+            while p.pos < p.len && p.bytes[p.pos] != 44 && p.bytes[p.pos] != 10 {
+                p.pos += 1
+            }
+        }
+    }
+    if is_const {
+        p.const_globals.insert(name.clone())
+    }
+    let size = if init_bytes.len() > lay.size { init_bytes.len() } else { lay.size }
+    p.mod_out.globals.push(Global {
+        name: name
+        linkage: link
+        is_const: is_const
+        is_tls: is_tls
+        is_extern: is_extern
+        is_zeroinit: is_zeroinit
+        section: section
+        align: align
+        size: size
+        init_bytes: init_bytes
+        init_relocs: init_relocs
+    })
+}
+
+// ============================================================================
+// Signatures, Declare, and Define Headers
+// ============================================================================
+
+priv struct ParamDecl {
+    name: str
+    tid: u32
+    is_noalias: bool
+    is_nonnull: bool
+}
+
+priv struct FnHeader {
+    name: str
+    linkage: Linkage
+    ret_tid: u32
+    params: Vec<ParamDecl>
+    is_fastcc: bool
+    is_vararg: bool
+    attrs: ParsedAttrs
+}
+
+priv fn parse_cc(mut p: Parser) -> bool fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "fastcc") {
+        return true
+    }
+    if consume_kw(mut p, "ccc") || consume_kw(mut p, "coldcc") || consume_kw(mut p, "tailcc") || consume_kw(mut p, "swiftcc") || consume_kw(mut p, "swifttailcc") || consume_kw(mut p, "preserve_mostcc") || consume_kw(mut p, "preserve_allcc") || consume_kw(mut p, "ghccc") || consume_kw(mut p, "webkit_jscc") || consume_kw(mut p, "anyregcc") {
+        return false
+    }
+    if consume_kw(mut p, "cc") {
+        let _ = parse_u64_tok(mut p)?
+        return false
+    }
+    false
+}
+
+priv fn parse_fn_header(mut p: Parser, is_define: bool) -> FnHeader fails { ParseError } {
+    let (link, _is_ext, _is_tls) = parse_linkage_vis(mut p)?
+    let is_fastcc = parse_cc(mut p)?
+    let ret_attrs = parsed_attrs_new()
+    parse_param_or_ret_attrs(mut p, mut ret_attrs)?
+    let ret_tid = parse_type(mut p)?
+    let name = parse_sigil_name(mut p, 64)?
+    expect_byte(mut p, 40)? // '('
+    let params: Vec<ParamDecl> = []
+    let is_vararg = false
+    let fn_attrs = parsed_attrs_new()
+    skip_ws(mut p)
+    if peek(p) != 41 {
+        loop {
+            skip_ws(mut p)
+            if peek(p) == 46 && peek_at(p, 1) == 46 && peek_at(p, 2) == 46 {
+                p.pos += 3
+                is_vararg = true
+                break
+            }
+            let ptid = parse_type(mut p)?
+            let pattrs = parsed_attrs_new()
+            parse_param_or_ret_attrs(mut p, mut pattrs)?
+            if pattrs.sret_size > 0 {
+                fn_attrs.sret_size = pattrs.sret_size
+            }
+            skip_ws(mut p)
+            let pname = if peek(p) == 37 {
+                parse_sigil_name(mut p, 37)?
+            } else {
+                ""
+            }
+            params.push(ParamDecl {
+                name: pname
+                tid: ptid
+                is_noalias: pattrs.is_noalias
+                is_nonnull: pattrs.is_nonnull
+            })
+            skip_ws(mut p)
+            if peek(p) == 44 {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    expect_byte(mut p, 41)? // ')'
+    parse_fn_attrs(mut p, mut fn_attrs, !is_define)?
+    FnHeader {
+        name: name
+        linkage: link
+        ret_tid: ret_tid
+        params: params
+        is_fastcc: is_fastcc
+        is_vararg: is_vararg
+        attrs: fn_attrs
+    }
+}
+
+priv fn register_sig(mut p: Parser, hdr: FnHeader) -> u32 {
+    let ret_tys: Vec<Ty> = []
+    let ret_leaves: Vec<ScalarLeaf> = []
+    if flatten_leaves(p, hdr.ret_tid, 0, 8, mut ret_leaves) {
+        for i in 0..ret_leaves.len() {
+            ret_tys.push(ret_leaves[i].ty)
+        }
+    } else {
+        ret_tys.push(Ty.Ptr)
+    }
+    let param_tys: Vec<Ty> = []
+    for i in 0..hdr.params.len() {
+        let pl: Vec<ScalarLeaf> = []
+        if flatten_leaves(p, hdr.params[i].tid, 0, 8, mut pl) {
+            for j in 0..pl.len() {
+                param_tys.push(pl[j].ty)
+            }
+        } else {
+            param_tys.push(Ty.Ptr)
+        }
+    }
+    let sig = Sig {
+        name: hdr.name.clone()
+        ret_tys: ret_tys
+        param_tys: param_tys
+        is_fastcc: hdr.is_fastcc
+        is_vararg: hdr.is_vararg
+        sret_size: hdr.attrs.sret_size
+        effects: finalize_effects(hdr.attrs)
+        is_cold: hdr.attrs.is_cold
+        is_noreturn: hdr.attrs.is_noreturn
+        is_alwaysinline: hdr.attrs.is_alwaysinline
+        is_noinline: hdr.attrs.is_noinline
+    }
+    let sid = if p.sig_map.lookup(hdr.name) is .Some(existing) {
+        p.mod_out.sigs[existing.to_u64()] = sig
+        existing
+    } else {
+        let id = p.mod_out.sigs.len().to_u32()
+        p.sig_map.insert(hdr.name.clone(), id)
+        p.mod_out.sigs.push(sig)
+        id
+    }
+    if hdr.attrs.has_attr_group {
+        p.sig_attr_refs.push((sid, hdr.attrs.attr_group))
+    }
+    sid
+}
+
+priv fn get_or_add_sig_for_call(mut p: Parser, name: str, ret_tid: u32, arg_tys: [Ty], is_fastcc: bool, is_vararg: bool) -> u32 {
+    if p.sig_map.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let ret_tys: Vec<Ty> = []
+    let rl: Vec<ScalarLeaf> = []
+    if flatten_leaves(p, ret_tid, 0, 8, mut rl) {
+        for i in 0..rl.len() {
+            ret_tys.push(rl[i].ty)
+        }
+    }
+    let ptys: Vec<Ty> = []
+    for i in 0..arg_tys.len() {
+        ptys.push(arg_tys[i])
+    }
+    let id = p.mod_out.sigs.len().to_u32()
+    p.sig_map.insert(name.clone(), id)
+    p.mod_out.sigs.push(Sig {
+        name: name.clone()
+        ret_tys: ret_tys
+        param_tys: ptys
+        is_fastcc: is_fastcc
+        is_vararg: is_vararg
+        sret_size: 0
+        effects: EFF_READS_MEM | EFF_WRITES_MEM
+        is_cold: false
+        is_noreturn: false
+        is_alwaysinline: false
+        is_noinline: false
+    })
+    id
+}
+
+// ============================================================================
+// Function Body Context & Aggregate Flattening (ValRep)
+// ============================================================================
+
+priv enum ValRep {
+    Scalar(u32)
+    Tuple(Vec<u32>)
+    Slot(u32, u32)
+}
+
+priv struct PendingPhiEntry {
+    raw_val: str
+    blk_name: str
+}
+
+priv struct PendingPhi {
+    inst_ids: Vec<u32>
+    tid: u32
+    entries: Vec<PendingPhiEntry>
+}
+
+priv struct FuncCtx {
+    f: Func
+    func_idx: u32
+    cur_blk: u32
+    blk_terminated: bool
+    has_prologue: bool
+    next_region: u16
+    next_unnamed: u32
+    vals: Map<str, ValRep>
+    blocks: Map<str, u32>
+    block_started: Vec<bool>
+    val_region: Map<u32, u16>      // InstId -> RegionId for pointers
+    sym_map: Map<str, u32>         // sym name -> index in f.sym_names
+    pending_phis: Vec<PendingPhi>
+}
+
+priv fn fctx_new(name: str, func_idx: u32, sig_id: u32, hdr: FnHeader, has_prologue: bool) -> FuncCtx {
+    let f = func_new(name)
+    f.linkage = hdr.linkage
+    f.sig_id = sig_id
+    f.is_cold = hdr.attrs.is_cold
+    f.is_fastcc = hdr.is_fastcc
+    f.effects = finalize_effects(hdr.attrs)
+    FuncCtx {
+        f: f
+        func_idx: func_idx
+        cur_blk: 0
+        blk_terminated: false
+        has_prologue: has_prologue
+        next_region: 1
+        next_unnamed: 0
+        vals: Map.new()
+        blocks: Map.new()
+        block_started: []
+        val_region: Map.new()
+        sym_map: Map.new()
+        pending_phis: []
+    }
+}
+
+priv fn fctx_get_or_create_block(mut fc: FuncCtx, name: str) -> u32 {
+    if fc.blocks.lookup(name) is .Some(bid) {
+        return bid
+    }
+    let bid = func_add_block(mut fc.f)
+    fc.blocks.insert(name.clone(), bid)
+    fc.block_started.push(false)
+    bid
+}
+
+priv fn fctx_start_block(mut fc: FuncCtx, name: str) -> u32 {
+    let bid = fctx_get_or_create_block(mut fc, name)
+    fc.f.blocks[bid.to_u64()].inst_start = fc.f.ops.len().to_u32()
+    fc.f.blocks[bid.to_u64()].inst_len = 0
+    fc.block_started[bid.to_u64()] = true
+    fc.cur_blk = bid
+    fc.blk_terminated = false
+    bid
+}
+
+priv fn fctx_intern_sym(mut fc: FuncCtx, sym: str) -> u32 {
+    if fc.sym_map.lookup(sym) is .Some(id) {
+        return id
+    }
+    let id = func_add_sym(mut fc.f, sym)
+    fc.sym_map.insert(sym.clone(), id)
+    id
+}
+
+priv fn fctx_emit_const(mut fc: FuncCtx, blk: u32, ty: Ty, val: u64) -> u32 {
+    let cidx = func_add_const(mut fc.f, val)
+    func_emit(mut fc.f, blk, Op.Const, ty, cidx, INVALID_ID)
+}
+
+priv fn fctx_emit_fconst(mut fc: FuncCtx, blk: u32, ty: Ty, bits: u64) -> u32 {
+    let cidx = func_add_const(mut fc.f, bits)
+    func_emit(mut fc.f, blk, Op.FConst, ty, cidx, INVALID_ID)
+}
+
+priv fn fctx_emit_vconst_zero(mut fc: FuncCtx, blk: u32, ty: Ty) -> u32 {
+    let is_256 = ty == Ty.V256
+    let vidx = func_add_vconst(mut fc.f, 0, 0, 0, 0, is_256)
+    func_emit(mut fc.f, blk, Op.VConst, ty, vidx, if is_256 { 32 } else { 16 })
+}
+
+priv fn fctx_emit_zero_scalar(mut fc: FuncCtx, blk: u32, ty: Ty) -> u32 {
+    match ty {
+        Ty.F32 | Ty.F64 => fctx_emit_fconst(mut fc, blk, ty, 0)
+        Ty.V128 | Ty.V256 => fctx_emit_vconst_zero(mut fc, blk, ty)
+        _ => fctx_emit_const(mut fc, blk, ty, 0)
+    }
+}
+
+priv fn fctx_emit_zero_val(p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> ValRep {
+    if !is_aggregate_ty(p, tid) {
+        let ty = llvm_ty_to_ozo(p, tid)
+        return ValRep.Scalar(fctx_emit_zero_scalar(mut fc, blk, ty))
+    }
+    let leaves: Vec<ScalarLeaf> = []
+    if flatten_leaves(p, tid, 0, 8, mut leaves) {
+        let insts: Vec<u32> = []
+        for i in 0..leaves.len() {
+            insts.push(fctx_emit_zero_scalar(mut fc, blk, leaves[i].ty))
+        }
+        return ValRep.Tuple(insts)
+    }
+    let lay = ty_layout(p, tid)
+    let reg = fc.next_region
+    fc.next_region += 1
+    let sid = func_add_slot(mut fc.f, lay.size.to_u32(), lay.align.to_u16(), reg)
+    let saddr = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+    fc.val_region.insert(saddr, reg)
+    let zero_b = fctx_emit_const(mut fc, blk, Ty.I8, 0)
+    let len_c = fctx_emit_const(mut fc, blk, Ty.I64, lay.size)
+    let vol_c = fctx_emit_const(mut fc, blk, Ty.Bool, 0)
+    let ax = fc.f.aux_pool.len().to_u32()
+    fc.f.aux_pool.push(saddr)
+    fc.f.aux_pool.push(zero_b)
+    fc.f.aux_pool.push(len_c)
+    fc.f.aux_pool.push(vol_c)
+    let _ = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
+    ValRep.Slot(sid, tid)
+}
+
+priv fn val_as_scalar(v: ValRep) -> u32 {
+    match v {
+        ValRep.Scalar(id) => id
+        ValRep.Tuple(xs) => if xs.len() > 0 { xs[0] } else { INVALID_ID }
+        ValRep.Slot(_, _) => INVALID_ID
+    }
+}
+
+priv fn val_clone(v: ValRep) -> ValRep {
+    match v {
+        ValRep.Scalar(id) => ValRep.Scalar(id)
+        ValRep.Tuple(xs) => {
+            let cp: Vec<u32> = []
+            for i in 0..xs.len() {
+                cp.push(xs[i])
+            }
+            ValRep.Tuple(cp)
+        }
+        ValRep.Slot(sid, tid) => ValRep.Slot(sid, tid)
+    }
+}
+
+priv fn val_as_scalars(p: Parser, mut fc: FuncCtx, blk: u32, v: ValRep, tid: u32) -> Vec<u32> {
+    match v {
+        ValRep.Scalar(id) => {
+            let out: Vec<u32> = []
+            out.push(id)
+            out
+        }
+        ValRep.Tuple(xs) => {
+            let out: Vec<u32> = []
+            for i in 0..xs.len() {
+                out.push(xs[i])
+            }
+            out
+        }
+        ValRep.Slot(sid, _stid) => {
+            let saddr = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+            let out: Vec<u32> = []
+            let leaves: Vec<ScalarLeaf> = []
+            if flatten_leaves(p, tid, 0, 8, mut leaves) {
+                for i in 0..leaves.len() {
+                    let leaf = leaves[i]
+                    let lp = if leaf.byte_off == 0 {
+                        saddr
+                    } else {
+                        let oc = fctx_emit_const(mut fc, blk, Ty.I64, leaf.byte_off)
+                        func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, saddr, oc)
+                    }
+                    let ld = func_emit(mut fc.f, blk, Op.Load, leaf.ty, lp, ty_size(leaf.ty))
+                    out.push(ld)
+                }
+            } else {
+                out.push(saddr)
+            }
+            out
+        }
+    }
+}
+
+priv fn ptr_region(fc: FuncCtx, ptr_inst: u32) -> u16 {
+    if fc.val_region.lookup(ptr_inst) is .Some(r) { r } else { REGION_GLOBAL }
+}
+
+/// Quick scan ahead in function body (after opening `{`, until matching `}`) to detect if `phi ` appears.
+priv fn body_has_phi(p: Parser) -> bool {
+    let i = p.pos
+    let depth: u32 = 1
+    while i < p.len {
+        let c = p.bytes[i]
+        if c == 34 {
+            i += 1
+            while i < p.len && p.bytes[i] != 34 {
+                if p.bytes[i] == 92 { i += 2 } else { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if c == 59 {
+            while i < p.len && p.bytes[i] != 10 { i += 1 }
+            continue
+        }
+        if c == 123 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if c == 125 {
+            if depth <= 1 {
+                return false
+            }
+            depth -= 1
+            i += 1
+            continue
+        }
+        // Check `= phi `
+        if c == 112 && i + 4 < p.len && p.bytes[i + 1] == 104 && p.bytes[i + 2] == 105 && p.bytes[i + 3] == 32 {
+            if i == 0 || !is_word_char(p.bytes[i - 1]) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parse an operand value of type `tid`, emitting materialization ops into `blk`.
+priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> ValRep fails { ParseError } {
+    skip_ws(mut p)
+    let c = peek(p)
+    // SSA register `%name`
+    if c == 37 {
+        let name = parse_sigil_name(mut p, 37)?
+        if fc.vals.lookup(name) is .Some(v) {
+            return val_clone(v)
+        }
+        fail err_at(p, "undefined SSA value %${name}")
+    }
+    // Global symbol `@sym`
+    if c == 64 {
+        let sym = parse_sigil_name(mut p, 64)?
+        let sym_id = fctx_intern_sym(mut fc, sym)
+        let inst = func_emit(mut fc.f, blk, Op.GlobalAddr, Ty.Ptr, sym_id, INVALID_ID)
+        if p.const_globals.contains(sym) {
+            fc.val_region.insert(inst, REGION_RODATA)
+        }
+        return ValRep.Scalar(inst)
+    }
+    // null / undef / poison / zeroinitializer
+    if consume_kw(mut p, "null") {
+        return ValRep.Scalar(fctx_emit_const(mut fc, blk, Ty.Ptr, 0))
+    }
+    if consume_kw(mut p, "undef") || consume_kw(mut p, "poison") || consume_kw(mut p, "zeroinitializer") {
+        return fctx_emit_zero_val(p, mut fc, blk, tid)
+    }
+    if consume_kw(mut p, "true") {
+        return ValRep.Scalar(fctx_emit_const(mut fc, blk, Ty.Bool, 1))
+    }
+    if consume_kw(mut p, "false") {
+        return ValRep.Scalar(fctx_emit_const(mut fc, blk, Ty.Bool, 0))
+    }
+    // Constant vector literal `<i8 1, i8 2, ...>`
+    if c == 60 {
+        p.pos += 1
+        let r = resolve_named_ty(p, tid)
+        let ty = llvm_ty_to_ozo(p, r)
+        let is_256 = ty == Ty.V256
+        let eb = vec_elem_bits(p, r)
+        let bytes: Vec<u8> = Vec.with_capacity(32)
+        skip_ws(mut p)
+        if peek(p) != 62 {
+            loop {
+                let etid = parse_type(mut p)?
+                skip_ws(mut p)
+                let ev: u64 = if consume_kw(mut p, "poison") || consume_kw(mut p, "undef") || consume_kw(mut p, "false") {
+                    0
+                } else if consume_kw(mut p, "true") {
+                    1
+                } else {
+                    let et = p.types[resolve_named_ty(p, etid).to_u64()]
+                    match et.kind {
+                        LlvmTyKind.F32 => parse_float_bits_tok(mut p, true)?
+                        LlvmTyKind.F64 => parse_float_bits_tok(mut p, false)?
+                        _ => parse_int_bits_tok(mut p)?
+                    }
+                }
+                if eb <= 8 {
+                    bytes.push((ev & 255).to_u8())
+                } else if eb <= 16 {
+                    push_u16_le(mut bytes, (ev & 65535).to_u16())
+                } else if eb <= 32 {
+                    push_u32_le(mut bytes, (ev & 4294967295).to_u32())
+                } else {
+                    push_u64_le(mut bytes, ev)
+                }
+                skip_ws(mut p)
+                if peek(p) == 44 {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        expect_byte(mut p, 62)?
+        if bytes.len() < 32 {
+            bytes.resize_u8(32, 0)
+        }
+        let w0 = read_u64_le(bytes.view_of(), 0)
+        let w1 = read_u64_le(bytes.view_of(), 8)
+        let w2 = read_u64_le(bytes.view_of(), 16)
+        let w3 = read_u64_le(bytes.view_of(), 24)
+        let vidx = func_add_vconst(mut fc.f, w0, w1, w2, w3, is_256)
+        let lanes = p.types[r.to_u64()].bits
+        return ValRep.Scalar(func_emit(mut fc.f, blk, Op.VConst, ty, vidx, lanes))
+    }
+    // LLVM 19+ `splat (i8 42)`
+    if consume_kw(mut p, "splat") {
+        expect_byte(mut p, 40)?
+        let etid = parse_type(mut p)?
+        let ev = parse_int_bits_tok(mut p)?
+        expect_byte(mut p, 41)?
+        let r = resolve_named_ty(p, tid)
+        let ty = llvm_ty_to_ozo(p, r)
+        let is_256 = ty == Ty.V256
+        let eb = vec_elem_bits(p, r)
+        let _ = etid
+        let bytes: Vec<u8> = Vec.with_capacity(32)
+        let target_bytes: u64 = if is_256 { 32 } else { 16 }
+        while bytes.len() < target_bytes {
+            if eb <= 8 {
+                bytes.push((ev & 255).to_u8())
+            } else if eb <= 16 {
+                push_u16_le(mut bytes, (ev & 65535).to_u16())
+            } else if eb <= 32 {
+                push_u32_le(mut bytes, (ev & 4294967295).to_u32())
+            } else {
+                push_u64_le(mut bytes, ev)
+            }
+        }
+        if bytes.len() < 32 {
+            bytes.resize_u8(32, 0)
+        }
+        let vidx = func_add_vconst(
+            mut fc.f,
+            read_u64_le(bytes.view_of(), 0),
+            read_u64_le(bytes.view_of(), 8),
+            read_u64_le(bytes.view_of(), 16),
+            read_u64_le(bytes.view_of(), 24),
+            is_256
+        )
+        return ValRep.Scalar(func_emit(mut fc.f, blk, Op.VConst, ty, vidx, p.types[r.to_u64()].bits))
+    }
+    // Constant struct literal `{ T0 v0, T1 v1 }`
+    if c == 123 {
+        p.pos += 1
+        let insts: Vec<u32> = []
+        skip_ws(mut p)
+        if peek(p) != 125 {
+            loop {
+                let ft = parse_type(mut p)?
+                let fv = parse_operand(mut p, mut fc, blk, ft)?
+                let scalars = val_as_scalars(p, mut fc, blk, fv, ft)
+                for i in 0..scalars.len() {
+                    insts.push(scalars[i])
+                }
+                skip_ws(mut p)
+                if peek(p) == 44 {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        expect_byte(mut p, 125)?
+        return ValRep.Tuple(insts)
+    }
+    // Constant array literal `[T v0, ...]`
+    if c == 91 {
+        p.pos += 1
+        let insts: Vec<u32> = []
+        skip_ws(mut p)
+        if peek(p) != 93 {
+            loop {
+                let et = parse_type(mut p)?
+                let ev = parse_operand(mut p, mut fc, blk, et)?
+                let scalars = val_as_scalars(p, mut fc, blk, ev, et)
+                for i in 0..scalars.len() {
+                    insts.push(scalars[i])
+                }
+                skip_ws(mut p)
+                if peek(p) == 44 {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        expect_byte(mut p, 93)?
+        return ValRep.Tuple(insts)
+    }
+    // Constant expressions inside instructions
+    if consume_kw(mut p, "inttoptr") {
+        expect_byte(mut p, 40)?
+        let st = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, st)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let dt = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        let inst = func_emit(mut fc.f, blk, Op.IntToPtr, llvm_ty_to_ozo(p, dt), val_as_scalar(sv), INVALID_ID)
+        return ValRep.Scalar(inst)
+    }
+    if consume_kw(mut p, "ptrtoint") {
+        expect_byte(mut p, 40)?
+        let st = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, st)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let dt = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        let inst = func_emit(mut fc.f, blk, Op.PtrToInt, llvm_ty_to_ozo(p, dt), val_as_scalar(sv), INVALID_ID)
+        return ValRep.Scalar(inst)
+    }
+    if consume_kw(mut p, "bitcast") || consume_kw(mut p, "addrspacecast") {
+        expect_byte(mut p, 40)?
+        let st = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, st)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let dt = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        let dty = llvm_ty_to_ozo(p, dt)
+        let inst = func_emit(mut fc.f, blk, Op.Bitcast, dty, val_as_scalar(sv), INVALID_ID)
+        return ValRep.Scalar(inst)
+    }
+    if consume_kw(mut p, "getelementptr") {
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "inbounds")
+        let _ = consume_kw(mut p, "nusw")
+        let _ = consume_kw(mut p, "nuw")
+        expect_byte(mut p, 40)?
+        let base_ty = parse_type(mut p)?
+        expect_byte(mut p, 44)?
+        let pty = parse_type(mut p)?
+        let base_val = parse_operand(mut p, mut fc, blk, pty)?
+        let cur_ptr = val_as_scalar(base_val)
+        let cur_ty = base_ty
+        let const_off: i64 = 0
+        let first_idx = true
+        skip_ws(mut p)
+        while peek(p) == 44 {
+            p.pos += 1
+            let _ity = parse_type(mut p)?
+            let iv_u = parse_int_bits_tok(mut p)?
+            let iv = std.u64.cast_signed(iv_u)
+            if first_idx {
+                let bl = ty_layout(p, cur_ty)
+                const_off = const_off.wrapping_add(iv.wrapping_mul(bl.size.to_i64()))
+                first_idx = false
+            } else {
+                let r = resolve_named_ty(p, cur_ty)
+                let t = p.types[r.to_u64()]
+                match t.kind {
+                    LlvmTyKind.Struct => {
+                        let (foff, fty) = struct_field_offset(p, r, iv_u)
+                        const_off = const_off.wrapping_add(foff.to_i64())
+                        cur_ty = fty
+                    }
+                    LlvmTyKind.Array | LlvmTyKind.VecTy => {
+                        let el = ty_layout(p, t.elem)
+                        let stride = align_up(el.size, el.align)
+                        const_off = const_off.wrapping_add(iv.wrapping_mul(stride.to_i64()))
+                        cur_ty = t.elem
+                    }
+                    _ => {}
+                }
+            }
+            skip_ws(mut p)
+        }
+        expect_byte(mut p, 41)?
+        if const_off != 0 {
+            let oc = fctx_emit_const(mut fc, blk, Ty.I64, std.i64.cast_unsigned(const_off))
+            let reg = ptr_region(fc, cur_ptr)
+            cur_ptr = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, cur_ptr, oc)
+            if reg != REGION_GLOBAL {
+                fc.val_region.insert(cur_ptr, reg)
+            }
+        }
+        return ValRep.Scalar(cur_ptr)
+    }
+    if consume_kw(mut p, "trunc") || consume_kw(mut p, "zext") || consume_kw(mut p, "sext") {
+        let k = p.bytes[p.pos - 1] // 'c' for trunc, 't' for zext/sext
+        let is_sext = p.bytes[p.pos - 4] == 115
+        expect_byte(mut p, 40)?
+        let st = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, st)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "to")
+        let dt = parse_type(mut p)?
+        expect_byte(mut p, 41)?
+        let op = if k == 99 { Op.Trunc } else if is_sext { Op.SExt } else { Op.ZExt }
+        let inst = func_emit(mut fc.f, blk, op, llvm_ty_to_ozo(p, dt), val_as_scalar(sv), INVALID_ID)
+        return ValRep.Scalar(inst)
+    }
+    // Numeric literal (int or float)
+    let r = resolve_named_ty(p, tid)
+    let t_kind = p.types[r.to_u64()].kind
+    match t_kind {
+        LlvmTyKind.F32 => {
+            let bits = parse_float_bits_tok(mut p, true)?
+            return ValRep.Scalar(fctx_emit_fconst(mut fc, blk, Ty.F32, bits))
+        }
+        LlvmTyKind.F64 => {
+            let bits = parse_float_bits_tok(mut p, false)?
+            return ValRep.Scalar(fctx_emit_fconst(mut fc, blk, Ty.F64, bits))
+        }
+        _ => {
+            let v = parse_int_bits_tok(mut p)?
+            let ty = llvm_ty_to_ozo(p, r)
+            return ValRep.Scalar(fctx_emit_const(mut fc, blk, ty, v))
+        }
+    }
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    let acc: u64 = 0
+    for i in 0..8 {
+        acc = acc | (b[off + i].to_u64() << (i * 8))
+    }
+    acc
+}
+
+// ============================================================================
+// Trailing Instruction Metadata
+// ============================================================================
+
+priv fn parse_trailing_meta(mut p: Parser, mut fc: FuncCtx, inst_id: u32, is_br: bool, br_t: u32, br_f: u32) fails { ParseError } {
+    loop {
+        skip_hws(mut p)
+        if peek(p) != 44 {
+            break
+        }
+        let saved = p.pos
+        p.pos += 1
+        skip_ws(mut p)
+        if peek(p) != 33 {
+            p.pos = saved
+            break
+        }
+        p.pos += 1 // skip '!'
+        let (ws, we) = scan_word(mut p)
+        skip_ws(mut p)
+        if peek(p) != 33 {
+            continue
+        }
+        p.pos += 1 // skip '!'
+        let is_inline = peek(p) == 123
+        let inline_body = ""
+        let mid: u32 = INVALID_ID
+        if is_inline {
+            let bs = p.pos
+            skip_balanced(mut p, 123, 125)?
+            inline_body = slice_ascii(p, bs, p.pos)
+        } else if is_digit(peek(p)) {
+            mid = parse_u64_tok(mut p)?.to_u32()
+        } else {
+            let _ = scan_word(mut p)
+        }
+
+        if span_eq(p, ws, we, "nonnull") {
+            if inst_id != INVALID_ID {
+                fc.f.facts[inst_id.to_u64()].nonnull = true
+                fc.f.flags[inst_id.to_u64()] = fc.f.flags[inst_id.to_u64()] | INST_NONNULL
+            }
+        } else if span_eq(p, ws, we, "invariant.load") {
+            if inst_id != INVALID_ID {
+                fc.f.flags[inst_id.to_u64()] = fc.f.flags[inst_id.to_u64()] | INST_INVARIANT
+            }
+        } else if span_eq(p, ws, we, "range") {
+            if inst_id != INVALID_ID {
+                if is_inline {
+                    let sub = parser_new(inline_body)
+                    sub.pos = 1
+                    let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+                    let lo_u = parse_int_bits_tok(mut sub) catch { ParseError { .. } => 0 }
+                    skip_ws(mut sub)
+                    if peek(sub) == 44 {
+                        sub.pos += 1
+                        let _ = parse_type(mut sub) catch { ParseError { .. } => 0 }
+                        let hi_u = parse_int_bits_tok(mut sub) catch { ParseError { .. } => 0 }
+                        fc.f.facts[inst_id.to_u64()].has_range = true
+                        fc.f.facts[inst_id.to_u64()].min_s = std.u64.cast_signed(lo_u)
+                        fc.f.facts[inst_id.to_u64()].max_s = std.u64.cast_signed(hi_u)
+                    }
+                } else if mid != INVALID_ID {
+                    p.pending_range_inst.push((fc.func_idx, inst_id, mid))
+                }
+            }
+        } else if span_eq(p, ws, we, "alias.scope") {
+            if inst_id != INVALID_ID && mid != INVALID_ID {
+                p.pending_scope_inst.push((fc.func_idx, inst_id, mid, false))
+            }
+        } else if span_eq(p, ws, we, "noalias") {
+            if inst_id != INVALID_ID && mid != INVALID_ID {
+                p.pending_scope_inst.push((fc.func_idx, inst_id, mid, true))
+            }
+        } else if span_eq(p, ws, we, "prof") {
+            if is_br && mid != INVALID_ID {
+                p.pending_prof_br.push((fc.func_idx, br_t, br_f, mid))
+            }
+        } else if span_eq(p, ws, we, "llvm.loop") {
+            fc.f.has_loops = true
+            if is_br && br_t != INVALID_ID {
+                fc.f.blocks[br_t.to_u64()].is_loop_hdr = true
+            }
+        }
+    }
+}
+
+priv fn parse_ordering(mut p: Parser) -> AtomicOrdering {
+    skip_hws(mut p)
+    if consume_kw(mut p, "unordered") { return AtomicOrdering.Unordered }
+    if consume_kw(mut p, "monotonic") { return AtomicOrdering.Monotonic }
+    if consume_kw(mut p, "acquire") { return AtomicOrdering.Acquire }
+    if consume_kw(mut p, "release") { return AtomicOrdering.Release }
+    if consume_kw(mut p, "acq_rel") { return AtomicOrdering.AcqRel }
+    if consume_kw(mut p, "seq_cst") { return AtomicOrdering.SeqCst }
+    AtomicOrdering.NotAtomic
+}
+
+priv fn skip_syncscope(mut p: Parser) fails { ParseError } {
+    skip_hws(mut p)
+    if consume_kw(mut p, "syncscope") {
+        skip_ws(mut p)
+        skip_balanced(mut p, 40, 41)?
+    }
+}
+
+priv fn skip_fast_math_flags(mut p: Parser) -> bool {
+    let any = false
+    loop {
+        skip_hws(mut p)
+        if consume_kw(mut p, "nnan") || consume_kw(mut p, "ninf") || consume_kw(mut p, "nsz") || consume_kw(mut p, "arcp") || consume_kw(mut p, "contract") || consume_kw(mut p, "afn") || consume_kw(mut p, "reassoc") || consume_kw(mut p, "fast") {
+            any = true
+        } else {
+            break
+        }
+    }
+    any
+}
+
+priv fn skip_int_flags(mut p: Parser) {
+    loop {
+        skip_hws(mut p)
+        if consume_kw(mut p, "nsw") || consume_kw(mut p, "nuw") || consume_kw(mut p, "exact") || consume_kw(mut p, "disjoint") || consume_kw(mut p, "nneg") {
+            continue
+        }
+        break
+    }
+}
+
+// ============================================================================
+// Intrinsic & Call Lowering
+// ============================================================================
+
+priv fn match_intrinsic(name: str) -> Option<ArchIntr> {
+    if name.starts_with("llvm.memcpy.") { return .Some(ArchIntr.Memcpy) }
+    if name.starts_with("llvm.memmove.") { return .Some(ArchIntr.Memmove) }
+    if name.starts_with("llvm.memset.") { return .Some(ArchIntr.Memset) }
+    if name == "llvm.trap" { return .Some(ArchIntr.Trap) }
+    if name == "llvm.assume" { return .Some(ArchIntr.Assume) }
+    if name.starts_with("llvm.frameaddress.") { return .Some(ArchIntr.FrameAddr) }
+    if name.starts_with("llvm.threadlocal.address.") { return .Some(ArchIntr.TlsAddr) }
+    if name.starts_with("llvm.lifetime.start.") { return .Some(ArchIntr.LifetimeStart) }
+    if name.starts_with("llvm.lifetime.end.") { return .Some(ArchIntr.LifetimeEnd) }
+    if name.starts_with("llvm.uadd.with.overflow.") { return .Some(ArchIntr.UAddOvf) }
+    if name.starts_with("llvm.sadd.with.overflow.") { return .Some(ArchIntr.SAddOvf) }
+    if name.starts_with("llvm.usub.with.overflow.") { return .Some(ArchIntr.USubOvf) }
+    if name.starts_with("llvm.ssub.with.overflow.") { return .Some(ArchIntr.SSubOvf) }
+    if name.starts_with("llvm.umul.with.overflow.") { return .Some(ArchIntr.UMulOvf) }
+    if name.starts_with("llvm.smul.with.overflow.") { return .Some(ArchIntr.SMulOvf) }
+    if name.starts_with("llvm.ctlz.") { return .Some(ArchIntr.Ctlz) }
+    if name.starts_with("llvm.cttz.") { return .Some(ArchIntr.Cttz) }
+    if name.starts_with("llvm.ctpop.") { return .Some(ArchIntr.Ctpop) }
+    if name.starts_with("llvm.bswap.") { return .Some(ArchIntr.Bswap) }
+    if name.starts_with("llvm.fshl.") { return .Some(ArchIntr.Fshl) }
+    if name.starts_with("llvm.fshr.") { return .Some(ArchIntr.Fshr) }
+    if name.starts_with("llvm.fma.") || name.starts_with("llvm.fmuladd.") { return .Some(ArchIntr.Fma) }
+    if name == "llvm.aarch64.isb" { return .Some(ArchIntr.A64Isb) }
+    if name.starts_with("llvm.aarch64.neon.addp.") { return .Some(ArchIntr.A64NeonAddp16) }
+    if name.starts_with("llvm.aarch64.neon.tbl1.") { return .Some(ArchIntr.A64NeonTbl1) }
+    if name.starts_with("llvm.usub.sat.v32i8") { return .Some(ArchIntr.USubSatV32) }
+    if name.starts_with("llvm.vector.reduce.add.") { return .Some(ArchIntr.VReduceAdd) }
+    if name.starts_with("llvm.vector.reduce.or.") { return .Some(ArchIntr.VReduceOr) }
+    .None
+}
+
+priv fn is_ovf_intr(i: ArchIntr) -> bool {
+    match i {
+        ArchIntr.UAddOvf | ArchIntr.SAddOvf | ArchIntr.USubOvf | ArchIntr.SSubOvf | ArchIntr.UMulOvf | ArchIntr.SMulOvf => true
+        _ => false
+    }
+}
+
+priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail_kind: u8) fails { ParseError } {
+    let _fmf = skip_fast_math_flags(mut p)
+    let is_fastcc = parse_cc(mut p)?
+    let ret_attrs = parsed_attrs_new()
+    parse_param_or_ret_attrs(mut p, mut ret_attrs)?
+    let ret_tid = parse_type(mut p)?
+
+    // Optional explicit function-type signature `(i32, ptr, ...)` (for varargs / indirect calls)
+    let is_vararg = false
+    skip_ws(mut p)
+    if peek(p) == 40 {
+        let s = p.pos
+        skip_balanced(mut p, 40, 41)?
+        let sig_txt = slice_ascii(p, s, p.pos)
+        if sig_txt.contains("...") {
+            is_vararg = true
+        }
+    }
+
+    skip_ws(mut p)
+    // Inline asm: `call i64 asm sideeffect "", "=r,0,~{memory}"(i64 %x)`
+    if consume_kw(mut p, "asm") {
+        loop {
+            skip_ws(mut p)
+            if consume_kw(mut p, "sideeffect") || consume_kw(mut p, "alignstack") || consume_kw(mut p, "inteldialect") || consume_kw(mut p, "unwind") {
+                continue
+            }
+            break
+        }
+        let _tmpl = parse_quoted_str(mut p)?
+        expect_byte(mut p, 44)?
+        let _constraints = parse_quoted_str(mut p)?
+        expect_byte(mut p, 40)? // '('
+        let asm_args: Vec<u32> = []
+        skip_ws(mut p)
+        if peek(p) != 41 {
+            loop {
+                let atid = parse_type(mut p)?
+                let aa = parsed_attrs_new()
+                parse_param_or_ret_attrs(mut p, mut aa)?
+                let av = parse_operand(mut p, mut fc, blk, atid)?
+                asm_args.push(val_as_scalar(av))
+                skip_ws(mut p)
+                if peek(p) == 44 {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        expect_byte(mut p, 41)?
+        let cattrs = parsed_attrs_new()
+        parse_fn_attrs(mut p, mut cattrs, true)?
+        let fence_id = func_emit(mut fc.f, blk, Op.Fence, Ty.Void, ordering_to_u32(AtomicOrdering.Monotonic), INVALID_ID)
+        parse_trailing_meta(mut p, mut fc, fence_id, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            if asm_args.len() > 0 {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(asm_args[0]))
+            } else {
+                let z = fctx_emit_zero_val(p, mut fc, blk, ret_tid)
+                fc.vals.insert(lhs.clone(), z)
+            }
+        }
+        return
+    }
+
+    // Callee: direct `@sym` or indirect `%reg`
+    let is_direct = peek(p) == 64
+    let callee_name = ""
+    let callee_ptr: u32 = INVALID_ID
+    if is_direct {
+        callee_name = parse_sigil_name(mut p, 64)?
+    } else {
+        let cv = parse_operand(mut p, mut fc, blk, p.tid_ptr)?
+        callee_ptr = val_as_scalar(cv)
+    }
+
+    // Parse argument list `(...)`
+    expect_byte(mut p, 40)?
+    let arg_insts: Vec<u32> = []
+    let arg_tys: Vec<Ty> = []
+    let tls_sym_name = ""
+    let is_tls_intr = is_direct && callee_name.starts_with("llvm.threadlocal.address.")
+    let is_dbg_intr = is_direct && callee_name.starts_with("llvm.dbg.")
+    if is_dbg_intr {
+        // Skip debug intrinsic arguments cleanly
+        p.pos -= 1
+        skip_balanced(mut p, 40, 41)?
+        let cattrs = parsed_attrs_new()
+        parse_fn_attrs(mut p, mut cattrs, true)?
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        return
+    }
+    skip_ws(mut p)
+    if peek(p) != 41 {
+        loop {
+            let atid = parse_type(mut p)?
+            let aa = parsed_attrs_new()
+            parse_param_or_ret_attrs(mut p, mut aa)?
+            skip_ws(mut p)
+            if is_tls_intr && arg_insts.is_empty() && peek(p) == 64 {
+                tls_sym_name = parse_sigil_name(mut p, 64)?
+            } else {
+                let av = parse_operand(mut p, mut fc, blk, atid)?
+                let scalars = val_as_scalars(p, mut fc, blk, av, atid)
+                let leaves: Vec<ScalarLeaf> = []
+                let _ = flatten_leaves(p, atid, 0, 8, mut leaves)
+                for i in 0..scalars.len() {
+                    arg_insts.push(scalars[i])
+                    if i < leaves.len() {
+                        arg_tys.push(leaves[i].ty)
+                    } else {
+                        arg_tys.push(Ty.Ptr)
+                    }
+                }
+            }
+            skip_ws(mut p)
+            if peek(p) == 44 {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    expect_byte(mut p, 41)?
+    // Skip optional operand bundles `[ "tag"(...) ]`
+    skip_hws(mut p)
+    if peek(p) == 91 {
+        skip_balanced(mut p, 91, 93)?
+    }
+    let cattrs = parsed_attrs_new()
+    parse_fn_attrs(mut p, mut cattrs, true)?
+
+    // Special-case @llvm.threadlocal.address.p0(ptr @g) -> Op.TlsAddr directly!
+    if is_tls_intr && !tls_sym_name.is_empty() {
+        let sym_id = fctx_intern_sym(mut fc, tls_sym_name)
+        let inst = func_emit(mut fc.f, blk, Op.TlsAddr, Ty.Ptr, sym_id, INVALID_ID)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+
+    // Check first-class intrinsics
+    if is_direct {
+        if match_intrinsic(callee_name) is .Some(intr) {
+            let ax = if arg_insts.is_empty() { INVALID_ID } else { fc.f.aux_pool.len().to_u32() }
+            for i in 0..arg_insts.len() {
+                fc.f.aux_pool.push(arg_insts[i])
+            }
+            if is_ovf_intr(intr) {
+                let leaves: Vec<ScalarLeaf> = []
+                let _ = flatten_leaves(p, ret_tid, 0, 8, mut leaves)
+                let val_ty = if leaves.len() > 0 { leaves[0].ty } else { Ty.I64 }
+                let inst = func_emit_aux(mut fc.f, blk, Op.Intr, val_ty, arch_intr_to_u32(intr), arg_insts.len().to_u32(), ax)
+                let flag = func_emit(mut fc.f, blk, Op.ExtractResult, Ty.Bool, inst, 1)
+                parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+                if !lhs.is_empty() {
+                    let tup: Vec<u32> = []
+                    tup.push(inst)
+                    tup.push(flag)
+                    fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+                }
+                return
+            }
+            let rty = llvm_ty_to_ozo(p, ret_tid)
+            let inst = func_emit_aux(mut fc.f, blk, Op.Intr, rty, arch_intr_to_u32(intr), arg_insts.len().to_u32(), ax)
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() && rty != Ty.Void {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            }
+            return
+        }
+    }
+
+    // Direct or indirect call
+    let ret_leaves: Vec<ScalarLeaf> = []
+    let flat_ret = flatten_leaves(p, ret_tid, 0, 8, mut ret_leaves)
+    let first_rty = if flat_ret && ret_leaves.len() > 0 {
+        ret_leaves[0].ty
+    } else if p.types[resolve_named_ty(p, ret_tid).to_u64()].kind == LlvmTyKind.Void {
+        Ty.Void
+    } else {
+        Ty.Ptr
+    }
+
+    let inst: u32 = INVALID_ID
+    if is_direct {
+        let sid = get_or_add_sig_for_call(mut p, callee_name, ret_tid, arg_tys.view_of(), is_fastcc, is_vararg)
+        let ax = if arg_insts.is_empty() { INVALID_ID } else { fc.f.aux_pool.len().to_u32() }
+        for i in 0..arg_insts.len() {
+            fc.f.aux_pool.push(arg_insts[i])
+        }
+        let op = if tail_kind > 0 { Op.TailCall } else { Op.Call }
+        inst = func_emit_aux(mut fc.f, blk, op, first_rty, sid, arg_insts.len().to_u32(), ax)
+    } else {
+        let anon_name = "__indirect_${p.mod_out.sigs.len()}"
+        let sid = get_or_add_sig_for_call(mut p, anon_name, ret_tid, arg_tys.view_of(), is_fastcc, is_vararg)
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(sid)
+        for i in 0..arg_insts.len() {
+            fc.f.aux_pool.push(arg_insts[i])
+        }
+        inst = func_emit_aux(mut fc.f, blk, Op.IndirectCall, first_rty, callee_ptr, arg_insts.len().to_u32(), ax)
+    }
+    if tail_kind == 1 {
+        fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_TAIL
+    } else if tail_kind == 2 {
+        fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_MUSTTAIL
+    }
+    if ret_attrs.is_nonnull {
+        fc.f.facts[inst.to_u64()].nonnull = true
+        fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_NONNULL
+    }
+    parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+
+    if !lhs.is_empty() && first_rty != Ty.Void {
+        if flat_ret && ret_leaves.len() > 1 {
+            let tup: Vec<u32> = []
+            tup.push(inst)
+            for ri in 1..ret_leaves.len() {
+                let er = func_emit(mut fc.f, blk, Op.ExtractResult, ret_leaves[ri].ty, inst, ri.to_u32())
+                tup.push(er)
+            }
+            fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+        } else {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+    }
+}
+
+// ============================================================================
+// Instruction Parser
+// ============================================================================
+
+priv fn parse_icmp_pred(mut p: Parser) -> ICmpPred fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "eq") { return ICmpPred.Eq }
+    if consume_kw(mut p, "ne") { return ICmpPred.Ne }
+    if consume_kw(mut p, "ugt") { return ICmpPred.Ugt }
+    if consume_kw(mut p, "uge") { return ICmpPred.Uge }
+    if consume_kw(mut p, "ult") { return ICmpPred.Ult }
+    if consume_kw(mut p, "ule") { return ICmpPred.Ule }
+    if consume_kw(mut p, "sgt") { return ICmpPred.Sgt }
+    if consume_kw(mut p, "sge") { return ICmpPred.Sge }
+    if consume_kw(mut p, "slt") { return ICmpPred.Slt }
+    if consume_kw(mut p, "sle") { return ICmpPred.Sle }
+    fail err_at(p, "expected icmp predicate")
+}
+
+priv fn parse_fcmp_pred(mut p: Parser) -> FCmpPred fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "oeq") { return FCmpPred.Oeq }
+    if consume_kw(mut p, "one") { return FCmpPred.One }
+    if consume_kw(mut p, "ogt") { return FCmpPred.Ogt }
+    if consume_kw(mut p, "oge") { return FCmpPred.Oge }
+    if consume_kw(mut p, "olt") { return FCmpPred.Olt }
+    if consume_kw(mut p, "ole") { return FCmpPred.Ole }
+    if consume_kw(mut p, "ord") { return FCmpPred.Ord }
+    if consume_kw(mut p, "uno") { return FCmpPred.Uno }
+    if consume_kw(mut p, "ueq") { return FCmpPred.Ueq }
+    if consume_kw(mut p, "une") { return FCmpPred.Une }
+    if consume_kw(mut p, "ugt") { return FCmpPred.Ugt }
+    if consume_kw(mut p, "uge") { return FCmpPred.Uge }
+    if consume_kw(mut p, "ult") { return FCmpPred.Ult }
+    if consume_kw(mut p, "ule") { return FCmpPred.Ule }
+    if consume_kw(mut p, "false") { return FCmpPred.False }
+    if consume_kw(mut p, "true") { return FCmpPred.True }
+    fail err_at(p, "expected fcmp predicate")
+}
+
+priv fn parse_atomic_op(mut p: Parser) -> AtomicOp fails { ParseError } {
+    skip_ws(mut p)
+    if consume_kw(mut p, "xchg") { return AtomicOp.Xchg }
+    if consume_kw(mut p, "add") { return AtomicOp.Add }
+    if consume_kw(mut p, "sub") { return AtomicOp.Sub }
+    if consume_kw(mut p, "and") { return AtomicOp.And }
+    if consume_kw(mut p, "nand") { return AtomicOp.Nand }
+    if consume_kw(mut p, "or") { return AtomicOp.Or }
+    if consume_kw(mut p, "xor") { return AtomicOp.Xor }
+    if consume_kw(mut p, "max") { return AtomicOp.Max }
+    if consume_kw(mut p, "min") { return AtomicOp.Min }
+    if consume_kw(mut p, "umax") { return AtomicOp.UMax }
+    if consume_kw(mut p, "umin") { return AtomicOp.UMin }
+    fail err_at(p, "expected atomicrmw operation")
+}
+
+/// Locate leaf scalar range [leaf_start, leaf_count) and byte offset for extractvalue/insertvalue indices.
+priv fn locate_agg_indices(p: Parser, root_tid: u32, indices: [u64]) -> (u64, u64, u64, u32) {
+    let cur_tid = root_tid
+    let leaf_start: u64 = 0
+    let byte_off: u64 = 0
+    for ii in 0..indices.len() {
+        let idx = indices[ii]
+        let r = resolve_named_ty(p, cur_tid)
+        let t = p.types[r.to_u64()]
+        match t.kind {
+            LlvmTyKind.Struct => {
+                let packed = t.bits != 0
+                let off = byte_off
+                for j in 0..idx {
+                    if j < t.field_len.to_u64() {
+                        let ftid = p.type_fields[t.elem.to_u64() + j]
+                        let fl = ty_layout(p, ftid)
+                        if !packed { off = align_up(off, fl.align) }
+                        off += fl.size
+                        leaf_start += count_leaves(p, ftid)
+                    }
+                }
+                if idx < t.field_len.to_u64() {
+                    let ftid = p.type_fields[t.elem.to_u64() + idx]
+                    let fl = ty_layout(p, ftid)
+                    if !packed { off = align_up(off, fl.align) }
+                    byte_off = off
+                    cur_tid = ftid
+                }
+            }
+            LlvmTyKind.Array => {
+                let el = ty_layout(p, t.elem)
+                let stride = align_up(el.size, el.align)
+                byte_off += idx * stride
+                leaf_start += idx * count_leaves(p, t.elem)
+                cur_tid = t.elem
+            }
+            _ => {}
+        }
+    }
+    (leaf_start, count_leaves(p, cur_tid), byte_off, cur_tid)
+}
+
+/// Check if the current position (already at non-ws) is a basic block label `ident:`.
+priv fn try_parse_label(mut p: Parser) -> Option<str> {
+    let saved = p.pos
+    if peek(p) == 34 { // quoted label `"..." :`
+        let s = parse_quoted_str(mut p) catch {
+            ParseError { .. } => {
+                p.pos = saved
+                return .None
+            }
+        }
+        if peek(p) == 58 {
+            p.pos += 1
+            return .Some(s)
+        }
+        p.pos = saved
+        return .None
+    }
+    let start = p.pos
+    while p.pos < p.len && is_ident_char(p.bytes[p.pos]) {
+        p.pos += 1
+    }
+    if p.pos > start && peek(p) == 58 { // ':'
+        let name = slice_ascii(p, start, p.pos)
+        p.pos += 1
+        return .Some(name)
+    }
+    p.pos = saved
+    .None
+}
+
+priv fn parse_bin_op(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, op: Op, is_float: bool) fails { ParseError } {
+    let fmf = if is_float {
+        skip_fast_math_flags(mut p)
+    } else {
+        skip_int_flags(mut p)
+        false
+    }
+    let tid = parse_type(mut p)?
+    let v0 = parse_operand(mut p, mut fc, blk, tid)?
+    expect_byte(mut p, 44)?
+    let v1 = parse_operand(mut p, mut fc, blk, tid)?
+    let eb = vec_elem_bits(p, tid)
+    let ty = llvm_ty_to_ozo(p, tid)
+    let inst = func_emit_aux(mut fc.f, blk, op, ty, val_as_scalar(v0), val_as_scalar(v1), eb)
+    if fmf {
+        fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
+    }
+    parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+    if !lhs.is_empty() {
+        fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+    }
+}
+
+priv fn parse_cast_op(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, op: Op) fails { ParseError } {
+    skip_int_flags(mut p)
+    let src_tid = parse_type(mut p)?
+    let sv = parse_operand(mut p, mut fc, blk, src_tid)?
+    skip_ws(mut p)
+    if !consume_kw(mut p, "to") {
+        fail err_at(p, "expected 'to' in cast instruction")
+    }
+    let dst_tid = parse_type(mut p)?
+    let dst_ty = llvm_ty_to_ozo(p, dst_tid)
+    let seb = vec_elem_bits(p, src_tid)
+    let deb = vec_elem_bits(p, dst_tid)
+    let aux_v = (seb & 255) | ((deb & 255) << 8)
+    let inst = func_emit_aux(mut fc.f, blk, op, dst_ty, val_as_scalar(sv), INVALID_ID, aux_v)
+    parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+    if !lhs.is_empty() {
+        fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+    }
+}
+
+/// Capture raw operand text for a phi entry `[ <val>, %blk ]` so we can resolve it in pass 2.
+priv fn scan_phi_val_text(mut p: Parser) -> str {
+    skip_ws(mut p)
+    let start = p.pos
+    let depth: u32 = 0
+    while p.pos < p.len {
+        let c = p.bytes[p.pos]
+        if c == 40 || c == 91 || c == 123 || c == 60 {
+            depth += 1
+        } else if c == 41 || c == 93 || c == 125 || c == 62 {
+            if depth > 0 { depth -= 1 }
+        } else if c == 44 && depth == 0 {
+            break
+        }
+        p.pos += 1
+    }
+    slice_ascii(p, start, p.pos).trim()
+}
+
+priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
+    skip_ws(mut p)
+    let blk = fc.cur_blk
+    let lhs = ""
+    if peek(p) == 37 {
+        lhs = parse_sigil_name(mut p, 37)?
+        expect_byte(mut p, 61)? // '='
+        skip_ws(mut p)
+    }
+
+    let (ws, we) = scan_word(mut p)
+    if ws == we {
+        fail err_at(p, "expected instruction opcode")
+    }
+
+    // Handle tail / musttail / notail call prefixes
+    if span_eq(p, ws, we, "tail") || span_eq(p, ws, we, "musttail") || span_eq(p, ws, we, "notail") {
+        let tk: u8 = if span_eq(p, ws, we, "musttail") { 2 } else if span_eq(p, ws, we, "tail") { 1 } else { 0 }
+        skip_ws(mut p)
+        if !consume_kw(mut p, "call") {
+            fail err_at(p, "expected 'call' after tail modifier")
+        }
+        parse_call_inst(mut p, mut fc, blk, lhs, tk)?
+        return
+    }
+    if span_eq(p, ws, we, "call") {
+        parse_call_inst(mut p, mut fc, blk, lhs, 0)?
+        return
+    }
+
+    // Terminators
+    if span_eq(p, ws, we, "ret") {
+        fc.blk_terminated = true
+        skip_ws(mut p)
+        if consume_kw(mut p, "void") {
+            let inst = func_emit(mut fc.f, blk, Op.Ret, Ty.Void, INVALID_ID, 0)
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            return
+        }
+        let rtid = parse_type(mut p)?
+        let rv = parse_operand(mut p, mut fc, blk, rtid)?
+        let scalars = val_as_scalars(p, mut fc, blk, rv, rtid)
+        let inst = if scalars.is_empty() {
+            func_emit(mut fc.f, blk, Op.Ret, Ty.Void, INVALID_ID, 0)
+        } else if scalars.len() == 1 {
+            func_emit(mut fc.f, blk, Op.Ret, Ty.Void, scalars[0], 1)
+        } else {
+            let ax = fc.f.aux_pool.len().to_u32()
+            for i in 0..scalars.len() {
+                fc.f.aux_pool.push(scalars[i])
+            }
+            func_emit(mut fc.f, blk, Op.Ret, Ty.Void, ax, scalars.len().to_u32())
+        }
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        return
+    }
+    if span_eq(p, ws, we, "br") {
+        fc.blk_terminated = true
+        skip_ws(mut p)
+        if consume_kw(mut p, "label") {
+            let tname = parse_sigil_name(mut p, 37)?
+            let tbid = fctx_get_or_create_block(mut fc, tname)
+            fc.f.blocks[blk.to_u64()].succ0 = tbid
+            if fc.block_started[tbid.to_u64()] {
+                fc.f.has_loops = true
+                fc.f.blocks[tbid.to_u64()].is_loop_hdr = true
+            }
+            let inst = func_emit(mut fc.f, blk, Op.Br, Ty.Void, tbid, INVALID_ID)
+            parse_trailing_meta(mut p, mut fc, inst, true, tbid, INVALID_ID)?
+            return
+        }
+        let ctid = parse_type(mut p)?
+        let cv = parse_operand(mut p, mut fc, blk, ctid)?
+        expect_byte(mut p, 44)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "label")
+        let tname = parse_sigil_name(mut p, 37)?
+        expect_byte(mut p, 44)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "label")
+        let fname = parse_sigil_name(mut p, 37)?
+        let tbid = fctx_get_or_create_block(mut fc, tname)
+        let fbid = fctx_get_or_create_block(mut fc, fname)
+        fc.f.blocks[blk.to_u64()].succ0 = tbid
+        fc.f.blocks[blk.to_u64()].succ1 = fbid
+        if fc.block_started[tbid.to_u64()] {
+            fc.f.has_loops = true
+            fc.f.blocks[tbid.to_u64()].is_loop_hdr = true
+        }
+        if fc.block_started[fbid.to_u64()] {
+            fc.f.has_loops = true
+            fc.f.blocks[fbid.to_u64()].is_loop_hdr = true
+        }
+        let inst = func_emit_aux(mut fc.f, blk, Op.CondBr, Ty.Void, val_as_scalar(cv), tbid, fbid)
+        parse_trailing_meta(mut p, mut fc, inst, true, tbid, fbid)?
+        return
+    }
+    if span_eq(p, ws, we, "switch") {
+        fc.blk_terminated = true
+        let vtid = parse_type(mut p)?
+        let vv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "label")
+        let dname = parse_sigil_name(mut p, 37)?
+        let dbid = fctx_get_or_create_block(mut fc, dname)
+        expect_byte(mut p, 91)? // '['
+        let cases_cidx: Vec<u32> = []
+        let cases_blk: Vec<u32> = []
+        loop {
+            skip_ws(mut p)
+            if peek(p) == 93 {
+                p.pos += 1
+                break
+            }
+            let _cty = parse_type(mut p)?
+            let cval = parse_int_bits_tok(mut p)?
+            expect_byte(mut p, 44)?
+            skip_ws(mut p)
+            let _ = consume_kw(mut p, "label")
+            let cname = parse_sigil_name(mut p, 37)?
+            let cbid = fctx_get_or_create_block(mut fc, cname)
+            if fc.block_started[cbid.to_u64()] {
+                fc.f.has_loops = true
+                fc.f.blocks[cbid.to_u64()].is_loop_hdr = true
+            }
+            cases_cidx.push(func_add_const(mut fc.f, cval))
+            cases_blk.push(cbid)
+        }
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(cases_cidx.len().to_u32())
+        for i in 0..cases_cidx.len() {
+            fc.f.aux_pool.push(cases_cidx[i])
+            fc.f.aux_pool.push(cases_blk[i])
+        }
+        fc.f.blocks[blk.to_u64()].succ0 = dbid
+        let inst = func_emit_aux(mut fc.f, blk, Op.Switch, Ty.Void, val_as_scalar(vv), dbid, ax)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        return
+    }
+    if span_eq(p, ws, we, "unreachable") {
+        fc.blk_terminated = true
+        let inst = func_emit(mut fc.f, blk, Op.Unreachable, Ty.Void, INVALID_ID, INVALID_ID)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        return
+    }
+
+    // Memory ops: alloca, load, store, getelementptr, atomicrmw, cmpxchg, fence
+    if span_eq(p, ws, we, "alloca") {
+        skip_ws(mut p)
+        let _ = consume_kw(mut p, "inalloca")
+        let _ = consume_kw(mut p, "swifterror")
+        let atid = parse_type(mut p)?
+        let lay = ty_layout(p, atid)
+        let count: u64 = 1
+        let align: u64 = lay.align
+        loop {
+            skip_hws(mut p)
+            if peek(p) != 44 {
+                break
+            }
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if peek(p) == 33 {
+                p.pos = saved
+                break
+            }
+            if consume_kw(mut p, "align") {
+                align = parse_u64_tok(mut p)?
+            } else if consume_kw(mut p, "addrspace") {
+                skip_balanced(mut p, 40, 41)?
+            } else {
+                // Element count: `i64 N`
+                let _cnt_ty = parse_type(mut p)?
+                skip_ws(mut p)
+                if is_digit(peek(p)) {
+                    count = parse_u64_tok(mut p)?
+                } else {
+                    let _ = parse_operand(mut p, mut fc, blk, p.tid_i64)?
+                }
+            }
+        }
+        let total_sz = (lay.size * count).to_u32()
+        let al_u16 = if align == 0 { 1 } else { align.to_u16() }
+        let reg = fc.next_region
+        fc.next_region += 1
+        let sid = func_add_slot(mut fc.f, total_sz, al_u16, reg)
+        let inst = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+        fc.val_region.insert(inst, reg)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "load") {
+        skip_ws(mut p)
+        let is_atomic = consume_kw(mut p, "atomic")
+        skip_ws(mut p)
+        let is_vol = consume_kw(mut p, "volatile")
+        let ltid = parse_type(mut p)?
+        expect_byte(mut p, 44)?
+        let pty = parse_type(mut p)?
+        let pv = parse_operand(mut p, mut fc, blk, pty)?
+        let ptr_inst = val_as_scalar(pv)
+        skip_syncscope(mut p)?
+        let ord = parse_ordering(mut p)
+        let lay = ty_layout(p, ltid)
+        let align = lay.align.to_u32()
+        skip_hws(mut p)
+        if peek(p) == 44 {
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if consume_kw(mut p, "align") {
+                align = parse_u64_tok(mut p)?.to_u32()
+            } else {
+                p.pos = saved
+            }
+        }
+        let reg = ptr_region(fc, ptr_inst)
+        let flg: u16 = INST_NONE
+        if is_vol { flg = flg | INST_VOLATILE }
+        if is_atomic || ord != AtomicOrdering.NotAtomic {
+            flg = flg | INST_ATOMIC
+            flg = inst_flag_with_ordering(flg, ordering_to_u32(ord))
+        }
+
+        if !is_aggregate_ty(p, ltid) {
+            let ty = llvm_ty_to_ozo(p, ltid)
+            let inst = func_emit(mut fc.f, blk, Op.Load, ty, ptr_inst, align)
+            fc.f.regions[inst.to_u64()] = reg
+            fc.f.flags[inst.to_u64()] = flg
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            }
+            return
+        }
+        // Aggregate load -> flatten into leaf scalar loads or Slot memcpy
+        let leaves: Vec<ScalarLeaf> = []
+        if flatten_leaves(p, ltid, 0, 8, mut leaves) {
+            let tup: Vec<u32> = []
+            let first_inst: u32 = INVALID_ID
+            for i in 0..leaves.len() {
+                let lf = leaves[i]
+                let lp = if lf.byte_off == 0 {
+                    ptr_inst
+                } else {
+                    let oc = fctx_emit_const(mut fc, blk, Ty.I64, lf.byte_off)
+                    func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, oc)
+                }
+                let l_al = if align < ty_size(lf.ty) { align } else { ty_size(lf.ty) }
+                let ld = func_emit(mut fc.f, blk, Op.Load, lf.ty, lp, l_al)
+                fc.f.regions[ld.to_u64()] = reg
+                fc.f.flags[ld.to_u64()] = flg
+                if first_inst == INVALID_ID { first_inst = ld }
+                tup.push(ld)
+            }
+            parse_trailing_meta(mut p, mut fc, first_inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            }
+        } else {
+            let sreg = fc.next_region
+            fc.next_region += 1
+            let sid = func_add_slot(mut fc.f, lay.size.to_u32(), lay.align.to_u16(), sreg)
+            let saddr = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+            fc.val_region.insert(saddr, sreg)
+            let len_c = fctx_emit_const(mut fc, blk, Ty.I64, lay.size)
+            let vol_c = fctx_emit_const(mut fc, blk, Ty.Bool, if is_vol { 1 } else { 0 })
+            let ax = fc.f.aux_pool.len().to_u32()
+            fc.f.aux_pool.push(saddr)
+            fc.f.aux_pool.push(ptr_inst)
+            fc.f.aux_pool.push(len_c)
+            fc.f.aux_pool.push(vol_c)
+            let mc = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+            parse_trailing_meta(mut p, mut fc, mc, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Slot(sid, ltid))
+            }
+        }
+        return
+    }
+    if span_eq(p, ws, we, "store") {
+        skip_ws(mut p)
+        let is_atomic = consume_kw(mut p, "atomic")
+        skip_ws(mut p)
+        let is_vol = consume_kw(mut p, "volatile")
+        let vtid = parse_type(mut p)?
+        let vv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        let pty = parse_type(mut p)?
+        let pv = parse_operand(mut p, mut fc, blk, pty)?
+        let ptr_inst = val_as_scalar(pv)
+        skip_syncscope(mut p)?
+        let ord = parse_ordering(mut p)
+        let lay = ty_layout(p, vtid)
+        let align = lay.align.to_u32()
+        skip_hws(mut p)
+        if peek(p) == 44 {
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if consume_kw(mut p, "align") {
+                align = parse_u64_tok(mut p)?.to_u32()
+            } else {
+                p.pos = saved
+            }
+        }
+        let reg = ptr_region(fc, ptr_inst)
+        let flg: u16 = INST_NONE
+        if is_vol { flg = flg | INST_VOLATILE }
+        if is_atomic || ord != AtomicOrdering.NotAtomic {
+            flg = flg | INST_ATOMIC
+            flg = inst_flag_with_ordering(flg, ordering_to_u32(ord))
+        }
+
+        if !is_aggregate_ty(p, vtid) {
+            let inst = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, ptr_inst, val_as_scalar(vv), align)
+            fc.f.regions[inst.to_u64()] = reg
+            fc.f.flags[inst.to_u64()] = flg
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            return
+        }
+        // Aggregate store
+        let leaves: Vec<ScalarLeaf> = []
+        if flatten_leaves(p, vtid, 0, 8, mut leaves) {
+            let scalars = val_as_scalars(p, mut fc, blk, vv, vtid)
+            let first_inst: u32 = INVALID_ID
+            for i in 0..leaves.len() {
+                if i < scalars.len() {
+                    let lf = leaves[i]
+                    let sp = if lf.byte_off == 0 {
+                        ptr_inst
+                    } else {
+                        let oc = fctx_emit_const(mut fc, blk, Ty.I64, lf.byte_off)
+                        func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, oc)
+                    }
+                    let s_al = if align < ty_size(lf.ty) { align } else { ty_size(lf.ty) }
+                    let st = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, sp, scalars[i], s_al)
+                    fc.f.regions[st.to_u64()] = reg
+                    fc.f.flags[st.to_u64()] = flg
+                    if first_inst == INVALID_ID { first_inst = st }
+                }
+            }
+            parse_trailing_meta(mut p, mut fc, first_inst, false, INVALID_ID, INVALID_ID)?
+        } else {
+            let src_ptr = match vv {
+                ValRep.Slot(sid, _) => func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+                _ => val_as_scalar(vv)
+            }
+            let len_c = fctx_emit_const(mut fc, blk, Ty.I64, lay.size)
+            let vol_c = fctx_emit_const(mut fc, blk, Ty.Bool, if is_vol { 1 } else { 0 })
+            let ax = fc.f.aux_pool.len().to_u32()
+            fc.f.aux_pool.push(ptr_inst)
+            fc.f.aux_pool.push(src_ptr)
+            fc.f.aux_pool.push(len_c)
+            fc.f.aux_pool.push(vol_c)
+            let mc = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+            parse_trailing_meta(mut p, mut fc, mc, false, INVALID_ID, INVALID_ID)?
+        }
+        return
+    }
+    if span_eq(p, ws, we, "getelementptr") {
+        let inbounds = false
+        loop {
+            skip_hws(mut p)
+            if consume_kw(mut p, "inbounds") {
+                inbounds = true
+            } else if consume_kw(mut p, "nusw") || consume_kw(mut p, "nuw") {
+                continue
+            } else {
+                break
+            }
+        }
+        let base_ty = parse_type(mut p)?
+        expect_byte(mut p, 44)?
+        let pty = parse_type(mut p)?
+        let base_val = parse_operand(mut p, mut fc, blk, pty)?
+        let cur_ptr = val_as_scalar(base_val)
+        let base_reg = ptr_region(fc, cur_ptr)
+        let cur_ty = base_ty
+        let const_off: i64 = 0
+        let first_idx = true
+        loop {
+            skip_hws(mut p)
+            if peek(p) != 44 {
+                break
+            }
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if peek(p) == 33 {
+                p.pos = saved
+                break
+            }
+            let itid = parse_type(mut p)?
+            skip_ws(mut p)
+            let is_const_num = is_digit(peek(p)) || peek(p) == 45
+            if is_const_num {
+                let iv_u = parse_int_bits_tok(mut p)?
+                let iv = std.u64.cast_signed(iv_u)
+                if first_idx {
+                    let bl = ty_layout(p, cur_ty)
+                    const_off = const_off.wrapping_add(iv.wrapping_mul(bl.size.to_i64()))
+                    first_idx = false
+                } else {
+                    let r = resolve_named_ty(p, cur_ty)
+                    let t = p.types[r.to_u64()]
+                    match t.kind {
+                        LlvmTyKind.Struct => {
+                            let (foff, fty) = struct_field_offset(p, r, iv_u)
+                            const_off = const_off.wrapping_add(foff.to_i64())
+                            cur_ty = fty
+                        }
+                        LlvmTyKind.Array | LlvmTyKind.VecTy => {
+                            let el = ty_layout(p, t.elem)
+                            let stride = align_up(el.size, el.align)
+                            const_off = const_off.wrapping_add(iv.wrapping_mul(stride.to_i64()))
+                            cur_ty = t.elem
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let iv_val = parse_operand(mut p, mut fc, blk, itid)?
+                let iv_inst = val_as_scalar(iv_val)
+                let ity = llvm_ty_to_ozo(p, itid)
+                let idx64 = if ity == Ty.I64 {
+                    iv_inst
+                } else {
+                    func_emit(mut fc.f, blk, Op.SExt, Ty.I64, iv_inst, INVALID_ID)
+                }
+                let stride: u64 = if first_idx {
+                    first_idx = false
+                    ty_layout(p, cur_ty).size
+                } else {
+                    let r = resolve_named_ty(p, cur_ty)
+                    let t = p.types[r.to_u64()]
+                    match t.kind {
+                        LlvmTyKind.Array | LlvmTyKind.VecTy => {
+                            cur_ty = t.elem
+                            let el = ty_layout(p, t.elem)
+                            align_up(el.size, el.align)
+                        }
+                        _ => ty_layout(p, cur_ty).size
+                    }
+                }
+                if stride != 0 {
+                    let byte_off = if stride == 1 {
+                        idx64
+                    } else {
+                        let sc = fctx_emit_const(mut fc, blk, Ty.I64, stride)
+                        func_emit(mut fc.f, blk, Op.Mul, Ty.I64, idx64, sc)
+                    }
+                    cur_ptr = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, cur_ptr, byte_off)
+                    if inbounds {
+                        fc.f.flags[cur_ptr.to_u64()] = fc.f.flags[cur_ptr.to_u64()] | INST_INBOUNDS
+                    }
+                    if base_reg != REGION_GLOBAL {
+                        fc.val_region.insert(cur_ptr, base_reg)
+                    }
+                }
+            }
+        }
+        if const_off != 0 {
+            let oc = fctx_emit_const(mut fc, blk, Ty.I64, std.i64.cast_unsigned(const_off))
+            cur_ptr = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, cur_ptr, oc)
+            if inbounds {
+                fc.f.flags[cur_ptr.to_u64()] = fc.f.flags[cur_ptr.to_u64()] | INST_INBOUNDS
+            }
+            if base_reg != REGION_GLOBAL {
+                fc.val_region.insert(cur_ptr, base_reg)
+            }
+        }
+        parse_trailing_meta(mut p, mut fc, cur_ptr, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(cur_ptr))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "atomicrmw") {
+        skip_ws(mut p)
+        let is_vol = consume_kw(mut p, "volatile")
+        let aop = parse_atomic_op(mut p)?
+        let pty = parse_type(mut p)?
+        let pv = parse_operand(mut p, mut fc, blk, pty)?
+        expect_byte(mut p, 44)?
+        let vtid = parse_type(mut p)?
+        let vv = parse_operand(mut p, mut fc, blk, vtid)?
+        skip_syncscope(mut p)?
+        let ord = parse_ordering(mut p)
+        skip_hws(mut p)
+        if peek(p) == 44 {
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if consume_kw(mut p, "align") {
+                let _ = parse_u64_tok(mut p)?
+            } else {
+                p.pos = saved
+            }
+        }
+        let ty = llvm_ty_to_ozo(p, vtid)
+        let ax = atomic_op_to_u32(aop) | (ordering_to_u32(ord) << 8)
+        let ptr_inst = val_as_scalar(pv)
+        let inst = func_emit_aux(mut fc.f, blk, Op.AtomicRmw, ty, ptr_inst, val_as_scalar(vv), ax)
+        fc.f.regions[inst.to_u64()] = ptr_region(fc, ptr_inst)
+        let flg = inst_flag_with_ordering(INST_ATOMIC | (if is_vol { INST_VOLATILE } else { 0 }), ordering_to_u32(ord))
+        fc.f.flags[inst.to_u64()] = flg
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "cmpxchg") {
+        let is_weak = false
+        let is_vol = false
+        loop {
+            skip_ws(mut p)
+            if consume_kw(mut p, "weak") { is_weak = true }
+            else if consume_kw(mut p, "volatile") { is_vol = true }
+            else { break }
+        }
+        let pty = parse_type(mut p)?
+        let pv = parse_operand(mut p, mut fc, blk, pty)?
+        expect_byte(mut p, 44)?
+        let vtid = parse_type(mut p)?
+        let cmpv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        let _ntid = parse_type(mut p)?
+        let newv = parse_operand(mut p, mut fc, blk, vtid)?
+        skip_syncscope(mut p)?
+        let succ_ord = parse_ordering(mut p)
+        let fail_ord = parse_ordering(mut p)
+        skip_hws(mut p)
+        if peek(p) == 44 {
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if consume_kw(mut p, "align") {
+                let _ = parse_u64_tok(mut p)?
+            } else {
+                p.pos = saved
+            }
+        }
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(val_as_scalar(newv))
+        fc.f.aux_pool.push(ordering_to_u32(succ_ord))
+        fc.f.aux_pool.push(ordering_to_u32(fail_ord))
+        let ty = llvm_ty_to_ozo(p, vtid)
+        let ptr_inst = val_as_scalar(pv)
+        let cx = func_emit_aux(mut fc.f, blk, Op.CmpXchg, ty, ptr_inst, val_as_scalar(cmpv), ax)
+        fc.f.regions[cx.to_u64()] = ptr_region(fc, ptr_inst)
+        let flg = INST_ATOMIC | (if is_weak { INST_WEAK } else { 0 }) | (if is_vol { INST_VOLATILE } else { 0 })
+        fc.f.flags[cx.to_u64()] = inst_flag_with_ordering(flg, ordering_to_u32(succ_ord))
+        let ok = func_emit(mut fc.f, blk, Op.ExtractResult, Ty.Bool, cx, 1)
+        parse_trailing_meta(mut p, mut fc, cx, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            let tup: Vec<u32> = []
+            tup.push(cx)
+            tup.push(ok)
+            fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "fence") {
+        skip_syncscope(mut p)?
+        let ord = parse_ordering(mut p)
+        let inst = func_emit(mut fc.f, blk, Op.Fence, Ty.Void, ordering_to_u32(ord), INVALID_ID)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        return
+    }
+
+    // Comparisons
+    if span_eq(p, ws, we, "icmp") {
+        let pred = parse_icmp_pred(mut p)?
+        let tid = parse_type(mut p)?
+        let v0 = parse_operand(mut p, mut fc, blk, tid)?
+        expect_byte(mut p, 44)?
+        let v1 = parse_operand(mut p, mut fc, blk, tid)?
+        let eb = vec_elem_bits(p, tid)
+        let rty = if eb == 0 {
+            Ty.Bool
+        } else {
+            let nlanes = p.types[resolve_named_ty(p, tid).to_u64()].bits
+            if nlanes <= 16 { Ty.V128 } else { Ty.V256 }
+        }
+        let ax = icmp_pred_to_u32(pred) | (eb << 8)
+        let inst = func_emit_aux(mut fc.f, blk, Op.ICmp, rty, val_as_scalar(v0), val_as_scalar(v1), ax)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "fcmp") {
+        let fmf = skip_fast_math_flags(mut p)
+        let pred = parse_fcmp_pred(mut p)?
+        let tid = parse_type(mut p)?
+        let v0 = parse_operand(mut p, mut fc, blk, tid)?
+        expect_byte(mut p, 44)?
+        let v1 = parse_operand(mut p, mut fc, blk, tid)?
+        let eb = vec_elem_bits(p, tid)
+        let rty = if eb == 0 { Ty.Bool } else { llvm_ty_to_ozo(p, tid) }
+        let inst = func_emit_aux(mut fc.f, blk, Op.FCmp, rty, val_as_scalar(v0), val_as_scalar(v1), fcmp_pred_to_u32(pred))
+        if fmf {
+            fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
+        }
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+
+    // Binary integer ALU
+    if span_eq(p, ws, we, "add") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Add, false)?
+        return
+    }
+    if span_eq(p, ws, we, "sub") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Sub, false)?
+        return
+    }
+    if span_eq(p, ws, we, "mul") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Mul, false)?
+        return
+    }
+    if span_eq(p, ws, we, "udiv") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.UDiv, false)?
+        return
+    }
+    if span_eq(p, ws, we, "sdiv") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.SDiv, false)?
+        return
+    }
+    if span_eq(p, ws, we, "urem") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.URem, false)?
+        return
+    }
+    if span_eq(p, ws, we, "srem") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.SRem, false)?
+        return
+    }
+    if span_eq(p, ws, we, "and") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.And, false)?
+        return
+    }
+    if span_eq(p, ws, we, "or") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Or, false)?
+        return
+    }
+    if span_eq(p, ws, we, "xor") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Xor, false)?
+        return
+    }
+    if span_eq(p, ws, we, "shl") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.Shl, false)?
+        return
+    }
+    if span_eq(p, ws, we, "lshr") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.LShr, false)?
+        return
+    }
+    if span_eq(p, ws, we, "ashr") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.AShr, false)?
+        return
+    }
+
+    // Float ALU
+    if span_eq(p, ws, we, "fadd") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.FAdd, true)?
+        return
+    }
+    if span_eq(p, ws, we, "fsub") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.FSub, true)?
+        return
+    }
+    if span_eq(p, ws, we, "fmul") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.FMul, true)?
+        return
+    }
+    if span_eq(p, ws, we, "fdiv") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.FDiv, true)?
+        return
+    }
+    if span_eq(p, ws, we, "frem") {
+        parse_bin_op(mut p, mut fc, blk, lhs, Op.FRem, true)?
+        return
+    }
+    if span_eq(p, ws, we, "fneg") {
+        let fmf = skip_fast_math_flags(mut p)
+        let tid = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, tid)?
+        let inst = func_emit(mut fc.f, blk, Op.FNeg, llvm_ty_to_ozo(p, tid), val_as_scalar(sv), INVALID_ID)
+        if fmf {
+            fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
+        }
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+
+    // Casts & freeze
+    if span_eq(p, ws, we, "trunc") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.Trunc)?
+        return
+    }
+    if span_eq(p, ws, we, "zext") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.ZExt)?
+        return
+    }
+    if span_eq(p, ws, we, "sext") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.SExt)?
+        return
+    }
+    if span_eq(p, ws, we, "fptrunc") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.FPTrunc)?
+        return
+    }
+    if span_eq(p, ws, we, "fpext") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.FPExt)?
+        return
+    }
+    if span_eq(p, ws, we, "fptosi") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.FPToSI)?
+        return
+    }
+    if span_eq(p, ws, we, "fptoui") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.FPToUI)?
+        return
+    }
+    if span_eq(p, ws, we, "sitofp") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.SIToFP)?
+        return
+    }
+    if span_eq(p, ws, we, "uitofp") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.UIToFP)?
+        return
+    }
+    if span_eq(p, ws, we, "bitcast") || span_eq(p, ws, we, "addrspacecast") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.Bitcast)?
+        return
+    }
+    if span_eq(p, ws, we, "ptrtoint") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.PtrToInt)?
+        return
+    }
+    if span_eq(p, ws, we, "inttoptr") {
+        parse_cast_op(mut p, mut fc, blk, lhs, Op.IntToPtr)?
+        return
+    }
+    if span_eq(p, ws, we, "freeze") {
+        let tid = parse_type(mut p)?
+        let sv = parse_operand(mut p, mut fc, blk, tid)?
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), sv)
+        }
+        return
+    }
+
+    // Aggregate ops: extractvalue, insertvalue
+    if span_eq(p, ws, we, "extractvalue") {
+        let agg_tid = parse_type(mut p)?
+        let agg_v = parse_operand(mut p, mut fc, blk, agg_tid)?
+        let indices: Vec<u64> = []
+        loop {
+            skip_hws(mut p)
+            if peek(p) != 44 { break }
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if peek(p) == 33 {
+                p.pos = saved
+                break
+            }
+            indices.push(parse_u64_tok(mut p)?)
+        }
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        let (lstart, lcnt, byte_off, sub_tid) = locate_agg_indices(p, agg_tid, indices.view_of())
+        let res = match agg_v {
+            ValRep.Tuple(xs) => {
+                if !is_aggregate_ty(p, sub_tid) && lstart < xs.len() {
+                    ValRep.Scalar(xs[lstart])
+                } else {
+                    let sub: Vec<u32> = []
+                    for i in 0..lcnt {
+                        if lstart + i < xs.len() {
+                            sub.push(xs[lstart + i])
+                        }
+                    }
+                    ValRep.Tuple(sub)
+                }
+            }
+            ValRep.Slot(sid, _) => {
+                let saddr = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+                let base_p = if byte_off == 0 {
+                    saddr
+                } else {
+                    let oc = fctx_emit_const(mut fc, blk, Ty.I64, byte_off)
+                    func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, saddr, oc)
+                }
+                if !is_aggregate_ty(p, sub_tid) {
+                    let sty = llvm_ty_to_ozo(p, sub_tid)
+                    ValRep.Scalar(func_emit(mut fc.f, blk, Op.Load, sty, base_p, ty_size(sty)))
+                } else {
+                    let leaves: Vec<ScalarLeaf> = []
+                    if flatten_leaves(p, sub_tid, 0, 8, mut leaves) {
+                        let sub: Vec<u32> = []
+                        for i in 0..leaves.len() {
+                            let lf = leaves[i]
+                            let lp = if lf.byte_off == 0 {
+                                base_p
+                            } else {
+                                let oc = fctx_emit_const(mut fc, blk, Ty.I64, lf.byte_off)
+                                func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, base_p, oc)
+                            }
+                            sub.push(func_emit(mut fc.f, blk, Op.Load, lf.ty, lp, ty_size(lf.ty)))
+                        }
+                        ValRep.Tuple(sub)
+                    } else {
+                        fctx_emit_zero_val(p, mut fc, blk, sub_tid)
+                    }
+                }
+            }
+            ValRep.Scalar(id) => ValRep.Scalar(id)
+        }
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), res)
+        }
+        return
+    }
+    if span_eq(p, ws, we, "insertvalue") {
+        let agg_tid = parse_type(mut p)?
+        let agg_v = parse_operand(mut p, mut fc, blk, agg_tid)?
+        expect_byte(mut p, 44)?
+        let elem_tid = parse_type(mut p)?
+        let elem_v = parse_operand(mut p, mut fc, blk, elem_tid)?
+        let indices: Vec<u64> = []
+        loop {
+            skip_hws(mut p)
+            if peek(p) != 44 { break }
+            let saved = p.pos
+            p.pos += 1
+            skip_ws(mut p)
+            if peek(p) == 33 {
+                p.pos = saved
+                break
+            }
+            indices.push(parse_u64_tok(mut p)?)
+        }
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        let (lstart, _lcnt, byte_off, _sub_tid) = locate_agg_indices(p, agg_tid, indices.view_of())
+        let elem_scalars = val_as_scalars(p, mut fc, blk, elem_v, elem_tid)
+        let res = match agg_v {
+            ValRep.Tuple(xs) => {
+                let cp: Vec<u32> = []
+                for i in 0..xs.len() { cp.push(xs[i]) }
+                for i in 0..elem_scalars.len() {
+                    if lstart + i < cp.len() {
+                        cp[lstart + i] = elem_scalars[i]
+                    }
+                }
+                ValRep.Tuple(cp)
+            }
+            ValRep.Slot(sid, _) => {
+                let lay = ty_layout(p, agg_tid)
+                let new_reg = fc.next_region
+                fc.next_region += 1
+                let nsid = func_add_slot(mut fc.f, lay.size.to_u32(), lay.align.to_u16(), new_reg)
+                let dst_a = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, nsid, INVALID_ID)
+                let src_a = func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
+                let len_c = fctx_emit_const(mut fc, blk, Ty.I64, lay.size)
+                let vol_c = fctx_emit_const(mut fc, blk, Ty.Bool, 0)
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(dst_a)
+                fc.f.aux_pool.push(src_a)
+                fc.f.aux_pool.push(len_c)
+                fc.f.aux_pool.push(vol_c)
+                let _ = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+                let leaves: Vec<ScalarLeaf> = []
+                if flatten_leaves(p, elem_tid, 0, 8, mut leaves) {
+                    for i in 0..leaves.len() {
+                        if i < elem_scalars.len() {
+                            let off = byte_off + leaves[i].byte_off
+                            let sp = if off == 0 {
+                                dst_a
+                            } else {
+                                let oc = fctx_emit_const(mut fc, blk, Ty.I64, off)
+                                func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, dst_a, oc)
+                            }
+                            let _ = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, sp, elem_scalars[i], ty_size(leaves[i].ty))
+                        }
+                    }
+                }
+                ValRep.Slot(nsid, agg_tid)
+            }
+            ValRep.Scalar(_) => {
+                if elem_scalars.len() > 0 { ValRep.Scalar(elem_scalars[0]) } else { ValRep.Tuple([]) }
+            }
+        }
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), res)
+        }
+        return
+    }
+
+    // Vector ops: extractelement, insertelement, shufflevector
+    if span_eq(p, ws, we, "extractelement") {
+        let vtid = parse_type(mut p)?
+        let vv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        let itid = parse_type(mut p)?
+        let iv = parse_operand(mut p, mut fc, blk, itid)?
+        let vr = resolve_named_ty(p, vtid)
+        let elem_tid = p.types[vr.to_u64()].elem
+        let ety = llvm_ty_to_ozo(p, elem_tid)
+        let eb = vec_elem_bits(p, vtid)
+        let inst = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, val_as_scalar(vv), val_as_scalar(iv), eb)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "insertelement") {
+        let vtid = parse_type(mut p)?
+        let vv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        let etid = parse_type(mut p)?
+        let ev = parse_operand(mut p, mut fc, blk, etid)?
+        expect_byte(mut p, 44)?
+        let itid = parse_type(mut p)?
+        let iv = parse_operand(mut p, mut fc, blk, itid)?
+        let eb = vec_elem_bits(p, vtid)
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(val_as_scalar(iv))
+        fc.f.aux_pool.push(eb)
+        let inst = func_emit_aux(mut fc.f, blk, Op.VInsert, llvm_ty_to_ozo(p, vtid), val_as_scalar(vv), val_as_scalar(ev), ax)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+    if span_eq(p, ws, we, "shufflevector") {
+        let vtid0 = parse_type(mut p)?
+        let v0 = parse_operand(mut p, mut fc, blk, vtid0)?
+        expect_byte(mut p, 44)?
+        let vtid1 = parse_type(mut p)?
+        let v1 = parse_operand(mut p, mut fc, blk, vtid1)?
+        expect_byte(mut p, 44)?
+        let mtid = parse_type(mut p)?
+        let mr = resolve_named_ty(p, mtid)
+        let mask_len = p.types[mr.to_u64()].bits
+        let mask: Vec<u32> = []
+        skip_ws(mut p)
+        if consume_kw(mut p, "zeroinitializer") {
+            for _i in 0..mask_len.to_u64() { mask.push(0) }
+        } else if consume_kw(mut p, "poison") || consume_kw(mut p, "undef") {
+            for _i in 0..mask_len.to_u64() { mask.push(INVALID_ID) }
+        } else if peek(p) == 60 {
+            p.pos += 1
+            skip_ws(mut p)
+            if peek(p) != 62 {
+                loop {
+                    let _ = parse_type(mut p)?
+                    skip_ws(mut p)
+                    if consume_kw(mut p, "poison") || consume_kw(mut p, "undef") {
+                        mask.push(INVALID_ID)
+                    } else {
+                        mask.push(parse_u64_tok(mut p)?.to_u32())
+                    }
+                    skip_ws(mut p)
+                    if peek(p) == 44 { p.pos += 1 } else { break }
+                }
+            }
+            expect_byte(mut p, 62)?
+        } else if consume_kw(mut p, "splat") {
+            expect_byte(mut p, 40)?
+            let _ = parse_type(mut p)?
+            let mv = parse_u64_tok(mut p)?.to_u32()
+            expect_byte(mut p, 41)?
+            for _i in 0..mask_len.to_u64() { mask.push(mv) }
+        }
+        let eb = vec_elem_bits(p, vtid0)
+        let out_bytes = (mask_len.to_u64() * eb.to_u64() + 7) / 8
+        let rty = if out_bytes <= 16 { Ty.V128 } else { Ty.V256 }
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(mask.len().to_u32())
+        fc.f.aux_pool.push(eb)
+        for i in 0..mask.len() {
+            fc.f.aux_pool.push(mask[i])
+        }
+        let inst = func_emit_aux(mut fc.f, blk, Op.VShuffle, rty, val_as_scalar(v0), val_as_scalar(v1), ax)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+
+    // Select
+    if span_eq(p, ws, we, "select") {
+        let fmf = skip_fast_math_flags(mut p)
+        let ctid = parse_type(mut p)?
+        let cv = parse_operand(mut p, mut fc, blk, ctid)?
+        expect_byte(mut p, 44)?
+        let vtid = parse_type(mut p)?
+        let tv = parse_operand(mut p, mut fc, blk, vtid)?
+        expect_byte(mut p, 44)?
+        let _vtid2 = parse_type(mut p)?
+        let fv = parse_operand(mut p, mut fc, blk, vtid)?
+        if !is_aggregate_ty(p, vtid) {
+            let inst = func_emit_aux(mut fc.f, blk, Op.Select, llvm_ty_to_ozo(p, vtid), val_as_scalar(cv), val_as_scalar(tv), val_as_scalar(fv))
+            if fmf { fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH }
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            }
+            return
+        }
+        let leaves: Vec<ScalarLeaf> = []
+        let _ = flatten_leaves(p, vtid, 0, 8, mut leaves)
+        let ts = val_as_scalars(p, mut fc, blk, tv, vtid)
+        let fs = val_as_scalars(p, mut fc, blk, fv, vtid)
+        let out: Vec<u32> = []
+        let c_inst = val_as_scalar(cv)
+        for i in 0..leaves.len() {
+            if i < ts.len() && i < fs.len() {
+                out.push(func_emit_aux(mut fc.f, blk, Op.Select, leaves[i].ty, c_inst, ts[i], fs[i]))
+            }
+        }
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Tuple(out))
+        }
+        return
+    }
+
+    // Phi (2-pass resolution for forward SSA refs & constants)
+    if span_eq(p, ws, we, "phi") {
+        let _fmf = skip_fast_math_flags(mut p)
+        let ptid = parse_type(mut p)?
+        let entries: Vec<PendingPhiEntry> = []
+        loop {
+            skip_ws(mut p)
+            expect_byte(mut p, 91)? // '['
+            let raw_val = scan_phi_val_text(mut p)
+            expect_byte(mut p, 44)?
+            let bname = parse_sigil_name(mut p, 37)?
+            expect_byte(mut p, 93)? // ']'
+            entries.push(PendingPhiEntry { raw_val: raw_val, blk_name: bname })
+            skip_hws(mut p)
+            if peek(p) == 44 {
+                let saved = p.pos
+                p.pos += 1
+                skip_ws(mut p)
+                if peek(p) == 91 {
+                    continue
+                }
+                p.pos = saved
+                break
+            }
+            break
+        }
+        let phi_ids: Vec<u32> = []
+        if !is_aggregate_ty(p, ptid) {
+            let pid = func_emit(mut fc.f, blk, Op.Phi, llvm_ty_to_ozo(p, ptid), entries.len().to_u32(), INVALID_ID)
+            phi_ids.push(pid)
+            parse_trailing_meta(mut p, mut fc, pid, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(pid))
+            }
+        } else {
+            let leaves: Vec<ScalarLeaf> = []
+            let _ = flatten_leaves(p, ptid, 0, 8, mut leaves)
+            for i in 0..leaves.len() {
+                phi_ids.push(func_emit(mut fc.f, blk, Op.Phi, leaves[i].ty, entries.len().to_u32(), INVALID_ID))
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                let cp: Vec<u32> = []
+                for i in 0..phi_ids.len() { cp.push(phi_ids[i]) }
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(cp))
+            }
+        }
+        fc.pending_phis.push(PendingPhi { inst_ids: phi_ids, tid: ptid, entries: entries })
+        return
+    }
+
+    let op_txt = slice_ascii(p, ws, we)
+    fail err_at(p, "unsupported LLVM instruction `${op_txt}`")
+}
+
+/// Resolve all pending Phi incoming operands after all blocks in the function are parsed.
+/// Any constant incoming operand is materialized into the prologue block (block 0).
+priv fn resolve_phis(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
+    if fc.has_prologue {
+        fc.f.blocks[0].inst_start = fc.f.ops.len().to_u32()
+        fc.f.blocks[0].inst_len = 0
+    }
+    let mat_blk: u32 = 0
+    for pi in 0..fc.pending_phis.len() {
+        let pphi = fc.pending_phis[pi]
+        let n_leaves = pphi.inst_ids.len()
+        // Resolve each entry into scalar InstId(s)
+        let entry_blks: Vec<u32> = []
+        let entry_vals: Vec<Vec<u32>> = []
+        for ei in 0..pphi.entries.len() {
+            let ent = pphi.entries[ei]
+            let pbid = fctx_get_or_create_block(mut fc, ent.blk_name)
+            entry_blks.push(pbid)
+            let raw_val = ent.raw_val.clone()
+            let tmp_bytes = std.bytes.of_str(raw_val)
+            let saved_src = std.mem.replace(mut p.src, raw_val)
+            let saved_bytes = std.mem.replace(mut p.bytes, move tmp_bytes)
+            let saved_pos = p.pos
+            let saved_len = p.len
+            p.pos = 0
+            p.len = p.bytes.len()
+            let val_rep = try parse_operand(mut p, mut fc, mat_blk, pphi.tid)
+            let _ = std.mem.replace(mut p.src, move saved_src)
+            let _ = std.mem.replace(mut p.bytes, move saved_bytes)
+            p.pos = saved_pos
+            p.len = saved_len
+            let vr = val_rep?
+            let scalars = val_as_scalars(p, mut fc, mat_blk, vr, pphi.tid)
+            entry_vals.push(scalars)
+        }
+        for li in 0..n_leaves {
+            let phi_inst = pphi.inst_ids[li]
+            let ax = fc.f.aux_pool.len().to_u32()
+            for ei in 0..entry_blks.len() {
+                fc.f.aux_pool.push(entry_blks[ei])
+                let sc = entry_vals[ei]
+                let vid = if li < sc.len() { sc[li] } else { sc[0] }
+                fc.f.aux_pool.push(vid)
+            }
+            fc.f.arg0[phi_inst.to_u64()] = entry_blks.len().to_u32()
+            fc.f.aux[phi_inst.to_u64()] = ax
+        }
+    }
+    if fc.has_prologue {
+        let _br = func_emit(mut fc.f, 0, Op.Br, Ty.Void, 1, INVALID_ID)
+        fc.f.blocks[0].succ0 = 1
+    }
+}
+
+/// Parse a `define ... { ... }` function body.
+priv fn parse_define(mut p: Parser) fails { ParseError } {
+    let hdr = parse_fn_header(mut p, true)?
+    let sid = register_sig(mut p, hdr)
+    expect_byte(mut p, 123)? // '{'
+    let has_phi = body_has_phi(p)
+    let func_idx = p.mod_out.funcs.len().to_u32()
+    let fc = fctx_new(hdr.name, func_idx, sid, hdr, has_phi)
+
+    if has_phi {
+        // Reserve Block 0 for prologue (phi constants materialized at end + Br 1)
+        let _pblk = func_add_block(mut fc.f)
+        fc.block_started.push(true)
+    }
+
+    // Determine entry block label (explicit or implicit unnamed)
+    skip_ws(mut p)
+    let entry_label = if try_parse_label(mut p) is .Some(lbl) {
+        lbl
+    } else {
+        // Unnamed entry block gets next unnamed index after unnamed params
+        let anon_cnt: u32 = 0
+        for i in 0..hdr.params.len() {
+            if hdr.params[i].name.is_empty() {
+                anon_cnt += 1
+            }
+        }
+        fc.next_unnamed = anon_cnt + 1
+        "${anon_cnt}"
+    }
+    let entry_blk = fctx_start_block(mut fc, entry_label)
+
+    // Emit flattened Param instructions at top of entry block
+    let param_scalar_idx: u32 = 0
+    let unnamed_param_idx: u32 = 0
+    for pi in 0..hdr.params.len() {
+        let pd = hdr.params[pi]
+        let pname = if pd.name.is_empty() {
+            let s = "${unnamed_param_idx}"
+            unnamed_param_idx += 1
+            s
+        } else {
+            pd.name.clone()
+        }
+        let preg: u16 = if pd.is_noalias {
+            let r = fc.next_region
+            fc.next_region += 1
+            r
+        } else {
+            REGION_GLOBAL
+        }
+        if !is_aggregate_ty(p, pd.tid) {
+            let pty = llvm_ty_to_ozo(p, pd.tid)
+            let pinst = func_emit(mut fc.f, entry_blk, Op.Param, pty, param_scalar_idx, INVALID_ID)
+            param_scalar_idx += 1
+            if preg != REGION_GLOBAL {
+                fc.val_region.insert(pinst, preg)
+            }
+            if pd.is_nonnull {
+                fc.f.facts[pinst.to_u64()].nonnull = true
+                fc.f.flags[pinst.to_u64()] = fc.f.flags[pinst.to_u64()] | INST_NONNULL
+            }
+            fc.vals.insert(pname, ValRep.Scalar(pinst))
+        } else {
+            let leaves: Vec<ScalarLeaf> = []
+            if flatten_leaves(p, pd.tid, 0, 8, mut leaves) {
+                let tup: Vec<u32> = []
+                for li in 0..leaves.len() {
+                    let pinst = func_emit(mut fc.f, entry_blk, Op.Param, leaves[li].ty, param_scalar_idx, INVALID_ID)
+                    param_scalar_idx += 1
+                    tup.push(pinst)
+                }
+                fc.vals.insert(pname, ValRep.Tuple(tup))
+            } else {
+                let pinst = func_emit(mut fc.f, entry_blk, Op.Param, Ty.Ptr, param_scalar_idx, INVALID_ID)
+                param_scalar_idx += 1
+                fc.vals.insert(pname, ValRep.Scalar(pinst))
+            }
+        }
+    }
+
+    // Parse all instructions & basic blocks until `}`
+    loop {
+        skip_ws(mut p)
+        if peek(p) == 125 { // '}'
+            p.pos += 1
+            break
+        }
+        if p.pos >= p.len {
+            fail err_at(p, "unexpected EOF inside function @${hdr.name}")
+        }
+        if try_parse_label(mut p) is .Some(lbl) {
+            let _ = fctx_start_block(mut fc, lbl)
+            continue
+        }
+        if fc.blk_terminated {
+            let auto_lbl = "__implicit_${fc.next_unnamed}"
+            fc.next_unnamed += 1
+            let _ = fctx_start_block(mut fc, auto_lbl)
+        }
+        parse_inst(mut p, mut fc)?
+    }
+
+    // Patch all pending Phi nodes (and finalize prologue block if present)
+    resolve_phis(mut p, mut fc)?
+
+    if hdr.attrs.has_attr_group {
+        p.func_attr_refs.push((func_idx, hdr.attrs.attr_group))
+    }
+    p.mod_out.funcs.push(fc.f)
+}
+
+// ============================================================================
+// Post-Pass Metadata & Attribute Group Propagation
+// ============================================================================
+
+priv fn apply_deferred_attrs_and_meta(mut p: Parser) {
+    // Propagate attributes #N to Sigs
+    for i in 0..p.sig_attr_refs.len() {
+        let (sid, gid) = p.sig_attr_refs[i]
+        if p.attr_groups.lookup(gid) is .Some(ag) {
+            let idx = sid.to_u64()
+            if ag.is_cold { p.mod_out.sigs[idx].is_cold = true }
+            if ag.is_noreturn { p.mod_out.sigs[idx].is_noreturn = true }
+            if ag.is_alwaysinline { p.mod_out.sigs[idx].is_alwaysinline = true }
+            if ag.is_noinline { p.mod_out.sigs[idx].is_noinline = true }
+            if ag.has_memory { p.mod_out.sigs[idx].effects = ag.effects }
+        }
+    }
+    // Propagate attributes #N to Funcs
+    for i in 0..p.func_attr_refs.len() {
+        let (fidx, gid) = p.func_attr_refs[i]
+        if p.attr_groups.lookup(gid) is .Some(ag) {
+            let idx = fidx.to_u64()
+            if ag.is_cold { p.mod_out.funcs[idx].is_cold = true }
+            if ag.has_memory { p.mod_out.funcs[idx].effects = ag.effects }
+        }
+    }
+    // Propagate !prof branch weights -> mark cold branch targets
+    for i in 0..p.pending_prof_br.len() {
+        let (fidx, t_blk, f_blk, mid) = p.pending_prof_br[i]
+        if p.prof_meta.lookup(mid) is .Some(pw) {
+            let fi = fidx.to_u64()
+            if t_blk != INVALID_ID && f_blk != INVALID_ID {
+                if pw.w0 * 100 < pw.w1 {
+                    p.mod_out.funcs[fi].blocks[t_blk.to_u64()].is_cold = true
+                } else if pw.w1 * 100 < pw.w0 {
+                    p.mod_out.funcs[fi].blocks[f_blk.to_u64()].is_cold = true
+                }
+            }
+        }
+    }
+    // Propagate !range metadata
+    for i in 0..p.pending_range_inst.len() {
+        let (fidx, iid, mid) = p.pending_range_inst[i]
+        if p.range_meta.lookup(mid) is .Some(rm) {
+            let fi = fidx.to_u64()
+            p.mod_out.funcs[fi].facts[iid.to_u64()].has_range = true
+            p.mod_out.funcs[fi].facts[iid.to_u64()].min_s = rm.min_s
+            p.mod_out.funcs[fi].facts[iid.to_u64()].max_s = rm.max_s
+        }
+    }
+    // Propagate !alias.scope / !noalias metadata
+    for i in 0..p.pending_scope_inst.len() {
+        let (fidx, iid, mid, is_noalias) = p.pending_scope_inst[i]
+        if p.alias_scope_lists.lookup(mid) is .Some(mask) {
+            let fi = fidx.to_u64()
+            if is_noalias {
+                p.mod_out.funcs[fi].scopes[iid.to_u64()].noalias_mask = p.mod_out.funcs[fi].scopes[iid.to_u64()].noalias_mask | mask
+            } else {
+                p.mod_out.funcs[fi].scopes[iid.to_u64()].scope_mask = p.mod_out.funcs[fi].scopes[iid.to_u64()].scope_mask | mask
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Top-Level Entry Point
+// ============================================================================
+
+/// Parse an entire LLVM IR textual module (`.ll`) into a flat SoA `Module`.
+pub fn parse_llvm_ir(src: str) -> Module fails { ParseError } {
+    let p = parser_new(src)
+    loop {
+        skip_ws(mut p)
+        if p.pos >= p.len {
+            break
+        }
+        let c = peek(p)
+        // Named type definition: `%Name = type ...`
+        if c == 37 {
+            let name = parse_sigil_name(mut p, 37)?
+            expect_byte(mut p, 61)?
+            skip_ws(mut p)
+            if !consume_kw(mut p, "type") {
+                fail err_at(p, "expected 'type' after %${name} =")
+            }
+            let tid = parse_type(mut p)?
+            p.named_types.insert(name, tid)
+            continue
+        }
+        // Global variable / constant: `@name = ...`
+        if c == 64 {
+            parse_global_def(mut p)?
+            continue
+        }
+        // Metadata definition: `!0 = ...` or `!llvm.ident = ...`
+        if c == 33 {
+            parse_metadata_def(mut p)?
+            continue
+        }
+        // Comdat definition: `$name = comdat ...`
+        if c == 36 {
+            skip_to_eol(mut p)
+            continue
+        }
+        // Top-level keyword directives
+        if consume_kw(mut p, "source_filename") {
+            expect_byte(mut p, 61)?
+            p.mod_out.source_name = parse_quoted_str(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "target") {
+            skip_ws(mut p)
+            if consume_kw(mut p, "datalayout") {
+                expect_byte(mut p, 61)?
+                p.mod_out.data_layout = parse_quoted_str(mut p)?
+            } else if consume_kw(mut p, "triple") {
+                expect_byte(mut p, 61)?
+                p.mod_out.target_triple = parse_quoted_str(mut p)?
+            } else {
+                skip_to_eol(mut p)
+            }
+            continue
+        }
+        if consume_kw(mut p, "declare") {
+            let hdr = parse_fn_header(mut p, false)?
+            let _ = register_sig(mut p, hdr)
+            continue
+        }
+        if consume_kw(mut p, "define") {
+            parse_define(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "attributes") {
+            parse_attr_group_def(mut p)?
+            continue
+        }
+        if consume_kw(mut p, "module") {
+            skip_to_eol(mut p)
+            continue
+        }
+        fail err_at(p, "unexpected top-level directive")
+    }
+    apply_deferred_attrs_and_meta(mut p)
+    p.mod_out
+}
