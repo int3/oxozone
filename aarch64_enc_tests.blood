@@ -1,0 +1,921 @@
+namespace oxozone
+
+priv fn read_u32_le(b: CodeBuf, idx: u64) -> u32 {
+    let off: u64 = idx * 4
+    let b0: u32 = b.bytes.byte(off).to_u32()
+    let b1: u32 = b.bytes.byte(off + 1).to_u32()
+    let b2: u32 = b.bytes.byte(off + 2).to_u32()
+    let b3: u32 = b.bytes.byte(off + 3).to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Simulates a sequence of 64-bit MOVZ/MOVN/MOVK instructions targeting `rd`
+/// and returns the resulting 64-bit register value.
+priv fn sim_mov_seq64(b: CodeBuf, expected_rd: u8) -> u64 {
+    let n: u64 = codebuf_len(b) / 4
+    let acc: u64 = 0
+    for i in 0u64..n {
+        let inst: u32 = read_u32_le(b, i)
+        assert (inst & 0x8000_0000) != 0
+        assert (inst & 0x1F) == expected_rd.to_u32()
+        let opc: u32 = (inst >> 29) & 3
+        let hw: u64 = ((inst >> 21) & 3).to_u64()
+        let imm16: u64 = ((inst >> 5) & 0xFFFF).to_u64()
+        let shift: u64 = hw * 16
+        if opc == 2 {
+            // MOVZ
+            acc = imm16 << shift
+        } else if opc == 0 {
+            // MOVN
+            acc = ~(imm16 << shift)
+        } else {
+            // MOVK
+            assert opc == 3
+            acc = (acc & ~(0xFFFFu64 << shift)) | (imm16 << shift)
+        }
+    }
+    acc
+}
+
+/// Simulates a sequence of 32-bit MOVZ/MOVN/MOVK instructions targeting `rd`
+/// and returns the resulting 32-bit register value.
+priv fn sim_mov_seq32(b: CodeBuf, expected_rd: u8) -> u32 {
+    let n: u64 = codebuf_len(b) / 4
+    let acc: u32 = 0
+    for i in 0u64..n {
+        let inst: u32 = read_u32_le(b, i)
+        assert (inst & 0x8000_0000) == 0
+        assert (inst & 0x1F) == expected_rd.to_u32()
+        let opc: u32 = (inst >> 29) & 3
+        let hw: u32 = (inst >> 21) & 3
+        assert hw <= 1
+        let imm16: u32 = (inst >> 5) & 0xFFFF
+        let shift: u32 = hw * 16
+        if opc == 2 {
+            acc = imm16 << shift
+        } else if opc == 0 {
+            acc = ~(imm16 << shift)
+        } else {
+            assert opc == 3
+            acc = (acc & ~(0xFFFFu32 << shift)) | (imm16 << shift)
+        }
+    }
+    acc
+}
+
+/// Decodes a 13-bit AArch64 logical immediate `(N << 12) | (immr << 6) | imms`
+/// back to its 64-bit (or zero-extended 32-bit) mask value per ARMv8 DecodeBitMasks.
+priv fn decode_logical_imm(sf: bool, imm13: u32) -> Option<u64> {
+    let n: u32 = (imm13 >> 12) & 1
+    let immr: u64 = ((imm13 >> 6) & 63).to_u64()
+    let imms: u32 = imm13 & 63
+    if !sf && n == 1 { return .None }
+
+    let esize: u64 = if n == 1 {
+        64
+    } else if (imms & 0x20) == 0 {
+        32
+    } else if (imms & 0x10) == 0 {
+        16
+    } else if (imms & 0x08) == 0 {
+        8
+    } else if (imms & 0x04) == 0 {
+        4
+    } else if (imms & 0x02) == 0 {
+        2
+    } else {
+        return .None
+    }
+
+    let levels: u64 = esize - 1
+    let s: u64 = imms.to_u64() & levels
+    if s == levels { return .None }
+    let r: u64 = immr & levels
+    let ones: u64 = s + 1
+    let welem: u64 = if ones == 64 { std.u64.MAX } else { (1u64 << ones) - 1 }
+    let emask: u64 = if esize == 64 { std.u64.MAX } else { (1u64 << esize) - 1 }
+    let rot_elem: u64 = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & emask
+    }
+
+    let out: u64 = loop (acc: u64 = rot_elem, width: u64 = esize) {
+        if width >= 64 { break acc }
+        continue(acc | (acc << width), width << 1)
+    }
+    if sf { .Some(out) } else { .Some(out & 0xFFFF_FFFF) }
+}
+
+test "codebuf emit and in-place patch32" {
+    let b: CodeBuf = codebuf_new()
+    assert codebuf_len(b) == 0
+    codebuf_emit32(mut b, 0xD503_201F)
+    codebuf_emit32(mut b, 0x1400_0000)
+    codebuf_emit32(mut b, 0xD65F_03C0)
+    assert codebuf_len(b) == 12
+
+    // Verify little-endian byte order on first word (0xD503201F).
+    assert b.bytes.byte(0) == 0x1F
+    assert b.bytes.byte(1) == 0x20
+    assert b.bytes.byte(2) == 0x03
+    assert b.bytes.byte(3) == 0xD5
+
+    // Patch middle instruction in-place (branch forward by +10 words).
+    codebuf_patch32(mut b, 4, enc_b(10))
+    assert codebuf_len(b) == 12
+    assert read_u32_le(b, 0) == 0xD503_201F
+    assert read_u32_le(b, 1) == 0x1400_000A
+    assert read_u32_le(b, 2) == 0xD65F_03C0
+}
+
+test "cond_code and cond_invert" {
+    let all: [Cond; 15] = [
+        .Eq, .Ne, .Cs, .Cc, .Mi, .Pl, .Vs, .Vc,
+        .Hi, .Ls, .Ge, .Lt, .Gt, .Le, .Al
+    ]
+    for i in 0u64..15 {
+        let c: Cond = all[i]
+        assert cond_code(c) == i.to_u32()
+        assert cond_invert(cond_invert(c)) == c
+        if c == .Al {
+            assert cond_invert(c) == .Al
+        } else {
+            assert cond_code(cond_invert(c)) == (cond_code(c) ^ 1)
+        }
+    }
+}
+
+test "moves and wide immediates" {
+    let b: CodeBuf = codebuf_new()
+    emit_mov_reg(mut b, true, X0, X1)
+    emit_mov_reg(mut b, false, X2, X3)
+    emit_mov_reg(mut b, true, X0, XZR)
+    emit_mov_reg(mut b, false, X0, XZR)
+    emit_mov_to_sp(mut b, X4)
+    emit_mov_from_sp(mut b, X5)
+    emit_mov_sp(mut b, SP, SP)
+    emit_movz(mut b, true, X0, 0x1234, 0)
+    emit_movz(mut b, true, X1, 0xABCD, 3)
+    emit_movz(mut b, false, X2, 0x5678, 1)
+    emit_movn(mut b, true, X3, 0x00FF, 0)
+    emit_movn(mut b, true, X4, 0x1122, 2)
+    emit_movn(mut b, false, X5, 0x0001, 1)
+    emit_movk(mut b, true, X6, 0xCAFE, 1)
+    emit_movk(mut b, false, X7, 0xBEEF, 1)
+
+    assert read_u32_le(b, 0) == 0xAA01_03E0
+    assert read_u32_le(b, 1) == 0x2A03_03E2
+    assert read_u32_le(b, 2) == 0xAA1F_03E0
+    assert read_u32_le(b, 3) == 0x2A1F_03E0
+    assert read_u32_le(b, 4) == 0x9100_009F
+    assert read_u32_le(b, 5) == 0x9100_03E5
+    assert read_u32_le(b, 6) == 0x9100_03FF
+    assert read_u32_le(b, 7) == 0xD282_4680
+    assert read_u32_le(b, 8) == 0xD2F5_79A1
+    assert read_u32_le(b, 9) == 0x52AA_CF02
+    assert read_u32_le(b, 10) == 0x9280_1FE3
+    assert read_u32_le(b, 11) == 0x92C2_2444
+    assert read_u32_le(b, 12) == 0x12A0_0025
+    assert read_u32_le(b, 13) == 0xF2B9_5FC6
+    assert read_u32_le(b, 14) == 0x72B7_DDE7
+}
+
+test "extended-register add and sub with sp" {
+    let b: CodeBuf = codebuf_new()
+    emit_add_sp_reg(mut b, SP, SP, X16)
+    emit_sub_sp_reg(mut b, SP, SP, X16)
+    emit_add_sp_reg(mut b, X0, SP, X16)
+    emit_sub_sp_reg(mut b, X1, SP, X17)
+
+    assert read_u32_le(b, 0) == 0x8B30_63FF
+    assert read_u32_le(b, 1) == 0xCB30_63FF
+    assert read_u32_le(b, 2) == 0x8B30_63E0
+    assert read_u32_le(b, 3) == 0xCB31_63E1
+}
+
+test "negative -1 and boundary signed offsets" {
+    let b: CodeBuf = codebuf_new()
+    emit_b(mut b, -1)
+    emit_bl(mut b, -1)
+    emit_b_cond(mut b, .Eq, -1)
+    emit_cbz(mut b, true, X0, -1)
+    emit_cbnz(mut b, false, X1, -1)
+    emit_tbz(mut b, X2, 63, -1)
+    emit_tbnz(mut b, X3, 0, -1)
+    emit_adr(mut b, X0, -1)
+    emit_ldur(mut b, true, X0, FP, -1)
+    emit_ldur(mut b, true, X0, FP, -256)
+    emit_ldur(mut b, true, X0, FP, 255)
+    emit_stp_pre(mut b, FP, LR, SP, -512)
+    emit_ldp_post(mut b, FP, LR, SP, 504)
+    emit_stp_q_pre(mut b, V0, V1, SP, -1024)
+    emit_ldp_q_post(mut b, V0, V1, SP, 1008)
+
+    assert read_u32_le(b, 0) == 0x17FF_FFFF
+    assert read_u32_le(b, 1) == 0x97FF_FFFF
+    assert read_u32_le(b, 2) == 0x54FF_FFE0
+    assert read_u32_le(b, 3) == 0xB4FF_FFE0
+    assert read_u32_le(b, 4) == 0x35FF_FFE1
+    assert read_u32_le(b, 5) == 0xB6FF_FFE2
+    assert read_u32_le(b, 6) == 0x3707_FFE3
+    assert read_u32_le(b, 7) == 0x70FF_FFE0
+    assert read_u32_le(b, 8) == 0xF85F_F3A0
+    assert read_u32_le(b, 9) == 0xF850_03A0
+    assert read_u32_le(b, 10) == 0xF84F_F3A0
+    assert read_u32_le(b, 11) == 0xA9A0_7BFD
+    assert read_u32_le(b, 12) == 0xA8DF_FBFD
+    assert read_u32_le(b, 13) == 0xADA0_07E0
+    assert read_u32_le(b, 14) == 0xACDF_87E0
+
+    // Signed min/max boundaries for branch/adrp immediates.
+    assert enc_b(-33_554_432) == 0x1600_0000
+    assert enc_b(33_554_431) == 0x15FF_FFFF
+    assert enc_b_cond(.Ne, -262_144) == 0x5480_0001
+    assert enc_b_cond(.Ne, 262_143) == 0x547F_FFE1
+    assert enc_tbz(X0, 0, -8192) == 0x3604_0000
+    assert enc_tbz(X0, 0, 8191) == 0x3603_FFE0
+    assert enc_adrp(X0, -1) == 0xF0FF_FFE0
+    assert enc_adrp(X0, -1_048_576) == 0x9080_0000
+    assert enc_adrp(X0, 1_048_575) == 0xF07F_FFE0
+}
+
+test "mov_imm64 minimal sequences and exact reconstruction" {
+    let cases: [(u64, u64); 14] = [
+        (0x0000_0000_0000_0000, 1),
+        (0xFFFF_FFFF_FFFF_FFFF, 1),
+        (0x0000_0000_0000_1234, 1),
+        (0x0000_ABCD_0000_0000, 1),
+        (0xFFFF_FFFF_FFFF_1234, 1),
+        (0x0000_FFFF_FFFF_FFFF, 1),
+        (0xFFFF_FFFF_0000_FFFF, 1),
+        (0xFFFF_FFFF_FFFF_0000, 1),
+        (0x1234_0000_0000_5678, 2),
+        (0xFFFF_0000_0000_FFFF, 2),
+        (0x1234_FFFF_FFFF_5678, 2),
+        (0x1234_5678_9ABC_0000, 3),
+        (0x1234_FFFF_9ABC_DEF0, 3),
+        (0x1234_5678_9ABC_DEF0, 4)
+    ]
+    for i in 0u64..14 {
+        let (val, want_insts) = cases[i]
+        let b: CodeBuf = codebuf_new()
+        emit_mov_imm64(mut b, X11, val)
+        assert codebuf_len(b) == want_insts * 4
+        assert sim_mov_seq64(b, X11) == val
+    }
+}
+
+test "mov_imm32 minimal sequences and exact reconstruction" {
+    let cases: [(u32, u64); 9] = [
+        (0x0000_0000, 1),
+        (0xFFFF_FFFF, 1),
+        (0x0000_1234, 1),
+        (0xABCD_0000, 1),
+        (0xFFFF_1234, 1),
+        (0x1234_FFFF, 1),
+        (0x0000_FFFF, 1),
+        (0xFFFF_0000, 1),
+        (0x1234_5678, 2)
+    ]
+    for i in 0u64..9 {
+        let (val, want_insts) = cases[i]
+        let b: CodeBuf = codebuf_new()
+        emit_mov_imm32(mut b, X7, val)
+        assert codebuf_len(b) == want_insts * 4
+        assert sim_mov_seq32(b, X7) == val
+    }
+}
+
+test "integer alu add sub imm and reg" {
+    let b: CodeBuf = codebuf_new()
+    emit_add_imm(mut b, true, X0, X1, 42, false)
+    emit_add_imm(mut b, true, SP, SP, 16, false)
+    emit_add_imm(mut b, false, X2, X3, 0x123, true)
+    emit_sub_imm(mut b, true, SP, SP, 32, false)
+    emit_sub_imm(mut b, false, X4, X5, 7, true)
+    emit_adds_imm(mut b, true, X6, X7, 100, false)
+    emit_subs_imm(mut b, false, X8, X9, 1, false)
+    emit_add_reg(mut b, true, X0, X1, X2)
+    emit_sub_reg(mut b, false, X3, X4, X5)
+    emit_adds_reg(mut b, true, X6, X7, X8)
+    emit_subs_reg(mut b, false, X9, X10, X11)
+    emit_add_reg_shifted(mut b, true, X0, X1, X2, SHIFT_LSL, 3)
+    emit_sub_reg_shifted(mut b, true, X3, X4, X5, SHIFT_LSR, 5)
+    emit_adds_reg_shifted(mut b, false, X6, X7, X8, SHIFT_ASR, 2)
+    emit_subs_reg_shifted(mut b, true, X9, X10, X11, SHIFT_ASR, 17)
+
+    assert read_u32_le(b, 0) == 0x9100_A820
+    assert read_u32_le(b, 1) == 0x9100_43FF
+    assert read_u32_le(b, 2) == 0x1144_8C62
+    assert read_u32_le(b, 3) == 0xD100_83FF
+    assert read_u32_le(b, 4) == 0x5140_1CA4
+    assert read_u32_le(b, 5) == 0xB101_90E6
+    assert read_u32_le(b, 6) == 0x7100_0528
+    assert read_u32_le(b, 7) == 0x8B02_0020
+    assert read_u32_le(b, 8) == 0x4B05_0083
+    assert read_u32_le(b, 9) == 0xAB08_00E6
+    assert read_u32_le(b, 10) == 0x6B0B_0149
+    assert read_u32_le(b, 11) == 0x8B02_0C20
+    assert read_u32_le(b, 12) == 0xCB45_1483
+    assert read_u32_le(b, 13) == 0x2B88_08E6
+    assert read_u32_le(b, 14) == 0xEB8B_4549
+}
+
+test "integer alu logical reg and shifted" {
+    let b: CodeBuf = codebuf_new()
+    emit_and_reg(mut b, true, X0, X1, X2)
+    emit_orr_reg(mut b, false, X3, X4, X5)
+    emit_eor_reg(mut b, true, X6, X7, X8)
+    emit_orn_reg(mut b, true, X9, X10, X11)
+    emit_bic_reg(mut b, false, X12, X13, X14)
+    emit_ands_reg(mut b, true, X15, X16, X17)
+    emit_and_reg_shifted(mut b, true, X0, X1, X2, SHIFT_ROR, 7)
+    emit_bic_reg_shifted(mut b, true, X3, X4, X5, SHIFT_LSL, 4)
+    emit_orr_reg_shifted(mut b, true, X6, X7, X8, SHIFT_LSR, 8)
+    emit_orn_reg_shifted(mut b, false, X9, X10, X11, SHIFT_ASR, 3)
+    emit_eor_reg_shifted(mut b, true, X12, X13, X14, SHIFT_ROR, 1)
+    emit_ands_reg_shifted(mut b, false, X15, X16, X17, SHIFT_LSL, 15)
+
+    assert read_u32_le(b, 0) == 0x8A02_0020
+    assert read_u32_le(b, 1) == 0x2A05_0083
+    assert read_u32_le(b, 2) == 0xCA08_00E6
+    assert read_u32_le(b, 3) == 0xAA2B_0149
+    assert read_u32_le(b, 4) == 0x0A2E_01AC
+    assert read_u32_le(b, 5) == 0xEA11_020F
+    assert read_u32_le(b, 6) == 0x8AC2_1C20
+    assert read_u32_le(b, 7) == 0x8A25_1083
+    assert read_u32_le(b, 8) == 0xAA48_20E6
+    assert read_u32_le(b, 9) == 0x2AAB_0D49
+    assert read_u32_le(b, 10) == 0xCACE_05AC
+    assert read_u32_le(b, 11) == 0x6A11_3E0F
+}
+
+test "encode_logical_imm exhaustive 64-bit and 32-bit bitmasks" {
+    // Reject all-zeros, all-ones, non-contiguous masks, and >32-bit values in 32-bit mode.
+    assert encode_logical_imm(true, 0).is_none()
+    assert encode_logical_imm(true, std.u64.MAX).is_none()
+    assert encode_logical_imm(false, 0).is_none()
+    assert encode_logical_imm(false, 0xFFFF_FFFF).is_none()
+    assert encode_logical_imm(false, 0x1_0000_0001).is_none()
+    assert encode_logical_imm(true, 0x5).is_none()
+    assert encode_logical_imm(true, 0x101).is_none()
+    assert encode_logical_imm(true, 0x1234_5678).is_none()
+    assert encode_logical_imm(false, 0x1234_5678).is_none()
+
+    // Exhaustively enumerate EVERY valid (N, immr, imms) encoding in ARMv8 (0..8191).
+    let seen64: Set<u64> = Set.new()
+    let valid64: u64 = 0
+    for imm13 in 0u32..8192 {
+        if decode_logical_imm(true, imm13) is .Some(val) {
+            valid64 += 1
+            let _ = seen64.insert(val)
+            let enc: Option<u32> = encode_logical_imm(true, val)
+            assert enc.is_some()
+            if enc is .Some(e) {
+                assert decode_logical_imm(true, e) == .Some(val)
+            }
+        }
+    }
+    // 4032 + 1984 + 960 + 448 + 192 + 64 = 7680 valid encodings -> 5334 distinct 64-bit masks.
+    assert valid64 == 7680
+    assert seen64.len() == 5334
+
+    let seen32: Set<u64> = Set.new()
+    let valid32: u64 = 0
+    for imm13 in 0u32..4096 {
+        if decode_logical_imm(false, imm13) is .Some(val) {
+            valid32 += 1
+            let _ = seen32.insert(val)
+            let enc: Option<u32> = encode_logical_imm(false, val)
+            assert enc.is_some()
+            if enc is .Some(e) {
+                assert (e & 0x1000) == 0
+                assert decode_logical_imm(false, e) == .Some(val)
+            }
+        }
+    }
+    // 1984 + 960 + 448 + 192 + 64 = 3648 valid encodings -> 1302 distinct 32-bit masks.
+    assert valid32 == 3648
+    assert seen32.len() == 1302
+}
+
+test "integer alu logical imm instructions" {
+    let b: CodeBuf = codebuf_new()
+    let m1: u32 = encode_logical_imm(true, 0xFF) ?? 0
+    let m2: u32 = encode_logical_imm(true, 0x5555_5555_5555_5555) ?? 0
+    let m3: u32 = encode_logical_imm(false, 0x00FF_00FF) ?? 0
+    let m4: u32 = encode_logical_imm(true, 0x8000_0000_0000_0001) ?? 0
+    emit_and_imm(mut b, true, X0, X1, m1)
+    emit_orr_imm(mut b, true, X2, X3, m2)
+    emit_eor_imm(mut b, false, X4, X5, m3)
+    emit_ands_imm(mut b, true, X6, X7, m4)
+
+    assert read_u32_le(b, 0) == 0x9240_1C20
+    assert read_u32_le(b, 1) == 0xB200_F062
+    assert read_u32_le(b, 2) == 0x5200_9CA4
+    assert read_u32_le(b, 3) == 0xF241_04E6
+}
+
+test "variable shifts and division" {
+    let b: CodeBuf = codebuf_new()
+    emit_lslv(mut b, true, X0, X1, X2)
+    emit_lsrv(mut b, false, X3, X4, X5)
+    emit_asrv(mut b, true, X6, X7, X8)
+    emit_rorv(mut b, false, X9, X10, X11)
+    emit_udiv(mut b, true, X12, X13, X14)
+    emit_sdiv(mut b, false, X15, X16, X17)
+
+    assert read_u32_le(b, 0) == 0x9AC2_2020
+    assert read_u32_le(b, 1) == 0x1AC5_2483
+    assert read_u32_le(b, 2) == 0x9AC8_28E6
+    assert read_u32_le(b, 3) == 0x1ACB_2D49
+    assert read_u32_le(b, 4) == 0x9ACE_09AC
+    assert read_u32_le(b, 5) == 0x1AD1_0E0F
+}
+
+test "bitfield immediate shifts and extensions" {
+    let b: CodeBuf = codebuf_new()
+    emit_ubfm(mut b, true, X0, X1, 4, 15)
+    emit_sbfm(mut b, false, X2, X3, 2, 11)
+    emit_lsl_imm(mut b, true, X0, X1, 5)
+    emit_lsl_imm(mut b, false, X2, X3, 7)
+    emit_lsr_imm(mut b, true, X4, X5, 12)
+    emit_lsr_imm(mut b, false, X6, X7, 3)
+    emit_asr_imm(mut b, true, X8, X9, 63)
+    emit_asr_imm(mut b, false, X10, X11, 31)
+    emit_uxtb(mut b, X0, X1)
+    emit_uxth(mut b, X2, X3)
+    emit_sxtb(mut b, true, X4, X5)
+    emit_sxtb(mut b, false, X6, X7)
+    emit_sxth(mut b, true, X8, X9)
+    emit_sxth(mut b, false, X10, X11)
+    emit_sxtw(mut b, X12, X13)
+
+    assert read_u32_le(b, 0) == 0xD344_3C20
+    assert read_u32_le(b, 1) == 0x1302_2C62
+    assert read_u32_le(b, 2) == 0xD37B_E820
+    assert read_u32_le(b, 3) == 0x5319_6062
+    assert read_u32_le(b, 4) == 0xD34C_FCA4
+    assert read_u32_le(b, 5) == 0x5303_7CE6
+    assert read_u32_le(b, 6) == 0x937F_FD28
+    assert read_u32_le(b, 7) == 0x131F_7D6A
+    assert read_u32_le(b, 8) == 0x5300_1C20
+    assert read_u32_le(b, 9) == 0x5300_3C62
+    assert read_u32_le(b, 10) == 0x9340_1CA4
+    assert read_u32_le(b, 11) == 0x1300_1CE6
+    assert read_u32_le(b, 12) == 0x9340_3D28
+    assert read_u32_le(b, 13) == 0x1300_3D6A
+    assert read_u32_le(b, 14) == 0x9340_7DAC
+}
+
+test "multiply and bit manipulation" {
+    let b: CodeBuf = codebuf_new()
+    emit_mul(mut b, true, X0, X1, X2)
+    emit_mul(mut b, false, X3, X4, X5)
+    emit_madd(mut b, true, X6, X7, X8, X9)
+    emit_msub(mut b, false, X10, X11, X12, X13)
+    emit_smulh(mut b, X0, X1, X2)
+    emit_umulh(mut b, X3, X4, X5)
+    emit_clz(mut b, true, X0, X1)
+    emit_clz(mut b, false, X2, X3)
+    emit_rbit(mut b, true, X4, X5)
+    emit_rbit(mut b, false, X6, X7)
+    emit_rev(mut b, true, X8, X9)
+    emit_rev(mut b, false, X10, X11)
+    emit_extr(mut b, true, X12, X13, X14, 17)
+    emit_extr(mut b, false, X15, X16, X16, 5)
+
+    assert read_u32_le(b, 0) == 0x9B02_7C20
+    assert read_u32_le(b, 1) == 0x1B05_7C83
+    assert read_u32_le(b, 2) == 0x9B08_24E6
+    assert read_u32_le(b, 3) == 0x1B0C_B56A
+    assert read_u32_le(b, 4) == 0x9B42_7C20
+    assert read_u32_le(b, 5) == 0x9BC5_7C83
+    assert read_u32_le(b, 6) == 0xDAC0_1020
+    assert read_u32_le(b, 7) == 0x5AC0_1062
+    assert read_u32_le(b, 8) == 0xDAC0_00A4
+    assert read_u32_le(b, 9) == 0x5AC0_00E6
+    assert read_u32_le(b, 10) == 0xDAC0_0D28
+    assert read_u32_le(b, 11) == 0x5AC0_096A
+    assert read_u32_le(b, 12) == 0x93CE_45AC
+    assert read_u32_le(b, 13) == 0x1390_160F
+}
+
+test "compare and conditional select" {
+    let b: CodeBuf = codebuf_new()
+    emit_cmp_reg(mut b, true, X0, X1)
+    emit_cmp_reg(mut b, false, X2, X3)
+    emit_cmp_imm(mut b, true, X4, 10, false)
+    emit_cmp_imm(mut b, false, X5, 3, true)
+    emit_tst_reg(mut b, true, X6, X7)
+    emit_tst_reg(mut b, false, X8, X9)
+    emit_csel(mut b, true, X0, X1, X2, .Eq)
+    emit_csel(mut b, false, X3, X4, X5, .Lt)
+    emit_csinc(mut b, true, X6, X7, X8, .Hi)
+    emit_cset(mut b, true, X9, .Ge)
+    emit_cset(mut b, false, X10, .Ne)
+    emit_csetm(mut b, true, X11, .Le)
+    emit_csetm(mut b, false, X12, .Cs)
+
+    assert read_u32_le(b, 0) == 0xEB01_001F
+    assert read_u32_le(b, 1) == 0x6B03_005F
+    assert read_u32_le(b, 2) == 0xF100_289F
+    assert read_u32_le(b, 3) == 0x7140_0CBF
+    assert read_u32_le(b, 4) == 0xEA07_00DF
+    assert read_u32_le(b, 5) == 0x6A09_011F
+    assert read_u32_le(b, 6) == 0x9A82_0020
+    assert read_u32_le(b, 7) == 0x1A85_B083
+    assert read_u32_le(b, 8) == 0x9A88_84E6
+    assert read_u32_le(b, 9) == 0x9A9F_B7E9
+    assert read_u32_le(b, 10) == 0x1A9F_07EA
+    assert read_u32_le(b, 11) == 0xDA9F_C3EB
+    assert read_u32_le(b, 12) == 0x5A9F_33EC
+}
+
+test "branches calls system and patching" {
+    let b: CodeBuf = codebuf_new()
+    emit_b(mut b, 4)
+    emit_b(mut b, -2)
+    emit_bl(mut b, 8)
+    emit_b_cond(mut b, .Eq, 3)
+    emit_b_cond(mut b, .Gt, -5)
+    emit_cbz(mut b, true, X0, 6)
+    emit_cbz(mut b, false, X1, -3)
+    emit_cbnz(mut b, true, X2, 10)
+    emit_cbnz(mut b, false, X3, -1)
+    emit_tbz(mut b, X4, 5, 2)
+    emit_tbz(mut b, X5, 63, -4)
+    emit_tbnz(mut b, X6, 0, 7)
+    emit_tbnz(mut b, X7, 32, -2)
+    emit_br(mut b, X16)
+    emit_blr(mut b, X17)
+    emit_ret(mut b)
+    emit_nop(mut b)
+    emit_brk(mut b, 1)
+    emit_isb(mut b)
+    emit_dmb_ish(mut b)
+
+    assert read_u32_le(b, 0) == 0x1400_0004
+    assert read_u32_le(b, 1) == 0x17FF_FFFE
+    assert read_u32_le(b, 2) == 0x9400_0008
+    assert read_u32_le(b, 3) == 0x5400_0060
+    assert read_u32_le(b, 4) == 0x54FF_FF6C
+    assert read_u32_le(b, 5) == 0xB400_00C0
+    assert read_u32_le(b, 6) == 0x34FF_FFA1
+    assert read_u32_le(b, 7) == 0xB500_0142
+    assert read_u32_le(b, 8) == 0x35FF_FFE3
+    assert read_u32_le(b, 9) == 0x3628_0044
+    assert read_u32_le(b, 10) == 0xB6FF_FF85
+    assert read_u32_le(b, 11) == 0x3700_00E6
+    assert read_u32_le(b, 12) == 0xB707_FFC7
+    assert read_u32_le(b, 13) == 0xD61F_0200
+    assert read_u32_le(b, 14) == 0xD63F_0220
+    assert read_u32_le(b, 15) == 0xD65F_03C0
+    assert read_u32_le(b, 16) == 0xD503_201F
+    assert read_u32_le(b, 17) == 0xD420_0020
+    assert read_u32_le(b, 18) == 0xD503_3FDF
+    assert read_u32_le(b, 19) == 0xD503_3BBF
+
+    // Verify forward-branch patching workflow.
+    let p: CodeBuf = codebuf_new()
+    let patch_at: u64 = codebuf_len(p)
+    emit_b_cond(mut p, .Ne, 0)
+    emit_nop(mut p)
+    emit_nop(mut p)
+    let target_words: i32 = ((codebuf_len(p) - patch_at) / 4).to_i32()
+    codebuf_patch32(mut p, patch_at, enc_b_cond(.Ne, target_words))
+    assert read_u32_le(p, 0) == enc_b_cond(.Ne, 3)
+}
+
+test "pc-relative adrp and adr" {
+    let b: CodeBuf = codebuf_new()
+    emit_adrp(mut b, X0)
+    emit_adr(mut b, X1, 12)
+    emit_adr(mut b, X2, -16)
+
+    assert read_u32_le(b, 0) == 0x9000_0000
+    assert read_u32_le(b, 1) == 0x1000_0061
+    assert read_u32_le(b, 2) == 0x10FF_FF82
+    // Verify immlo/immhi split in enc_adrp (imm21 = 5 -> immlo=1, immhi=1).
+    assert enc_adrp(X3, 5) == (0x9000_0000 | (1u32 << 29) | (1u32 << 5) | 3)
+}
+
+test "memory unsigned scaled loads and stores" {
+    let b: CodeBuf = codebuf_new()
+    emit_ldr(mut b, true, X0, SP, 24)
+    emit_ldr(mut b, false, X1, X2, 12)
+    emit_str(mut b, true, X3, SP, 40)
+    emit_str(mut b, false, X4, X5, 8)
+    emit_ldrb(mut b, X6, X7, 5)
+    emit_ldrh(mut b, X8, X9, 10)
+    emit_ldrsb(mut b, true, X10, X11, 3)
+    emit_ldrsb(mut b, false, X12, X13, 4)
+    emit_ldrsh(mut b, true, X14, X15, 6)
+    emit_ldrsh(mut b, false, X16, X17, 8)
+    emit_ldrsw(mut b, X0, X1, 16)
+    emit_strb(mut b, X2, X3, 7)
+    emit_strh(mut b, X4, X5, 14)
+
+    assert read_u32_le(b, 0) == 0xF940_0FE0
+    assert read_u32_le(b, 1) == 0xB940_0C41
+    assert read_u32_le(b, 2) == 0xF900_17E3
+    assert read_u32_le(b, 3) == 0xB900_08A4
+    assert read_u32_le(b, 4) == 0x3940_14E6
+    assert read_u32_le(b, 5) == 0x7940_1528
+    assert read_u32_le(b, 6) == 0x3980_0D6A
+    assert read_u32_le(b, 7) == 0x39C0_11AC
+    assert read_u32_le(b, 8) == 0x7980_0DEE
+    assert read_u32_le(b, 9) == 0x79C0_1230
+    assert read_u32_le(b, 10) == 0xB980_1020
+    assert read_u32_le(b, 11) == 0x3900_1C62
+    assert read_u32_le(b, 12) == 0x7900_1CA4
+}
+
+test "memory unscaled signed ldur and stur" {
+    let b: CodeBuf = codebuf_new()
+    emit_ldur(mut b, true, X0, FP, -8)
+    emit_ldur(mut b, false, X1, FP, -12)
+    emit_stur(mut b, true, X2, FP, -16)
+    emit_stur(mut b, false, X3, FP, -20)
+    emit_ldurb(mut b, X4, FP, -1)
+    emit_ldurh(mut b, X5, FP, -2)
+    emit_ldursb(mut b, true, X6, FP, -3)
+    emit_ldursb(mut b, false, X7, FP, -4)
+    emit_ldursh(mut b, true, X8, FP, -6)
+    emit_ldursh(mut b, false, X9, FP, -8)
+    emit_ldursw(mut b, X10, FP, -24)
+    emit_sturb(mut b, X11, FP, -5)
+    emit_sturh(mut b, X12, FP, -10)
+
+    assert read_u32_le(b, 0) == 0xF85F_83A0
+    assert read_u32_le(b, 1) == 0xB85F_43A1
+    assert read_u32_le(b, 2) == 0xF81F_03A2
+    assert read_u32_le(b, 3) == 0xB81E_C3A3
+    assert read_u32_le(b, 4) == 0x385F_F3A4
+    assert read_u32_le(b, 5) == 0x785F_E3A5
+    assert read_u32_le(b, 6) == 0x389F_D3A6
+    assert read_u32_le(b, 7) == 0x38DF_C3A7
+    assert read_u32_le(b, 8) == 0x789F_A3A8
+    assert read_u32_le(b, 9) == 0x78DF_83A9
+    assert read_u32_le(b, 10) == 0xB89E_83AA
+    assert read_u32_le(b, 11) == 0x381F_B3AB
+    assert read_u32_le(b, 12) == 0x781F_63AC
+}
+
+test "memory register-offset and pair loads and stores" {
+    let b: CodeBuf = codebuf_new()
+    emit_ldr_reg(mut b, true, X0, X1, X2, false)
+    emit_ldr_reg(mut b, true, X0, X1, X2, true)
+    emit_ldr_reg(mut b, false, X3, X4, X5, true)
+    emit_str_reg(mut b, true, X6, X7, X8, false)
+    emit_str_reg(mut b, false, X9, X10, X11, true)
+    emit_ldrb_reg(mut b, X0, X1, X2)
+    emit_strb_reg(mut b, X3, X4, X5)
+    emit_ldrh_reg(mut b, X6, X7, X8, true)
+    emit_strh_reg(mut b, X9, X10, X11, false)
+    emit_ldrsw_reg(mut b, X12, X13, X14, true)
+    emit_stp_pre(mut b, FP, LR, SP, -16)
+    emit_ldp_post(mut b, FP, LR, SP, 16)
+    emit_stp_off(mut b, X19, X20, SP, 32)
+    emit_ldp_off(mut b, X21, X22, FP, -32)
+    emit_stp_q_pre(mut b, V8, V9, SP, -32)
+    emit_ldp_q_post(mut b, V8, V9, SP, 32)
+    emit_stp_q_off(mut b, V0, V1, SP, 64)
+    emit_ldp_q_off(mut b, V2, V3, FP, -64)
+
+    assert read_u32_le(b, 0) == 0xF862_6820
+    assert read_u32_le(b, 1) == 0xF862_7820
+    assert read_u32_le(b, 2) == 0xB865_7883
+    assert read_u32_le(b, 3) == 0xF828_68E6
+    assert read_u32_le(b, 4) == 0xB82B_7949
+    assert read_u32_le(b, 5) == 0x3862_6820
+    assert read_u32_le(b, 6) == 0x3825_6883
+    assert read_u32_le(b, 7) == 0x7868_78E6
+    assert read_u32_le(b, 8) == 0x782B_6949
+    assert read_u32_le(b, 9) == 0xB8AE_79AC
+    assert read_u32_le(b, 10) == 0xA9BF_7BFD
+    assert read_u32_le(b, 11) == 0xA8C1_7BFD
+    assert read_u32_le(b, 12) == 0xA902_53F3
+    assert read_u32_le(b, 13) == 0xA97E_5BB5
+    assert read_u32_le(b, 14) == 0xADBF_27E8
+    assert read_u32_le(b, 15) == 0xACC1_27E8
+    assert read_u32_le(b, 16) == 0xAD02_07E0
+    assert read_u32_le(b, 17) == 0xAD7E_0FA2
+}
+
+test "atomics lse and ldar stlr all sizes" {
+    let b: CodeBuf = codebuf_new()
+    emit_casal(mut b, SIZE_B, X0, X1, X2)
+    emit_casal(mut b, SIZE_H, X3, X4, X5)
+    emit_casal(mut b, SIZE_W, X6, X7, X8)
+    emit_casal(mut b, SIZE_X, X9, X10, X11)
+    emit_ldaddal(mut b, SIZE_B, X0, X1, X2)
+    emit_ldaddal(mut b, SIZE_H, X3, X4, X5)
+    emit_ldaddal(mut b, SIZE_W, X6, X7, X8)
+    emit_ldaddal(mut b, SIZE_X, X9, X10, X11)
+    emit_swpal(mut b, SIZE_B, X0, X1, X2)
+    emit_swpal(mut b, SIZE_H, X3, X4, X5)
+    emit_swpal(mut b, SIZE_W, X6, X7, X8)
+    emit_swpal(mut b, SIZE_X, X9, X10, X11)
+    emit_ldclral(mut b, SIZE_B, X0, X1, X2)
+    emit_ldclral(mut b, SIZE_X, X3, X4, X5)
+    emit_ldsetal(mut b, SIZE_H, X6, X7, X8)
+    emit_ldsetal(mut b, SIZE_X, X9, X10, X11)
+    emit_ldeoral(mut b, SIZE_W, X12, X13, X14)
+    emit_ldeoral(mut b, SIZE_X, X15, X16, X17)
+    emit_ldar(mut b, SIZE_B, X0, X1)
+    emit_ldar(mut b, SIZE_H, X2, X3)
+    emit_ldar(mut b, SIZE_W, X4, X5)
+    emit_ldar(mut b, SIZE_X, X6, X7)
+    emit_stlr(mut b, SIZE_B, X0, X1)
+    emit_stlr(mut b, SIZE_H, X2, X3)
+    emit_stlr(mut b, SIZE_W, X4, X5)
+    emit_stlr(mut b, SIZE_X, X6, X7)
+
+    assert read_u32_le(b, 0) == 0x08E0_FC41
+    assert read_u32_le(b, 1) == 0x48E3_FCA4
+    assert read_u32_le(b, 2) == 0x88E6_FD07
+    assert read_u32_le(b, 3) == 0xC8E9_FD6A
+    assert read_u32_le(b, 4) == 0x38E0_0041
+    assert read_u32_le(b, 5) == 0x78E3_00A4
+    assert read_u32_le(b, 6) == 0xB8E6_0107
+    assert read_u32_le(b, 7) == 0xF8E9_016A
+    assert read_u32_le(b, 8) == 0x38E0_8041
+    assert read_u32_le(b, 9) == 0x78E3_80A4
+    assert read_u32_le(b, 10) == 0xB8E6_8107
+    assert read_u32_le(b, 11) == 0xF8E9_816A
+    assert read_u32_le(b, 12) == 0x38E0_1041
+    assert read_u32_le(b, 13) == 0xF8E3_10A4
+    assert read_u32_le(b, 14) == 0x78E6_3107
+    assert read_u32_le(b, 15) == 0xF8E9_316A
+    assert read_u32_le(b, 16) == 0xB8EC_21CD
+    assert read_u32_le(b, 17) == 0xF8EF_2230
+    assert read_u32_le(b, 18) == 0x08DF_FC20
+    assert read_u32_le(b, 19) == 0x48DF_FC62
+    assert read_u32_le(b, 20) == 0x88DF_FCA4
+    assert read_u32_le(b, 21) == 0xC8DF_FCE6
+    assert read_u32_le(b, 22) == 0x089F_FC20
+    assert read_u32_le(b, 23) == 0x489F_FC62
+    assert read_u32_le(b, 24) == 0x889F_FCA4
+    assert read_u32_le(b, 25) == 0xC89F_FCE6
+}
+
+test "floating point loads stores moves and arithmetic" {
+    let b: CodeBuf = codebuf_new()
+    emit_ldr_fp(mut b, false, V0, SP, 12)
+    emit_ldr_fp(mut b, true, V1, SP, 24)
+    emit_str_fp(mut b, false, V2, X3, 16)
+    emit_str_fp(mut b, true, V3, X4, 32)
+    emit_ldur_fp(mut b, false, V4, FP, -4)
+    emit_ldur_fp(mut b, true, V5, FP, -8)
+    emit_stur_fp(mut b, false, V6, FP, -12)
+    emit_stur_fp(mut b, true, V7, FP, -16)
+    emit_fmov_reg(mut b, false, V0, V1)
+    emit_fmov_reg(mut b, true, V2, V3)
+    emit_fmov_gpr_to_fp(mut b, false, V4, X5)
+    emit_fmov_gpr_to_fp(mut b, true, V6, X7)
+    emit_fmov_fp_to_gpr(mut b, false, X8, V9)
+    emit_fmov_fp_to_gpr(mut b, true, X10, V11)
+    emit_fadd(mut b, false, V0, V1, V2)
+    emit_fadd(mut b, true, V3, V4, V5)
+    emit_fsub(mut b, false, V6, V7, V8)
+    emit_fsub(mut b, true, V9, V10, V11)
+    emit_fmul(mut b, false, V12, V13, V14)
+    emit_fmul(mut b, true, V15, V16, V17)
+    emit_fdiv(mut b, false, V0, V1, V2)
+    emit_fdiv(mut b, true, V3, V4, V5)
+    emit_fneg(mut b, false, V6, V7)
+    emit_fneg(mut b, true, V8, V9)
+    emit_fabs(mut b, false, V10, V11)
+    emit_fabs(mut b, true, V12, V13)
+    emit_fsqrt(mut b, false, V14, V15)
+    emit_fsqrt(mut b, true, V16, V17)
+    emit_fmadd(mut b, false, V0, V1, V2, V3)
+    emit_fmadd(mut b, true, V4, V5, V6, V7)
+
+    assert read_u32_le(b, 0) == 0xBD40_0FE0
+    assert read_u32_le(b, 1) == 0xFD40_0FE1
+    assert read_u32_le(b, 2) == 0xBD00_1062
+    assert read_u32_le(b, 3) == 0xFD00_1083
+    assert read_u32_le(b, 4) == 0xBC5F_C3A4
+    assert read_u32_le(b, 5) == 0xFC5F_83A5
+    assert read_u32_le(b, 6) == 0xBC1F_43A6
+    assert read_u32_le(b, 7) == 0xFC1F_03A7
+    assert read_u32_le(b, 8) == 0x1E20_4020
+    assert read_u32_le(b, 9) == 0x1E60_4062
+    assert read_u32_le(b, 10) == 0x1E27_00A4
+    assert read_u32_le(b, 11) == 0x9E67_00E6
+    assert read_u32_le(b, 12) == 0x1E26_0128
+    assert read_u32_le(b, 13) == 0x9E66_016A
+    assert read_u32_le(b, 14) == 0x1E22_2820
+    assert read_u32_le(b, 15) == 0x1E65_2883
+    assert read_u32_le(b, 16) == 0x1E28_38E6
+    assert read_u32_le(b, 17) == 0x1E6B_3949
+    assert read_u32_le(b, 18) == 0x1E2E_09AC
+    assert read_u32_le(b, 19) == 0x1E71_0A0F
+    assert read_u32_le(b, 20) == 0x1E22_1820
+    assert read_u32_le(b, 21) == 0x1E65_1883
+    assert read_u32_le(b, 22) == 0x1E21_40E6
+    assert read_u32_le(b, 23) == 0x1E61_4128
+    assert read_u32_le(b, 24) == 0x1E20_C16A
+    assert read_u32_le(b, 25) == 0x1E60_C1AC
+    assert read_u32_le(b, 26) == 0x1E21_C1EE
+    assert read_u32_le(b, 27) == 0x1E61_C230
+    assert read_u32_le(b, 28) == 0x1F02_0C20
+    assert read_u32_le(b, 29) == 0x1F46_1CA4
+}
+
+test "floating point compare select and conversions" {
+    let b: CodeBuf = codebuf_new()
+    emit_fcmp(mut b, false, V0, V1)
+    emit_fcmp(mut b, true, V2, V3)
+    emit_fcsel(mut b, false, V0, V1, V2, .Gt)
+    emit_fcsel(mut b, true, V3, V4, V5, .Mi)
+    emit_fcvt_s_to_d(mut b, V0, V1)
+    emit_fcvt_d_to_s(mut b, V2, V3)
+    emit_scvtf(mut b, false, false, V0, X1)
+    emit_scvtf(mut b, true, true, V2, X3)
+    emit_ucvtf(mut b, false, true, V4, X5)
+    emit_ucvtf(mut b, true, false, V6, X7)
+    emit_fcvtzs(mut b, false, false, X0, V1)
+    emit_fcvtzs(mut b, true, true, X2, V3)
+    emit_fcvtzu(mut b, false, true, X4, V5)
+    emit_fcvtzu(mut b, true, false, X6, V7)
+
+    assert read_u32_le(b, 0) == 0x1E21_2000
+    assert read_u32_le(b, 1) == 0x1E63_2040
+    assert read_u32_le(b, 2) == 0x1E22_CC20
+    assert read_u32_le(b, 3) == 0x1E65_4C83
+    assert read_u32_le(b, 4) == 0x1E22_C020
+    assert read_u32_le(b, 5) == 0x1E62_4062
+    assert read_u32_le(b, 6) == 0x1E22_0020
+    assert read_u32_le(b, 7) == 0x9E62_0062
+    assert read_u32_le(b, 8) == 0x1E63_00A4
+    assert read_u32_le(b, 9) == 0x9E23_00E6
+    assert read_u32_le(b, 10) == 0x1E38_0020
+    assert read_u32_le(b, 11) == 0x9E78_0062
+    assert read_u32_le(b, 12) == 0x1E79_00A4
+    assert read_u32_le(b, 13) == 0x9E39_00E6
+}
+
+test "neon 128-bit simd instructions" {
+    let b: CodeBuf = codebuf_new()
+    emit_ldr_q(mut b, V0, SP, 32)
+    emit_str_q(mut b, V1, X2, 48)
+    emit_ldur_q(mut b, V2, FP, -32)
+    emit_stur_q(mut b, V3, FP, -48)
+    emit_dup_v16b(mut b, V0, X1)
+    emit_add_v16b(mut b, V0, V1, V2)
+    emit_add_v4s(mut b, V3, V4, V5)
+    emit_add_v2d(mut b, V6, V7, V8)
+    emit_sub_v16b(mut b, V9, V10, V11)
+    emit_sub_v4s(mut b, V12, V13, V14)
+    emit_and_v16b(mut b, V0, V1, V2)
+    emit_orr_v16b(mut b, V3, V4, V5)
+    emit_eor_v16b(mut b, V6, V7, V8)
+    emit_addp_v16b(mut b, V9, V10, V11)
+    emit_tbl1_v16b(mut b, V12, V13, V14)
+    emit_uqsub_v16b(mut b, V15, V16, V17)
+    emit_cmeq_v16b(mut b, V18, V19, V20)
+    emit_umov_b(mut b, X0, V1, 0)
+    emit_umov_b(mut b, X2, V3, 15)
+    emit_umov_x(mut b, X4, V5, 0)
+    emit_umov_x(mut b, X6, V7, 1)
+    emit_ins_b_from_gpr(mut b, V0, 0, X1)
+    emit_ins_b_from_gpr(mut b, V2, 13, X3)
+    emit_ins_x_from_gpr(mut b, V4, 0, X5)
+    emit_ins_x_from_gpr(mut b, V6, 1, X7)
+    emit_cnt_v16b(mut b, V8, V9)
+    emit_addv_v16b(mut b, V10, V11)
+    emit_umaxv_v16b(mut b, V12, V13)
+
+    assert read_u32_le(b, 0) == 0x3DC0_0BE0
+    assert read_u32_le(b, 1) == 0x3D80_0C41
+    assert read_u32_le(b, 2) == 0x3CDE_03A2
+    assert read_u32_le(b, 3) == 0x3C9D_03A3
+    assert read_u32_le(b, 4) == 0x4E01_0C20
+    assert read_u32_le(b, 5) == 0x4E22_8420
+    assert read_u32_le(b, 6) == 0x4EA5_8483
+    assert read_u32_le(b, 7) == 0x4EE8_84E6
+    assert read_u32_le(b, 8) == 0x6E2B_8549
+    assert read_u32_le(b, 9) == 0x6EAE_85AC
+    assert read_u32_le(b, 10) == 0x4E22_1C20
+    assert read_u32_le(b, 11) == 0x4EA5_1C83
+    assert read_u32_le(b, 12) == 0x6E28_1CE6
+    assert read_u32_le(b, 13) == 0x4E2B_BD49
+    assert read_u32_le(b, 14) == 0x4E0E_01AC
+    assert read_u32_le(b, 15) == 0x6E31_2E0F
+    assert read_u32_le(b, 16) == 0x6E34_8E72
+    assert read_u32_le(b, 17) == 0x0E01_3C20
+    assert read_u32_le(b, 18) == 0x0E1F_3C62
+    assert read_u32_le(b, 19) == 0x4E08_3CA4
+    assert read_u32_le(b, 20) == 0x4E18_3CE6
+    assert read_u32_le(b, 21) == 0x4E01_1C20
+    assert read_u32_le(b, 22) == 0x4E1B_1C62
+    assert read_u32_le(b, 23) == 0x4E08_1CA4
+    assert read_u32_le(b, 24) == 0x4E18_1CE6
+    assert read_u32_le(b, 25) == 0x4E20_5928
+    assert read_u32_le(b, 26) == 0x4E31_B96A
+    assert read_u32_le(b, 27) == 0x6E30_A9AC
+}
