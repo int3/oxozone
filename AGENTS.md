@@ -39,5 +39,10 @@ oxozone/
 
 ## Model Roles
 
-- **Opus spot-check (`claude -p --model opus --effort high --no-session-persistence --tools=`):** Audit substantive compiler passes (optimizer soundness, regalloc/liveness, ABI, Mach-O) for subtle miscompilation bugs.
-- **Fable & Astra advisors:** Consult on hard optimization/regalloc/architecture trade-offs by presenting concrete disassembly & measured bottlenecks first.
+Each model has a distinct role — follow only the instructions for the model you are:
+
+- **Primary agent (Neon):** Orchestrates architecture, benchmarks, subagent implementation, and consultations below.
+  - **Opus spot-check (`claude -p --model opus --effort high --no-session-persistence --tools=`):** Audit substantive compiler passes (optimizer soundness, regalloc/liveness, ABI, Mach-O) for subtle miscompilation bugs.
+  - **Fable & Astra advisors:** Consult on hard optimization/regalloc/architecture trade-offs by presenting concrete disassembly & measured bottlenecks first.
+- **Reviewer (Opus):** Audit the supplied code/diff directly for soundness, miscompiles, and edge cases. Do not invoke `claude` or `codex` CLIs.
+- **Advisor (Fable / Astra):** Analyze the supplied disassembly/metrics directly and return concrete engineering recommendations. Do not invoke `claude` or `codex` CLIs.
