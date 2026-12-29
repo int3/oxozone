@@ -3714,7 +3714,7 @@ test "Wave C #2: single-caller Internal inlining (up to 300 insts) and multi-cal
     let m2_a = build_wave_c_single_caller_module(Linkage.Internal, false, 2)
     optimize_module(mut m2_a, 3)
     assert func_verify_ssa(m2_a.funcs[0]) == ""
-    assert count_op(m2_a.funcs[0], Op.Call) == 2
+    assert count_op(m2_a.funcs[0], Op.Call) + count_op(m2_a.funcs[0], Op.TailCall) == 2
     assert_equiv(m2_b, m2_a, 0, [42], [])
 
     // 3. Single-caller Internal with `noinline` -> NEVER inlined!
@@ -3722,7 +3722,7 @@ test "Wave C #2: single-caller Internal inlining (up to 300 insts) and multi-cal
     let m3_a = build_wave_c_single_caller_module(Linkage.Internal, true, 1)
     optimize_module(mut m3_a, 3)
     assert func_verify_ssa(m3_a.funcs[0]) == ""
-    assert count_op(m3_a.funcs[0], Op.Call) == 1
+    assert count_op(m3_a.funcs[0], Op.Call) + count_op(m3_a.funcs[0], Op.TailCall) == 1
     assert_equiv(m3_b, m3_a, 0, [42], [])
 
     // 4. Single-caller Global (~140 insts) -> NOT inlined (external callers may exist)!
@@ -3730,7 +3730,7 @@ test "Wave C #2: single-caller Internal inlining (up to 300 insts) and multi-cal
     let m4_a = build_wave_c_single_caller_module(Linkage.Global, false, 1)
     optimize_module(mut m4_a, 3)
     assert func_verify_ssa(m4_a.funcs[0]) == ""
-    assert count_op(m4_a.funcs[0], Op.Call) == 1
+    assert count_op(m4_a.funcs[0], Op.Call) + count_op(m4_a.funcs[0], Op.TailCall) == 1
     assert_equiv(m4_b, m4_a, 0, [42], [])
 }
 
@@ -4489,7 +4489,7 @@ test "Wave D.2 #5: tiny hidden leaf helper inlining (even into >4000-inst caller
     optimize_module(mut m, 3)
     assert func_verify_ssa(m.funcs[0]) == ""
     // `hidden_leaf_22` MUST be inlined into the 4100-inst caller; `hidden_noinline` MUST remain!
-    assert count_op(m.funcs[0], Op.Call) == 1
+    assert count_op(m.funcs[0], Op.Call) + count_op(m.funcs[0], Op.TailCall) == 1
     let after_res = run_interp(m, 0, [12345], [])
     assert before_res.ret_vals == after_res.ret_vals
     let _ = m_after
@@ -5600,6 +5600,284 @@ test "opt_local_copy_forward_chains_memmove_upgrade_and_invalidation" {
         // Both Load and Memcpy forwarded off `sa` (with `p - 16 + 8 = p - 8`), eliminating `sa`!
         assert n_copy == 1
         assert fo.slots.len() == 0
+    }
+}
+
+test "Wave G4: Assume dead-tree erasure, KnownBits bounds, jump threading, and sibling tail-call guards" {
+    // 1. Assume dead-tree erasure: pure ICmp/Or/And tree feeding llvm.assume MUST be completely deleted at -O3!
+    {
+        let ll = """
+declare void @llvm.assume(i1)
+define i64 @assume_dead_tree(ptr %p, i64 %len) {
+entry:
+  %c1 = icmp ule i64 %len, 9223372036854775807
+  call void @llvm.assume(i1 %c1)
+  %z = icmp eq i64 %len, 0
+  %nn = icmp ne ptr %p, null
+  %ok = or i1 %z, %nn
+  call void @llvm.assume(i1 %ok)
+  %r = add i64 %len, 1
+  ret i64 %r
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        assert count_op(fo, Op.Intr) == 0
+        assert count_op(fo, Op.ICmp) == 0
+        assert count_op(fo, Op.Or) == 0
+    }
+
+    // 2. KnownBits bounds elimination: lsr #61, and #255, two-var lbound/ubound, sibling isolation, backedge safety!
+    {
+        let ll = """
+declare void @__blood_trap_bounds(i64, i64) noreturn
+define i64 @kb_lsr61(i64 %x) {
+entry:
+  %idx = lshr i64 %x, 61
+  %oob = icmp uge i64 %idx, 8
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %idx, i64 8)
+  unreachable
+ok:
+  ret i64 %idx
+}
+
+define i64 @kb_and255(i64 %x) {
+entry:
+  %idx = and i64 %x, 255
+  %oob = icmp uge i64 %idx, 256
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %idx, i64 256)
+  unreachable
+ok:
+  ret i64 %idx
+}
+
+define i64 @kb_two_var_lbound(i64 %x, i64 %len) {
+entry:
+  %short = icmp ult i64 %len, 1024
+  br i1 %short, label %early, label %body
+early:
+  ret i64 0
+body:
+  %idx = and i64 %x, 1023
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %idx, i64 %len)
+  unreachable
+ok:
+  ret i64 %idx
+}
+
+define i64 @kb_sibling_isolation(i64 %x, i1 %flag) {
+entry:
+  br i1 %flag, label %left, label %right
+left:
+  %lt8 = icmp ult i64 %x, 8
+  br i1 %lt8, label %left_narrow, label %left_wide
+left_narrow:
+  %chk1 = icmp uge i64 %x, 8
+  br i1 %chk1, label %trap1, label %done_l
+trap1:
+  call void @__blood_trap_bounds(i64 %x, i64 8)
+  unreachable
+done_l:
+  ret i64 %x
+left_wide:
+  ret i64 1
+right:
+  ; Sibling block MUST NOT see `left_narrow`'s bound on %x!
+  %chk2 = icmp uge i64 %x, 8
+  br i1 %chk2, label %trap2, label %done_r
+trap2:
+  call void @__blood_trap_bounds(i64 %x, i64 8)
+  unreachable
+done_r:
+  ret i64 %x
+}
+
+define i64 @kb_backedge_safe(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %ok ]
+  %oob = icmp uge i64 %i, 8
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %i, i64 8)
+  unreachable
+ok:
+  %next = add i64 %i, 1
+  %cont = icmp ult i64 %next, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  ret i64 %next
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        for fi in 0..m.funcs.len() {
+            assert func_verify_detail(m.funcs[fi]) == ""
+            assert func_verify_ssa(m.funcs[fi]) == ""
+        }
+        // kb_lsr61, kb_and255, kb_two_var_lbound: all bounds traps eliminated!
+        assert count_op(m.funcs[0], Op.Call) == 0
+        assert count_op(m.funcs[1], Op.Call) == 0
+        assert count_op(m.funcs[2], Op.Call) == 0
+        // kb_sibling_isolation: trap1 eliminated, trap2 MUST survive!
+        assert count_op(m.funcs[3], Op.Call) == 1
+        // kb_backedge_safe: backedge Phi MUST NOT fold %i < 8, trap MUST survive!
+        assert count_op(m.funcs[4], Op.Call) == 1
+    }
+
+    // 3. Boolean-diamond jump threading + range check fold (LocalFields.read pattern)
+    {
+        let ll = """
+define i64 @bool_diamond_thread(i64 %x) {
+entry:
+  %z = icmp eq i64 %x, 0
+  br i1 %z, label %is_bad, label %chk_hi
+chk_hi:
+  %hi = icmp ugt i64 %x, 8
+  br i1 %hi, label %is_bad, label %is_ok
+is_bad:
+  br label %join
+is_ok:
+  br label %join
+join:
+  %p = phi i8 [ 1, %is_bad ], [ 0, %is_ok ]
+  %b = trunc i8 %p to i1
+  br i1 %b, label %miss, label %hit
+miss:
+  ret i64 0
+hit:
+  %r = add i64 %x, 100
+  ret i64 %r
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        // Diamond Phi + Trunc eliminated, and `x == 0 || x > 8` folded to single `(x - 1) > 7` ICmp!
+        assert count_op(fo, Op.Phi) == 0
+        assert count_op(fo, Op.Trunc) == 0
+        assert count_op(fo, Op.ICmp) == 1
+        assert_equiv(m_b, m_a, 0, [0], [])
+        assert_equiv(m_b, m_a, 0, [1], [])
+        assert_equiv(m_b, m_a, 0, [8], [])
+        assert_equiv(m_b, m_a, 0, [9], [])
+    }
+
+    // 4. Sibling tail-call promotion: multi-value promoted, notail preserved, escaped-alloca guarded!
+    {
+        let ll = """
+declare fastcc { i64, i64, i64 } @callee3(i64, i64, i64)
+declare void @escape_sink(ptr)
+
+define fastcc { i64, i64, i64 } @tc_promote(i64 %a, i64 %b, i64 %c) {
+entry:
+  %r = call fastcc { i64, i64, i64 } @callee3(i64 %a, i64 %b, i64 %c)
+  ret { i64, i64, i64 } %r
+}
+
+define fastcc { i64, i64, i64 } @tc_notail_guard(i64 %a, i64 %b, i64 %c) {
+entry:
+  %r = notail call fastcc { i64, i64, i64 } @callee3(i64 %a, i64 %b, i64 %c)
+  ret { i64, i64, i64 } %r
+}
+
+define fastcc { i64, i64, i64 } @tc_escape_guard(i64 %a, i64 %b, i64 %c) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %a, ptr %slot, align 8
+  call void @escape_sink(ptr %slot)
+  %r = call fastcc { i64, i64, i64 } @callee3(i64 %a, i64 %b, i64 %c)
+  ret { i64, i64, i64 } %r
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        for fi in 0..m.funcs.len() {
+            assert func_verify_detail(m.funcs[fi]) == ""
+            assert func_verify_ssa(m.funcs[fi]) == ""
+        }
+        // tc_promote: promoted to Op.TailCall!
+        assert count_op(m.funcs[0], Op.TailCall) == 1 && count_op(m.funcs[0], Op.Call) == 0
+        // tc_notail_guard: NOT promoted!
+        assert count_op(m.funcs[1], Op.TailCall) == 0 && count_op(m.funcs[1], Op.Call) == 1
+        // tc_escape_guard: escaped alloca prevents promotion!
+        assert count_op(m.funcs[2], Op.TailCall) == 0 && count_op(m.funcs[2], Op.Call) == 2
+    }
+
+    // 5. Opus Audit Bug #1: Two-Phi loop header (`s = phi [0,P],[s2,L]; t = phi [0,P],[s,L]; switch s`)
+    //    MUST NOT be threaded (would break SSA dominance of `%s` at backedge `%L` and create irreducibility)!
+    {
+        let ll = """
+define i64 @two_phi_loop_hdr(i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %s = phi i64 [ 0, %entry ], [ %s2, %latch ]
+  %t = phi i64 [ 0, %entry ], [ %s, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %latch ]
+  switch i64 %s, label %exit [
+    i64 0, label %body
+    i64 1, label %body
+    i64 2, label %body
+  ]
+body:
+  %s2 = add i64 %s, 1
+  %acc2 = add i64 %acc, %t
+  %done = icmp uge i64 %s2, %n
+  br i1 %done, label %exit_early, label %latch
+latch:
+  br label %hdr
+exit_early:
+  ret i64 %acc2
+exit:
+  %res = add i64 %acc, %t
+  ret i64 %res
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        assert_equiv(m_b, m_a, 0, [1], [])
+        assert_equiv(m_b, m_a, 0, [2], [])
+        assert_equiv(m_b, m_a, 0, [5], [])
+    }
+
+    // 6. Opus Audit #7: FrameAddr in caller fails closed and suppresses sibling tail-call promotion!
+    {
+        let ll = """
+declare ptr @llvm.frameaddress.p0(i32)
+declare fastcc i64 @callee_fa(ptr, i64)
+
+define fastcc i64 @tc_frameaddr_guard(i64 %x) {
+entry:
+  %fp = call ptr @llvm.frameaddress.p0(i32 0)
+  %r = call fastcc i64 @callee_fa(ptr %fp, i64 %x)
+  ret i64 %r
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        assert count_op(fo, Op.TailCall) == 0 && count_op(fo, Op.Call) == 1
     }
 }
 

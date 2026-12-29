@@ -730,6 +730,7 @@ priv struct FuncAlloc {
     remat_ptr_base: Vec<u32>  // != INVALID_ID for multi-use PtrAdd(base, small_const) remat
     remat_ptr_off: Vec<i64>   // byte offset relative to remat_ptr_base[idx]
     fused_skip: Vec<bool>     // instructions skipped because fused into consumer
+    sib_tail_call: Vec<bool>  // true for Op.TailCall lowered as real sibling `B sym`
     use_count: Vec<u32>
     used_callee_gprs: Vec<u8>
     used_callee_fprs: Vec<u8>
@@ -1355,6 +1356,379 @@ priv fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
         ICmpPred.Slt => ICmpPred.Sgt
         ICmpPred.Sle => ICmpPred.Sge
     }
+}
+
+/// 4-bit NZCV immediate (N=8, Z=4, C=2, V=1) that makes `cond` evaluate to TRUE.
+priv fn cond_nzcv_true(cond: Cond) -> u8 {
+    match cond {
+        Cond.Eq => 4   // Z=1
+        Cond.Ne => 0   // Z=0
+        Cond.Cs => 2   // C=1
+        Cond.Cc => 0   // C=0
+        Cond.Mi => 8   // N=1
+        Cond.Pl => 0   // N=0
+        Cond.Vs => 1   // V=1
+        Cond.Vc => 0   // V=0
+        Cond.Hi => 2   // C=1, Z=0
+        Cond.Ls => 0   // C=0
+        Cond.Ge => 0   // N=0, V=0
+        Cond.Lt => 8   // N=1, V=0
+        Cond.Gt => 0   // Z=0, N=0, V=0
+        Cond.Le => 4   // Z=1
+        Cond.Al => 0
+    }
+}
+
+/// 4-bit NZCV immediate (N=8, Z=4, C=2, V=1) that makes `cond` evaluate to FALSE.
+priv fn cond_nzcv_false(cond: Cond) -> u8 {
+    match cond {
+        Cond.Eq => 0   // Z=0
+        Cond.Ne => 4   // Z=1
+        Cond.Cs => 0   // C=0
+        Cond.Cc => 2   // C=1
+        Cond.Mi => 0   // N=0
+        Cond.Pl => 8   // N=1
+        Cond.Vs => 0   // V=0
+        Cond.Vc => 1   // V=1
+        Cond.Hi => 0   // C=0
+        Cond.Ls => 2   // C=1, Z=0
+        Cond.Ge => 8   // N=1, V=0
+        Cond.Lt => 0   // N=0, V=0
+        Cond.Gt => 4   // Z=1
+        Cond.Le => 0   // Z=0, N=0, V=0
+        Cond.Al => 0
+    }
+}
+
+priv fn is_ccmp_scalar_icmp(f: Func, bi: u32, id: u64, use_count: [u32], fused_skip: [bool]) -> bool {
+    if id >= f.ops.len() || f.ops[id] != Op.ICmp || (f.aux[id] >> 8) != 0 {
+        return false
+    }
+    if f.inst_block[id] != bi || use_count[id] != 1 || fused_skip[id] {
+        return false
+    }
+    let lty = f.tys[f.arg0[id].to_u64()]
+    lty == Ty.I32 || lty == Ty.I64 || lty == Ty.Ptr
+}
+
+priv fn can_fuse_ccmp_bool(
+    f: Func,
+    bi: u32,
+    cond_id: u64,
+    use_count: [u32],
+    fused_skip: [bool],
+    has_fused_child: [bool],
+) -> Option<(u64, u64)> {
+    let cop = f.ops[cond_id]
+    if (cop != Op.And && cop != Op.Or) || f.tys[cond_id] != Ty.Bool {
+        return .None
+    }
+    if f.aux[cond_id] != INVALID_ID && f.aux[cond_id] != 0 {
+        return .None
+    }
+    if f.inst_block[cond_id] != bi || use_count[cond_id] != 1 || fused_skip[cond_id] || has_fused_child[cond_id] {
+        return .None
+    }
+    let c1 = f.arg0[cond_id].to_u64()
+    let c2 = f.arg1[cond_id].to_u64()
+    if c1 == c2 {
+        return .None
+    }
+    if !is_ccmp_scalar_icmp(f, bi, c1, use_count, fused_skip) || !is_ccmp_scalar_icmp(f, bi, c2, use_count, fused_skip) {
+        return .None
+    }
+    // Second compare is lowered directly via `CCMP`, so it cannot carry a fused `TST`/`And` child.
+    if has_fused_child[c2] && has_fused_child[c1] {
+        return .None
+    }
+    .Some((c1, c2))
+}
+
+/// Sound O(N) stack-slot escape analysis for codegen sibling tail-call verification.
+/// Fails closed if `FrameAddr` is present or if the fixpoint does not converge within the cap.
+priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
+    let n = f.ops.len()
+    let derived = Vec.filled<u8>(n, 0)
+    let has_slot = false
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.FrameAddr {
+            return (true, derived)
+        }
+        if f.ops[i] == Op.SlotAddr {
+            derived[i] = 1
+            has_slot = true
+        }
+    }
+    if !has_slot || f.slots.is_empty() {
+        return (false, derived)
+    }
+    let converged = for _iter in 0..16 {
+        let changed = false
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 || derived[i] != 0 {
+                continue
+            }
+            match f.ops[i] {
+                Op.PtrAdd | Op.Bitcast => {
+                    if derived[f.arg0[i].to_u64()] != 0 {
+                        derived[i] = 1
+                        changed = true
+                    }
+                }
+                Op.Select => {
+                    if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux[i].to_u64()] != 0 {
+                        derived[i] = 1
+                        changed = true
+                    }
+                }
+                Op.Phi => {
+                    let np = f.arg0[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..np {
+                        if derived[f.aux_pool[ax + k * 2 + 1].to_u64()] != 0 {
+                            derived[i] = 1
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break true
+        }
+    } else {
+        false
+    }
+    if !converged {
+        return (true, derived)
+    }
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        match f.ops[i] {
+            Op.Store | Op.AtomicRmw => {
+                if derived[f.arg1[i].to_u64()] != 0 { return (true, derived) }
+            }
+            Op.CmpXchg => {
+                let ax = f.aux[i].to_u64()
+                if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux_pool[ax].to_u64()] != 0 { return (true, derived) }
+            }
+            Op.PtrToInt => {
+                if derived[f.arg0[i].to_u64()] != 0 { return (true, derived) }
+            }
+            Op.VInsert => {
+                if derived[f.arg1[i].to_u64()] != 0 { return (true, derived) }
+            }
+            Op.Call | Op.TailCall => {
+                let nargs = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                for k in 0..nargs {
+                    if derived[f.aux_pool[ax + k].to_u64()] != 0 { return (true, derived) }
+                }
+            }
+            Op.IndirectCall => {
+                let nargs = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                if derived[f.arg0[i].to_u64()] != 0 { return (true, derived) }
+                for k in 0..nargs {
+                    if derived[f.aux_pool[ax + 1 + k].to_u64()] != 0 { return (true, derived) }
+                }
+            }
+            Op.Ret => {
+                let a0 = f.arg0[i]
+                let a1 = f.arg1[i]
+                if a0 != INVALID_ID {
+                    if a1 == INVALID_ID || a1 == 1 {
+                        if derived[a0.to_u64()] != 0 { return (true, derived) }
+                    } else {
+                        for k in 0..a1.to_u64() {
+                            if derived[f.aux_pool[a0.to_u64() + k].to_u64()] != 0 { return (true, derived) }
+                        }
+                    }
+                }
+            }
+            Op.Intr => {
+                let intr = arch_intr_from_u32(f.arg0[i])
+                let safe_intr = intr == ArchIntr.LifetimeStart
+                    || intr == ArchIntr.LifetimeEnd
+                    || intr == ArchIntr.Memcpy
+                    || intr == ArchIntr.Memmove
+                    || intr == ArchIntr.Memset
+                    || intr == ArchIntr.Assume
+                if !safe_intr {
+                    let nargs = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..nargs {
+                        if derived[f.aux_pool[ax + k].to_u64()] != 0 { return (true, derived) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, derived)
+}
+
+/// True iff `Op.TailCall` at `idx` in `blk` satisfies every AArch64 ABI, tail-position,
+/// and stack-safety condition to lower as a real frameless/epilogue-restoring sibling `B sym`.
+priv fn is_real_sibling_tail_call(
+    m: Module,
+    f: Func,
+    blk: u32,
+    idx: u64,
+    any_slot_escaped: bool,
+    slot_derived: [u8],
+    has_returns_twice: bool,
+) -> bool {
+    if any_slot_escaped || has_returns_twice {
+        return false
+    }
+    if f.ops[idx] != Op.TailCall || (f.flags[idx] & INST_NOTAIL) != 0 {
+        return false
+    }
+    if is_inline_llvm_call(m, f.arg0[idx]) {
+        return false
+    }
+    if f.sig_id == INVALID_ID || f.sig_id.to_u64() >= m.sigs.len() {
+        return false
+    }
+    let sid = f.arg0[idx].to_u64()
+    if sid >= m.sigs.len() {
+        return false
+    }
+    let caller_sig = m.sigs[f.sig_id.to_u64()]
+    let callee_sig = m.sigs[sid]
+    if caller_sig.is_vararg || callee_sig.is_vararg {
+        return false
+    }
+    let cname = callee_sig.name
+    if cname == "setjmp" || cname == "_setjmp" || cname == "sigsetjmp" || cname == "__sigsetjmp" {
+        return false
+    }
+
+    // Verify strict tail position in `blk`
+    let b = f.blocks[blk.to_u64()]
+    let end = (b.inst_start + b.inst_len).to_u64()
+    if idx + 1 >= end {
+        return false
+    }
+    let term = end - 1
+    if f.ops[term] != Op.Ret {
+        return false
+    }
+    for k in (idx + 1)..term {
+        if (f.flags[k] & INST_DEAD) != 0 {
+            continue
+        }
+        let kop = f.ops[k]
+        if kop == Op.ExtractResult {
+            if f.arg0[k] != idx.to_u32() {
+                return false
+            }
+        } else if kop == Op.Intr {
+            let intr = arch_intr_from_u32(f.arg0[k])
+            if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd && intr != ArchIntr.Assume {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+
+    // Verify sret compatibility
+    if caller_sig.sret_size != callee_sig.sret_size {
+        return false
+    }
+    let nargs = f.arg1[idx].to_u64()
+    let ax = f.aux[idx].to_u64()
+    if caller_sig.sret_size > 0 {
+        if nargs == 0 {
+            return false
+        }
+        let a0 = f.aux_pool[ax].to_u64()
+        if f.ops[a0] != Op.Param || f.arg0[a0] != 0 {
+            return false
+        }
+    }
+
+    // Verify 0 stack-passed outgoing arguments and no slot-derived arg
+    let atys: Vec<Ty> = Vec.with_capacity(nargs)
+    for k in 0..nargs {
+        let av = f.aux_pool[ax + k].to_u64()
+        if slot_derived[av] != 0 {
+            return false
+        }
+        atys.push(f.tys[av])
+    }
+    let (alocs, out_sz) = compute_arg_abi(atys.view_of(), callee_sig.is_fastcc, callee_sig.sret_size, false, nargs)
+    if out_sz != 0 {
+        return false
+    }
+    for k in 0..alocs.len() {
+        if !alocs[k].is_reg {
+            return false
+        }
+    }
+
+    // Verify exact return value tuple & register ABI match
+    let ret_a0 = f.arg0[term]
+    let ret_a1 = f.arg1[term]
+    let caller_rtys = caller_sig.ret_tys
+    let callee_rtys = callee_sig.ret_tys
+    let rty0 = f.tys[idx]
+    if ret_a0 == INVALID_ID {
+        return rty0 == Ty.Void && callee_rtys.is_empty() && caller_rtys.is_empty()
+    }
+    if ret_a1 == INVALID_ID || ret_a1 == 1 {
+        if ret_a0 != idx.to_u32() || rty0 == Ty.Void {
+            return false
+        }
+        let ct_vec: Vec<Ty> = if callee_rtys.is_empty() {
+            let v: Vec<Ty> = []
+            v.push(rty0)
+            v
+        } else {
+            callee_rtys.clone()
+        }
+        if ct_vec.len() != 1 || caller_rtys.len() != 1 {
+            return false
+        }
+        let ft = caller_rtys[0]
+        let ct = ct_vec[0]
+        if ty_is_subword(ft) && caller_sig.ret_ext != EXT_NONE && caller_sig.ret_ext != callee_sig.ret_ext {
+            return false
+        }
+        let fabi = compute_ret_abi(caller_rtys.view_of())
+        let cabi = compute_ret_abi(ct_vec.view_of())
+        return fabi[0].is_reg && cabi[0].is_reg && fabi[0].reg == cabi[0].reg && fabi[0].is_fp == cabi[0].is_fp && ty_size(ft) == ty_size(ct)
+    }
+    let nret = ret_a1.to_u64()
+    if nret != caller_rtys.len() || nret != callee_rtys.len() {
+        return false
+    }
+    let fabi = compute_ret_abi(caller_rtys.view_of())
+    let cabi = compute_ret_abi(callee_rtys.view_of())
+    for ri in 0..nret {
+        let rv = f.aux_pool[ret_a0.to_u64() + ri]
+        if ri == 0 {
+            if rv != idx.to_u32() { return false }
+        } else {
+            let rvu = rv.to_u64()
+            if f.ops[rvu] != Op.ExtractResult || f.arg0[rvu] != idx.to_u32() || f.arg1[rvu] != ri.to_u32() {
+                return false
+            }
+        }
+        if !fabi[ri].is_reg || !cabi[ri].is_reg || fabi[ri].reg != cabi[ri].reg || fabi[ri].is_fp != cabi[ri].is_fp || ty_size(caller_rtys[ri]) != ty_size(callee_rtys[ri]) {
+            return false
+        }
+    }
+    true
 }
 
 /// Check if `PtrAdd(base, const_imm)` offset fits directly in Load/Store addressing for `ty`.
@@ -2018,6 +2392,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                             fused_skip[cond_id] = true
                             has_fused_child[idx] = true
                         }
+                    } else if can_fuse_ccmp_bool(f, bi, cond_id, use_count.view_of(), fused_skip.view_of(), has_fused_child.view_of()) is .Some((c1, c2)) {
+                        fused_skip[cond_id] = true
+                        fused_skip[c1] = true
+                        fused_skip[c2] = true
+                        has_fused_child[idx] = true
                     } else if cop == Op.ExtractResult && f.arg1[cond_id] == 1 && f.arg1[idx] != f.aux[idx] {
                         // Fuse Blood checked-arithmetic `UAddOvf`/`SAddOvf`/`USubOvf`/`SSubOvf` + `ExtractResult(1)` + `CondBr`!
                         let ovf_id = f.arg0[cond_id].to_u64()
@@ -2147,6 +2526,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                                 fused_skip[a0] = true
                                 has_fused_child[idx] = true
                             }
+                        } else if can_fuse_ccmp_bool(f, bi, a0, use_count.view_of(), fused_skip.view_of(), has_fused_child.view_of()) is .Some((c1, c2)) {
+                            fused_skip[a0] = true
+                            fused_skip[c1] = true
+                            fused_skip[c2] = true
+                            has_fused_child[idx] = true
                         }
                     }
                     if ty == Ty.I32 || ty == Ty.I64 {
@@ -2414,6 +2798,42 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     }
 
     // 3. Assign RPO linear positions to every reachable instruction & detect returning calls.
+    // Pre-scan for returns_twice + slot escapes so real sibling tail calls unlock frameless leaves!
+    let has_returns_twice = false
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            let op = f.ops[idx]
+            if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
+                let sid = f.arg0[idx].to_u64()
+                if sid < m.sigs.len() {
+                    let cname = m.sigs[sid].name
+                    if cname == "setjmp" || cname == "_setjmp" || cname == "sigsetjmp" || cname == "__sigsetjmp" {
+                        has_returns_twice = true
+                    }
+                }
+            }
+        }
+    }
+    let (any_slot_escaped, slot_derived) = a64_func_slot_escape(f)
+    let sib_tail_call: Vec<bool> = Vec.filled(n, false)
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri]
+        let b = f.blocks[bi.to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if f.ops[idx] == Op.TailCall {
+                if is_real_sibling_tail_call(m, f, bi, idx, any_slot_escaped, slot_derived.view_of(), has_returns_twice) {
+                    sib_tail_call[idx] = true
+                }
+            }
+        }
+    }
+
     // Reserve 2 units at every block entry (`blk_start_pos[bi]`) for Phis/Params & live-in entry
     // so every non-Phi/non-Param instruction is at `>= blk_start_pos[bi] + 2` and every live
     // segment `[s, e)` is strictly non-empty (`s < e`).
@@ -2423,7 +2843,6 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     let blk_has_ret_call: Vec<bool> = Vec.filled(nb, false)
     let has_calls = false
     let uses_frame_addr = false
-    let has_returns_twice = false
     let max_out_arg_size: u64 = 0
     let cur_pos: u32 = 0
 
@@ -2442,7 +2861,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 inst_pos[idx] = cur_pos
                 cur_pos += 2
             }
-            if inst_clobbers_caller_regs(m, f, idx, tls_syms) {
+            if !sib_tail_call[idx] && inst_clobbers_caller_regs(m, f, idx, tls_syms) {
                 has_calls = true
                 if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
                     blk_has_ret_call[bi] = true
@@ -2453,14 +2872,8 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 if intr == ArchIntr.FrameAddr {
                     uses_frame_addr = true
                 }
-            } else if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
+            } else if (op == Op.Call || op == Op.TailCall) && !sib_tail_call[idx] && !is_inline_llvm_call(m, f.arg0[idx]) {
                 let sid = f.arg0[idx].to_u64()
-                if sid < m.sigs.len() {
-                    let cname = m.sigs[sid].name
-                    if cname == "setjmp" || cname == "_setjmp" || cname == "sigsetjmp" || cname == "__sigsetjmp" {
-                        has_returns_twice = true
-                    }
-                }
                 let nargs = f.arg1[idx].to_u64()
                 let ax = f.aux[idx].to_u64()
                 let atys: Vec<Ty> = Vec.with_capacity(nargs)
@@ -2626,7 +3039,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 }
             }
             // Mark every value live right AFTER this returning clobbering call!
-            if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+            if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
                 let call_w: u64 = if is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx) {
                     1
                 } else {
@@ -3763,7 +4176,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                         }
                     }
                 }
-                if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+                if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
                     let gmask: u32 = 0
                     let fmask: u32 = 0
                     let vmask: u32 = 0
@@ -3976,6 +4389,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         remat_ptr_base: remat_ptr_base
         remat_ptr_off: remat_ptr_off
         fused_skip: fused_skip
+        sib_tail_call: sib_tail_call
         use_count: use_count
         used_callee_gprs: used_callee_gprs
         used_callee_fprs: used_callee_fprs
@@ -4680,15 +5094,15 @@ priv fn emit_prologue(mut cb: CodeBuf, alloc: FuncAlloc) {
     }
 }
 
-/// Emit SP-relative epilogue restoring callee-saved registers, tearing down frame, and returning.
-priv fn emit_epilogue(mut cb: CodeBuf, alloc: FuncAlloc) {
+/// Emit SP-relative epilogue restoring callee-saved registers & tearing down frame (WITHOUT `RET`).
+/// Touches ONLY callee-saved regs (`X19..X28`, `D8..D15`), `FP`, `LR`, `SP`, and `SCRATCH0`/`SCRATCH1`
+/// (`X16`/`X17`), so outgoing sibling tail-call args in `X0..X8` and `V0..V7` remain intact!
+priv fn emit_epilogue_restore(mut cb: CodeBuf, alloc: FuncAlloc) {
     if !alloc.save_fp_lr && alloc.frame_size == 0 {
-        emit_ret(mut cb)
         return
     }
     if alloc.save_fp_lr && alloc.frame_size == 16 {
         emit_ldp_post(mut cb, FP, LR, SP, 16)
-        emit_ret(mut cb)
         return
     }
     let use_fp_rel_callee = alloc.save_fp_lr && alloc.fp_lr_sp_off > 504
@@ -4794,6 +5208,11 @@ priv fn emit_epilogue(mut cb: CodeBuf, alloc: FuncAlloc) {
     } else {
         emit_add_sp(mut cb, alloc.frame_size)
     }
+}
+
+/// Emit SP-relative epilogue restoring callee-saved registers, tearing down frame, and returning.
+priv fn emit_epilogue(mut cb: CodeBuf, alloc: FuncAlloc) {
+    emit_epilogue_restore(mut cb, alloc)
     emit_ret(mut cb)
 }
 
@@ -5315,6 +5734,135 @@ priv fn emit_call_save_before(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64) {
 
 priv fn emit_call_restore_after(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64) {
     emit_call_save_or_restore(mut cb, alloc, idx, false)
+}
+
+/// Helper: true iff scalar `ICmp` at `cid` has a constant operand fitting in `CCMP #imm5` (`0..=31`).
+priv fn icmp_has_ccmp_imm5(f: Func, cid: u64) -> bool {
+    let a0 = f.arg0[cid].to_u64()
+    let a1 = f.arg1[cid].to_u64()
+    let mask: u64 = if ty_is_64_gpr(f.tys[a0]) { std.u64.MAX } else { 0xffff_ffff }
+    if f.ops[a1] == Op.Const && (f.consts[f.arg0[a1].to_u64()] & mask) <= 31 {
+        return true
+    }
+    if f.ops[a0] == Op.Const && (f.consts[f.arg0[a0].to_u64()] & mask) <= 31 {
+        return true
+    }
+    false
+}
+
+/// Emit fused `CMP1; CCMP2` for `Op.And(ICmp1, ICmp2)` or `Op.Or(ICmp1, ICmp2)` and return final `Cond`.
+priv fn emit_ccmp_bool_flags(mut cb: CodeBuf, m: Module, f: Func, alloc: FuncAlloc, cond_id: u64) -> Cond {
+    let is_or = f.ops[cond_id] == Op.Or
+    let c1 = f.arg0[cond_id].to_u64()
+    let c2 = f.arg1[cond_id].to_u64()
+    let c1_fused = alloc.fused_skip[f.arg0[c1].to_u64()] || alloc.fused_skip[f.arg1[c1].to_u64()]
+    let c2_fused = alloc.fused_skip[f.arg0[c2].to_u64()] || alloc.fused_skip[f.arg1[c2].to_u64()]
+    let first = c1
+    let second = c2
+    if c2_fused && !c1_fused {
+        first = c2
+        second = c1
+    } else if !c1_fused && !c2_fused && icmp_has_ccmp_imm5(f, c1) && !icmp_has_ccmp_imm5(f, c2) {
+        first = c2
+        second = c1
+    }
+
+    let cond1 = emit_scalar_icmp_flags(
+        mut cb,
+        m,
+        f,
+        alloc,
+        f.arg0[first],
+        f.arg1[first],
+        icmp_pred_from_u32(f.aux[first] & 255),
+    )
+
+    let lhs2 = f.arg0[second]
+    let rhs2 = f.arg1[second]
+    let pred2 = icmp_pred_from_u32(f.aux[second] & 255)
+    let ty2 = f.tys[lhs2.to_u64()]
+    let sf2 = ty_is_64_gpr(ty2)
+    let mask2: u64 = if sf2 { std.u64.MAX } else { 0xffff_ffff }
+
+    // Canonicalize single imm5 constant onto rhs2 for 1-instruction `CCMP rn, #imm5`
+    let rhs2_imm5 = f.ops[rhs2.to_u64()] == Op.Const && (f.consts[f.arg0[rhs2.to_u64()].to_u64()] & mask2) <= 31
+    let lhs2_imm5 = f.ops[lhs2.to_u64()] == Op.Const && (f.consts[f.arg0[lhs2.to_u64()].to_u64()] & mask2) <= 31
+    if lhs2_imm5 && !rhs2_imm5 {
+        let tmp = lhs2
+        lhs2 = rhs2
+        rhs2 = tmp
+        pred2 = swap_icmp_pred(pred2)
+        rhs2_imm5 = true
+    }
+
+    let cond2 = icmp_to_cond(pred2)
+    let ccmp_cond = if is_or { cond_invert(cond1) } else { cond1 }
+    let nzcv = if is_or { cond_nzcv_true(cond2) } else { cond_nzcv_false(cond2) }
+
+    if rhs2_imm5 {
+        let cval = (f.consts[f.arg0[rhs2.to_u64()].to_u64()] & mask2).to_u8()
+        let rn = get_gpr_or_xzr(mut cb, f, alloc, lhs2, SCRATCH0)
+        emit_ccmp_imm(mut cb, sf2, rn, cval, nzcv, ccmp_cond)
+    } else {
+        let rn = get_gpr_or_xzr(mut cb, f, alloc, lhs2, SCRATCH0)
+        let rm = get_gpr_or_xzr(mut cb, f, alloc, rhs2, SCRATCH1)
+        emit_ccmp_reg(mut cb, sf2, rn, rm, nzcv, ccmp_cond)
+    }
+    cond2
+}
+
+/// Emit a real AArch64 sibling tail call (`parallel arg moves -> epilogue restore -> B sym`).
+priv fn emit_sibling_tail_call(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, idx: u64) {
+    let sid = f.arg0[idx].to_u64()
+    let nargs = f.arg1[idx].to_u64()
+    let ax = f.aux[idx].to_u64()
+    let has_sig = sid < m.sigs.len()
+    let is_fastcc = if has_sig { m.sigs[sid].is_fastcc } else { false }
+    let sret_size = if has_sig { m.sigs[sid].sret_size } else { 0 }
+
+    let arg_ids: Vec<u32> = Vec.with_capacity(nargs)
+    let arg_tys: Vec<Ty> = Vec.with_capacity(nargs)
+    for k in 0..nargs {
+        let aid = f.aux_pool[ax + k]
+        arg_ids.push(aid)
+        arg_tys.push(f.tys[aid.to_u64()])
+    }
+    let (abi_locs, _out_sz) = compute_arg_abi(arg_tys.view_of(), is_fastcc, sret_size, false, nargs)
+
+    // 1. Move all outgoing register arguments into X0..X7 / X8 / V0..V7 BEFORE restoring frame!
+    let reg_moves: Vec<CopyMove> = []
+    for k in 0..nargs {
+        let aloc = abi_locs[k]
+        if !aloc.is_reg { continue }
+        let aid = arg_ids[k]
+        let ty = arg_tys[k]
+        let sloc = alloc.locs[aid.to_u64()]
+        reg_moves.push(CopyMove { dst: loc_reg(aloc.reg), src: sloc, ty: ty })
+    }
+    emit_parallel_moves(mut ec.cb, f, alloc, reg_moves.view_of())
+
+    // 2. Apply signext / zeroext on outgoing register arguments if specified by Sig.
+    for k in 0..nargs {
+        let aloc = abi_locs[k]
+        if !aloc.is_reg || aloc.is_fp { continue }
+        let ty = arg_tys[k]
+        if !ty_is_subword(ty) { continue }
+        let pext: u8 = if has_sig && k < m.sigs[sid].param_ext.len() { m.sigs[sid].param_ext[k] } else { EXT_NONE }
+        if pext == EXT_SIGN {
+            emit_sext_subword(mut ec.cb, ty, false, aloc.reg, aloc.reg)
+        } else if pext == EXT_ZERO && !is_already_zext(m, f, arg_ids[k].to_u64(), ty) {
+            emit_zext_subword(mut ec.cb, ty, aloc.reg, aloc.reg)
+        }
+    }
+
+    // 3. Restore callee-saved regs & pop frame (never clobbers X0..X8 / V0..V7!)
+    emit_epilogue_restore(mut ec.cb, alloc)
+
+    // 4. Emit direct tail branch `B sym` with Branch26 relocation!
+    let b_off = codebuf_len(ec.cb).to_u32()
+    emit_b(mut ec.cb, 0)
+    let callee_name = if has_sig { m.sigs[sid].name.clone() } else { "unknown" }
+    ec.relocs.push(PendingReloc { offset: b_off, sym_name: callee_name, kind: .Branch26, addend: 0 })
 }
 
 /// Emit a direct (`Op.Call` / `Op.TailCall`) or indirect (`Op.IndirectCall`) function call.
@@ -8530,6 +9078,9 @@ priv fn emit_block(
                         .None => Cond.Ne
                     }
                     tested_bool_cond = INVALID_ID
+                } else if alloc.fused_skip[a0.to_u64()] && (f.ops[a0.to_u64()] == Op.And || f.ops[a0.to_u64()] == Op.Or) {
+                    sel_cond = emit_ccmp_bool_flags(mut ec.cb, m, f, alloc, a0.to_u64())
+                    tested_bool_cond = INVALID_ID
                 } else if tested_bool_cond != a0 {
                     let rcond = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
                     if encode_logical_imm(false, 1) is .Some(enc) {
@@ -9075,6 +9626,10 @@ priv fn emit_block(
             Op.Intr => emit_intr_inst(mut ec, m, f, alloc, blk, idx)
             Op.ExtractResult => {}
             Op.Call | Op.TailCall | Op.IndirectCall => {
+                if op == Op.TailCall && alloc.sib_tail_call[idx] {
+                    emit_sibling_tail_call(mut ec, m, f, alloc, idx)
+                    break
+                }
                 emit_call_inst(mut ec, m, f, alloc, blk, idx)
             }
             Op.Br => {
@@ -9160,6 +9715,10 @@ priv fn emit_block(
                     let vb = get_fpr(mut ec.cb, f, alloc, rhs, VSCRATCH1)
                     emit_fcmp(mut ec.cb, is_f64, va, vb)
                     let cond = fcmp_single_cond(pred) ?? Cond.Eq
+                    let eff_cond = if invert { cond_invert(cond) } else { cond }
+                    emit_cond_br_target(mut ec, eff_cond, br_target)
+                } else if alloc.fused_skip[cond_id.to_u64()] && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or) {
+                    let cond = emit_ccmp_bool_flags(mut ec.cb, m, f, alloc, cond_id.to_u64())
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.ExtractResult {

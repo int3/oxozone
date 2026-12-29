@@ -76,7 +76,7 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
         inline_module(mut m, mut stats)
     }
 
-    // Phase 3 & 4: Per-function Fused Super-Pass + Gated Loop Pass
+    // Phase 3 & 4: Per-function Fused Super-Pass + Gated Loop Pass + Assume Erasure + Tail-Call Promotion
     for fi in 0..nf {
         if m.funcs[fi].is_cold {
             stats.funcs_skipped_cold += 1
@@ -84,19 +84,27 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-        run_super_pass(m, mut f, max_rounds, mut stats)
-        if level >= 2 && f.has_loops {
-            let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
-            if loop_changed {
-                run_super_pass(m, mut f, 2, mut stats)
-            }
-        }
-        let _ = compact_slots(mut f)
+        run_final_func_opt(m, mut f, level, mut stats)
         m.funcs[fi] = f
     }
 
     stats
+}
+
+/// Shared final per-function optimization pipeline (used by `optimize_module_with_stats`,
+/// `optimize_module_thin_lto`, and `optimize_func`, NOT ThinLTO Phase 1.5 `opt_preopt_func_light`).
+priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats) {
+    let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
+    run_super_pass(m, mut f, max_rounds, mut stats)
+    if level >= 2 && f.has_loops {
+        let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
+        if loop_changed {
+            run_super_pass(m, mut f, 2, mut stats)
+        }
+    }
+    let _ = erase_assumes_and_dce(m, mut f, mut stats)
+    let _ = compact_slots(mut f)
+    let _ = promote_sibling_tail_calls(m, mut f, mut stats)
 }
 
 /// Lightweight pre-optimization for ThinLTO Phase 1.5 candidate export helpers:
@@ -167,15 +175,7 @@ pub fn optimize_module_thin_lto(
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-        run_super_pass(m, mut f, max_rounds, mut stats)
-        if level >= 2 && f.has_loops {
-            let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
-            if loop_changed {
-                run_super_pass(m, mut f, 2, mut stats)
-            }
-        }
-        let _ = compact_slots(mut f)
+        run_final_func_opt(m, mut f, level, mut stats)
         m.funcs[fi] = f
     }
 
@@ -192,15 +192,7 @@ pub fn optimize_func(m: Module, mut f: Func, level: u8) {
     if f.is_cold {
         return
     }
-    let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-    run_super_pass(m, mut f, max_rounds, mut stats)
-    if level >= 2 && f.has_loops {
-        let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
-        if loop_changed {
-            run_super_pass(m, mut f, 2, mut stats)
-        }
-    }
-    let _ = compact_slots(mut f)
+    run_final_func_opt(m, mut f, level, mut stats)
 }
 
 // ============================================================================
@@ -4723,6 +4715,12 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
             changed = true
         }
+        if run_known_bits_bounds(mut f, mut stats) {
+            changed = true
+        }
+        if run_jump_threading(mut f, mut stats) {
+            changed = true
+        }
         if run_local_copy_forward(m, mut f, mut stats) {
             changed = true
         }
@@ -7464,6 +7462,59 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     return inner
                 }
             }
+            // Fold `Trunc(Select(c, a, b)) -> Bool` from if-converted Blood `&&`/`||` diamonds!
+            if op == Op.Trunc && ty == Ty.Bool && src_op == Op.Select && ty_is_int_scalar(src_ty) {
+                let si = a0.to_u64()
+                let sc = f.arg0[si]
+                let sa = f.arg1[si].to_u64()
+                let sb = f.aux[si].to_u64()
+                if f.tys[sc.to_u64()] == Ty.Bool {
+                    if f.ops[sa] == Op.Const && f.ops[sb] == Op.Const {
+                        let ca = f.consts[f.arg0[sa].to_u64()] & 1
+                        let cb = f.consts[f.arg0[sb].to_u64()] & 1
+                        if ca == 1 && cb == 0 {
+                            return sc
+                        }
+                        if ca == cb {
+                            let ci = func_add_const(mut f, ca)
+                            f.ops[idx] = Op.Const
+                            f.arg0[idx] = ci
+                            f.arg1[idx] = INVALID_ID
+                            f.aux[idx] = INVALID_ID
+                            f.flags[idx] = INST_NONE
+                            return idx.to_u32()
+                        }
+                    } else if f.ops[sa] == Op.Const && (f.consts[f.arg0[sa].to_u64()] & 1) == 1 && f.ops[sb] == Op.Select {
+                        let sc2 = f.arg0[sb]
+                        let sa2 = f.arg1[sb].to_u64()
+                        let sb2 = f.aux[sb].to_u64()
+                        if f.tys[sc2.to_u64()] == Ty.Bool && f.ops[sa2] == Op.Const && f.ops[sb2] == Op.Const {
+                            if (f.consts[f.arg0[sa2].to_u64()] & 1) == 1 && (f.consts[f.arg0[sb2].to_u64()] & 1) == 0 {
+                                f.ops[idx] = Op.Or
+                                f.arg0[idx] = sc
+                                f.arg1[idx] = sc2
+                                f.aux[idx] = 0
+                                f.flags[idx] = INST_NONE
+                                return idx.to_u32()
+                            }
+                        }
+                    } else if f.ops[sb] == Op.Const && (f.consts[f.arg0[sb].to_u64()] & 1) == 0 && f.ops[sa] == Op.Select {
+                        let sc2 = f.arg0[sa]
+                        let sa2 = f.arg1[sa].to_u64()
+                        let sb2 = f.aux[sa].to_u64()
+                        if f.tys[sc2.to_u64()] == Ty.Bool && f.ops[sa2] == Op.Const && f.ops[sb2] == Op.Const {
+                            if (f.consts[f.arg0[sa2].to_u64()] & 1) == 1 && (f.consts[f.arg0[sb2].to_u64()] & 1) == 0 {
+                                f.ops[idx] = Op.And
+                                f.arg0[idx] = sc
+                                f.arg1[idx] = sc2
+                                f.aux[idx] = 0
+                                f.flags[idx] = INST_NONE
+                                return idx.to_u32()
+                            }
+                        }
+                    }
+                }
+            }
             if op == Op.ZExt && src_op == Op.ZExt {
                 let inner = f.arg0[a0.to_u64()]
                 if ty_is_int_scalar(f.tys[inner.to_u64()]) && ty_is_int_scalar(src_ty) && ty_is_int_scalar(ty) {
@@ -7641,6 +7692,15 @@ priv fn match_icmp_bound(f: Func, cond_id: u32, invert: bool) -> Option<ICmpBoun
         ICmpPred.Ule => .Some(ICmpBound { x: x, ty: ty, is_signed: false, is_lo: false, bound: cm })
         ICmpPred.Ult => {
             if cm > 0 {
+                .Some(ICmpBound { x: x, ty: ty, is_signed: false, is_lo: false, bound: mask_val(wrap_sub_u64(cm, 1), ty) })
+            } else {
+                .None
+            }
+        }
+        ICmpPred.Ne => {
+            if cm == 0 {
+                .Some(ICmpBound { x: x, ty: ty, is_signed: false, is_lo: true, bound: 1 })
+            } else if cm == ty_mask(ty) {
                 .Some(ICmpBound { x: x, ty: ty, is_signed: false, is_lo: false, bound: mask_val(wrap_sub_u64(cm, 1), ty) })
             } else {
                 .None
@@ -8458,13 +8518,14 @@ priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
         let nb_cur = f.blocks.len()
         let cfg = build_cfg(f)
 
-        // 1. Simplify degenerate CondBr (T == F) and Switch (all targets == default)
+        // 1. Simplify degenerate CondBr (T == F or Const cond) and Switch (all targets == default)
         for ri in 0..cfg.rpo.len() {
             let b = cfg.rpo[ri].to_u64()
             let blk = f.blocks[b]
             let term = (blk.inst_start + blk.inst_len - 1).to_u64()
             let op = f.ops[term]
             if op == Op.CondBr {
+                let cond_id = f.arg0[term].to_u64()
                 let t = f.arg1[term]
                 let fl = f.aux[term]
                 if t == fl {
@@ -8474,6 +8535,18 @@ priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
                     f.aux[term] = INVALID_ID
                     f.blocks[b].succ0 = t
                     f.blocks[b].succ1 = INVALID_ID
+                    iter_changed = true
+                } else if f.ops[cond_id] == Op.Const {
+                    let cv = f.consts[f.arg0[cond_id].to_u64()] & 1
+                    let kept = if cv != 0 { t } else { fl }
+                    let dropped = if cv != 0 { fl } else { t }
+                    f.ops[term] = Op.Br
+                    f.arg0[term] = kept
+                    f.arg1[term] = INVALID_ID
+                    f.aux[term] = INVALID_ID
+                    f.blocks[b].succ0 = kept
+                    f.blocks[b].succ1 = INVALID_ID
+                    phi_remove_pred(mut f, dropped, b.to_u32())
                     iter_changed = true
                 }
             } else if op == Op.Switch {
@@ -8497,6 +8570,9 @@ priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
                     iter_changed = true
                 }
             }
+        }
+        if iter_changed {
+            cfg = build_cfg(f)
         }
 
         // 2. Collapse empty jump-only trampoline blocks (`T: Br(D)`, T != 0, D != T)
@@ -13194,4 +13270,1890 @@ pub fn func_verify_ssa(f: Func) -> str {
         }
     }
     ""
+}
+
+// ============================================================================
+// Wave G4a: Post-Fact-Harvesting Assume Erasure + Dead-Tree DCE
+// ============================================================================
+
+/// Delete all `Op.Intr(ArchIntr.Assume)` instructions and immediately run `run_dce` so
+/// dead pure `ICmp`/`Or`/`And`/`ZExt` operand trees feeding `Assume` are pruned before codegen.
+/// Deleting an `Assume(c)` is strictly a sound refinement (weakens UB preconditions).
+priv fn erase_assumes_and_dce(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    let n = f.ops.len()
+    let erased: u64 = 0
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.Assume {
+            f.flags[i] = f.flags[i] | INST_DEAD
+            erased += 1
+        }
+    }
+    if erased == 0 {
+        return false
+    }
+    let _ = run_dce(m, mut f, mut stats)
+    true
+}
+
+// ============================================================================
+// Wave G4b: Forward KnownBits & Unsigned Interval (`lbound`/`ubound`/`kzero`) Analysis
+// ============================================================================
+
+priv fn u64_msb_mask(v_in: u64) -> u64 {
+    let v = v_in
+    v = v | (v >> 1)
+    v = v | (v >> 2)
+    v = v | (v >> 4)
+    v = v | (v >> 8)
+    v = v | (v >> 16)
+    v = v | (v >> 32)
+    v
+}
+
+priv fn tighten_ub_kz(ub_in: u64, kz_in: u64, mask: u64) -> (u64, u64) {
+    let ub = if ub_in < mask { ub_in } else { mask }
+    let inv_mask = mask ^ std.u64.MAX
+    let msb_m = u64_msb_mask(ub)
+    let kz = kz_in | inv_mask | (msb_m ^ std.u64.MAX)
+    let kz_max = (kz ^ std.u64.MAX) & mask
+    if kz_max < ub {
+        ub = kz_max
+    }
+    (ub, kz)
+}
+
+priv fn kb_narrow(
+    f: Func,
+    v: u32,
+    new_lb: u64,
+    new_ub: u64,
+    new_kz: u64,
+    mut lbound: Vec<u64>,
+    mut ubound: Vec<u64>,
+    mut kzero: Vec<u64>,
+    mut undo_id: Vec<u32>,
+    mut undo_lb: Vec<u64>,
+    mut undo_ub: Vec<u64>,
+    mut undo_kz: Vec<u64>,
+) {
+    let vi = v.to_u64()
+    if vi >= f.ops.len() || f.ops[vi] == Op.Const || !ty_is_int_or_ptr(f.tys[vi]) {
+        return
+    }
+    let mask = ty_mask(f.tys[vi])
+    let cur_lb = lbound[vi]
+    let cur_ub = ubound[vi]
+    let cur_kz = kzero[vi]
+    let cand_lb = if new_lb > cur_lb { new_lb } else { cur_lb }
+    let cand_ub_raw = if new_ub < cur_ub { new_ub } else { cur_ub }
+    let (cand_ub, cand_kz) = tighten_ub_kz(cand_ub_raw, cur_kz | new_kz, mask)
+    // Contradictory range on unreachable path: preserve sound invariant `lbound <= ubound`.
+    if cand_lb > cand_ub {
+        return
+    }
+    if cand_lb != cur_lb || cand_ub != cur_ub || cand_kz != cur_kz {
+        undo_id.push(v)
+        undo_lb.push(cur_lb)
+        undo_ub.push(cur_ub)
+        undo_kz.push(cur_kz)
+        lbound[vi] = cand_lb
+        ubound[vi] = cand_ub
+        kzero[vi] = cand_kz
+    }
+}
+
+priv fn kb_apply_bool_fact(
+    f: Func,
+    cond_id: u32,
+    is_true: bool,
+    depth: u32,
+    mut lbound: Vec<u64>,
+    mut ubound: Vec<u64>,
+    mut kzero: Vec<u64>,
+    mut undo_id: Vec<u32>,
+    mut undo_lb: Vec<u64>,
+    mut undo_ub: Vec<u64>,
+    mut undo_kz: Vec<u64>,
+) {
+    if depth > 2 {
+        return
+    }
+    let ci = cond_id.to_u64()
+    if ci >= f.ops.len() || f.tys[ci] != Ty.Bool {
+        return
+    }
+    let op = f.ops[ci]
+    if op == Op.Xor && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+        let a0 = f.arg0[ci]
+        let a1 = f.arg1[ci]
+        if f.ops[a1.to_u64()] == Op.Const && (f.consts[f.arg0[a1.to_u64()].to_u64()] & 1) == 1 {
+            kb_apply_bool_fact(f, a0, !is_true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        } else if f.ops[a0.to_u64()] == Op.Const && (f.consts[f.arg0[a0.to_u64()].to_u64()] & 1) == 1 {
+            kb_apply_bool_fact(f, a1, !is_true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        }
+        return
+    }
+    if op == Op.And && is_true && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+        kb_apply_bool_fact(f, f.arg0[ci], true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        kb_apply_bool_fact(f, f.arg1[ci], true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        return
+    }
+    if op == Op.Or && !is_true && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+        kb_apply_bool_fact(f, f.arg0[ci], false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        kb_apply_bool_fact(f, f.arg1[ci], false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        return
+    }
+    if op != Op.ICmp || ((f.aux[ci] >> 8) & 0xff) != 0 {
+        return
+    }
+    let pred = icmp_pred_from_u32(f.aux[ci] & 255)
+    if !is_true {
+        pred = invert_icmp_pred(pred)
+    }
+    let lhs = f.arg0[ci]
+    let rhs = f.arg1[ci]
+    let lty = f.tys[lhs.to_u64()]
+    if !ty_is_int_or_ptr(lty) {
+        return
+    }
+    let mask = ty_mask(lty)
+    let bits = ty_bit_width(lty)
+    let sign_bit: u64 = 1u64 << (bits - 1)
+
+    // Canonicalize single constant to RHS
+    if f.ops[lhs.to_u64()] == Op.Const && f.ops[rhs.to_u64()] != Op.Const {
+        let tmp = lhs
+        lhs = rhs
+        rhs = tmp
+        pred = flip_icmp_pred(pred)
+    }
+
+    if f.ops[rhs.to_u64()] == Op.Const {
+        let c = f.consts[f.arg0[rhs.to_u64()].to_u64()] & mask
+        match pred {
+            ICmpPred.Ult => {
+                if c > 0 {
+                    kb_narrow(f, lhs, 0, c - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Ule => {
+                kb_narrow(f, lhs, 0, c, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+            ICmpPred.Uge => {
+                kb_narrow(f, lhs, c, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+            ICmpPred.Ugt => {
+                if c < mask {
+                    kb_narrow(f, lhs, c + 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Eq => {
+                kb_narrow(f, lhs, c, c, c ^ std.u64.MAX, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+            ICmpPred.Ne => {
+                if c == 0 && mask > 0 {
+                    kb_narrow(f, lhs, 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                } else if c == mask && mask > 0 {
+                    kb_narrow(f, lhs, 0, mask - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Sge => {
+                // If signed c >= 0 (c < sign_bit), x >=s c implies c <= u(x) <= sign_bit - 1
+                if c < sign_bit {
+                    kb_narrow(f, lhs, c, sign_bit - 1, sign_bit, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Sgt => {
+                // If signed c >= -1, x >s c implies non-negative x!
+                if c == mask {
+                    kb_narrow(f, lhs, 0, sign_bit - 1, sign_bit, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                } else if c + 1 < sign_bit {
+                    kb_narrow(f, lhs, c + 1, sign_bit - 1, sign_bit, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Slt => {
+                if ubound[lhs.to_u64()] < sign_bit && c < sign_bit && c > 0 {
+                    kb_narrow(f, lhs, 0, c - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+            ICmpPred.Sle => {
+                if ubound[lhs.to_u64()] < sign_bit && c < sign_bit {
+                    kb_narrow(f, lhs, 0, c, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                }
+            }
+        }
+        return
+    }
+
+    // Two-variable narrowing using current intervals
+    let lx = lbound[lhs.to_u64()]
+    let ux = ubound[lhs.to_u64()]
+    let kzx = kzero[lhs.to_u64()]
+    let ly = lbound[rhs.to_u64()]
+    let uy = ubound[rhs.to_u64()]
+    let kzy = kzero[rhs.to_u64()]
+    match pred {
+        ICmpPred.Ult => {
+            if uy > 0 {
+                kb_narrow(f, lhs, 0, uy - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+            if lx < mask {
+                kb_narrow(f, rhs, lx + 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+        }
+        ICmpPred.Ule => {
+            kb_narrow(f, lhs, 0, uy, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            kb_narrow(f, rhs, lx, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        }
+        ICmpPred.Uge => {
+            kb_narrow(f, lhs, ly, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            kb_narrow(f, rhs, 0, ux, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        }
+        ICmpPred.Ugt => {
+            if ly < mask {
+                kb_narrow(f, lhs, ly + 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+            if ux > 0 {
+                kb_narrow(f, rhs, 0, ux - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            }
+        }
+        ICmpPred.Eq => {
+            let nl = if lx > ly { lx } else { ly }
+            let nu = if ux < uy { ux } else { uy }
+            let nkz = kzx | kzy
+            kb_narrow(f, lhs, nl, nu, nkz, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            kb_narrow(f, rhs, nl, nu, nkz, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+        }
+        _ => {}
+    }
+}
+
+/// Try to fold scalar `ICmp(pred, lhs, rhs)` using proven `(lbound, ubound, kzero)`.
+/// Returns `.Some(0)` for proven false, `.Some(1)` for proven true, `.None` if unknown.
+priv fn kb_fold_icmp(
+    f: Func,
+    pred: ICmpPred,
+    lhs: u32,
+    rhs: u32,
+    lbound: [u64],
+    ubound: [u64],
+    kzero: [u64],
+) -> Option<u64> {
+    let li = lhs.to_u64()
+    let ri = rhs.to_u64()
+    let ty = f.tys[li]
+    if !ty_is_int_or_ptr(ty) {
+        return .None
+    }
+    let mask = ty_mask(ty)
+    let bits = ty_bit_width(ty)
+    let sign_bit: u64 = 1u64 << (bits - 1)
+    let lx = lbound[li]
+    let ux = ubound[li]
+    let kzx = kzero[li]
+    let ly = lbound[ri]
+    let uy = ubound[ri]
+    let kzy = kzero[ri]
+
+    match pred {
+        ICmpPred.Ult => {
+            if ux < ly { return .Some(1) }
+            if lx >= uy { return .Some(0) }
+        }
+        ICmpPred.Ule => {
+            if ux <= ly { return .Some(1) }
+            if lx > uy { return .Some(0) }
+        }
+        ICmpPred.Ugt => {
+            if lx > uy { return .Some(1) }
+            if ux <= ly { return .Some(0) }
+        }
+        ICmpPred.Uge => {
+            if lx >= uy { return .Some(1) }
+            if ux < ly { return .Some(0) }
+        }
+        ICmpPred.Eq => {
+            if lx == ux && ly == uy && lx == ly { return .Some(1) }
+            if ux < ly || lx > uy { return .Some(0) }
+            if f.ops[ri] == Op.Const {
+                let c = f.consts[f.arg0[ri].to_u64()] & mask
+                if (c & kzx) != 0 { return .Some(0) }
+            }
+            if f.ops[li] == Op.Const {
+                let c = f.consts[f.arg0[li].to_u64()] & mask
+                if (c & kzy) != 0 { return .Some(0) }
+            }
+        }
+        ICmpPred.Ne => {
+            if lx == ux && ly == uy && lx == ly { return .Some(0) }
+            if ux < ly || lx > uy { return .Some(1) }
+            if f.ops[ri] == Op.Const {
+                let c = f.consts[f.arg0[ri].to_u64()] & mask
+                if (c & kzx) != 0 { return .Some(1) }
+            }
+            if f.ops[li] == Op.Const {
+                let c = f.consts[f.arg0[li].to_u64()] & mask
+                if (c & kzy) != 0 { return .Some(1) }
+            }
+        }
+        ICmpPred.Slt => {
+            if ux < sign_bit && uy < sign_bit {
+                if ux < ly { return .Some(1) }
+                if lx >= uy { return .Some(0) }
+            } else if lx >= sign_bit && uy < sign_bit {
+                return .Some(1)
+            } else if ux < sign_bit && ly >= sign_bit {
+                return .Some(0)
+            }
+        }
+        ICmpPred.Sle => {
+            if ux < sign_bit && uy < sign_bit {
+                if ux <= ly { return .Some(1) }
+                if lx > uy { return .Some(0) }
+            } else if lx >= sign_bit && uy < sign_bit {
+                return .Some(1)
+            } else if ux < sign_bit && ly >= sign_bit {
+                return .Some(0)
+            }
+        }
+        ICmpPred.Sgt => {
+            if ux < sign_bit && uy < sign_bit {
+                if lx > uy { return .Some(1) }
+                if ux <= ly { return .Some(0) }
+            } else if lx >= sign_bit && uy < sign_bit {
+                return .Some(0)
+            } else if ux < sign_bit && ly >= sign_bit {
+                return .Some(1)
+            }
+        }
+        ICmpPred.Sge => {
+            if ux < sign_bit && uy < sign_bit {
+                if lx >= uy { return .Some(1) }
+                if ux < ly { return .Some(0) }
+            } else if lx >= sign_bit && uy < sign_bit {
+                return .Some(0)
+            } else if ux < sign_bit && ly >= sign_bit {
+                return .Some(1)
+            }
+        }
+    }
+    .None
+}
+
+/// Linear-time forward dominator-order KnownBits & Unsigned Interval (`lbound`/`ubound`/`kzero`)
+/// pass with dominator-scoped narrowing from `CondBr`/`Switch`/`Assume`.
+priv fn run_known_bits_bounds(mut f: Func, mut stats: OptStats) -> bool {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 {
+        return false
+    }
+
+    let cfg = build_cfg(f)
+    let lbound = Vec.filled<u64>(n, 0)
+    let ubound = Vec.filled<u64>(n, std.u64.MAX)
+    let kzero = Vec.filled<u64>(n, 0)
+    let val_computed = Vec.filled<u8>(n, 0)
+
+    for i in 0..n {
+        let ty = f.tys[i]
+        if ty_is_int_or_ptr(ty) {
+            let mask = ty_mask(ty)
+            if f.ops[i] == Op.Const {
+                let c = f.consts[f.arg0[i].to_u64()] & mask
+                lbound[i] = c
+                ubound[i] = c
+                kzero[i] = c ^ std.u64.MAX
+                val_computed[i] = 1
+            } else {
+                lbound[i] = 0
+                ubound[i] = mask
+                kzero[i] = mask ^ std.u64.MAX
+            }
+        }
+    }
+
+    let undo_id: Vec<u32> = []
+    let undo_lb: Vec<u64> = []
+    let undo_ub: Vec<u64> = []
+    let undo_kz: Vec<u64> = []
+
+    let dfs_blk: Vec<u32> = []
+    let dfs_exit: Vec<u8> = []
+    let dfs_mark: Vec<u64> = []
+    let tmp_children: Vec<u32> = []
+
+    dfs_blk.push(0)
+    dfs_exit.push(0)
+    dfs_mark.push(0)
+
+    let changed = false
+
+    while !dfs_blk.is_empty() {
+        let b = dfs_blk.pop() catch { NotFound { .. } => 0 }
+        let is_exit = dfs_exit.pop() catch { NotFound { .. } => 0 }
+        let umark = dfs_mark.pop() catch { NotFound { .. } => 0 }
+
+        if is_exit != 0 {
+            while undo_id.len() > umark {
+                let uid = (undo_id.pop() catch { NotFound { .. } => 0 }).to_u64()
+                lbound[uid] = undo_lb.pop() catch { NotFound { .. } => 0 }
+                ubound[uid] = undo_ub.pop() catch { NotFound { .. } => std.u64.MAX }
+                kzero[uid] = undo_kz.pop() catch { NotFound { .. } => 0 }
+            }
+            continue
+        }
+
+        let bi = b.to_u64()
+        let saved_mark = undo_id.len()
+        dfs_blk.push(b)
+        dfs_exit.push(1)
+        dfs_mark.push(saved_mark)
+
+        // Path-sensitive dominator-scoped narrowing when every non-backedge entry to `b`
+        // comes exclusively from `idom(b)`'s unique branch edge!
+        let p0 = cfg.pred_off[bi].to_u64()
+        let p1 = cfg.pred_off[bi + 1].to_u64()
+        if bi != 0 && p1 > p0 {
+            let d = cfg.idom[bi]
+            if d != INVALID_ID && d != b {
+                let only_d_entry = true
+                let saw_d = false
+                for pi in p0..p1 {
+                    let pr = cfg.pred_flat[pi]
+                    if pr == d {
+                        saw_d = true
+                    } else if !cfg_dominates(cfg, b, pr) {
+                        only_d_entry = false
+                        break
+                    }
+                }
+                if only_d_entry && saw_d {
+                    let db = f.blocks[d.to_u64()]
+                    if db.inst_len > 0 {
+                        let dterm = (db.inst_start + db.inst_len - 1).to_u64()
+                        if f.ops[dterm] == Op.CondBr {
+                            let t_blk = f.arg1[dterm]
+                            let f_blk = f.aux[dterm]
+                            if t_blk != f_blk && (b == t_blk || b == f_blk) {
+                                kb_apply_bool_fact(
+                                    f,
+                                    f.arg0[dterm],
+                                    b == t_blk,
+                                    0,
+                                    mut lbound,
+                                    mut ubound,
+                                    mut kzero,
+                                    mut undo_id,
+                                    mut undo_lb,
+                                    mut undo_ub,
+                                    mut undo_kz,
+                                )
+                            }
+                        } else if f.ops[dterm] == Op.Switch {
+                            let def_b = f.arg1[dterm]
+                            if b != def_b {
+                                let sw_val = f.arg0[dterm]
+                                let ax = f.aux[dterm].to_u64()
+                                let ncases = f.aux_pool[ax].to_u64()
+                                let hits: u32 = 0
+                                let hit_c: u64 = 0
+                                for k in 0..ncases {
+                                    if f.aux_pool[ax + 1 + k * 2 + 1] == b {
+                                        hits += 1
+                                        let cidx = f.aux_pool[ax + 1 + k * 2].to_u64()
+                                        hit_c = f.consts[cidx] & ty_mask(f.tys[sw_val.to_u64()])
+                                    }
+                                }
+                                if hits == 1 {
+                                    kb_narrow(f, sw_val, hit_c, hit_c, hit_c ^ std.u64.MAX, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Evaluate block instructions in program order
+        let blk = f.blocks[bi]
+        let start = blk.inst_start.to_u64()
+        let end = start + blk.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            let ty = f.tys[idx]
+
+            // Harvest dominating Assume facts
+            if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume && f.arg1[idx] >= 1 {
+                let acond = f.aux_pool[f.aux[idx].to_u64()]
+                kb_apply_bool_fact(f, acond, true, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+                continue
+            }
+
+            if !ty_is_int_or_ptr(ty) {
+                continue
+            }
+            let mask = ty_mask(ty)
+            let bits = ty_bit_width(ty)
+            let is_vec = f.aux[idx] != INVALID_ID && f.aux[idx] != 0
+
+            match op {
+                Op.Const => {
+                    let c = f.consts[f.arg0[idx].to_u64()] & mask
+                    lbound[idx] = c
+                    ubound[idx] = c
+                    kzero[idx] = c ^ std.u64.MAX
+                }
+                Op.ZExt => {
+                    let src = f.arg0[idx].to_u64()
+                    let smask = ty_mask(f.tys[src])
+                    let lb = lbound[src] & smask
+                    let (ub, kz) = tighten_ub_kz(ubound[src] & smask, kzero[src] | (smask ^ std.u64.MAX), mask)
+                    lbound[idx] = if lb <= ub { lb } else { 0 }
+                    ubound[idx] = ub
+                    kzero[idx] = kz
+                }
+                Op.Trunc => {
+                    let src = f.arg0[idx].to_u64()
+                    let lb = if ubound[src] <= mask { lbound[src] } else { 0 }
+                    let ub_raw = if ubound[src] < mask { ubound[src] } else { mask }
+                    let (ub, kz) = tighten_ub_kz(ub_raw, kzero[src], mask)
+                    lbound[idx] = if lb <= ub { lb } else { 0 }
+                    ubound[idx] = ub
+                    kzero[idx] = kz
+                }
+                Op.And => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        let ub_raw = if ubound[a0] < ubound[a1] { ubound[a0] } else { ubound[a1] }
+                        let (ub, kz) = tighten_ub_kz(ub_raw, kzero[a0] | kzero[a1], mask)
+                        lbound[idx] = 0
+                        ubound[idx] = ub
+                        kzero[idx] = kz
+                    }
+                }
+                Op.Or => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        let lb = if lbound[a0] > lbound[a1] { lbound[a0] } else { lbound[a1] }
+                        let (ub, kz) = tighten_ub_kz(mask, kzero[a0] & kzero[a1], mask)
+                        lbound[idx] = if lb <= ub { lb } else { 0 }
+                        ubound[idx] = ub
+                        kzero[idx] = kz
+                    }
+                }
+                Op.Xor => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        let (ub, kz) = tighten_ub_kz(mask, kzero[a0] & kzero[a1], mask)
+                        lbound[idx] = 0
+                        ubound[idx] = ub
+                        kzero[idx] = kz
+                    }
+                }
+                Op.LShr => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if f.ops[a1] == Op.Const {
+                            let s = f.consts[f.arg0[a1].to_u64()] & mask
+                            if s < bits {
+                                let valid_m = mask >> s
+                                let lb = (lbound[a0] & mask) >> s
+                                let ub_raw = (ubound[a0] & mask) >> s
+                                let kz_in = (kzero[a0] >> s) | (valid_m ^ std.u64.MAX)
+                                let (ub, kz) = tighten_ub_kz(ub_raw, kz_in, mask)
+                                lbound[idx] = if lb <= ub { lb } else { 0 }
+                                ubound[idx] = ub
+                                kzero[idx] = kz
+                            }
+                        } else {
+                            let (ub, kz) = tighten_ub_kz(ubound[a0] & mask, mask ^ std.u64.MAX, mask)
+                            lbound[idx] = 0
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        }
+                    }
+                }
+                Op.Shl => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if f.ops[a1] == Op.Const {
+                            let s = f.consts[f.arg0[a1].to_u64()] & mask
+                            if s < bits {
+                                let low_zeros: u64 = if s == 0 { 0 } else { (1u64 << s) - 1 }
+                                let kz_in = (kzero[a0] << s) | low_zeros
+                                let no_ovf = ubound[a0] <= (mask >> s)
+                                let lb = if no_ovf { lbound[a0] << s } else { 0 }
+                                let ub_raw = if no_ovf { ubound[a0] << s } else { mask }
+                                let (ub, kz) = tighten_ub_kz(ub_raw, kz_in, mask)
+                                lbound[idx] = if lb <= ub { lb } else { 0 }
+                                ubound[idx] = ub
+                                kzero[idx] = kz
+                            }
+                        }
+                    }
+                }
+                Op.UDiv => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if f.ops[a1] == Op.Const {
+                            let d = f.consts[f.arg0[a1].to_u64()] & mask
+                            if d > 0 {
+                                let lb = (lbound[a0] & mask) / d
+                                let ub_raw = (ubound[a0] & mask) / d
+                                let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                                lbound[idx] = if lb <= ub { lb } else { 0 }
+                                ubound[idx] = ub
+                                kzero[idx] = kz
+                            }
+                        }
+                    }
+                }
+                Op.URem => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if f.ops[a1] == Op.Const {
+                            let d = f.consts[f.arg0[a1].to_u64()] & mask
+                            if d > 0 {
+                                let ux0 = ubound[a0] & mask
+                                let dm1 = d - 1
+                                let ub_raw = if ux0 < dm1 { ux0 } else { dm1 }
+                                let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                                lbound[idx] = 0
+                                ubound[idx] = ub
+                                kzero[idx] = kz
+                            }
+                        }
+                    }
+                }
+                Op.Add => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if ubound[a0] <= mask - ubound[a1] {
+                            let lb = lbound[a0] + lbound[a1]
+                            let ub_raw = ubound[a0] + ubound[a1]
+                            let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                            lbound[idx] = if lb <= ub { lb } else { 0 }
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        }
+                    }
+                }
+                Op.Sub => {
+                    if !is_vec {
+                        let a0 = f.arg0[idx].to_u64()
+                        let a1 = f.arg1[idx].to_u64()
+                        if lbound[a0] >= ubound[a1] {
+                            let lb = lbound[a0] - ubound[a1]
+                            let ub_raw = ubound[a0] - lbound[a1]
+                            let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                            lbound[idx] = if lb <= ub { lb } else { 0 }
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        }
+                    }
+                }
+                Op.Select => {
+                    let a1 = f.arg1[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    let lb = if lbound[a1] < lbound[ax] { lbound[a1] } else { lbound[ax] }
+                    let ub_raw = if ubound[a1] > ubound[ax] { ubound[a1] } else { ubound[ax] }
+                    let (ub, kz) = tighten_ub_kz(ub_raw, kzero[a1] & kzero[ax], mask)
+                    lbound[idx] = if lb <= ub { lb } else { 0 }
+                    ubound[idx] = ub
+                    kzero[idx] = kz
+                }
+                Op.Intr => {
+                    let intr = arch_intr_from_u32(f.arg0[idx])
+                    if intr == ArchIntr.Ctlz || intr == ArchIntr.Cttz || intr == ArchIntr.Ctpop {
+                        let (ub, kz) = tighten_ub_kz(bits, 0, mask)
+                        lbound[idx] = 0
+                        ubound[idx] = ub
+                        kzero[idx] = kz
+                    }
+                }
+                Op.Phi => {
+                    let np = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    if np > 0 {
+                        let all_ready = true
+                        let cur_rpo = cfg.rpo_num[bi]
+                        let min_lb: u64 = std.u64.MAX
+                        let max_ub: u64 = 0
+                        let all_kz: u64 = std.u64.MAX
+                        for k in 0..np {
+                            let pb = f.aux_pool[ax + k * 2].to_u64()
+                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                            if pb >= nb || cfg.rpo_num[pb] == INVALID_ID || cfg.rpo_num[pb] >= cur_rpo || val_computed[pv] == 0 {
+                                all_ready = false
+                                break
+                            }
+                            if lbound[pv] < min_lb { min_lb = lbound[pv] }
+                            if ubound[pv] > max_ub { max_ub = ubound[pv] }
+                            all_kz = all_kz & kzero[pv]
+                        }
+                        if all_ready {
+                            let (ub, kz) = tighten_ub_kz(max_ub, all_kz, mask)
+                            lbound[idx] = if min_lb <= ub { min_lb } else { 0 }
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        }
+                    }
+                }
+                Op.ICmp => {
+                    if ((f.aux[idx] >> 8) & 0xff) == 0 {
+                        let pred = icmp_pred_from_u32(f.aux[idx] & 255)
+                        let lhs = f.arg0[idx]
+                        let rhs = f.arg1[idx]
+                        if kb_fold_icmp(f, pred, lhs, rhs, lbound.view_of(), ubound.view_of(), kzero.view_of()) is .Some(bv) {
+                            let cidx = func_add_const(mut f, bv)
+                            f.ops[idx] = Op.Const
+                            f.arg0[idx] = cidx
+                            f.arg1[idx] = INVALID_ID
+                            f.aux[idx] = INVALID_ID
+                            lbound[idx] = bv
+                            ubound[idx] = bv
+                            kzero[idx] = bv ^ std.u64.MAX
+                            stats.insts_folded += 1
+                            changed = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+            val_computed[idx] = 1
+        }
+
+        // Push dominator-tree children in reverse RPO order so they are visited in RPO order!
+        let c0 = cfg.dom_child_off[bi].to_u64()
+        let c1 = cfg.dom_child_off[bi + 1].to_u64()
+        if c1 > c0 {
+            tmp_children.clear()
+            for ci in c0..c1 {
+                tmp_children.push(cfg.dom_child_flat[ci])
+            }
+            // Insertion sort ascending by rpo_num
+            let clen = tmp_children.len()
+            for i in 1..clen {
+                let key = tmp_children[i]
+                let key_rpo = cfg.rpo_num[key.to_u64()]
+                let j = i
+                while j > 0 && cfg.rpo_num[tmp_children[j - 1].to_u64()] > key_rpo {
+                    tmp_children[j] = tmp_children[j - 1]
+                    j -= 1
+                }
+                tmp_children[j] = key
+            }
+            let k = clen
+            while k > 0 {
+                k -= 1
+                dfs_blk.push(tmp_children[k])
+                dfs_exit.push(0)
+                dfs_mark.push(0)
+            }
+        }
+    }
+
+    changed
+}
+
+// ============================================================================
+// Wave G4c: Short-Circuit Boolean-Diamond Jump Threading
+// ============================================================================
+
+/// Remove all incoming entries for predecessor `pred` from every `Op.Phi` in `blk`.
+priv fn phi_remove_pred(mut f: Func, blk: u32, pred: u32) {
+    let bi = blk.to_u64()
+    if bi >= f.blocks.len() {
+        return
+    }
+    let b = f.blocks[bi]
+    let start = b.inst_start.to_u64()
+    let end = start + b.inst_len.to_u64()
+    for idx in start..end {
+        if f.ops[idx] != Op.Phi {
+            break
+        }
+        let np = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        let has_pred = for k in 0..np {
+            if f.aux_pool[ax + k * 2] == pred {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_pred {
+            continue
+        }
+        let new_ax = f.aux_pool.len().to_u32()
+        let kept: u32 = 0
+        for k in 0..np {
+            let pb = f.aux_pool[ax + k * 2]
+            let pv = f.aux_pool[ax + k * 2 + 1]
+            if pb != pred {
+                f.aux_pool.push(pb)
+                f.aux_pool.push(pv)
+                kept += 1
+            }
+        }
+        f.arg0[idx] = kept
+        f.aux[idx] = if kept == 0 { INVALID_ID } else { new_ax }
+    }
+}
+
+priv fn phi_lookup_pred(f: Func, phi_idx: u64, pred: u32) -> u32 {
+    let np = f.arg0[phi_idx].to_u64()
+    let ax = f.aux[phi_idx].to_u64()
+    for k in 0..np {
+        if f.aux_pool[ax + k * 2] == pred {
+            return f.aux_pool[ax + k * 2 + 1]
+        }
+    }
+    INVALID_ID
+}
+
+/// Check if redirecting `p_blk -> j_blk` directly to `p_blk -> dst_blk` is Phi-safe in `dst_blk`,
+/// substituting any `j_blk` Phi value with `p_blk`'s incoming value for that Phi.
+priv fn thread_redirect_phi_safe(f: Func, p_blk: u32, j_blk: u32, dst_blk: u32) -> bool {
+    if !block_has_phi(f, dst_blk.to_u64()) {
+        return true
+    }
+    let db = f.blocks[dst_blk.to_u64()]
+    let start = db.inst_start.to_u64()
+    let end = start + db.inst_len.to_u64()
+    for idx in start..end {
+        if f.ops[idx] != Op.Phi {
+            break
+        }
+        let np = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        let has_p = false
+        let v_p: u32 = INVALID_ID
+        let v_j: u32 = INVALID_ID
+        for k in 0..np {
+            let pb = f.aux_pool[ax + k * 2]
+            let pv = f.aux_pool[ax + k * 2 + 1]
+            if pb == p_blk {
+                has_p = true
+                v_p = pv
+            }
+            if pb == j_blk {
+                v_j = pv
+            }
+        }
+        if v_j == INVALID_ID {
+            return false
+        }
+        let sub_v = v_j
+        if f.inst_block[v_j.to_u64()] == j_blk {
+            if f.ops[v_j.to_u64()] != Op.Phi {
+                return false
+            }
+            let pv = phi_lookup_pred(f, v_j.to_u64(), p_blk)
+            if pv == INVALID_ID || pv == v_j {
+                return false
+            }
+            sub_v = pv
+        }
+        if has_p && v_p != sub_v {
+            return false
+        }
+    }
+    true
+}
+
+/// Update `dst_blk`'s Phis when edge `p_blk -> j_blk` is threaded to `p_blk -> dst_blk`.
+priv fn thread_update_dst_phis(mut f: Func, p_blk: u32, j_blk: u32, dst_blk: u32) {
+    if !block_has_phi(f, dst_blk.to_u64()) {
+        return
+    }
+    let db = f.blocks[dst_blk.to_u64()]
+    let start = db.inst_start.to_u64()
+    let end = start + db.inst_len.to_u64()
+    for idx in start..end {
+        if f.ops[idx] != Op.Phi {
+            break
+        }
+        let np = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        let has_p = false
+        let v_j: u32 = INVALID_ID
+        for k in 0..np {
+            let pb = f.aux_pool[ax + k * 2]
+            let pv = f.aux_pool[ax + k * 2 + 1]
+            if pb == p_blk {
+                has_p = true
+            }
+            if pb == j_blk {
+                v_j = pv
+            }
+        }
+        if has_p {
+            continue
+        }
+        let sub_v = if f.inst_block[v_j.to_u64()] == j_blk {
+            phi_lookup_pred(f, v_j.to_u64(), p_blk)
+        } else {
+            v_j
+        }
+        let new_ax = f.aux_pool.len().to_u32()
+        for k in 0..np {
+            f.aux_pool.push(f.aux_pool[ax + k * 2])
+            f.aux_pool.push(f.aux_pool[ax + k * 2 + 1])
+        }
+        f.aux_pool.push(p_blk)
+        f.aux_pool.push(sub_v)
+        f.arg0[idx] = (np + 1).to_u32()
+        f.aux[idx] = new_ax
+    }
+}
+
+priv fn redirect_pred_edge(mut f: Func, p_blk: u32, old_dst: u32, new_dst: u32) -> bool {
+    let pi = p_blk.to_u64()
+    let pb = f.blocks[pi]
+    if pb.inst_len == 0 {
+        return false
+    }
+    let term = (pb.inst_start + pb.inst_len - 1).to_u64()
+    let op = f.ops[term]
+    let did = false
+    if op == Op.Br {
+        if f.arg0[term] == old_dst {
+            f.arg0[term] = new_dst
+            f.blocks[pi].succ0 = new_dst
+            did = true
+        }
+    } else if op == Op.CondBr {
+        if f.arg1[term] == old_dst {
+            f.arg1[term] = new_dst
+            f.blocks[pi].succ0 = new_dst
+            did = true
+        }
+        if f.aux[term] == old_dst {
+            f.aux[term] = new_dst
+            f.blocks[pi].succ1 = new_dst
+            did = true
+        }
+    } else if op == Op.Switch {
+        if f.arg1[term] == old_dst {
+            f.arg1[term] = new_dst
+            f.blocks[pi].succ0 = new_dst
+            did = true
+        }
+        let ax = f.aux[term].to_u64()
+        let ncases = f.aux_pool[ax].to_u64()
+        for k in 0..ncases {
+            if f.aux_pool[ax + 1 + k * 2 + 1] == old_dst {
+                f.aux_pool[ax + 1 + k * 2 + 1] = new_dst
+                did = true
+            }
+        }
+    }
+    did
+}
+
+/// Thread short-circuit boolean-diamond & Phi-switched join blocks, and fold 2-pred
+/// `Phi(Bool)` diamonds (`[1, P1], [0, P2]` -> direct `c` or `Xor(c, 1)`).
+priv fn run_jump_threading(mut f: Func, mut stats: OptStats) -> bool {
+    let any_changed = false
+
+    for _round in 0..3 {
+        let n = f.ops.len()
+        let nb = f.blocks.len()
+        if n == 0 || nb <= 1 {
+            break
+        }
+        let cfg = build_cfg(f)
+
+        // Precompute exact use classification so we never violate SSA dominance
+        let total_use = Vec.filled<u32>(n, 0)
+        let bad_out_use = Vec.filled<u8>(n, 0)
+        let uses_buf: Vec<u32> = []
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 {
+                continue
+            }
+            let ublk = f.inst_block[i]
+            if f.ops[i] == Op.Phi {
+                let np = f.arg0[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                for k in 0..np {
+                    let pb = f.aux_pool[ax + k * 2]
+                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                    if pv < n {
+                        total_use[pv] += 1
+                        let dblk = f.inst_block[pv]
+                        // A Phi use occurs at the end of incoming block `pb` (even when `ublk == dblk`).
+                        if pb != dblk {
+                            bad_out_use[pv] = 1
+                        }
+                    }
+                }
+            } else {
+                uses_buf.clear()
+                opt_collect_inst_uses(f, i, mut uses_buf)
+                for k in 0..uses_buf.len() {
+                    let u = uses_buf[k].to_u64()
+                    if u < n {
+                        total_use[u] += 1
+                        if f.inst_block[u] != ublk {
+                            bad_out_use[u] = 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Part A: Thread incoming constant-Phi edges `P -> J -> Dest`
+        let round_threaded = false
+        let blk_touched = Vec.filled<u8>(nb, 0)
+
+        for ri in 1..cfg.rpo.len() {
+            let j_blk = cfg.rpo[ri]
+            let ji = j_blk.to_u64()
+            if blk_touched[ji] != 0 {
+                continue
+            }
+            let p0 = cfg.pred_off[ji].to_u64()
+            let p1 = cfg.pred_off[ji + 1].to_u64()
+            if p1 - p0 < 2 {
+                continue
+            }
+            // Refuse to thread loop headers (any predecessor dominated by `j_blk`):
+            // prevents both loop-phi SSA dominance violations and irreducible CFGs!
+            let is_loop_hdr = for pi in p0..p1 {
+                if cfg_dominates(cfg, j_blk, cfg.pred_flat[pi]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_loop_hdr {
+                continue
+            }
+            let jb = f.blocks[ji]
+            if jb.inst_len < 2 {
+                continue
+            }
+            let start = jb.inst_start.to_u64()
+            let end = start + jb.inst_len.to_u64()
+            let term = end - 1
+            let top = f.ops[term]
+            if top != Op.CondBr && top != Op.Switch {
+                continue
+            }
+            if top == Op.CondBr {
+                let tb = f.arg1[term]
+                let fb = f.aux[term]
+                if tb == fb || tb == j_blk || fb == j_blk {
+                    continue
+                }
+            } else {
+                let def_b = f.arg1[term]
+                if def_b == j_blk {
+                    continue
+                }
+                let sw_ax = f.aux[term].to_u64()
+                let nc = f.aux_pool[sw_ax].to_u64()
+                let self_tgt = for k in 0..nc {
+                    if f.aux_pool[sw_ax + 1 + k * 2 + 1] == j_blk {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if self_tgt {
+                    continue
+                }
+            }
+
+            // Scan Phis at top of J
+            let phi_end = start
+            let j_has_bad_out_use = false
+            while phi_end < term && f.ops[phi_end] == Op.Phi {
+                if bad_out_use[phi_end] != 0 {
+                    j_has_bad_out_use = true
+                }
+                phi_end += 1
+            }
+            if phi_end == start {
+                continue
+            }
+
+            // Match optional 0..2 pure single-use condition derivation ops between Phis and term:
+            // kind: 0 = direct phi, 1 = trunc(phi), 2 = xor(phi, c), 3 = icmp(pred, phi, c),
+            //       4 = xor(trunc(phi), c)
+            let mid_cnt = term - phi_end
+            let cond_id = f.arg0[term]
+            let p_cond: u32 = INVALID_ID
+            let eval_kind: u8 = 0
+            let eval_const: u64 = 0
+            let eval_pred = ICmpPred.Eq
+            let eval_flip = false
+            let eval_trunc_ty = Ty.Bool
+
+            if mid_cnt == 0 {
+                if f.inst_block[cond_id.to_u64()] == j_blk && f.ops[cond_id.to_u64()] == Op.Phi {
+                    p_cond = cond_id
+                    eval_kind = 0
+                }
+            } else if mid_cnt == 1 {
+                let mid = phi_end
+                if mid.to_u32() == cond_id && total_use[mid] == 1 {
+                    let mop = f.ops[mid]
+                    if mop == Op.Trunc && f.tys[mid] == Ty.Bool {
+                        let s = f.arg0[mid]
+                        if f.inst_block[s.to_u64()] == j_blk && f.ops[s.to_u64()] == Op.Phi {
+                            p_cond = s
+                            eval_kind = 1
+                            eval_trunc_ty = Ty.Bool
+                        }
+                    } else if mop == Op.Xor && (f.aux[mid] == INVALID_ID || f.aux[mid] == 0) {
+                        let a0 = f.arg0[mid]
+                        let a1 = f.arg1[mid]
+                        if f.inst_block[a0.to_u64()] == j_blk && f.ops[a0.to_u64()] == Op.Phi && f.ops[a1.to_u64()] == Op.Const {
+                            p_cond = a0
+                            eval_kind = 2
+                            eval_const = f.consts[f.arg0[a1.to_u64()].to_u64()]
+                        } else if f.inst_block[a1.to_u64()] == j_blk && f.ops[a1.to_u64()] == Op.Phi && f.ops[a0.to_u64()] == Op.Const {
+                            p_cond = a1
+                            eval_kind = 2
+                            eval_const = f.consts[f.arg0[a0.to_u64()].to_u64()]
+                        }
+                    } else if mop == Op.ICmp && ((f.aux[mid] >> 8) & 0xff) == 0 {
+                        let a0 = f.arg0[mid]
+                        let a1 = f.arg1[mid]
+                        let pr = icmp_pred_from_u32(f.aux[mid] & 255)
+                        if f.inst_block[a0.to_u64()] == j_blk && f.ops[a0.to_u64()] == Op.Phi && f.ops[a1.to_u64()] == Op.Const {
+                            p_cond = a0
+                            eval_kind = 3
+                            eval_pred = pr
+                            eval_flip = false
+                            eval_const = f.consts[f.arg0[a1.to_u64()].to_u64()]
+                        } else if f.inst_block[a1.to_u64()] == j_blk && f.ops[a1.to_u64()] == Op.Phi && f.ops[a0.to_u64()] == Op.Const {
+                            p_cond = a1
+                            eval_kind = 3
+                            eval_pred = pr
+                            eval_flip = true
+                            eval_const = f.consts[f.arg0[a0.to_u64()].to_u64()]
+                        }
+                    }
+                }
+            } else if mid_cnt == 2 {
+                let m1 = phi_end
+                let m2 = phi_end + 1
+                if m2.to_u32() == cond_id && total_use[m1] == 1 && total_use[m2] == 1 && f.ops[m1] == Op.Trunc && f.tys[m1] == Ty.Bool && f.ops[m2] == Op.Xor && (f.aux[m2] == INVALID_ID || f.aux[m2] == 0) {
+                    let s = f.arg0[m1]
+                    if f.inst_block[s.to_u64()] == j_blk && f.ops[s.to_u64()] == Op.Phi {
+                        let a0 = f.arg0[m2]
+                        let a1 = f.arg1[m2]
+                        if a0 == m1.to_u32() && f.ops[a1.to_u64()] == Op.Const {
+                            p_cond = s
+                            eval_kind = 4
+                            eval_const = f.consts[f.arg0[a1.to_u64()].to_u64()]
+                            eval_trunc_ty = Ty.Bool
+                        } else if a1 == m1.to_u32() && f.ops[a0.to_u64()] == Op.Const {
+                            p_cond = s
+                            eval_kind = 4
+                            eval_const = f.consts[f.arg0[a0.to_u64()].to_u64()]
+                            eval_trunc_ty = Ty.Bool
+                        }
+                    }
+                }
+            }
+
+            if p_cond == INVALID_ID {
+                continue
+            }
+            let pty = f.tys[p_cond.to_u64()]
+            if !ty_is_int_or_ptr(pty) {
+                continue
+            }
+
+            // Collect predecessors of J to try threading (snapshot since we mutate Phis)
+            let preds: Vec<u32> = []
+            for pi in p0..p1 {
+                let pr = cfg.pred_flat[pi]
+                if pr != j_blk && !preds.contains(pr) {
+                    preds.push(pr)
+                }
+            }
+
+            let j_threaded = false
+            for k in 0..preds.len() {
+                let p_blk = preds[k]
+                if blk_touched[p_blk.to_u64()] != 0 {
+                    continue
+                }
+                let vin = phi_lookup_pred(f, p_cond.to_u64(), p_blk)
+                if vin == INVALID_ID || f.ops[vin.to_u64()] != Op.Const {
+                    continue
+                }
+                let raw_c = mask_val(f.consts[f.arg0[vin.to_u64()].to_u64()], pty)
+                let eval_ok = true
+                let res_c = raw_c
+                if eval_kind == 1 {
+                    res_c = mask_val(raw_c, eval_trunc_ty)
+                } else if eval_kind == 2 {
+                    res_c = mask_val(raw_c ^ eval_const, pty)
+                } else if eval_kind == 3 {
+                    let a_v = if eval_flip { eval_const } else { raw_c }
+                    let b_v = if eval_flip { raw_c } else { eval_const }
+                    match eval_icmp(eval_pred, pty, a_v, b_v) {
+                        .Some(v) => { res_c = v }
+                        .None => { eval_ok = false }
+                    }
+                } else if eval_kind == 4 {
+                    res_c = mask_val(mask_val(raw_c, eval_trunc_ty) ^ eval_const, eval_trunc_ty)
+                }
+                if !eval_ok {
+                    continue
+                }
+
+                let dst_blk: u32 = INVALID_ID
+                if top == Op.CondBr {
+                    dst_blk = if (res_c & 1) != 0 { f.arg1[term] } else { f.aux[term] }
+                } else {
+                    let def_b = f.arg1[term]
+                    dst_blk = def_b
+                    let sw_ax = f.aux[term].to_u64()
+                    let nc = f.aux_pool[sw_ax].to_u64()
+                    for ci in 0..nc {
+                        let cv = mask_val(f.consts[f.aux_pool[sw_ax + 1 + ci * 2].to_u64()], pty)
+                        if cv == res_c {
+                            dst_blk = f.aux_pool[sw_ax + 1 + ci * 2 + 1]
+                            break
+                        }
+                    }
+                }
+                if dst_blk == INVALID_ID || dst_blk == j_blk || blk_touched[dst_blk.to_u64()] != 0 {
+                    continue
+                }
+                if j_has_bad_out_use {
+                    // Sound when `dst_blk` is a 0-successor exit block (`Ret`/`Unreachable`) with no
+                    // non-Phi uses of `j_blk`: adding `p_blk -> dst_blk` creates ZERO paths to any
+                    // other block, preserving dominance of `j_blk` over all other uses!
+                    let di = dst_blk.to_u64()
+                    if cfg.succ_off[di + 1] != cfg.succ_off[di] {
+                        continue
+                    }
+                    let db = f.blocks[di]
+                    let d_start = db.inst_start.to_u64()
+                    let d_end = d_start + db.inst_len.to_u64()
+                    let dst_uses_j = false
+                    for didx in d_start..d_end {
+                        if (f.flags[didx] & INST_DEAD) != 0 || f.ops[didx] == Op.Phi {
+                            continue
+                        }
+                        uses_buf.clear()
+                        opt_collect_inst_uses(f, didx, mut uses_buf)
+                        for uk in 0..uses_buf.len() {
+                            if f.inst_block[uses_buf[uk].to_u64()] == j_blk {
+                                dst_uses_j = true
+                                break
+                            }
+                        }
+                        if dst_uses_j {
+                            break
+                        }
+                    }
+                    if dst_uses_j {
+                        continue
+                    }
+                }
+                if dst_blk == p_blk && block_has_phi(f, dst_blk.to_u64()) {
+                    continue
+                }
+                if !thread_redirect_phi_safe(f, p_blk, j_blk, dst_blk) {
+                    continue
+                }
+
+                if redirect_pred_edge(mut f, p_blk, j_blk, dst_blk) {
+                    thread_update_dst_phis(mut f, p_blk, j_blk, dst_blk)
+                    phi_remove_pred(mut f, j_blk, p_blk)
+                    blk_touched[p_blk.to_u64()] = 1
+                    blk_touched[dst_blk.to_u64()] = 1
+                    j_threaded = true
+                    round_threaded = true
+                    stats.insts_folded += 1
+                }
+            }
+            if j_threaded {
+                blk_touched[ji] = 1
+            }
+        }
+
+        if round_threaded {
+            any_changed = true
+            let cfg2 = build_cfg(f)
+            let blk_insts = extract_blk_insts(f)
+            let blk_keep = Vec.filled<u8>(nb, 0)
+            for ri in 0..cfg2.rpo.len() {
+                blk_keep[cfg2.rpo[ri].to_u64()] = 1
+            }
+            let val_fwd = Vec.filled<u32>(n, INVALID_ID)
+            let old_nb = f.blocks.len()
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+            if f.blocks.len() < old_nb {
+                stats.blocks_removed += old_nb - f.blocks.len()
+            }
+            continue
+        }
+
+        // Part B: Simplify 2-pred `Phi(Bool)` diamond `[1, Pt], [0, Pf]` -> `c` or `Xor(c, 1)`
+        let blk_insts = extract_blk_insts(f)
+        let blk_keep = Vec.filled<u8>(nb, 0)
+        for ri in 0..cfg.rpo.len() {
+            blk_keep[cfg.rpo[ri].to_u64()] = 1
+        }
+        let val_fwd = Vec.filled<u32>(n + 64, INVALID_ID)
+        let extra_b0: Vec<u32> = []
+        let b_changed = false
+
+        for ri in 1..cfg.rpo.len() {
+            let j_blk = cfg.rpo[ri]
+            let ji = j_blk.to_u64()
+            let p0 = cfg.pred_off[ji].to_u64()
+            let p1 = cfg.pred_off[ji + 1].to_u64()
+            if p1 - p0 != 2 {
+                continue
+            }
+            let jb = f.blocks[ji]
+            let start = jb.inst_start.to_u64()
+            let end = start + jb.inst_len.to_u64()
+            let insert_xors: Vec<u32> = []
+            for idx in start..end {
+                if f.ops[idx] != Op.Phi {
+                    break
+                }
+                if f.tys[idx] != Ty.Bool || f.arg0[idx] != 2 {
+                    continue
+                }
+                let ax = f.aux[idx].to_u64()
+                let pa = f.aux_pool[ax]
+                let va = f.aux_pool[ax + 1].to_u64()
+                let pb = f.aux_pool[ax + 2]
+                let vb = f.aux_pool[ax + 3].to_u64()
+                if f.ops[va] != Op.Const || f.ops[vb] != Op.Const {
+                    continue
+                }
+                let ca = f.consts[f.arg0[va].to_u64()] & 1
+                let cb = f.consts[f.arg0[vb].to_u64()] & 1
+                if ca == cb {
+                    continue
+                }
+                let pt = if ca == 1 { pa } else { pb }
+                let pf = if ca == 1 { pb } else { pa }
+
+                // Check if pt or pf is the dominating CondBr and the other is a single-pred Br(J)
+                let direct_c: u32 = INVALID_ID
+                let need_invert = false
+
+                let pt_b = f.blocks[pt.to_u64()]
+                let pf_b = f.blocks[pf.to_u64()]
+                let pt_term = (pt_b.inst_start + pt_b.inst_len - 1).to_u64()
+                let pf_term = (pf_b.inst_start + pf_b.inst_len - 1).to_u64()
+                let pf_pcnt = cfg.pred_off[pf.to_u64() + 1] - cfg.pred_off[pf.to_u64()]
+                let pt_pcnt = cfg.pred_off[pt.to_u64() + 1] - cfg.pred_off[pt.to_u64()]
+
+                if f.ops[pt_term] == Op.CondBr && pf_pcnt == 1 && f.ops[pf_term] == Op.Br && f.arg0[pf_term] == j_blk {
+                    if f.arg1[pt_term] == j_blk && f.aux[pt_term] == pf {
+                        direct_c = f.arg0[pt_term]
+                        need_invert = false
+                    } else if f.arg1[pt_term] == pf && f.aux[pt_term] == j_blk {
+                        direct_c = f.arg0[pt_term]
+                        need_invert = true
+                    }
+                } else if f.ops[pf_term] == Op.CondBr && pt_pcnt == 1 && f.ops[pt_term] == Op.Br && f.arg0[pt_term] == j_blk {
+                    if f.arg1[pf_term] == pt && f.aux[pf_term] == j_blk {
+                        direct_c = f.arg0[pf_term]
+                        need_invert = false
+                    } else if f.arg1[pf_term] == j_blk && f.aux[pf_term] == pt {
+                        direct_c = f.arg0[pf_term]
+                        need_invert = true
+                    }
+                }
+
+                if direct_c != INVALID_ID {
+                    let repl = if need_invert {
+                        let c1 = emit_b0_const(mut f, Ty.Bool, 1, mut val_fwd, mut extra_b0)
+                        let xr = raw_emit(mut f, j_blk, Op.Xor, Ty.Bool, direct_c, c1, 0)
+                        while val_fwd.len() <= xr.to_u64() { val_fwd.push(INVALID_ID) }
+                        insert_xors.push(xr)
+                        xr
+                    } else {
+                        direct_c
+                    }
+                    val_fwd[idx] = repl
+                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                    stats.insts_folded += 1
+                    b_changed = true
+                }
+            }
+            if !insert_xors.is_empty() {
+                let old_list = blk_insts[ji]
+                let new_list: Vec<u32> = Vec.with_capacity<u32>(old_list.len() + insert_xors.len())
+                let pos: u64 = 0
+                while pos < old_list.len() && f.ops[old_list[pos].to_u64()] == Op.Phi {
+                    new_list.push(old_list[pos])
+                    pos += 1
+                }
+                for xk in 0..insert_xors.len() {
+                    new_list.push(insert_xors[xk])
+                }
+                while pos < old_list.len() {
+                    new_list.push(old_list[pos])
+                    pos += 1
+                }
+                blk_insts[ji] = new_list
+            }
+        }
+
+        if b_changed {
+            any_changed = true
+            if !extra_b0.is_empty() {
+                let new_b0: Vec<u32> = []
+                let pos: u64 = 0
+                while pos < blk_insts[0].len() && f.ops[blk_insts[0][pos].to_u64()] == Op.Param {
+                    new_b0.push(blk_insts[0][pos])
+                    pos += 1
+                }
+                for k in 0..extra_b0.len() {
+                    new_b0.push(extra_b0[k])
+                }
+                while pos < blk_insts[0].len() {
+                    new_b0.push(blk_insts[0][pos])
+                    pos += 1
+                }
+                blk_insts[0] = new_b0
+            }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        } else {
+            break
+        }
+    }
+
+    any_changed
+}
+
+// ============================================================================
+// Wave G4d: Multi-Value AArch64 Sibling/Tail-Call Promotion
+// ============================================================================
+
+priv fn opt_ty_is_gpr(t: Ty) -> bool {
+    match t {
+        Ty.Bool | Ty.I8 | Ty.I16 | Ty.I32 | Ty.I64 | Ty.Ptr => true
+        _ => false
+    }
+}
+
+priv fn opt_ty_is_fpr(t: Ty) -> bool {
+    match t {
+        Ty.F32 | Ty.F64 | Ty.V128 => true
+        _ => false
+    }
+}
+
+priv fn opt_ty_is_subword(t: Ty) -> bool {
+    match t {
+        Ty.Bool | Ty.I8 | Ty.I16 => true
+        _ => false
+    }
+}
+
+/// Sound O(N) stack-slot escape analysis: returns `(any_slot_escaped, slot_derived)` where
+/// `slot_derived[i] == 1` iff SSA value `i` may hold an address derived from any `Op.SlotAddr`.
+/// Fails closed if `FrameAddr` is present or if the fixpoint does not converge within the cap.
+priv fn opt_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
+    let n = f.ops.len()
+    let derived = Vec.filled<u8>(n, 0)
+    let has_slot_addr = false
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.FrameAddr {
+            return (true, derived)
+        }
+        if f.ops[i] == Op.SlotAddr {
+            derived[i] = 1
+            has_slot_addr = true
+        }
+    }
+    if !has_slot_addr || f.slots.is_empty() {
+        return (false, derived)
+    }
+    let converged = for _iter in 0..16 {
+        let changed = false
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 || derived[i] != 0 {
+                continue
+            }
+            match f.ops[i] {
+                Op.PtrAdd | Op.Bitcast => {
+                    if derived[f.arg0[i].to_u64()] != 0 {
+                        derived[i] = 1
+                        changed = true
+                    }
+                }
+                Op.Select => {
+                    if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux[i].to_u64()] != 0 {
+                        derived[i] = 1
+                        changed = true
+                    }
+                }
+                Op.Phi => {
+                    let np = f.arg0[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..np {
+                        if derived[f.aux_pool[ax + k * 2 + 1].to_u64()] != 0 {
+                            derived[i] = 1
+                            changed = true
+                            break
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break true
+        }
+    } else {
+        false
+    }
+    if !converged {
+        return (true, derived)
+    }
+    let escaped = false
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        match f.ops[i] {
+            Op.Store | Op.AtomicRmw => {
+                if derived[f.arg1[i].to_u64()] != 0 {
+                    escaped = true
+                    break
+                }
+            }
+            Op.CmpXchg => {
+                let ax = f.aux[i].to_u64()
+                if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux_pool[ax].to_u64()] != 0 {
+                    escaped = true
+                    break
+                }
+            }
+            Op.PtrToInt => {
+                if derived[f.arg0[i].to_u64()] != 0 {
+                    escaped = true
+                    break
+                }
+            }
+            Op.VInsert => {
+                if derived[f.arg1[i].to_u64()] != 0 {
+                    escaped = true
+                    break
+                }
+            }
+            Op.Call | Op.TailCall => {
+                let nargs = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                for k in 0..nargs {
+                    if derived[f.aux_pool[ax + k].to_u64()] != 0 {
+                        escaped = true
+                        break
+                    }
+                }
+                if escaped { break }
+            }
+            Op.IndirectCall => {
+                let nargs = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                if derived[f.arg0[i].to_u64()] != 0 {
+                    escaped = true
+                    break
+                }
+                for k in 0..nargs {
+                    if derived[f.aux_pool[ax + 1 + k].to_u64()] != 0 {
+                        escaped = true
+                        break
+                    }
+                }
+                if escaped { break }
+            }
+            Op.Ret => {
+                let a0 = f.arg0[i]
+                let a1 = f.arg1[i]
+                if a0 != INVALID_ID {
+                    if a1 == INVALID_ID || a1 == 1 {
+                        if derived[a0.to_u64()] != 0 {
+                            escaped = true
+                            break
+                        }
+                    } else {
+                        for k in 0..a1.to_u64() {
+                            if derived[f.aux_pool[a0.to_u64() + k].to_u64()] != 0 {
+                                escaped = true
+                                break
+                            }
+                        }
+                        if escaped { break }
+                    }
+                }
+            }
+            Op.Intr => {
+                let intr = arch_intr_from_u32(f.arg0[i])
+                let safe_intr = intr == ArchIntr.LifetimeStart
+                    || intr == ArchIntr.LifetimeEnd
+                    || intr == ArchIntr.Memcpy
+                    || intr == ArchIntr.Memmove
+                    || intr == ArchIntr.Memset
+                    || intr == ArchIntr.Assume
+                if !safe_intr {
+                    let nargs = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..nargs {
+                        if derived[f.aux_pool[ax + k].to_u64()] != 0 {
+                            escaped = true
+                            break
+                        }
+                    }
+                    if escaped { break }
+                }
+            }
+            _ => {}
+        }
+    }
+    (escaped, derived)
+}
+
+priv fn opt_is_returns_twice_name(nm: str) -> bool {
+    nm == "setjmp" || nm == "_setjmp" || nm == "sigsetjmp" || nm == "__sigsetjmp"
+}
+
+priv fn opt_is_inline_llvm_name(nm: str) -> bool {
+    nm.starts_with("llvm.")
+}
+
+/// Promote eligible direct `Op.Call` instructions in strict tail position (scalar, void,
+/// or multi-value tuple return) to `Op.TailCall` when no stack slot escapes and caller/callee
+/// AArch64 ABIs match with 0 stack-passed outgoing arguments.
+priv fn promote_sibling_tail_calls(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    if f.blocks.is_empty() || f.sig_id == INVALID_ID || f.sig_id.to_u64() >= m.sigs.len() {
+        return false
+    }
+    let caller_sig = m.sigs[f.sig_id.to_u64()]
+    if caller_sig.is_vararg {
+        return false
+    }
+
+    // Never promote if caller contains any returns_twice call (`setjmp`)
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Call || f.ops[i] == Op.TailCall {
+            let sid = f.arg0[i].to_u64()
+            if sid < m.sigs.len() && opt_is_returns_twice_name(m.sigs[sid].name) {
+                return false
+            }
+        }
+    }
+
+    // Strict soundness: NO escaping stack slot anywhere in caller!
+    let (any_escaped, slot_derived) = opt_func_slot_escape(f)
+    if any_escaped {
+        return false
+    }
+
+    let caller_rtys = caller_sig.ret_tys
+    let promoted = false
+
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.inst_len < 2 {
+            continue
+        }
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        let term = end - 1
+        if f.ops[term] != Op.Ret {
+            continue
+        }
+
+        // Scan backwards past dead / ExtractResult / Lifetime / Assume to find candidate Call
+        let k = term
+        let call_idx: u64 = INVALID_ID.to_u64()
+        while k > start {
+            k -= 1
+            if (f.flags[k] & INST_DEAD) != 0 {
+                continue
+            }
+            let kop = f.ops[k]
+            if kop == Op.ExtractResult {
+                continue
+            }
+            if kop == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[k])
+                if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume {
+                    continue
+                }
+            }
+            if kop == Op.Call {
+                call_idx = k
+            }
+            break
+        }
+        if call_idx == INVALID_ID.to_u64() {
+            continue
+        }
+        if (f.flags[call_idx] & INST_NOTAIL) != 0 {
+            continue
+        }
+        let sid = f.arg0[call_idx].to_u64()
+        if sid >= m.sigs.len() {
+            continue
+        }
+        let callee_sig = m.sigs[sid]
+        if callee_sig.is_vararg || opt_is_inline_llvm_name(callee_sig.name) || opt_is_returns_twice_name(callee_sig.name) {
+            continue
+        }
+
+        // Verify all intermediate ExtractResults belong to `call_idx`
+        let mid_ok = for j in (call_idx + 1)..term {
+            if (f.flags[j] & INST_DEAD) != 0 {
+                continue
+            }
+            if f.ops[j] == Op.ExtractResult && f.arg0[j] != call_idx.to_u32() {
+                break false
+            }
+        } else {
+            true
+        }
+        if !mid_ok {
+            continue
+        }
+
+        // Verify sret compatibility
+        let nargs = f.arg1[call_idx].to_u64()
+        let ax = f.aux[call_idx].to_u64()
+        if caller_sig.sret_size != callee_sig.sret_size {
+            continue
+        }
+        if caller_sig.sret_size > 0 {
+            if nargs == 0 {
+                continue
+            }
+            let sret_arg = f.aux_pool[ax].to_u64()
+            if f.ops[sret_arg] != Op.Param || f.arg0[sret_arg] != 0 {
+                continue
+            }
+        }
+
+        // Verify 0 stack-passed outgoing arguments & no slot-derived arg
+        let gpr_args: u64 = 0
+        let fpr_args: u64 = 0
+        let args_ok = for ai in 0..nargs {
+            let av = f.aux_pool[ax + ai].to_u64()
+            if slot_derived[av] != 0 {
+                break false
+            }
+            if ai == 0 && callee_sig.sret_size > 0 {
+                continue
+            }
+            let aty = f.tys[av]
+            if opt_ty_is_gpr(aty) {
+                gpr_args += 1
+            } else if opt_ty_is_fpr(aty) {
+                fpr_args += 1
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if !args_ok || gpr_args > 8 || fpr_args > 8 {
+            continue
+        }
+
+        // Verify exact return value match between `call_idx` (+ ExtractResults) and `Op.Ret`
+        let ret_a0 = f.arg0[term]
+        let ret_a1 = f.arg1[term]
+        let callee_rtys = callee_sig.ret_tys
+        let callee_rty0 = f.tys[call_idx]
+        let ret_match = false
+        if ret_a0 == INVALID_ID {
+            ret_match = callee_rty0 == Ty.Void && callee_rtys.is_empty() && caller_rtys.is_empty()
+        } else if ret_a1 == INVALID_ID || ret_a1 == 1 {
+            if ret_a0 == call_idx.to_u32() && callee_rty0 != Ty.Void {
+                let c_n = if callee_rtys.is_empty() { 1 } else { callee_rtys.len() }
+                let f_n = caller_rtys.len()
+                if c_n == 1 && f_n == 1 {
+                    let ft = caller_rtys[0]
+                    let ct = if callee_rtys.is_empty() { callee_rty0 } else { callee_rtys[0] }
+                    let ext_ok = !opt_ty_is_subword(ft) || caller_sig.ret_ext == EXT_NONE || caller_sig.ret_ext == callee_sig.ret_ext
+                    let cls_ok = (opt_ty_is_gpr(ft) && opt_ty_is_gpr(ct) && ty_size(ft) == ty_size(ct))
+                        || (opt_ty_is_fpr(ft) && opt_ty_is_fpr(ct) && ty_size(ft) == ty_size(ct))
+                    ret_match = ext_ok && cls_ok
+                }
+            }
+        } else {
+            let nret = ret_a1.to_u64()
+            if nret == caller_rtys.len() && nret == callee_rtys.len() {
+                let gpr_r: u64 = 0
+                let fpr_r: u64 = 0
+                let all_ok = for ri in 0..nret {
+                    let rv = f.aux_pool[ret_a0.to_u64() + ri]
+                    if ri == 0 {
+                        if rv != call_idx.to_u32() {
+                            break false
+                        }
+                    } else {
+                        let rvu = rv.to_u64()
+                        if f.ops[rvu] != Op.ExtractResult || f.arg0[rvu] != call_idx.to_u32() || f.arg1[rvu] != ri.to_u32() {
+                            break false
+                        }
+                    }
+                    let ft = caller_rtys[ri]
+                    let ct = callee_rtys[ri]
+                    if opt_ty_is_gpr(ft) && opt_ty_is_gpr(ct) && ty_size(ft) == ty_size(ct) {
+                        gpr_r += 1
+                    } else if opt_ty_is_fpr(ft) && opt_ty_is_fpr(ct) && ty_size(ft) == ty_size(ct) {
+                        fpr_r += 1
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                ret_match = all_ok && gpr_r <= 8 && fpr_r <= 8
+            }
+        }
+        if !ret_match {
+            continue
+        }
+
+        f.ops[call_idx] = Op.TailCall
+        f.flags[call_idx] = f.flags[call_idx] | INST_TAIL
+        stats.insts_folded += 1
+        promoted = true
+    }
+
+    promoted
 }
