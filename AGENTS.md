@@ -11,17 +11,19 @@ oxozone/
 ├── ir.blood              # Flat SoA OzoIR data model, fail-closed verifier, exact IR dump
 ├── llvm_parse.blood      # Zero-alloc LLVM IR parser & legalizer (i128, V256/V512->NxV128)
 ├── opt_mid.blood         # Vector SROA/mem2reg, copy forwarding, Click-Cooper, KnownBits, loops
-├── lto_thin.blood        # Zero-bitcode ThinLTO: binding edge plans, machine cost, specialization
-├── codegen_a64.blood     # TPDE-style 2-sweep AArch64 liveness, lifetime-hole regalloc, isel
+├── lto_thin.blood        # Zero-bitcode ThinLTO: binding edges, contracts, agg projection, plan gate
+├── ml_policy.blood       # Deterministic pure-integer Q10 neural branch-hotness MLP ("Zero-Profile PGO")
+├── codegen_a64.blood     # TPDE-style 2-sweep AArch64 backend, loop-region splitting, verify_alloc
 ├── aarch64_enc.blood     # Pure Armv8.2/LSE/NEON/SHA-256 AArch64 instruction encoder
 ├── compiled_unit.blood   # Frozen pre-BIR CompiledUnit atoms & relocations
 ├── macho.blood           # Relocatable ARM64 Mach-O .o emitter
 ├── macho_exe.blood       # Zero-ld closed-world ARM64 MH_EXECUTE linker + ad-hoc codesign
 ├── batch.blood           # In-process parallel fork batch driver
-├── main.blood            # CLI driver (`-c`, `--batch`, `--lto thin`, `--direct-exe`, `--time`)
+├── main.blood            # CLI driver (`-c`, `--batch`, `--lto thin`, `--direct-exe`, `--verify-alloc`, `--stress-regs`, `--ml-branch`)
 ├── *_tests.blood         # Unit, FileCheck-style codegen, interpreter, and clang-diff suites
+├── ml/                   # Branch profiler runtime, 6-fold LOAO-CV trainer, weights & CV report
 ├── bench/                # bench.py (compute+selfhost) & macro_bench.py (6 Blood apps, 785 shards)
-├── fuzz/                 # diff_fuzz.py (5-mode dual-poisoned) & z3_tv.py (scalar/V128/loop SMT)
+├── fuzz/                 # diff_fuzz.py (5-mode dual-poisoned) & z3_tv.py (scalar/V128/bounds/loop SMT)
 ├── notes/                # Chronological rung index (notes/README.md) & disassembly reports
 ├── runs/                 # Append-only index.jsonl & macro_index.jsonl ledgers
 └── docs/                 # spec.md & linking-lto-spec.md
