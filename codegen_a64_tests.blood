@@ -8655,3 +8655,135 @@ int main(void) {
 
 
 
+
+@target(os: "macos")
+test "wave_i2_call_slot_and_agg_proj_codegen_clang_parity" {
+    provide { std.sys.Host } {
+        let ll = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.trap() noreturn
+
+; 208B struct producer (noinline) with bounds check BEFORE an undemanded store
+define hidden fastcc void @i2_make_row208(ptr noalias nonnull sret([26 x i64]) align 8 %out, ptr noalias nonnull readonly %buf, i64 %len, i64 %idx) noinline {
+entry:
+  %p0 = getelementptr inbounds i8, ptr %out, i64 0
+  store i64 %idx, ptr %p0, align 8
+  %p96 = getelementptr inbounds i8, ptr %out, i64 96
+  %ep = getelementptr inbounds i8, ptr %buf, i64 %idx
+  store ptr %ep, ptr %p96, align 8
+  %p104 = getelementptr inbounds i8, ptr %out, i64 104
+  %rem = sub i64 %len, %idx
+  store i64 %rem, ptr %p104, align 8
+  %bad = icmp ugt i64 %idx, %len
+  br i1 %bad, label %trap_bb, label %ok_bb
+trap_bb:
+  call void @llvm.trap()
+  unreachable
+ok_bb:
+  ; Undemanded tail stores after trap check
+  %p160 = getelementptr inbounds i8, ptr %out, i64 160
+  store i64 777, ptr %p160, align 8
+  %p200 = getelementptr inbounds i8, ptr %out, i64 200
+  store i64 888, ptr %p200, align 8
+  ret void
+}
+
+; Consumer reading ONLY [96, 112) = (ptr, i64) out of 208B
+define hidden fastcc i64 @i2_consume_row208(ptr noalias nonnull readonly align 8 %row, i64 %scale) noinline {
+entry:
+  %pp = getelementptr inbounds i8, ptr %row, i64 96
+  %p = load ptr, ptr %pp, align 8
+  %pl = getelementptr inbounds i8, ptr %row, i64 104
+  %l = load i64, ptr %pl, align 8
+  %b0 = load i8, ptr %p, align 1
+  %b0z = zext i8 %b0 to i64
+  %m = mul i64 %l, %scale
+  %res = add i64 %b0z, %m
+  ret i64 %res
+}
+
+; Caller: sret %tmp -> memcpy(%dst, %tmp, 208) -> lifetime.end -> i2_consume_row208(%dst)
+define i64 @i2_caller_row208(ptr %buf, i64 %len, i64 %idx, i64 %scale) {
+entry:
+  %tmp = alloca [26 x i64], align 8
+  %dst = alloca [26 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 208, ptr %tmp)
+  call fastcc void @i2_make_row208(ptr sret([26 x i64]) align 8 %tmp, ptr %buf, i64 %len, i64 %idx)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst, ptr nonnull align 8 %tmp, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %tmp)
+  %r = call fastcc i64 @i2_consume_row208(ptr %dst, i64 %scale)
+  ret i64 %r
+}
+
+; Direct-load-only 64B projection caller
+define i64 @i2_caller_direct64(ptr %buf, i64 %len, i64 %idx) {
+entry:
+  %tmp = alloca [26 x i64], align 8
+  %dst = alloca [26 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 208, ptr %tmp)
+  call fastcc void @i2_make_row208(ptr sret([26 x i64]) align 8 %tmp, ptr %buf, i64 %len, i64 %idx)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst, ptr nonnull align 8 %tmp, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %tmp)
+  %p0 = getelementptr inbounds i8, ptr %dst, i64 0
+  %a = load i64, ptr %p0, align 8
+  %p104 = getelementptr inbounds i8, ptr %dst, i64 104
+  %b = load i64, ptr %p104, align 8
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+"""
+        let m = parse_llvm_ir(ll)?
+        let st = optimize_module_with_stats(mut m, 3)
+        assert st.call_slots_elided >= 2
+        assert st.agg_proj_prods == 2
+        assert st.agg_proj_cons == 1
+        assert st.agg_proj_sites == 2
+        // Both callers MUST have 0 stack slots and 0 memmove/memcpy relocs!
+        assert m.funcs[2].slots.len() == 0
+        assert m.funcs[3].slots.len() == 0
+
+        let empty_s: Set<str> = Set.new()
+        let cf2 = compile_func_checked(m, m.funcs[2], empty_s, empty_s, CompileOpts { verify_alloc: true, stress_regs: 0 })
+        assert cf2.is_ok()
+        if cf2 is .Ok((_code2, relocs2)) {
+            for ri in 0..relocs2.len() {
+                assert relocs2[ri].sym_name != "memmove" && relocs2[ri].sym_name != "memcpy"
+            }
+        }
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern int64_t i2_caller_row208(const uint8_t *buf, int64_t len, int64_t idx, int64_t scale);
+extern int64_t i2_caller_direct64(const uint8_t *buf, int64_t len, int64_t idx);
+
+int main(void) {
+    uint8_t data[16] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160};
+    int64_t r0 = i2_caller_row208(data, 16, 3, 7);
+    int64_t r1 = i2_caller_direct64(data, 16, 5);
+    // Verify trap preservation: idx=20 > len=16 MUST trap in child process!
+    pid_t pid = fork();
+    int trapped = 0;
+    if (pid == 0) {
+        volatile int64_t x = i2_caller_row208(data, 16, 20, 7);
+        _exit((int)(x & 1));
+    } else if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        trapped = WIFSIGNALED(status) ? 1 : 0;
+    }
+    printf("%lld %lld trap=%d\\n", (long long)r0, (long long)r1, trapped);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("ozo-i2-agg-proj", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 0 })?
+    }
+}

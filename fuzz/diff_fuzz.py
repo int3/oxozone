@@ -2041,7 +2041,66 @@ declare hidden i64 @read_int_tls()
 declare hidden i64 @i1_narrow_leaf(i64, i64)
 declare hidden i64 @i1_cold_slow(i64)
 declare hidden i64 @i1_cold_site_only(i64)
+declare hidden fastcc void @i2_make_row208(ptr sret([26 x i64]) align 8, ptr, i64, i64)
+declare hidden fastcc i64 @i2_consume_row208(ptr, i64)
+declare hidden fastcc void @i2_selfref_cap_prod(ptr sret([8 x i64]) align 8, i64)
+declare hidden void @i2_mutate_cap_glob()
+declare hidden fastcc void @i2_moved_callee_prod(ptr sret([8 x i64]) align 8, i64)
+declare hidden i64 @i2_second_caller_s3(i64)
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+@i2_row_buf = hidden constant [16 x i8] [
+  i8 11, i8 23, i8 37, i8 53, i8 71, i8 89, i8 101, i8 113,
+  i8 127, i8 139, i8 149, i8 163, i8 179, i8 191, i8 199, i8 211
+], align 8
+
+; Wave I2 caller exercising sret -> memcpy -> partial-read consumer & direct-load projection!
+define hidden i64 @i2_rowview_caller(i64 %idx, i64 %scale) noinline {{
+entry:
+  %tmp = alloca [26 x i64], align 8
+  %dst = alloca [26 x i64], align 8
+  %idx_m = and i64 %idx, 15
+  call void @llvm.lifetime.start.p0(i64 208, ptr %tmp)
+  call fastcc void @i2_make_row208(ptr sret([26 x i64]) align 8 %tmp, ptr @i2_row_buf, i64 16, i64 %idx_m)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst, ptr nonnull align 8 %tmp, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %tmp)
+  %r0 = call fastcc i64 @i2_consume_row208(ptr %dst, i64 %scale)
+  %tmp2 = alloca [26 x i64], align 8
+  %dst2 = alloca [26 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 208, ptr %tmp2)
+  call fastcc void @i2_make_row208(ptr sret([26 x i64]) align 8 %tmp2, ptr @i2_row_buf, i64 16, i64 %idx_m)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst2, ptr nonnull align 8 %tmp2, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %tmp2)
+  %p16 = getelementptr inbounds i8, ptr %dst2, i64 16
+  %v16 = load i64, ptr %p16, align 8
+  %p168 = getelementptr inbounds i8, ptr %dst2, i64 168
+  %v168 = load i64, ptr %p168, align 8
+  %sum = add i64 %r0, %v16
+  %out = xor i64 %sum, %v168
+  ; Bug #1/#2 fuzzer closure: self-referential + global-capturing sret producer WITHOUT lifetime.end!
+  %cap_tmp = alloca [8 x i64], align 8
+  %cap_dst = alloca [8 x i64], align 8
+  call fastcc void @i2_selfref_cap_prod(ptr sret([8 x i64]) align 8 %cap_tmp, i64 %idx)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %cap_dst, ptr nonnull align 8 %cap_tmp, i64 64, i1 false)
+  call void @i2_mutate_cap_glob()
+  %cap_ip = load ptr, ptr %cap_dst, align 8
+  %cap_v16 = load i64, ptr %cap_ip, align 8
+  %cap_p8 = getelementptr inbounds i8, ptr %cap_dst, i64 8
+  %cap_v8 = load i64, ptr %cap_p8, align 8
+  %cap_mix = xor i64 %cap_v16, %cap_v8
+  ; Bug #3 fuzzer closure: 3-shard F(s0) -> P(s1, also called from s3) -> H(s2, 1-callsite move-eligible)!
+  %mv_s = alloca [8 x i64], align 8
+  call fastcc void @i2_moved_callee_prod(ptr sret([8 x i64]) align 8 %mv_s, i64 %scale)
+  %mv_v0 = load i64, ptr %mv_s, align 8
+  %mv_s3 = call i64 @i2_second_caller_s3(i64 %scale)
+  %out1 = xor i64 %out, %cap_mix
+  %out2 = add i64 %out1, %mv_v0
+  %out3 = xor i64 %out2, %mv_s3
+  ret i64 %out3
+}}
 
 @i1_vec_seed = hidden constant [8 x i64] [
   i64 {i1_v[0]}, i64 {i1_v[1]}, i64 {i1_v[2]}, i64 {i1_v[3]},
@@ -2224,12 +2283,16 @@ entry:
   %r_tls0 = xor i64 %r_tls_main, %r_thr
   %r_tls = xor i64 %r_tls0, %r_itls
 
-  ; Wave I1 dual-poisoned (0x55 / 0xAA) cross-shard contract stress check (fast + slow paths)!
+  ; Wave I1 + I2 dual-poisoned (0x55 / 0xAA) cross-shard contract & agg-proj stress check!
   %pz55 = call i64 @i1_poison_stack(i8 85)
   %i1_fast = call i64 @i1_contract_caller(i64 0, i64 %s1, i64 %s2, i64 %s3, i64 %r_ae, i64 %pz55)
+  %i2_r55 = call i64 @i2_rowview_caller(i64 %s1, i64 {i1_k1})
   %pzAA = call i64 @i1_poison_stack(i8 -86)
   %i1_slow = call i64 @i1_contract_caller(i64 1, i64 %s1, i64 %s2, i64 %s3, i64 %r_ae, i64 %pzAA)
-  %i1_mix = xor i64 %i1_fast, %i1_slow
+  %i2_rAA = call i64 @i2_rowview_caller(i64 %s2, i64 {i1_k2})
+  %i1_m0 = xor i64 %i1_fast, %i1_slow
+  %i1_m1 = xor i64 %i2_r55, %i2_rAA
+  %i1_mix = xor i64 %i1_m0, %i1_m1
 
   ; Global ctors accumulator
   %ctors = load i64, ptr @g_ctor_acc, align 8
@@ -2274,6 +2337,40 @@ declare hidden i64 @scc3_b(i64, i64)
 declare hidden i64 @scc2_q(i64, i64)
 declare hidden i64 @tiny_clone_a(i64)
 declare hidden i64 @i1_std_clobber(i64)
+declare hidden i64 @i2_sole_move_helper(i64)
+@i2_cap_glob = internal global ptr null, align 8
+
+; Bug #1/#2 fuzzer closure: stores interior pointer into aggregate AND captures sret to global!
+define hidden fastcc void @i2_selfref_cap_prod(ptr sret([8 x i64]) align 8 %out, i64 %x) noinline {{
+entry:
+  %p16 = getelementptr inbounds i8, ptr %out, i64 16
+  %v16 = add i64 %x, {i1_k2}
+  store i64 %v16, ptr %p16, align 8
+  %p8 = getelementptr inbounds i8, ptr %out, i64 8
+  %v8 = xor i64 %x, {i1_k1}
+  store i64 %v8, ptr %p8, align 8
+  store ptr %p16, ptr %out, align 8
+  store ptr %out, ptr @i2_cap_glob, align 8
+  ret void
+}}
+
+define hidden void @i2_mutate_cap_glob() noinline {{
+entry:
+  %p = load ptr, ptr @i2_cap_glob, align 8
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  store i64 31337, ptr %p8, align 8
+  ret void
+}}
+
+; Bug #3 fuzzer closure: 64B sret producer calling 1-callsite move-eligible helper @i2_sole_move_helper!
+define hidden fastcc void @i2_moved_callee_prod(ptr noalias nonnull sret([8 x i64]) align 8 %out, i64 %x) noinline {{
+entry:
+  %h = call i64 @i2_sole_move_helper(i64 %x)
+  store i64 %h, ptr %out, align 8
+  %p56 = getelementptr inbounds i8, ptr %out, i64 56
+  store i64 77, ptr %p56, align 8
+  ret void
+}}
 
 ; Wave I1 CC_LEAF_NARROW candidate (small noinline leaf across shards!)
 define hidden i64 @i1_narrow_leaf(i64 %a, i64 %b) noinline {{
@@ -2292,6 +2389,28 @@ entry:
   %y = add i64 %x, {i1_k2}
   %r = tail call i64 @i1_std_clobber(i64 %y)
   ret i64 %r
+}}
+
+; Wave I2 208B sret producer across shards (noinline)
+define hidden fastcc void @i2_make_row208(ptr noalias nonnull sret([26 x i64]) align 8 %out, ptr noalias nonnull readonly %buf, i64 %len, i64 %idx) noinline {{
+entry:
+  %p0 = getelementptr inbounds i8, ptr %out, i64 0
+  store i64 %idx, ptr %p0, align 8
+  %p16 = getelementptr inbounds i8, ptr %out, i64 16
+  %v16 = mul i64 %idx, {i1_k1}
+  store i64 %v16, ptr %p16, align 8
+  %p96 = getelementptr inbounds i8, ptr %out, i64 96
+  %ep = getelementptr inbounds i8, ptr %buf, i64 %idx
+  store ptr %ep, ptr %p96, align 8
+  %p104 = getelementptr inbounds i8, ptr %out, i64 104
+  %rem = sub i64 %len, %idx
+  store i64 %rem, ptr %p104, align 8
+  %p168 = getelementptr inbounds i8, ptr %out, i64 168
+  %v168 = add i64 %rem, {i1_k2}
+  store i64 %v168, ptr %p168, align 8
+  %p200 = getelementptr inbounds i8, ptr %out, i64 200
+  store i64 98765, ptr %p200, align 8
+  ret void
 }}
 
 define internal void @ctor_s1() {{
@@ -2468,6 +2587,29 @@ entry:
   ret i64 %out
 }}
 
+; Wave I2 partial-read consumer reading ONLY [96, 112) = (ptr, i64) out of 208B RowView!
+define hidden fastcc i64 @i2_consume_row208(ptr noalias nonnull readonly align 8 %row, i64 %scale) noinline {{
+entry:
+  %pp = getelementptr inbounds i8, ptr %row, i64 96
+  %p = load ptr, ptr %pp, align 8
+  %pl = getelementptr inbounds i8, ptr %row, i64 104
+  %l = load i64, ptr %pl, align 8
+  %b0 = load i8, ptr %p, align 1
+  %b0z = zext i8 %b0 to i64
+  %m = mul i64 %l, %scale
+  %res = add i64 %b0z, %m
+  ret i64 %res
+}}
+
+; Bug #3 fuzzer closure: single-callsite move-eligible helper called ONLY by @i2_moved_callee_prod!
+define hidden i64 @i2_sole_move_helper(i64 %x) {{
+entry:
+  %a = mul i64 %x, {i1_k1}
+  %b = add i64 %a, {i1_k2}
+  %c = xor i64 %b, 12345
+  ret i64 %c
+}}
+
 define internal void @ctor_s2() {{
 entry:
   %cur = load i64, ptr @g_ctor_acc, align 8
@@ -2604,6 +2746,19 @@ entry:
 @llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 65535, ptr @ctor_s3, ptr null }}]
 
 declare hidden i64 @scc3_a(i64, i64)
+declare hidden fastcc void @i2_moved_callee_prod(ptr sret([8 x i64]) align 8, i64)
+
+; Second cross-shard caller of @i2_moved_callee_prod (reading full/different field)
+define hidden i64 @i2_second_caller_s3(i64 %x) noinline {{
+entry:
+  %s = alloca [8 x i64], align 8
+  call fastcc void @i2_moved_callee_prod(ptr sret([8 x i64]) align 8 %s, i64 %x)
+  %v0 = load i64, ptr %s, align 8
+  %p56 = getelementptr inbounds i8, ptr %s, i64 56
+  %v56 = load i64, ptr %p56, align 8
+  %r = add i64 %v0, %v56
+  ret i64 %r
+}}
 
 @i1_std_keep = hidden constant [1 x ptr] [ptr @i1_std_clobber], align 8
 

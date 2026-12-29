@@ -32,6 +32,11 @@ pub struct LtoStats {
     pub inlined_cross_shard: u64
     pub cc_leaf_narrow_fns: u64
     pub cc_preserve_most_fns: u64
+    pub call_slots_elided: u64
+    pub agg_proj_prods: u64
+    pub agg_proj_cons: u64
+    pub agg_proj_sites: u64
+    pub agg_bytes_saved: u64
     pub parse_ns: u64
     pub plan_ns: u64
     pub opt_codegen_ns: u64
@@ -52,6 +57,11 @@ pub fn lto_stats_new() -> LtoStats {
         inlined_cross_shard: 0,
         cc_leaf_narrow_fns: 0,
         cc_preserve_most_fns: 0,
+        call_slots_elided: 0,
+        agg_proj_prods: 0,
+        agg_proj_cons: 0,
+        agg_proj_sites: 0,
+        agg_bytes_saved: 0,
         parse_ns: 0,
         plan_ns: 0,
         opt_codegen_ns: 0,
@@ -100,6 +110,7 @@ priv struct LtoFnInfo {
     writes_mem: bool
     effects: u32
     desc_ro_nocap_mask: u64
+    arg_nocapture_mask: u64
     is_leaf: bool
     noncold_calls: u32
     cost: OptFuncCost
@@ -159,6 +170,7 @@ priv struct LtoPhase2Work {
     approved_edges: Map<u64, u8>
     out_unit: Option<CompiledUnit>
     out_inlines: u64
+    out_call_slots_elided: u64
     out_err: str
 }
 
@@ -176,6 +188,7 @@ priv fn lto_clone_sig(s: Sig) -> Sig {
         is_fastcc: s.is_fastcc,
         is_vararg: s.is_vararg,
         sret_size: s.sret_size,
+        sret_align: s.sret_align,
         effects: s.effects,
         is_cold: s.is_cold,
         is_noreturn: s.is_noreturn,
@@ -1000,6 +1013,16 @@ priv fn lto_propagate_summaries_to_sigs(
                     modules[uid].sigs[si].effects = modules[uid].sigs[si].effects & info.effects
                     if info.linkage != Linkage.LinkonceOdr && info.linkage != Linkage.Appending {
                         modules[uid].sigs[si].desc_ro_nocap_mask = modules[uid].sigs[si].desc_ro_nocap_mask | info.desc_ro_nocap_mask
+                        modules[uid].sigs[si].arg_nocapture_mask = modules[uid].sigs[si].arg_nocapture_mask | info.arg_nocapture_mask
+                    }
+                }
+                let duid = info.uid.to_u64()
+                let dfi = info.fi.to_u64()
+                let dsid = modules[duid].funcs[dfi].sig_id
+                if dsid != INVALID_ID && dsid.to_u64() < modules[duid].sigs.len() {
+                    let def_sret_al = modules[duid].sigs[dsid.to_u64()].sret_align
+                    if def_sret_al > modules[uid].sigs[si].sret_align && modules[uid].sigs[si].sret_size > 0 {
+                        modules[uid].sigs[si].sret_align = def_sret_al
                     }
                 }
             }
@@ -1347,7 +1370,7 @@ priv fn lto_phase2_one(
     copts: CompileOpts,
 ) needs { std.sys.Fs } {
     if opt_level > 0 {
-        let (_st, cross_inlines) = optimize_module_thin_lto(
+        let (st, cross_inlines) = optimize_module_thin_lto(
             mut work.m,
             opt_level,
             work.preopt_flags.view_of(),
@@ -1358,6 +1381,7 @@ priv fn lto_phase2_one(
             work.approved_edges,
         )
         work.out_inlines = cross_inlines
+        work.out_call_slots_elided = st.call_slots_elided
     }
 
     let cu = match compile_module_to_compiled_unit_checked(work.m, work.uid, work.path, copts) {
@@ -1554,6 +1578,7 @@ priv fn lto_thin_compile_to_units(
                 writes_mem: true,
                 effects: sig_eff,
                 desc_ro_nocap_mask: 0,
+                arg_nocapture_mask: 0,
                 is_leaf: false,
                 noncold_calls: 0,
                 cost: opt_func_cost_empty(),
@@ -1859,22 +1884,27 @@ priv fn lto_thin_compile_to_units(
     // (O(total sigs) instead of O(F * S) inside the SCC loop!).
     let mod_sig_target: Vec<Vec<u32>> = Vec.with_capacity(modules.len())
     let mod_sig_desc_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
+    let mod_sig_nocap_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
     for uid in 0..modules.len() {
         let nsigs = modules[uid].sigs.len()
         let tgts: Vec<u32> = Vec.with_capacity(nsigs)
         let masks: Vec<u64> = Vec.with_capacity(nsigs)
+        let ncmasks: Vec<u64> = Vec.with_capacity(nsigs)
         for si in 0..nsigs {
             let csig = modules[uid].sigs[si]
             let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, csig.name)
             tgts.push(tgt)
             if tgt != INVALID_ID && fns[tgt.to_u64()].live {
                 masks.push(0)
+                ncmasks.push(0)
             } else {
                 masks.push(csig.desc_ro_nocap_mask | (csig.arg_readonly_mask & csig.arg_nocapture_mask))
+                ncmasks.push(csig.arg_nocapture_mask | csig.desc_ro_nocap_mask)
             }
         }
         mod_sig_target.push(move tgts)
         mod_sig_desc_masks.push(move masks)
+        mod_sig_nocap_masks.push(move ncmasks)
     }
 
     for sid in 0..sccs.len() {
@@ -1946,14 +1976,89 @@ priv fn lto_thin_compile_to_units(
                                     let tinfo = fns[tgt.to_u64()]
                                     if !tinfo.is_weak && tinfo.linkage != Linkage.LinkonceOdr && tinfo.linkage != Linkage.Appending {
                                         mod_sig_desc_masks[uid][csid] = tinfo.desc_ro_nocap_mask
+                                        mod_sig_nocap_masks[uid][csid] = tinfo.arg_nocapture_mask
                                     } else {
                                         mod_sig_desc_masks[uid][csid] = 0
+                                        mod_sig_nocap_masks[uid][csid] = 0
                                     }
                                 }
                             }
                         }
                     }
-                    fns[gid].desc_ro_nocap_mask = opt_analyze_func_desc_ro_nocap(f_ref, mod_sig_desc_masks[uid].view_of())
+                    let dm = opt_analyze_func_desc_ro_nocap(f_ref, mod_sig_desc_masks[uid].view_of())
+                    let ncm = opt_analyze_func_nocapture(f_ref, mod_sig_nocap_masks[uid].view_of()) | dm
+                    fns[gid].desc_ro_nocap_mask = dm
+                    fns[gid].arg_nocapture_mask = ncm
+                }
+            }
+        }
+        // Sound greatest-fixpoint nocapture summary for recursive / multi-node SCCs (size <= 256, non-weak).
+        if (mems.len() > 1 || (mems.len() == 1 && fns[mems[0].to_u64()].in_recursive_scc)) && mems.len() <= 256 {
+            let scc_ok = true
+            for k in 0..mems.len() {
+                let g = mems[k].to_u64()
+                if fns[g].is_weak || fns[g].linkage == Linkage.LinkonceOdr || fns[g].linkage == Linkage.Appending {
+                    scc_ok = false
+                    break
+                }
+            }
+            if scc_ok {
+                let scc_nc = Vec.filled<u64>(mems.len(), 0)
+                for k in 0..mems.len() {
+                    let g = mems[k].to_u64()
+                    let f_ref = modules[fns[g].uid.to_u64()].funcs[fns[g].fi.to_u64()]
+                    let pm: u64 = 0
+                    for ii in 0..f_ref.ops.len() {
+                        if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Param && f_ref.tys[ii] == Ty.Ptr {
+                            let p = f_ref.arg0[ii].to_u64()
+                            if p < 64 {
+                                pm = pm | (1u64 << p)
+                            }
+                        }
+                    }
+                    scc_nc[k] = pm
+                }
+                let scc_conv = false
+                for _iter in 0..6 {
+                    // Publish current SCC guesses temporarily onto fns[g].arg_nocapture_mask
+                    for k in 0..mems.len() {
+                        fns[mems[k].to_u64()].arg_nocapture_mask = scc_nc[k]
+                    }
+                    let changed = false
+                    for k in 0..mems.len() {
+                        let g = mems[k].to_u64()
+                        let uid = fns[g].uid.to_u64()
+                        let f_ref = modules[uid].funcs[fns[g].fi.to_u64()]
+                        let nsigs = mod_sig_target[uid].len()
+                        for ii in 0..f_ref.ops.len() {
+                            if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Call {
+                                let csid = f_ref.arg0[ii].to_u64()
+                                if csid < nsigs {
+                                    let tgt = mod_sig_target[uid][csid]
+                                    if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                                        let tinfo = fns[tgt.to_u64()]
+                                        if !tinfo.is_weak && tinfo.linkage != Linkage.LinkonceOdr && tinfo.linkage != Linkage.Appending {
+                                            mod_sig_nocap_masks[uid][csid] = tinfo.arg_nocapture_mask
+                                        } else {
+                                            mod_sig_nocap_masks[uid][csid] = 0
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let new_nc = opt_analyze_func_nocapture(f_ref, mod_sig_nocap_masks[uid].view_of()) & scc_nc[k]
+                        if new_nc != scc_nc[k] {
+                            scc_nc[k] = new_nc
+                            changed = true
+                        }
+                    }
+                    if !changed {
+                        scc_conv = true
+                        break
+                    }
+                }
+                for k in 0..mems.len() {
+                    fns[mems[k].to_u64()].arg_nocapture_mask = if scc_conv { scc_nc[k] } else { 0 }
                 }
             }
         }
@@ -2680,6 +2785,714 @@ priv fn lto_thin_compile_to_units(
     }
 
     // ------------------------------------------------------------------------
+    // 6.25. Wave I2 — Call-Slot Pre-Pass + Consumer-Driven Whole-Program Aggregate Specialization
+    // ------------------------------------------------------------------------
+    if opt_level >= 2 {
+        let orig_num_gfns = num_gfns
+
+        // Pre-pass I2.1 (`run_call_slot_opt`) on live non-cold callers so `sret %tmp -> memcpy(%dst, %tmp)`
+        // collapses to `sret %dst` BEFORE whole-program demand scanning sees `%dst`!
+        let cs_pre_stats = opt_stats_new()
+        let compacted_callers = Vec.filled<bool>(orig_num_gfns, false)
+        for gid in 0..orig_num_gfns {
+            let info = fns[gid]
+            if !info.live || info.is_cold {
+                continue
+            }
+            let uid = info.uid.to_u64()
+            let fi = info.fi.to_u64()
+            let f = std.mem.replace(mut modules[uid].funcs[fi], func_new(""))
+            if run_call_slot_opt(modules[uid], mut f, mut cs_pre_stats) {
+                fns[gid].inst_count = f.ops.len().to_u32()
+                compacted_callers[gid] = true
+            }
+            modules[uid].funcs[fi] = f
+        }
+        stats.call_slots_elided += cs_pre_stats.call_slots_elided
+
+        // Track which functions are planned for cross-shard export so any clone called by them gets `Linkage.Hidden`.
+        let exported_gfn = Vec.filled<bool>(orig_num_gfns, false)
+        for dst_u in 0..n_shards {
+            let il = shard_import_list[dst_u]
+            for k in 0..il.len() {
+                let eg = il[k].to_u64()
+                if eg < orig_num_gfns {
+                    exported_gfn[eg] = true
+                }
+            }
+        }
+
+        // Step 6.25A: Bottom-up per-parameter byte-demand summary (`ArgByteDemand`) over SCC DAG.
+        let gfn_demands: Vec<Vec<ParamByteDemand>> = Vec.with_capacity(orig_num_gfns)
+        for _ in 0..orig_num_gfns {
+            gfn_demands.push([])
+        }
+        let mod_sig_demands: Vec<Vec<Vec<ParamByteDemand>>> = Vec.with_capacity(n_shards)
+        for uid in 0..n_shards {
+            let ns = modules[uid].sigs.len()
+            let sd: Vec<Vec<ParamByteDemand>> = Vec.with_capacity(ns)
+            for _ in 0..ns {
+                sd.push([])
+            }
+            mod_sig_demands.push(move sd)
+        }
+        for sid in 0..sccs.len() {
+            let mems = sccs[sid]
+            if mems.len() != 1 {
+                continue
+            }
+            let gid = mems[0].to_u64()
+            let info = fns[gid]
+            if !info.live || info.in_recursive_scc || info.is_weak || info.desc_ro_nocap_mask == 0 {
+                continue
+            }
+            if info.linkage == Linkage.LinkonceOdr || info.linkage == Linkage.Appending {
+                continue
+            }
+            let uid = info.uid.to_u64()
+            let fi = info.fi.to_u64()
+            let f_ref = modules[uid].funcs[fi]
+            let fsig_sret: u32 = if f_ref.sig_id != INVALID_ID && f_ref.sig_id.to_u64() < modules[uid].sigs.len() {
+                modules[uid].sigs[f_ref.sig_id.to_u64()].sret_size
+            } else {
+                0
+            }
+            // Refresh only callee sigs actually called by `f_ref` in O(|f_ref|) time!
+            let nsigs_u = mod_sig_target[uid].len()
+            for ii in 0..f_ref.ops.len() {
+                if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Call {
+                    let csid = f_ref.arg0[ii].to_u64()
+                    if csid < nsigs_u {
+                        let tgt = mod_sig_target[uid][csid]
+                        if tgt != INVALID_ID && tgt.to_u64() < orig_num_gfns && !gfn_demands[tgt.to_u64()].is_empty() {
+                            let src_d = gfn_demands[tgt.to_u64()]
+                            let cp: Vec<ParamByteDemand> = Vec.with_capacity(src_d.len())
+                            for di in 0..src_d.len() {
+                                cp.push(ParamByteDemand {
+                                    valid: src_d[di].valid,
+                                    direct_only: src_d[di].direct_only,
+                                    fields: src_d[di].fields.clone(),
+                                })
+                            }
+                            mod_sig_demands[uid][csid] = move cp
+                        }
+                    }
+                }
+            }
+            gfn_demands[gid] = opt_analyze_func_byte_demands(
+                f_ref,
+                fsig_sret,
+                info.desc_ro_nocap_mask,
+                mod_sig_demands[uid].view_of(),
+            )
+        }
+
+        // Step 6.25B: Whole-program demand collection & private/hidden clone synthesis.
+        let prod_clone_gfn: Map<str, u32> = Map.new()
+        let cons_clone_gfn: Map<str, u32> = Map.new()
+        let prod_variants = Vec.filled<u32>(orig_num_gfns, 0)
+        let cons_variants = Vec.filled<u32>(orig_num_gfns, 0)
+        let total_clones: u64 = 0
+        let shard_proj_sigs: Vec<Map<str, u32>> = Vec.with_capacity(n_shards)
+        for _ in 0..n_shards {
+            shard_proj_sigs.push(Map.new())
+        }
+
+        for caller_gid in 0..orig_num_gfns {
+            let caller_info = fns[caller_gid]
+            if !caller_info.live || caller_info.is_cold {
+                continue
+            }
+            let caller_uid = caller_info.uid.to_u64()
+            let caller_fi = caller_info.fi.to_u64()
+            let cands = opt_scan_caller_sret_slots(modules[caller_uid], modules[caller_uid].funcs[caller_fi])
+            if cands.is_empty() {
+                continue
+            }
+
+            let plans: Vec<CallerSlotProjPlan> = []
+            let used_calls: Set<u32> = Set.new()
+
+            for ci in 0..cands.len() {
+                let cand = cands[ci]
+                if used_calls.contains(cand.prod_call_idx) {
+                    continue
+                }
+                let p_csid = cand.prod_sig_id.to_u64()
+                if p_csid >= modules[caller_uid].sigs.len() {
+                    continue
+                }
+                let prod_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, caller_uid, modules[caller_uid].sigs[p_csid].name)
+                if prod_gfn == INVALID_ID || prod_gfn.to_u64() >= orig_num_gfns || prod_gfn.to_u64() == caller_gid {
+                    continue
+                }
+                let pg = prod_gfn.to_u64()
+                let pinfo = fns[pg]
+                if !pinfo.live || !pinfo.prevailing || pinfo.is_weak || pinfo.is_vararg || pinfo.is_noreturn || pinfo.has_frame_addr {
+                    continue
+                }
+                if pinfo.linkage != Linkage.Internal && pinfo.linkage != Linkage.Hidden && pinfo.linkage != Linkage.Global {
+                    continue
+                }
+                if move_target_of[pg] != INVALID_ID || same_shard_move[pg] != 0 || no_clone_export[pg] {
+                    continue
+                }
+                // Bug #1 fix: producer MUST NOT capture its `sret` param 0!
+                if (pinfo.arg_nocapture_mask & 1u64) == 0 || (modules[caller_uid].sigs[p_csid].arg_nocapture_mask & 1u64) == 0 {
+                    continue
+                }
+                let edge_key = (caller_gid << 32) | pg
+                if shard_approved_map[caller_uid].contains(edge_key) {
+                    continue
+                }
+                let p_uid = pinfo.uid.to_u64()
+                let p_fi = pinfo.fi.to_u64()
+                let pf_ref = modules[p_uid].funcs[p_fi]
+                if pf_ref.ops.len() > 400 || pf_ref.sig_id == INVALID_ID || pf_ref.sig_id.to_u64() >= modules[p_uid].sigs.len() {
+                    continue
+                }
+                let psig_ref = modules[p_uid].sigs[pf_ref.sig_id.to_u64()]
+                if psig_ref.sret_size != cand.slot_size || (psig_ref.arg_nocapture_mask & 1u64) == 0 {
+                    continue
+                }
+                // Bug #3 fix: NEVER clone a producer that calls any MOVE-inlined callee!
+                let p_calls_moved = false
+                let p_nsigs = modules[p_uid].sigs.len()
+                for ii in 0..pf_ref.ops.len() {
+                    if (pf_ref.flags[ii] & INST_DEAD) == 0 && (pf_ref.ops[ii] == Op.Call || pf_ref.ops[ii] == Op.TailCall) {
+                        let hsid = pf_ref.arg0[ii].to_u64()
+                        if hsid < p_nsigs {
+                            let h_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, p_uid, modules[p_uid].sigs[hsid].name)
+                            if h_gfn != INVALID_ID && h_gfn.to_u64() < move_target_of.len() {
+                                let hu = h_gfn.to_u64()
+                                if move_target_of[hu] != INVALID_ID || same_shard_move[hu] != 0 {
+                                    p_calls_moved = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if p_calls_moved {
+                    continue
+                }
+                if !lto_callsite_abi_compatible(modules[caller_uid], modules[caller_uid].funcs[caller_fi], cand.prod_call_idx.to_u64(), modules[p_uid], pf_ref) {
+                    continue
+                }
+
+                // Collect union of direct loads + consumer demands.
+                let raw_union: Vec<DemandField> = []
+                for di in 0..cand.direct_fields.len() {
+                    raw_union.push(cand.direct_fields[di])
+                }
+                let cons_ok = true
+                let c_gfns: Vec<u32> = []
+                let c_dems: Vec<Vec<DemandField>> = []
+                for si in 0..cand.cons_sites.len() {
+                    let cs = cand.cons_sites[si]
+                    if used_calls.contains(cs.call_idx) {
+                        cons_ok = false
+                        break
+                    }
+                    let c_csid = cs.sig_id.to_u64()
+                    if c_csid >= modules[caller_uid].sigs.len() {
+                        cons_ok = false
+                        break
+                    }
+                    let cgfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, caller_uid, modules[caller_uid].sigs[c_csid].name)
+                    if cgfn == INVALID_ID || cgfn.to_u64() >= orig_num_gfns || cgfn.to_u64() == caller_gid || cgfn == prod_gfn {
+                        cons_ok = false
+                        break
+                    }
+                    let cg = cgfn.to_u64()
+                    let cinfo = fns[cg]
+                    if !cinfo.live || !cinfo.prevailing || cinfo.is_weak || cinfo.is_vararg || cinfo.has_frame_addr {
+                        cons_ok = false
+                        break
+                    }
+                    if cinfo.linkage != Linkage.Internal && cinfo.linkage != Linkage.Hidden && cinfo.linkage != Linkage.Global {
+                        cons_ok = false
+                        break
+                    }
+                    if move_target_of[cg] != INVALID_ID || same_shard_move[cg] != 0 || no_clone_export[cg] {
+                        cons_ok = false
+                        break
+                    }
+                    let c_uid = cinfo.uid.to_u64()
+                    let c_fi = cinfo.fi.to_u64()
+                    let cf_ref = modules[c_uid].funcs[c_fi]
+                    if cf_ref.ops.len() > 400 || cf_ref.sig_id == INVALID_ID || cf_ref.sig_id.to_u64() >= modules[c_uid].sigs.len() {
+                        cons_ok = false
+                        break
+                    }
+                    // Bug #3 fix: NEVER clone a consumer that calls any MOVE-inlined callee!
+                    let c_calls_moved = false
+                    let c_nsigs = modules[c_uid].sigs.len()
+                    for ii in 0..cf_ref.ops.len() {
+                        if (cf_ref.flags[ii] & INST_DEAD) == 0 && (cf_ref.ops[ii] == Op.Call || cf_ref.ops[ii] == Op.TailCall) {
+                            let hsid = cf_ref.arg0[ii].to_u64()
+                            if hsid < c_nsigs {
+                                let h_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, c_uid, modules[c_uid].sigs[hsid].name)
+                                if h_gfn != INVALID_ID && h_gfn.to_u64() < move_target_of.len() {
+                                    let hu = h_gfn.to_u64()
+                                    if move_target_of[hu] != INVALID_ID || same_shard_move[hu] != 0 {
+                                        c_calls_moved = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if c_calls_moved {
+                        cons_ok = false
+                        break
+                    }
+                    if !lto_callsite_abi_compatible(modules[caller_uid], modules[caller_uid].funcs[caller_fi], cs.call_idx.to_u64(), modules[c_uid], cf_ref) {
+                        cons_ok = false
+                        break
+                    }
+                    if cs.param_idx.to_u64() >= gfn_demands[cg].len() {
+                        cons_ok = false
+                        break
+                    }
+                    let pbd = gfn_demands[cg][cs.param_idx.to_u64()]
+                    if !pbd.valid || !pbd.direct_only {
+                        cons_ok = false
+                        break
+                    }
+                    let csig_ref = modules[c_uid].sigs[cf_ref.sig_id.to_u64()]
+                    let orig_gprs: u64 = 0
+                    for pi in 0..csig_ref.param_tys.len() {
+                        if pi == 0 && csig_ref.sret_size > 0 {
+                            continue
+                        }
+                        match csig_ref.param_tys[pi] {
+                            Ty.Bool | Ty.I8 | Ty.I16 | Ty.I32 | Ty.I64 | Ty.Ptr => { orig_gprs += 1 }
+                            _ => {}
+                        }
+                    }
+                    if orig_gprs == 0 || orig_gprs - 1 + pbd.fields.len() > 8 {
+                        cons_ok = false
+                        break
+                    }
+                    for fi in 0..pbd.fields.len() {
+                        raw_union.push(pbd.fields[fi])
+                    }
+                    c_gfns.push(cgfn)
+                    c_dems.push(pbd.fields.clone())
+                }
+                if !cons_ok {
+                    continue
+                }
+
+                let (norm_ok, union_fields) = opt_normalize_demand_fields(raw_union.view_of(), cand.slot_size)
+                if !norm_ok {
+                    continue
+                }
+                let dem_bytes: u64 = 0
+                for fi in 0..union_fields.len() {
+                    dem_bytes += ty_size(union_fields[fi].ty).to_u64()
+                }
+                if dem_bytes * 2 > cand.slot_size.to_u64() {
+                    continue
+                }
+
+                // Pre-check all clone budget caps BEFORE mutating modules!
+                let pkey = opt_demand_key(union_fields.view_of())
+                let pcache_k = "${pg}:${pkey}"
+                let need_new: u64 = 0
+                let prod_is_new = !prod_clone_gfn.contains(pcache_k)
+                if prod_is_new {
+                    if prod_variants[pg] >= 2 {
+                        continue
+                    }
+                    need_new += 1
+                }
+                let new_cons_seen: Set<str> = Set.new()
+                let cons_budget_ok = true
+                for si in 0..cand.cons_sites.len() {
+                    let cs = cand.cons_sites[si]
+                    let cg = c_gfns[si].to_u64()
+                    let ckey = opt_demand_key(c_dems[si].view_of())
+                    let ccache_k = "${cg}:p${cs.param_idx}:${ckey}"
+                    if !cons_clone_gfn.contains(ccache_k) && new_cons_seen.insert(ccache_k) {
+                        if cons_variants[cg] >= 2 {
+                            cons_budget_ok = false
+                            break
+                        }
+                        need_new += 1
+                    }
+                }
+                if !cons_budget_ok || total_clones + need_new > 64 {
+                    continue
+                }
+
+                // Synthesize or reuse producer clone `P$proj_<key>` in producer's shard `p_uid`.
+                let need_p_hidden = caller_uid != p_uid || exported_gfn[caller_gid]
+                let p_clone_gid: u32 = if prod_clone_gfn.lookup(pcache_k) is .Some(existing_g) {
+                    let eg = existing_g.to_u64()
+                    if need_p_hidden && fns[eg].linkage == Linkage.Internal {
+                        let emkey = mach_mangle_name(fns[eg].name)
+                        let _ = priv_fn_maps[p_uid].remove(emkey)
+                        fns[eg].linkage = Linkage.Hidden
+                        modules[p_uid].funcs[fns[eg].fi.to_u64()].linkage = Linkage.Hidden
+                        pub_fn_map.insert(emkey, existing_g)
+                    }
+                    fns[eg].direct_call_sites += 1
+                    if fns[eg].sole_caller_gfn != caller_gid.to_u32() {
+                        fns[eg].distinct_callers += 1
+                    }
+                    fns[eg].sole_caller_gfn = INVALID_ID
+                    fns[eg].sole_call_inst = INVALID_ID
+                    if caller_uid != p_uid {
+                        fns[eg].cross_shard_calls += 1
+                    }
+                    existing_g
+                } else {
+                    let base_cname = "${pinfo.name}$$proj_${pkey}"
+                    let cname = base_cname.clone()
+                    let suffix: u64 = 0
+                    while !used_pub_names.insert(mach_mangle_name(cname)) {
+                        suffix += 1
+                        cname = "${base_cname}_u${p_uid}_${suffix}"
+                    }
+                    let link = if need_p_hidden { Linkage.Hidden } else { Linkage.Internal }
+                    if opt_synthesize_projected_producer(pf_ref, psig_ref, union_fields.view_of(), cname, link) is .Some((nf_prod, nsig_prod)) {
+                        let new_def_sid = modules[p_uid].sigs.len().to_u32()
+                        nf_prod.sig_id = new_def_sid
+                        let new_def_fi = modules[p_uid].funcs.len().to_u32()
+                        let new_gid = num_gfns.to_u32()
+                        let nf_ops_len = nf_prod.ops.len().to_u32()
+                        let nf_alloca = lto_func_alloca_bytes(nf_prod)
+                        let nf_cb = opt_compute_cold_blocks(modules[p_uid], nf_prod)
+                        modules[p_uid].sigs.push(move nsig_prod)
+                        mod_sig_target[p_uid].push(new_gid)
+                        let nf_cost = opt_compute_func_cost_with_cold(modules[p_uid], nf_prod, nf_cb.view_of())
+                        // Collect direct callees of newly cloned producer (update fns[] after pinfo borrow ends!).
+                        let new_adj: Vec<u32> = []
+                        let p_callee_hits: Vec<u32> = []
+                        let seen_h: Set<u32> = Set.new()
+                        for ii in 0..nf_prod.ops.len() {
+                            if (nf_prod.flags[ii] & INST_DEAD) == 0 && (nf_prod.ops[ii] == Op.Call || nf_prod.ops[ii] == Op.TailCall) {
+                                let hsid = nf_prod.arg0[ii].to_u64()
+                                if hsid < modules[p_uid].sigs.len() {
+                                    let h_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, p_uid, modules[p_uid].sigs[hsid].name)
+                                    if h_gfn != INVALID_ID && h_gfn.to_u64() < fns.len() {
+                                        p_callee_hits.push(h_gfn)
+                                        if seen_h.insert(h_gfn) {
+                                            new_adj.push(h_gfn)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        modules[p_uid].funcs.push(move nf_prod)
+                        orig_gfn_of[p_uid].push(new_gid)
+                        fns.push(LtoFnInfo {
+                            uid: pinfo.uid,
+                            fi: new_def_fi,
+                            name: cname.clone(),
+                            linkage: link,
+                            prevailing: true,
+                            live: true,
+                            must_emit: false,
+                            scc_id: pinfo.scc_id,
+                            in_recursive_scc: pinfo.in_recursive_scc,
+                            preoptimized: false,
+                            inst_count: nf_ops_len,
+                            alloca_bytes: nf_alloca,
+                            is_cold: pinfo.is_cold,
+                            is_noreturn: false,
+                            is_noinline: false,
+                            is_alwaysinline: false,
+                            is_inlinehint: false,
+                            is_vararg: false,
+                            is_weak: false,
+                            has_frame_addr: false,
+                            reads_mem: pinfo.reads_mem,
+                            writes_mem: pinfo.writes_mem,
+                            effects: pinfo.effects,
+                            desc_ro_nocap_mask: pinfo.desc_ro_nocap_mask >> 1,
+                            arg_nocapture_mask: pinfo.arg_nocapture_mask >> 1,
+                            is_leaf: pinfo.is_leaf,
+                            noncold_calls: pinfo.noncold_calls,
+                            cost: nf_cost,
+                            direct_call_sites: 1,
+                            distinct_callers: 1,
+                            noncall_refs: 0,
+                            cross_shard_calls: if caller_uid != p_uid { 1 } else { 0 },
+                            sole_caller_gfn: caller_gid.to_u32(),
+                            sole_call_inst: INVALID_ID,
+                            sole_call_is_cold: false,
+                            cc_contract: CC_STANDARD,
+                        })
+                        for hi in 0..p_callee_hits.len() {
+                            let hu = p_callee_hits[hi].to_u64()
+                            fns[hu].direct_call_sites += 1
+                            fns[hu].sole_caller_gfn = INVALID_ID
+                            fns[hu].sole_call_inst = INVALID_ID
+                        }
+                        for hi in 0..new_adj.len() {
+                            fns[new_adj[hi].to_u64()].distinct_callers += 1
+                        }
+                        fn_cold_blks.push(move nf_cb)
+                        no_clone_export.push(false)
+                        same_shard_move.push(0)
+                        move_target_of.push(INVALID_ID)
+                        move_children.push([])
+                        adj.push(move new_adj)
+                        num_gfns += 1
+                        stats.total_fns += 1
+                        stats.live_fns += 1
+                        let mkey = mach_mangle_name(cname)
+                        if link == Linkage.Internal {
+                            priv_fn_maps[p_uid].insert(mkey, new_gid)
+                        } else {
+                            pub_fn_map.insert(mkey, new_gid)
+                        }
+                        prod_clone_gfn.insert(pcache_k, new_gid)
+                        prod_variants[pg] += 1
+                        total_clones += 1
+                        stats.agg_proj_prods += 1
+                        new_gid
+                    } else {
+                        continue
+                    }
+                }
+
+                // Ensure producer clone Sig exists in caller_uid.
+                let p_clone_info = fns[p_clone_gid.to_u64()]
+                let p_def_sig = modules[p_uid].sigs[modules[p_uid].funcs[p_clone_info.fi.to_u64()].sig_id.to_u64()]
+                let caller_p_sid: u32 = if caller_uid == p_uid {
+                    modules[p_uid].funcs[p_clone_info.fi.to_u64()].sig_id
+                } else if shard_proj_sigs[caller_uid].lookup(p_def_sig.name) is .Some(esid) {
+                    esid
+                } else {
+                    let nsid = modules[caller_uid].sigs.len().to_u32()
+                    let sname = p_def_sig.name.clone()
+                    modules[caller_uid].sigs.push(lto_clone_sig(p_def_sig))
+                    mod_sig_target[caller_uid].push(p_clone_gid)
+                    shard_proj_sigs[caller_uid].insert(sname, nsid)
+                    nsid
+                }
+
+                // Synthesize or reuse each consumer clone `C$proj_<key>` in consumer's shard `c_uid`.
+                let c_proj_sids: Vec<u32> = []
+                let c_call_idxs: Vec<u32> = []
+                let c_param_idxs: Vec<u32> = []
+                let all_cons_ok = true
+                for si in 0..cand.cons_sites.len() {
+                    let cs = cand.cons_sites[si]
+                    let cg = c_gfns[si].to_u64()
+                    let cinfo = fns[cg]
+                    let c_uid = cinfo.uid.to_u64()
+                    let c_fi = cinfo.fi.to_u64()
+                    let c_fields = c_dems[si]
+                    let ckey = opt_demand_key(c_fields.view_of())
+                    let ccache_k = "${cg}:p${cs.param_idx}:${ckey}"
+
+                    let need_c_hidden = caller_uid != c_uid || exported_gfn[caller_gid]
+                    let c_clone_gid: u32 = if cons_clone_gfn.lookup(ccache_k) is .Some(existing_g) {
+                        let eg = existing_g.to_u64()
+                        if need_c_hidden && fns[eg].linkage == Linkage.Internal {
+                            let emkey = mach_mangle_name(fns[eg].name)
+                            let _ = priv_fn_maps[c_uid].remove(emkey)
+                            fns[eg].linkage = Linkage.Hidden
+                            modules[c_uid].funcs[fns[eg].fi.to_u64()].linkage = Linkage.Hidden
+                            pub_fn_map.insert(emkey, existing_g)
+                        }
+                        fns[eg].direct_call_sites += 1
+                        if fns[eg].sole_caller_gfn != caller_gid.to_u32() {
+                            fns[eg].distinct_callers += 1
+                        }
+                        fns[eg].sole_caller_gfn = INVALID_ID
+                        fns[eg].sole_call_inst = INVALID_ID
+                        if caller_uid != c_uid {
+                            fns[eg].cross_shard_calls += 1
+                        }
+                        existing_g
+                    } else {
+                        let base_cname = "${cinfo.name}$$proj_p${cs.param_idx}_${ckey}"
+                        let cname = base_cname.clone()
+                        let suffix: u64 = 0
+                        while !used_pub_names.insert(mach_mangle_name(cname)) {
+                            suffix += 1
+                            cname = "${base_cname}_u${c_uid}_${suffix}"
+                        }
+                        let link = if need_c_hidden { Linkage.Hidden } else { Linkage.Internal }
+                        let cf_ref = modules[c_uid].funcs[c_fi]
+                        let csig_ref = modules[c_uid].sigs[cf_ref.sig_id.to_u64()]
+                        if opt_synthesize_projected_consumer(cf_ref, csig_ref, cs.param_idx, c_fields.view_of(), cname, link) is .Some((nf_cons, nsig_cons)) {
+                            let new_def_sid = modules[c_uid].sigs.len().to_u32()
+                            nf_cons.sig_id = new_def_sid
+                            let new_def_fi = modules[c_uid].funcs.len().to_u32()
+                            let new_gid = num_gfns.to_u32()
+                            let nf_ops_len = nf_cons.ops.len().to_u32()
+                            let nf_alloca = lto_func_alloca_bytes(nf_cons)
+                            let nf_cb = opt_compute_cold_blocks(modules[c_uid], nf_cons)
+                            let new_dr = nsig_cons.desc_ro_nocap_mask
+                            let nsig_cons_nc = nsig_cons.arg_nocapture_mask
+                            modules[c_uid].sigs.push(move nsig_cons)
+                            mod_sig_target[c_uid].push(new_gid)
+                            let nf_cost = opt_compute_func_cost_with_cold(modules[c_uid], nf_cons, nf_cb.view_of())
+                            // Collect direct callees of newly cloned consumer (update fns[] after cinfo borrow ends!).
+                            let new_adj: Vec<u32> = []
+                            let c_callee_hits: Vec<u32> = []
+                            let seen_h: Set<u32> = Set.new()
+                            for ii in 0..nf_cons.ops.len() {
+                                if (nf_cons.flags[ii] & INST_DEAD) == 0 && (nf_cons.ops[ii] == Op.Call || nf_cons.ops[ii] == Op.TailCall) {
+                                    let hsid = nf_cons.arg0[ii].to_u64()
+                                    if hsid < modules[c_uid].sigs.len() {
+                                        let h_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, c_uid, modules[c_uid].sigs[hsid].name)
+                                        if h_gfn != INVALID_ID && h_gfn.to_u64() < fns.len() {
+                                            c_callee_hits.push(h_gfn)
+                                            if seen_h.insert(h_gfn) {
+                                                new_adj.push(h_gfn)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            modules[c_uid].funcs.push(move nf_cons)
+                            orig_gfn_of[c_uid].push(new_gid)
+                            fns.push(LtoFnInfo {
+                                uid: cinfo.uid,
+                                fi: new_def_fi,
+                                name: cname.clone(),
+                                linkage: link,
+                                prevailing: true,
+                                live: true,
+                                must_emit: false,
+                                scc_id: cinfo.scc_id,
+                                in_recursive_scc: cinfo.in_recursive_scc,
+                                preoptimized: false,
+                                inst_count: nf_ops_len,
+                                alloca_bytes: nf_alloca,
+                                is_cold: cinfo.is_cold,
+                                is_noreturn: cinfo.is_noreturn,
+                                is_noinline: false,
+                                is_alwaysinline: false,
+                                is_inlinehint: false,
+                                is_vararg: false,
+                                is_weak: false,
+                                has_frame_addr: false,
+                                reads_mem: cinfo.reads_mem,
+                                writes_mem: cinfo.writes_mem,
+                                effects: cinfo.effects,
+                                desc_ro_nocap_mask: new_dr,
+                                arg_nocapture_mask: nsig_cons_nc,
+                                is_leaf: cinfo.is_leaf,
+                                noncold_calls: cinfo.noncold_calls,
+                                cost: nf_cost,
+                                direct_call_sites: 1,
+                                distinct_callers: 1,
+                                noncall_refs: 0,
+                                cross_shard_calls: if caller_uid != c_uid { 1 } else { 0 },
+                                sole_caller_gfn: caller_gid.to_u32(),
+                                sole_call_inst: INVALID_ID,
+                                sole_call_is_cold: false,
+                                cc_contract: CC_STANDARD,
+                            })
+                            for hi in 0..c_callee_hits.len() {
+                                let hu = c_callee_hits[hi].to_u64()
+                                fns[hu].direct_call_sites += 1
+                                fns[hu].sole_caller_gfn = INVALID_ID
+                                fns[hu].sole_call_inst = INVALID_ID
+                            }
+                            for hi in 0..new_adj.len() {
+                                fns[new_adj[hi].to_u64()].distinct_callers += 1
+                            }
+                            fn_cold_blks.push(move nf_cb)
+                            no_clone_export.push(false)
+                            same_shard_move.push(0)
+                            move_target_of.push(INVALID_ID)
+                            move_children.push([])
+                            adj.push(move new_adj)
+                            num_gfns += 1
+                            stats.total_fns += 1
+                            stats.live_fns += 1
+                            let mkey = mach_mangle_name(cname)
+                            if link == Linkage.Internal {
+                                priv_fn_maps[c_uid].insert(mkey, new_gid)
+                            } else {
+                                pub_fn_map.insert(mkey, new_gid)
+                            }
+                            cons_clone_gfn.insert(ccache_k, new_gid)
+                            cons_variants[cg] += 1
+                            total_clones += 1
+                            stats.agg_proj_cons += 1
+                            new_gid
+                        } else {
+                            all_cons_ok = false
+                            break
+                        }
+                    }
+
+                    let c_clone_info = fns[c_clone_gid.to_u64()]
+                    let c_def_sig = modules[c_uid].sigs[modules[c_uid].funcs[c_clone_info.fi.to_u64()].sig_id.to_u64()]
+                    let caller_c_sid: u32 = if caller_uid == c_uid {
+                        modules[c_uid].funcs[c_clone_info.fi.to_u64()].sig_id
+                    } else if shard_proj_sigs[caller_uid].lookup(c_def_sig.name) is .Some(esid) {
+                        esid
+                    } else {
+                        let nsid = modules[caller_uid].sigs.len().to_u32()
+                        let sname = c_def_sig.name.clone()
+                        modules[caller_uid].sigs.push(lto_clone_sig(c_def_sig))
+                        mod_sig_target[caller_uid].push(c_clone_gid)
+                        shard_proj_sigs[caller_uid].insert(sname, nsid)
+                        nsid
+                    }
+
+                    c_proj_sids.push(caller_c_sid)
+                    c_call_idxs.push(cs.call_idx)
+                    c_param_idxs.push(cs.param_idx)
+                }
+                if !all_cons_ok {
+                    continue
+                }
+
+                let _ = used_calls.insert(cand.prod_call_idx)
+                for si in 0..c_call_idxs.len() {
+                    let _ = used_calls.insert(c_call_idxs[si])
+                }
+                stats.agg_proj_sites += 1
+                stats.agg_bytes_saved += cand.slot_size.to_u64() - dem_bytes
+                plans.push(CallerSlotProjPlan {
+                    slot_id: cand.slot_id,
+                    prod_call_idx: cand.prod_call_idx,
+                    prod_proj_sig_id: caller_p_sid,
+                    fields: union_fields,
+                    cons_call_idxs: c_call_idxs,
+                    cons_param_idxs: c_param_idxs,
+                    cons_proj_sig_ids: c_proj_sids,
+                    cons_fields: c_dems,
+                })
+            }
+
+            if !plans.is_empty() {
+                let f_edit = std.mem.replace(mut modules[caller_uid].funcs[caller_fi], func_new(""))
+                let f_backup = lto_clone_func(f_edit)
+                if opt_apply_caller_slot_projections(mut f_edit, plans.view_of()) {
+                    fns[caller_gid].preoptimized = false
+                    fns[caller_gid].inst_count = f_edit.ops.len().to_u32()
+                    compacted_callers[caller_gid] = true
+                    modules[caller_uid].funcs[caller_fi] = f_edit
+                } else {
+                    modules[caller_uid].funcs[caller_fi] = f_backup
+                }
+            }
+        }
+
+        // Fix #4: Invalidate any instruction-indexed `sole_call_inst` pointing into a compacted caller.
+        for gid in 0..num_gfns {
+            let sc = fns[gid].sole_caller_gfn
+            if sc != INVALID_ID && sc.to_u64() < orig_num_gfns && compacted_callers[sc.to_u64()] {
+                fns[gid].sole_call_inst = INVALID_ID
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // 6.5. Wave I1 — Fail-Closed Whole-Program Calling Convention Contract Planner
     // ------------------------------------------------------------------------
     // Assign pre-codegen register-preservation contracts (`CC_LEAF_NARROW` / `CC_PRESERVE_MOST`)
@@ -3125,6 +3938,7 @@ priv fn lto_thin_compile_to_units(
             approved_edges: local_approved_edges,
             out_unit: .None,
             out_inlines: 0,
+            out_call_slots_elided: 0,
             out_err: "",
         })
     }
@@ -3182,6 +3996,128 @@ priv fn lto_thin_compile_to_units(
         }
     }
 
+    // Wave I2 Pre-Phase-2 Plan Gate (mechanical closure):
+    // Recount surviving direct call sites from actual live bodies across all shards and fail-closed
+    // if any MOVE-inlined callee has > 1 surviving direct call site or any defined internal/hidden
+    // symbol referenced by a surviving call lacks a surviving definition!
+    let gate_pub_defs: Set<str> = Set.new()
+    let gate_priv_defs: Vec<Set<str>> = Vec.with_capacity(n_shards)
+    let gate_imp_ae_defs: Vec<Set<str>> = Vec.with_capacity(n_shards)
+    let gate_move_pub: Set<str> = Set.new()
+    let gate_move_priv: Vec<Set<str>> = Vec.with_capacity(n_shards)
+    let gate_pub_move_cnt: Map<str, u32> = Map.new()
+    let gate_priv_move_cnt: Vec<Map<str, u32>> = Vec.with_capacity(n_shards)
+
+    for slot in 0..n_shards {
+        let pdefs: Set<str> = Set.new()
+        let imp_defs: Set<str> = Set.new()
+        let mpriv: Set<str> = Set.new()
+        let wm = work_items[slot].m
+        let mflags = work_items[slot].move_inline_flags
+        for fi in 0..wm.funcs.len() {
+            let f = wm.funcs[fi]
+            let mn = mach_mangle_name(f.name)
+            let is_mv = fi < mflags.len() && mflags[fi] != 0
+            if f.linkage == Linkage.AvailableExternally {
+                let _ = imp_defs.insert(mn.clone())
+                if is_mv {
+                    let _ = gate_move_pub.insert(mn)
+                }
+            } else if f.linkage == Linkage.Internal {
+                let _ = pdefs.insert(mn.clone())
+                if is_mv {
+                    let _ = mpriv.insert(mn)
+                }
+            } else {
+                let _ = gate_pub_defs.insert(mn.clone())
+                if is_mv {
+                    let _ = gate_move_pub.insert(mn)
+                }
+            }
+        }
+        gate_priv_defs.push(move pdefs)
+        gate_imp_ae_defs.push(move imp_defs)
+        gate_move_priv.push(move mpriv)
+        gate_priv_move_cnt.push(Map.new())
+    }
+
+    // Build exact per-shard internal & whole-program hidden symbol sets (post-Step-7 promotion!).
+    let gate_known_hidden: Set<str> = Set.new()
+    let gate_known_priv: Vec<Set<str>> = Vec.with_capacity(n_shards)
+    for _ in 0..n_shards {
+        gate_known_priv.push(Set.new())
+    }
+    for gid in 0..num_gfns {
+        let info = fns[gid]
+        if !info.live || !info.prevailing {
+            continue
+        }
+        let u = info.uid.to_u64()
+        if info.linkage == Linkage.Hidden {
+            let _ = gate_known_hidden.insert(mach_mangle_name(info.name))
+        } else if info.linkage == Linkage.Internal {
+            if fn_promos[u].lookup(info.name) is .Some(nn) {
+                let _ = gate_known_hidden.insert(mach_mangle_name(nn))
+            } else {
+                let _ = gate_known_priv[u].insert(mach_mangle_name(info.name))
+            }
+        }
+    }
+
+    for slot in 0..n_shards {
+        let wm = work_items[slot].m
+        let nsigs = wm.sigs.len()
+        for fi in 0..wm.funcs.len() {
+            let f = wm.funcs[fi]
+            if f.linkage == Linkage.AvailableExternally {
+                continue
+            }
+            for idx in 0..f.ops.len() {
+                if (f.flags[idx] & INST_DEAD) != 0 {
+                    continue
+                }
+                let op = f.ops[idx]
+                if op == Op.Call || op == Op.TailCall {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid < nsigs {
+                        let sname = wm.sigs[sid].name
+                        let mn = mach_mangle_name(sname)
+                        if gate_move_priv[slot].contains(mn) {
+                            let cur = gate_priv_move_cnt[slot].lookup(mn) ?? 0
+                            gate_priv_move_cnt[slot].insert(mn.clone(), cur + 1)
+                            if cur + 1 > 1 {
+                                fail LtoError {
+                                    message: "oxozone: ThinLTO Plan Gate: same-shard MOVE-inlined callee @${sname} in ${work_items[slot].path} has ${cur + 1} > 1 surviving direct call sites",
+                                }
+                            }
+                        } else if gate_move_pub.contains(mn) {
+                            let cur = gate_pub_move_cnt.lookup(mn) ?? 0
+                            gate_pub_move_cnt.insert(mn.clone(), cur + 1)
+                            if cur + 1 > 1 {
+                                fail LtoError {
+                                    message: "oxozone: ThinLTO Plan Gate: MOVE-inlined callee @${sname} has ${cur + 1} > 1 surviving direct call sites (seen in ${work_items[slot].path})",
+                                }
+                            }
+                        }
+                        if gate_known_priv[slot].contains(mn) {
+                            if !gate_priv_defs[slot].contains(mn) && !gate_imp_ae_defs[slot].contains(mn) {
+                                fail LtoError {
+                                    message: "oxozone: ThinLTO Plan Gate: missing surviving internal definition for @${sname} called from ${work_items[slot].path}",
+                                }
+                            }
+                        } else if gate_known_hidden.contains(mn) {
+                            if !gate_pub_defs.contains(mn) && !gate_imp_ae_defs[slot].contains(mn) {
+                                fail LtoError {
+                                    message: "oxozone: ThinLTO Plan Gate: missing surviving hidden definition for @${sname} called from ${work_items[slot].path}",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let t_plan1 = std.perf.now_ns()
     stats.plan_ns = t_plan1 - t_plan0
 
@@ -3223,6 +4159,7 @@ priv fn lto_thin_compile_to_units(
     let first_p2_msg = ""
     for slot in 0..n_shards {
         stats.inlined_cross_shard += work_items[slot].out_inlines
+        stats.call_slots_elided += work_items[slot].out_call_slots_elided
         if !work_items[slot].out_err.is_empty() {
             if !had_p2_err || work_items[slot].uid < first_p2_uid {
                 had_p2_err = true
@@ -3404,7 +4341,7 @@ pub fn lto_thin_batch_run(
                     let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
                     let d_str = lto_fmt_ms(t_d1 - t_d0)
                     let tot_str = lto_fmt_ms(t_d1 - t0)
-                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
+                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
                 }
                 return 0
             }
@@ -3455,7 +4392,7 @@ pub fn lto_thin_batch_run(
             let pl_str = lto_fmt_ms(stats.plan_ns)
             let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
             let tot_str = lto_fmt_ms(t_end - t0)
-            std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard}")
+            std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B")
         }
         return 0
     }
@@ -3483,7 +4420,7 @@ pub fn lto_thin_batch_run(
             let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
             let m_str = lto_fmt_ms(stats.merge_ns)
             let tot_str = lto_fmt_ms(t_after_write - t0)
-            std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} merge=${m_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard}")
+            std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} merge=${m_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B")
         }
         return 0
     }
@@ -3549,7 +4486,7 @@ pub fn lto_thin_batch_run(
         let m_str = lto_fmt_ms(stats.merge_ns)
         let l_str = lto_fmt_ms(t_end - t_ld0)
         let tot_str = lto_fmt_ms(t_end - t0)
-        std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} merge=${m_str} ld=${l_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard}")
+        std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} merge=${m_str} ld=${l_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B")
     }
 
     link_rc

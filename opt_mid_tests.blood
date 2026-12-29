@@ -6883,3 +6883,463 @@ entry:
 }
 
 
+
+// ============================================================================
+// Wave I2: Call-Slot Forwarding (I2.1) & Aggregate Projection (I2.2) Tests
+// ============================================================================
+
+priv fn count_intr(f: Func, intr: ArchIntr) -> u64 {
+    let tid = arch_intr_to_u32(intr)
+    let c: u64 = 0
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.Intr && f.arg0[i] == tid {
+            c += 1
+        }
+    }
+    c
+}
+
+test "wave_i2_call_slot_forwarding_and_negative_aliasing" {
+    // 1. Positive case: 208B sret %tmp -> memcpy(%dst, %tmp, 208) -> lifetime.end(%tmp)
+    {
+        let ll = """
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare fastcc void @make_row(ptr sret([26 x i64]) align 8, i64)
+
+define hidden i64 @caller_forward_208(i64 %x) {
+entry:
+  %tmp = alloca [26 x i64], align 8
+  %dst = alloca [26 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 208, ptr %tmp)
+  call fastcc void @make_row(ptr sret([26 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst, ptr nonnull align 8 %tmp, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %tmp)
+  %p = getelementptr inbounds i8, ptr %dst, i64 96
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = opt_stats_new()
+        let f = std.mem.replace(mut m.funcs[0], func_new(""))
+        let changed = run_call_slot_opt(m, mut f, mut st)
+        assert changed
+        assert st.call_slots_elided == 1
+        assert func_verify_detail(f) == ""
+        assert func_verify_ssa(f) == ""
+        assert f.slots.len() == 1
+        assert count_intr(f, ArchIntr.Memcpy) == 0
+        m.funcs[0] = f
+    }
+
+    // 2. Positive chained case: sret(nocapture) %t1 -> memcpy(%t2, %t1, 64) -> memcpy(%dst, %t2, 64)
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare fastcc void @make64(ptr nocapture sret([8 x i64]) align 8, i64)
+
+define hidden i64 @caller_chained_64(i64 %x) {
+entry:
+  %t1 = alloca [8 x i64], align 8
+  %t2 = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %t1, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %t2, ptr align 8 %t1, i64 64, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %t2, i64 64, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = opt_stats_new()
+        let f = std.mem.replace(mut m.funcs[0], func_new(""))
+        let changed = run_call_slot_opt(m, mut f, mut st)
+        assert changed
+        assert st.call_slots_elided == 2
+        assert f.slots.len() == 1
+        assert count_intr(f, ArchIntr.Memcpy) == 0
+        assert func_verify_detail(f) == ""
+        assert func_verify_ssa(f) == ""
+        m.funcs[0] = f
+    }
+
+    // 3. Negative aliasing #1: %dst also passed as arg1 to sret callee -> MUST NOT forward!
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare fastcc void @transform_row(ptr sret([8 x i64]) align 8, ptr)
+
+define hidden i64 @neg_alias_arg1() {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  store i64 7, ptr %dst, align 8
+  call fastcc void @transform_row(ptr sret([8 x i64]) align 8 %tmp, ptr %dst)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = opt_stats_new()
+        let f = std.mem.replace(mut m.funcs[0], func_new(""))
+        let changed = run_call_slot_opt(m, mut f, mut st)
+        assert !changed
+        assert st.call_slots_elided == 0
+        assert count_intr(f, ArchIntr.Memcpy) == 1
+        m.funcs[0] = f
+    }
+
+    // 4. Negative aliasing #2: %dst escaped before call (or in a loop!) -> MUST NOT forward!
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @escape_ptr(ptr)
+declare fastcc void @make64(ptr sret([8 x i64]) align 8, i64)
+
+define hidden i64 @neg_escaped_before(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call void @escape_ptr(ptr %dst)
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+
+define hidden i64 @neg_escaped_in_loop(i64 %n) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %tmp, i64 %i)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  call void @escape_ptr(ptr %dst)
+  %ni = add i64 %i, 1
+  %c = icmp ult i64 %ni, %n
+  br i1 %c, label %loop, label %done
+done:
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        for fi in 0..2 {
+            let st = opt_stats_new()
+            let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            let changed = run_call_slot_opt(m, mut f, mut st)
+            assert !changed
+            assert st.call_slots_elided == 0
+            assert count_intr(f, ArchIntr.Memcpy) == 1
+            m.funcs[fi] = f
+        }
+    }
+
+    // 5. Negative aliasing #3: intervening store to %dst between Call and Memcpy -> MUST NOT forward!
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare fastcc void @make64(ptr sret([8 x i64]) align 8, i64)
+
+define hidden i64 @neg_intervening_store(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  store i64 99, ptr %dst, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = opt_stats_new()
+        let f = std.mem.replace(mut m.funcs[0], func_new(""))
+        let changed = run_call_slot_opt(m, mut f, mut st)
+        assert !changed
+        assert st.call_slots_elided == 0
+        m.funcs[0] = f
+    }
+
+    // 6. Negative partial copy #4 (copy_len < sret_size) & alignment #5 (dst align < sret_align)
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare fastcc void @make64(ptr sret([8 x i64]) align 8, i64)
+
+define hidden i64 @neg_partial_copy(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 32, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+
+define hidden i64 @neg_underaligned(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [64 x i8], align 4
+  call fastcc void @make64(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 4 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  %v = load i64, ptr %dst, align 4
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        for fi in 0..2 {
+            let st = opt_stats_new()
+            let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            let changed = run_call_slot_opt(m, mut f, mut st)
+            assert !changed
+            assert st.call_slots_elided == 0
+            m.funcs[fi] = f
+        }
+    }
+
+    // 7. Bug #2 regression: capturing `sret` callee WITHOUT `LifetimeEnd(tmp)` MUST NOT forward,
+    //    while WITH immediate `LifetimeEnd(tmp)` right after `memcpy` MUST forward!
+    {
+        let ll = """
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+@cap_glob = internal global ptr null, align 8
+
+define internal fastcc void @p_captures_to_global(ptr sret([8 x i64]) align 8 %out, i64 %x) noinline {
+entry:
+  store i64 %x, ptr %out, align 8
+  store ptr %out, ptr @cap_glob, align 8
+  ret void
+}
+
+define internal void @q_writes_global() noinline {
+entry:
+  %p = load ptr, ptr @cap_glob, align 8
+  store i64 999, ptr %p, align 8
+  ret void
+}
+
+define hidden i64 @neg_capture_no_lifetime_end(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call fastcc void @p_captures_to_global(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  call void @q_writes_global()
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+
+define hidden i64 @pos_capture_with_lifetime_end(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 64, ptr %tmp)
+  call fastcc void @p_captures_to_global(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 %tmp, i64 64, i1 false)
+  call void @llvm.lifetime.end.p0(i64 64, ptr %tmp)
+  call void @q_writes_global()
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st_neg = opt_stats_new()
+        let f_neg = std.mem.replace(mut m.funcs[2], func_new(""))
+        assert !run_call_slot_opt(m, mut f_neg, mut st_neg)
+        assert st_neg.call_slots_elided == 0
+        assert count_intr(f_neg, ArchIntr.Memcpy) == 1
+        m.funcs[2] = f_neg
+
+        let st_pos = opt_stats_new()
+        let f_pos = std.mem.replace(mut m.funcs[3], func_new(""))
+        assert run_call_slot_opt(m, mut f_pos, mut st_pos)
+        assert st_pos.call_slots_elided == 1
+        assert count_intr(f_pos, ArchIntr.Memcpy) == 0
+        assert f_pos.slots.len() == 1
+        m.funcs[3] = f_pos
+    }
+}
+
+test "wave_i2_agg_proj_direct_load_and_trap_preservation" {
+    // 1. Direct-load-only projection: producer writes 64B struct, caller reads only 2 fields (16B)!
+    {
+        let ll = """
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define hidden fastcc void @build_big64(ptr noalias nonnull sret([8 x i64]) align 8 %out, i64 %x) noinline {
+entry:
+  %p0 = getelementptr inbounds i8, ptr %out, i64 0
+  store i64 %x, ptr %p0, align 8
+  %v1 = add i64 %x, 11
+  %p1 = getelementptr inbounds i8, ptr %out, i64 8
+  store i64 %v1, ptr %p1, align 8
+  %v2 = mul i64 %x, 3
+  %p2 = getelementptr inbounds i8, ptr %out, i64 16
+  store i64 %v2, ptr %p2, align 8
+  %v3 = xor i64 %x, 99
+  %p3 = getelementptr inbounds i8, ptr %out, i64 24
+  store i64 %v3, ptr %p3, align 8
+  %p4 = getelementptr inbounds i8, ptr %out, i64 32
+  store i64 123, ptr %p4, align 8
+  %p5 = getelementptr inbounds i8, ptr %out, i64 40
+  store i64 456, ptr %p5, align 8
+  %v6 = add i64 %x, 77
+  %p6 = getelementptr inbounds i8, ptr %out, i64 48
+  store i64 %v6, ptr %p6, align 8
+  %p7 = getelementptr inbounds i8, ptr %out, i64 56
+  store i64 999, ptr %p7, align 8
+  ret void
+}
+
+define hidden i64 @read_two_fields(i64 %x) {
+entry:
+  %tmp = alloca [8 x i64], align 8
+  %dst = alloca [8 x i64], align 8
+  call void @llvm.lifetime.start.p0(i64 64, ptr %tmp)
+  call fastcc void @build_big64(ptr sret([8 x i64]) align 8 %tmp, i64 %x)
+  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %dst, ptr nonnull align 8 %tmp, i64 64, i1 false)
+  call void @llvm.lifetime.end.p0(i64 64, ptr %tmp)
+  %p2 = getelementptr inbounds i8, ptr %dst, i64 16
+  %a = load i64, ptr %p2, align 8
+  %p6 = getelementptr inbounds i8, ptr %dst, i64 48
+  %b = load i64, ptr %p6, align 8
+  %sum = add i64 %a, %b
+  ret i64 %sum
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = optimize_module_with_stats(mut m, 3)
+        assert st.call_slots_elided >= 1
+        assert st.agg_proj_prods == 1
+        assert st.agg_proj_sites == 1
+        assert st.agg_bytes_saved == 48
+        // Caller's 64B stack slots are 100% eliminated!
+        assert m.funcs[1].slots.len() == 0
+        assert count_intr(m.funcs[1], ArchIntr.Memcpy) == 0
+        // Synthesized producer clone exists, has 0 stack slots (SROA'd!), and 0 Op.Store!
+        let found_proj = false
+        for fi in 0..m.funcs.len() {
+            assert func_verify_detail(m.funcs[fi]) == ""
+            assert func_verify_ssa(m.funcs[fi]) == ""
+            if m.funcs[fi].name == "build_big64$$proj_o16i64_o48i64" {
+                found_proj = true
+                assert m.funcs[fi].slots.len() == 0
+                assert count_op(m.funcs[fi], Op.Store) == 0
+            }
+        }
+        assert found_proj
+    }
+
+    // 2. Trap-preservation: producer checks bounds BEFORE writing an undemanded field -> trap MUST survive!
+    {
+        let ll = """
+declare void @llvm.trap() noreturn
+
+define hidden fastcc void @checked_producer(ptr noalias nonnull sret([8 x i64]) align 8 %out, i64 %idx) noinline {
+entry:
+  %p0 = getelementptr inbounds i8, ptr %out, i64 0
+  %val0 = add i64 %idx, 5
+  store i64 %val0, ptr %p0, align 8
+  %oob = icmp uge i64 %idx, 10
+  br i1 %oob, label %trap_bb, label %ok_bb
+trap_bb:
+  call void @llvm.trap()
+  unreachable
+ok_bb:
+  ; Undemanded field written AFTER the bounds check: store is dead, trap MUST remain!
+  %p5 = getelementptr inbounds i8, ptr %out, i64 40
+  %val5 = mul i64 %idx, 13
+  store i64 %val5, ptr %p5, align 8
+  ret void
+}
+
+define hidden i64 @checked_caller(i64 %idx) {
+entry:
+  %s = alloca [8 x i64], align 8
+  call fastcc void @checked_producer(ptr sret([8 x i64]) align 8 %s, i64 %idx)
+  %v = load i64, ptr %s, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = optimize_module_with_stats(mut m, 3)
+        assert st.agg_proj_prods == 1
+        assert st.agg_proj_sites == 1
+        assert m.funcs[1].slots.len() == 0
+        let found_proj = false
+        for fi in 0..m.funcs.len() {
+            assert func_verify_detail(m.funcs[fi]) == ""
+            assert func_verify_ssa(m.funcs[fi]) == ""
+            if m.funcs[fi].name == "checked_producer$$proj_o0i64" {
+                found_proj = true
+                assert m.funcs[fi].slots.len() == 0
+                assert count_op(m.funcs[fi], Op.Store) == 0
+                // Trap intrinsic MUST STILL EXIST in the projected producer!
+                assert count_intr(m.funcs[fi], ArchIntr.Trap) == 1
+            }
+        }
+        assert found_proj
+    }
+
+    // 3. Bug #1 regression: self-referential aggregate (`store &r+16, r[0]`) MUST NOT be projected!
+    {
+        let ll = """
+define hidden fastcc void @self_ref_producer(ptr sret([8 x i64]) align 8 %out, i64 %x) noinline {
+entry:
+  %p16 = getelementptr inbounds i8, ptr %out, i64 16
+  store i64 %x, ptr %p16, align 8
+  store ptr %p16, ptr %out, align 8
+  ret void
+}
+
+define hidden i64 @self_ref_caller(i64 %x) {
+entry:
+  %s = alloca [8 x i64], align 8
+  call fastcc void @self_ref_producer(ptr sret([8 x i64]) align 8 %s, i64 %x)
+  %ip = load ptr, ptr %s, align 8
+  %v = load i64, ptr %ip, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = optimize_module_with_stats(mut m, 3)
+        assert st.agg_proj_prods == 0
+        assert st.agg_proj_sites == 0
+    }
+
+    // 4. Bug #1 regression: global-capturing `sret` producer (`store r, @g`) MUST NOT be projected!
+    {
+        let ll = """
+@sret_escape_g = internal global ptr null, align 8
+
+define hidden fastcc void @global_cap_producer(ptr sret([8 x i64]) align 8 %out, i64 %x) noinline {
+entry:
+  store i64 %x, ptr %out, align 8
+  store ptr %out, ptr @sret_escape_g, align 8
+  ret void
+}
+
+define hidden i64 @global_cap_caller(i64 %x) {
+entry:
+  %s = alloca [8 x i64], align 8
+  call fastcc void @global_cap_producer(ptr sret([8 x i64]) align 8 %s, i64 %x)
+  %v = load i64, ptr %s, align 8
+  ret i64 %v
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = optimize_module_with_stats(mut m, 3)
+        assert st.agg_proj_prods == 0
+        assert st.agg_proj_sites == 0
+    }
+}

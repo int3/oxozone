@@ -4666,6 +4666,66 @@ bb0:
 }
 """,
         ),
+        # --- Wave I2 Call-Slot Forwarding negative mutation test ---
+        # Unsound forwarding of `%dst` into `sret` callee when `%dst` is ALSO passed as `arg1`!
+        (
+            "call_slot_aliased_arg1_bug",
+            """func internal @transform_row(ptr, ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = const 0
+  store [%v0], %v2 align=8 reg=0
+  %v3: i64 = load [%v1] align=8 reg=0
+  %v4: i64 = const 8
+  %v5: ptr = ptr_add %v0, %v4
+  store [%v5], %v3 align=8 reg=0
+  ret
+}
+func global @t(i64) -> i64 {
+  slot s0: size=16 align=8 reg=1
+  slot s1: size=16 align=8 reg=2
+bb0:
+  %v0: i64 = param #0
+  %v1: ptr = slot_addr s0
+  %v2: ptr = slot_addr s1
+  store [%v2], %v0 align=8 reg=2
+  call @transform_row(%v1, %v2)
+  %v3: i64 = const 16
+  %v4: bool = const 0
+  intr.memcpy(%v2, %v1, %v3, %v4)
+  %v5: i64 = const 8
+  %v6: ptr = ptr_add %v2, %v5
+  %v7: i64 = load [%v6] align=8 reg=2
+  ret %v7
+}
+""",
+            """func internal @transform_row(ptr, ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = const 0
+  store [%v0], %v2 align=8 reg=0
+  %v3: i64 = load [%v1] align=8 reg=0
+  %v4: i64 = const 8
+  %v5: ptr = ptr_add %v0, %v4
+  store [%v5], %v3 align=8 reg=0
+  ret
+}
+func global @t(i64) -> i64 {
+  slot s1: size=16 align=8 reg=2
+bb0:
+  %v0: i64 = param #0
+  %v2: ptr = slot_addr s1
+  store [%v2], %v0 align=8 reg=2
+  call @transform_row(%v2, %v2)
+  %v5: i64 = const 8
+  %v6: ptr = ptr_add %v2, %v5
+  %v7: i64 = load [%v6] align=8 reg=2
+  ret %v7
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
