@@ -717,6 +717,8 @@ priv struct Interval {
     inst: u32
     start: u32
     end: u32
+    seg_off: u32
+    seg_len: u32
     cls: u8
     ty: Ty
     crosses_call: bool
@@ -1060,6 +1062,52 @@ priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<V
         let b = dfs_rpo[i]
         if is_cold_blk[b.to_u64()] { layout_rpo.push(b) }
     }
+
+    // Bottom-tested loop layout (layout-only; leaves `dfs_rpo` untouched for liveness & regalloc!):
+    // For a simple natural loop `(H, L)` where header `H != 0` ends in `CondBr` to `(L, exit)`,
+    // latch `L` has only 1 reachable predecessor (`H`), no Phis, and ends in `Br(H)`, place `L`
+    // immediately BEFORE `H` so `L` falls straight through into `H` (0 unconditional backedge `b`)!
+    let pred_cnt: Vec<u32> = Vec.filled(nb, 0)
+    for ri in 0..dfs_rpo.len() {
+        let u = dfs_rpo[ri].to_u64()
+        let sc = succs_cache[u]
+        for si in 0..sc.len() {
+            let v = sc[si].to_u64()
+            if v < nb && visited[v] {
+                pred_cnt[v] += 1
+            }
+        }
+    }
+    let li: u64 = 1
+    while li + 1 < layout_rpo.len() {
+        let h = layout_rpo[li]
+        let l = layout_rpo[li + 1]
+        let hu = h.to_u64()
+        let lu = l.to_u64()
+        let can_swap = h != 0 && l != 0 && !is_cold_blk[hu] && !is_cold_blk[lu] && pred_cnt[lu] == 1
+        if can_swap {
+            let hb = f.blocks[hu]
+            let lb = f.blocks[lu]
+            if hb.inst_len > 0 && lb.inst_len > 0 {
+                let h_term = (hb.inst_start + hb.inst_len - 1).to_u64()
+                let l_start = lb.inst_start.to_u64()
+                let l_term = (lb.inst_start + lb.inst_len - 1).to_u64()
+                let l_ok = f.ops[l_start] != Op.Phi && f.ops[l_term] == Op.Br && f.arg0[l_term] == h
+                if l_ok && f.ops[h_term] == Op.CondBr {
+                    let t = f.arg1[h_term]
+                    let fl = f.aux[h_term]
+                    if (t == l && fl != l && fl != h) || (fl == l && t != l && t != h) {
+                        layout_rpo[li] = l
+                        layout_rpo[li + 1] = h
+                        li += 2
+                        continue
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+
     (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth)
 }
 
@@ -1506,6 +1554,92 @@ priv fn bitset_has(bs: [u64], row_off: u64, bit: u64) -> bool {
     (bs[w] & m) != 0
 }
 
+/// Branch condition code corresponding to overflow (`flag == 1`) after 32/64-bit `ADDS`/`SUBS`.
+priv fn ovf_intr_cond(intr: ArchIntr) -> Option<Cond> {
+    match intr {
+        ArchIntr.UAddOvf => .Some(Cond.Cs)
+        ArchIntr.SAddOvf => .Some(Cond.Vs)
+        ArchIntr.USubOvf => .Some(Cond.Cc)
+        ArchIntr.SSubOvf => .Some(Cond.Vs)
+        _ => .None
+    }
+}
+
+/// Return true iff `pos` falls inside any half-open live segment `[s, e)` of `iv`.
+priv fn iv_covers_pos(iv: Interval, pos: u32, seg_starts: [u32], seg_ends: [u32]) -> bool {
+    if pos < iv.start || pos >= iv.end { return false }
+    if iv.seg_len <= 1 { return true }
+    let off = iv.seg_off.to_u64()
+    let len = iv.seg_len.to_u64()
+    if len <= 8 {
+        for k in 0..len {
+            let s = seg_starts[off + k]
+            if pos < s { return false }
+            if pos < seg_ends[off + k] { return true }
+        }
+        return false
+    }
+    let lo: u64 = 0
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if seg_ends[off + mid] <= pos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < len && seg_starts[off + lo] <= pos
+}
+
+/// Return true iff any half-open live segment `[sa, ea)` of `a` overlaps any `[sb, eb)` of `b`.
+priv fn ivs_overlap(a: Interval, b: Interval, seg_starts: [u32], seg_ends: [u32]) -> bool {
+    if a.end <= b.start || b.end <= a.start { return false }
+    if a.seg_len <= 1 && b.seg_len <= 1 { return true }
+    if a.seg_len <= 1 {
+        let boff = b.seg_off.to_u64()
+        let blen = b.seg_len.to_u64()
+        let lo: u64 = 0
+        let hi: u64 = blen
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if seg_ends[boff + mid] <= a.start { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < blen && seg_starts[boff + lo] < a.end
+    }
+    if b.seg_len <= 1 {
+        let aoff = a.seg_off.to_u64()
+        let alen = a.seg_len.to_u64()
+        let lo: u64 = 0
+        let hi: u64 = alen
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if seg_ends[aoff + mid] <= b.start { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < alen && seg_starts[aoff + lo] < b.end
+    }
+    let aoff = a.seg_off.to_u64()
+    let alen = a.seg_len.to_u64()
+    let boff = b.seg_off.to_u64()
+    let blen = b.seg_len.to_u64()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < alen && j < blen {
+        let sa = seg_starts[aoff + i]
+        let ea = seg_ends[aoff + i]
+        let sb = seg_starts[boff + j]
+        let eb = seg_ends[boff + j]
+        if ea <= sb {
+            i += 1
+        } else if eb <= sa {
+            j += 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
 /// Pass 4a: Compute RPO, loop depths, fusion plan, liveness, rematerialization,
 /// loop-weighted register assignment with coalescing hints, spill-slot reuse, and SP frame layout.
 priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
@@ -1757,13 +1891,15 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // 2. Discover safe same-block fusions BEFORE liveness so skipped producers
+    // 2. Discover safe same-block & multi-use fusions BEFORE liveness so skipped producers
     // don't waste registers and their inputs stay live until the consumer!
     let fused_skip: Vec<bool> = Vec.filled(n, false)
     let has_fused_child: Vec<bool> = Vec.filled(n, false)
-    let fused_idx_uses: Vec<u32> = Vec.filled(n, 0) // counts same-block Load/Store/PtrAdd folds of Shl/Mul/Ext
+    let fused_idx_uses: Vec<u32> = Vec.filled(n, 0) // counts Load/Store/PtrAdd folds of Shl/Mul/Ext
     let er_producer: Vec<u32> = Vec.filled(n, INVALID_ID)
     let has_er_children: Vec<bool> = Vec.filled(n, false)
+    let same_blk_er_uses: Vec<u32> = Vec.filled(n, 0)
+    let prod_only_er: Vec<bool> = Vec.filled(n, false)
     for ri in 0..rpo.len() {
         let bi = rpo[ri]
         let b = f.blocks[bi.to_u64()]
@@ -1776,6 +1912,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 if f.inst_block[prod.to_u64()] == bi {
                     er_producer[idx] = prod
                     has_er_children[prod.to_u64()] = true
+                    same_blk_er_uses[prod.to_u64()] += 1
                 }
             } else if op == Op.CondBr {
                 let cond_id = f.arg0[idx].to_u64()
@@ -1788,6 +1925,50 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                         let pred = fcmp_pred_from_u32(f.aux[cond_id])
                         if fcmp_single_cond(pred) is .Some(_) {
                             fused_skip[cond_id] = true
+                            has_fused_child[idx] = true
+                        }
+                    } else if cop == Op.ExtractResult && f.arg1[cond_id] == 1 && f.arg1[idx] != f.aux[idx] {
+                        // Fuse Blood checked-arithmetic `UAddOvf`/`SAddOvf`/`USubOvf`/`SSubOvf` + `ExtractResult(1)` + `CondBr`!
+                        let ovf_id = f.arg0[cond_id].to_u64()
+                        if f.inst_block[ovf_id] == bi && f.ops[ovf_id] == Op.Intr && (f.tys[ovf_id] == Ty.I32 || f.tys[ovf_id] == Ty.I64) {
+                            let intr = arch_intr_from_u32(f.arg0[ovf_id])
+                            if ovf_intr_cond(intr) is .Some(_) {
+                                let flags_safe = true
+                                let ovf_u32 = ovf_id.to_u32()
+                                for k in (ovf_id + 1)..idx {
+                                    let kop = f.ops[k]
+                                    let ok_mid = (kop == Op.ExtractResult && f.arg0[k] == ovf_u32)
+                                        || fused_skip[k]
+                                        || always_remat[k]
+                                        || (kop == Op.Intr && (arch_intr_from_u32(f.arg0[k]) == ArchIntr.Assume || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeStart || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeEnd))
+                                    if !ok_mid {
+                                        flags_safe = false
+                                        break
+                                    }
+                                }
+                                if flags_safe {
+                                    fused_skip[cond_id] = true
+                                    has_fused_child[idx] = true
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if op == Op.Intr && is_inline_mem_intr(f, idx) && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Memset {
+                // Fuse single-use same-block `PtrAdd(base, Const(off))` into zero `Memset` -> single `STP XZR, XZR, [base, #off]`!
+                let ax = f.aux[idx].to_u64()
+                let a0 = f.aux_pool[ax].to_u64()
+                let a1 = f.aux_pool[ax + 1].to_u64()
+                let a2 = f.aux_pool[ax + 2].to_u64()
+                let bval = f.consts[f.arg0[a1].to_u64()] & 0xFF
+                let mlen = f.consts[f.arg0[a2].to_u64()]
+                if bval == 0 && mlen > 0 && !always_remat[a0] && f.ops[a0] == Op.PtrAdd && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] {
+                    let oid = f.arg1[a0].to_u64()
+                    if f.ops[oid] == Op.Const {
+                        let off = std.u64.cast_signed(f.consts[f.arg0[oid].to_u64()])
+                        let off_ok = (off % 8) == 0 && ((mlen == 16 && off >= -512 && off <= 504) || (off >= 0 && off + mlen.to_i64() <= 512))
+                        if off_ok {
+                            fused_skip[a0] = true
                             has_fused_child[idx] = true
                         }
                     }
@@ -1979,6 +2160,118 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             }
         }
     }
+
+    // 2b. Multi-use / cross-block `PtrAdd(base, reg_idx)` folding (e.g. qsort load in loop + store in exit,
+    // or `arr[i] += 1` load+store): fold into `[base, idx, lsl #scale]` when ALL reachable users are
+    // non-atomic Load/Store at <= def loop depth!
+    let cand_rptr_ok: Vec<bool> = Vec.filled(n, false)
+    let cand_rptr_sz: Vec<u8> = Vec.filled(n, 0)
+    let has_any_rptr_cand = false
+    for ri in 0..rpo.len() {
+        let b = f.blocks[rpo[ri].to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if f.ops[idx] == Op.PtrAdd && !always_remat[idx] && !fused_skip[idx] && use_count[idx] >= 1 && use_count[idx] <= 4 {
+                let b_id = f.arg0[idx].to_u64()
+                let o_id = f.arg1[idx].to_u64()
+                if f.ops[o_id] != Op.Const && ty_is_64_gpr(f.tys[o_id]) && remat_ptr_base[b_id] == INVALID_ID && !fused_skip[b_id] {
+                    cand_rptr_ok[idx] = true
+                    has_any_rptr_cand = true
+                }
+            }
+        }
+    }
+    if has_any_rptr_cand {
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let bd = blk_loop_depth[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if op == Op.Phi {
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    for k in 0..pc {
+                        let pb = f.aux_pool[ax + k * 2].to_u64()
+                        let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                        if pb < nb && blk_in_rpo[pb] {
+                            cand_rptr_ok[pv] = false
+                        }
+                    }
+                } else if (op == Op.Load || op == Op.Store) && (f.flags[idx] & INST_ATOMIC) == 0 {
+                    let p = f.arg0[idx].to_u64()
+                    let mem_ty = if op == Op.Load { f.tys[idx] } else { f.tys[f.arg1[idx].to_u64()] }
+                    if op == Op.Store {
+                        cand_rptr_ok[f.arg1[idx].to_u64()] = false
+                    }
+                    if cand_rptr_ok[p] {
+                        let def_b = f.inst_block[p].to_u64()
+                        if mem_ty == Ty.V256 || bd > blk_loop_depth[def_b] {
+                            cand_rptr_ok[p] = false
+                        } else {
+                            let sz = ty_size(mem_ty).to_u8()
+                            if cand_rptr_sz[p] == 0 {
+                                cand_rptr_sz[p] = sz
+                            } else if cand_rptr_sz[p] != sz {
+                                cand_rptr_sz[p] = 255
+                            }
+                        }
+                    }
+                } else {
+                    tmp_uses.clear()
+                    collect_inst_uses(f, idx, mut tmp_uses)
+                    for k in 0..tmp_uses.len() {
+                        cand_rptr_ok[tmp_uses[k].to_u64()] = false
+                    }
+                }
+            }
+        }
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri]
+            let b = f.blocks[bi.to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if cand_rptr_ok[idx] && !fused_skip[idx] {
+                    fused_skip[idx] = true
+                    let oid = f.arg1[idx].to_u64()
+                    if f.inst_block[oid] == bi && !fused_skip[oid] {
+                        let sz = cand_rptr_sz[idx]
+                        if sz > 0 && sz != 255 && match_scaled_mem_index(f, oid, sz.to_u64()) is .Some(_) {
+                            fused_idx_uses[oid] += 1
+                        } else if match_i32_to_i64_ext(f, oid) is .Some(_) {
+                            fused_idx_uses[oid] += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Mark multi-result producers whose ONLY uses are same-block ExtractResults (no direct use of prod!)
+    for idx in 0..n {
+        if has_er_children[idx] && same_blk_er_uses[idx] == use_count[idx] && use_count[idx] > 0 {
+            let op = f.ops[idx]
+            let is_er_prod = op == Op.CmpXchg
+                || op == Op.IndirectCall
+                || ((op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]))
+                || (op == Op.Intr && (
+                    arch_intr_from_u32(f.arg0[idx]) == ArchIntr.UAddOvf
+                    || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.SAddOvf
+                    || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.USubOvf
+                    || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.SSubOvf
+                    || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.UMulOvf
+                    || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.SMulOvf
+                ))
+            if is_er_prod {
+                prod_only_er[idx] = true
+            }
+        }
+    }
+
     // Second tiny pass: count non-fused PtrAdd uses of Shl/Mul/Ext -> `ADD rd, base, idx, LSL/SXTW/UXTW #sh`
     for ri in 0..rpo.len() {
         let bi = rpo[ri]
@@ -2019,6 +2312,9 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     }
 
     // 3. Assign RPO linear positions to every reachable instruction & detect returning calls.
+    // Reserve 2 units at every block entry (`blk_start_pos[bi]`) for Phis/Params & live-in entry
+    // so every non-Phi/non-Param instruction is at `>= blk_start_pos[bi] + 2` and every live
+    // segment `[s, e)` is strictly non-empty (`s < e`).
     let inst_pos: Vec<u32> = Vec.filled(n, 0)
     let blk_start_pos: Vec<u32> = Vec.filled(nb, 0)
     let blk_end_pos: Vec<u32> = Vec.filled(nb, 0)
@@ -2032,17 +2328,23 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         let bi = rpo[ri].to_u64()
         let b = f.blocks[bi]
         blk_start_pos[bi] = cur_pos
+        cur_pos += 2
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
         for idx in start..end {
-            inst_pos[idx] = cur_pos
+            let op = f.ops[idx]
+            if op == Op.Phi || op == Op.Param {
+                inst_pos[idx] = blk_start_pos[bi]
+            } else {
+                inst_pos[idx] = cur_pos
+                cur_pos += 2
+            }
             if inst_clobbers_caller_regs(m, f, idx, tls_syms) {
                 has_calls = true
                 if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
                     blk_has_ret_call[bi] = true
                 }
             }
-            let op = f.ops[idx]
             if op == Op.Intr {
                 let intr = arch_intr_from_u32(f.arg0[idx])
                 if intr == ArchIntr.FrameAddr {
@@ -2077,7 +2379,6 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 let (_alocs, osz) = compute_arg_abi(atys.view_of(), is_fc, sret_sz, is_va, nfix)
                 if osz > max_out_arg_size { max_out_arg_size = osz }
             }
-            cur_pos += 2
         }
         blk_end_pos[bi] = cur_pos
     }
@@ -2114,26 +2415,35 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             if fused_skip[idx] || always_remat[idx] {
                 continue
             }
+            if er_producer[idx] != INVALID_ID {
+                // Same-block ExtractResult is emitted directly at its producer; does not read producer reg.
+                if f.tys[idx] != Ty.Void {
+                    let _ = bitset_set(mut blk_def, row, idx)
+                }
+                continue
+            }
             eff_uses.clear()
             collect_inst_uses(f, idx, mut eff_uses)
             let ui: u64 = 0
             while ui < eff_uses.len() {
                 let u = eff_uses[ui].to_u64()
                 if fused_skip[u] {
-                    collect_inst_uses(f, u, mut eff_uses)
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
                 } else if remat_ptr_base[u] != INVALID_ID {
                     let rb = remat_ptr_base[u].to_u64()
                     if !always_remat[rb] && !bitset_has(blk_def.view_of(), row, rb) {
                         let _ = bitset_set(mut blk_use, row, rb)
                     }
-                } else if !always_remat[u] {
+                } else if !always_remat[u] && !prod_only_er[u] {
                     if !bitset_has(blk_def.view_of(), row, u) {
                         let _ = bitset_set(mut blk_use, row, u)
                     }
                 }
                 ui += 1
             }
-            if f.tys[idx] != Ty.Void {
+            if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
                 let _ = bitset_set(mut blk_def, row, idx)
             }
         }
@@ -2194,7 +2504,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             if fused_skip[idx] || always_remat[idx] { continue }
             if er_producer[idx] != INVALID_ID { continue }
             // Clear `idx` and any same-block ExtractResults emitted right at `idx`
-            if f.tys[idx] != Ty.Void {
+            if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
                 bitset_clear(mut cur_live, 0, idx)
             }
             if has_er_children[idx] {
@@ -2226,13 +2536,15 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             while ui < eff_uses.len() {
                 let u = eff_uses[ui].to_u64()
                 if fused_skip[u] {
-                    collect_inst_uses(f, u, mut eff_uses)
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
                 } else if remat_ptr_base[u] != INVALID_ID {
                     let rb = remat_ptr_base[u].to_u64()
                     if !always_remat[rb] {
                         let _ = bitset_set(mut cur_live, 0, rb)
                     }
-                } else if !always_remat[u] {
+                } else if !always_remat[u] && !prod_only_er[u] {
                     let _ = bitset_set(mut cur_live, 0, u)
                 }
                 ui += 1
@@ -2240,9 +2552,19 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // 5. Build conservative sound live intervals [iv_start, iv_end] for every non-remat SSA value.
+    // 5. Build exact Wimmer-Mössenböck sorted disjoint live-range segments `(seg_starts, seg_ends)`
+    // directly from per-block `live_in`/`live_out` bitsets and in-block defs/uses!
+    // Stored flat in SoA (`iv_seg_off`/`iv_seg_len`) with zero per-interval heap allocations.
     let iv_start: Vec<u32> = Vec.filled(n, INVALID_ID)
     let iv_end: Vec<u32> = Vec.filled(n, 0)
+    let blk_v_s: Vec<u32> = Vec.filled(n, INVALID_ID)
+    let blk_v_e: Vec<u32> = Vec.filled(n, 0)
+    let touched: Vec<u32> = []
+    let raw_seg_s: Vec<u32> = Vec.with_capacity(n * 2)
+    let raw_seg_e: Vec<u32> = Vec.with_capacity(n * 2)
+    let raw_seg_prev: Vec<u32> = Vec.with_capacity(n * 2)
+    let last_seg_idx: Vec<u32> = Vec.filled(n, INVALID_ID)
+    let val_seg_cnt: Vec<u32> = Vec.filled(n, 0)
 
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
@@ -2251,9 +2573,38 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         let bend = blk_end_pos[bi]
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
+        touched.clear()
 
+        // 5a. Live-in & live-out bitsets for block `bi`
+        let row = bi * nwords
+        for w in 0..nwords {
+            let lin = live_in[row + w]
+            let lout = live_out[row + w]
+            let bits = lin | lout
+            while bits != 0 {
+                let tz = bits.trailing_zeros()
+                let v = (w << 6) + tz
+                if v < n {
+                    let in_b = (lin & (1u64 << tz)) != 0
+                    let out_b = (lout & (1u64 << tz)) != 0
+                    let rs: u32 = if in_b { bstart } else { bend }
+                    let re: u32 = if out_b { bend } else { bstart }
+                    if blk_v_s[v] == INVALID_ID {
+                        touched.push(v.to_u32())
+                        blk_v_s[v] = rs
+                        blk_v_e[v] = re
+                    } else {
+                        if rs < blk_v_s[v] { blk_v_s[v] = rs }
+                        if re > blk_v_e[v] { blk_v_e[v] = re }
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+
+        // 5b. Defs in block `bi`
         for idx in start..end {
-            if f.tys[idx] == Ty.Void || fused_skip[idx] || always_remat[idx] { continue }
+            if f.tys[idx] == Ty.Void || fused_skip[idx] || always_remat[idx] || prod_only_er[idx] { continue }
             let op = f.ops[idx]
             let dp = if op == Op.Phi {
                 bstart
@@ -2264,13 +2615,20 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             } else {
                 inst_pos[idx]
             }
-            if iv_start[idx] == INVALID_ID || dp < iv_start[idx] { iv_start[idx] = dp }
             let min_end = dp + 1
-            if min_end > iv_end[idx] { iv_end[idx] = min_end }
+            if blk_v_s[idx] == INVALID_ID {
+                touched.push(idx.to_u32())
+                blk_v_s[idx] = dp
+                blk_v_e[idx] = min_end
+            } else {
+                if dp < blk_v_s[idx] { blk_v_s[idx] = dp }
+                if min_end > blk_v_e[idx] { blk_v_e[idx] = min_end }
+            }
         }
 
+        // 5c. Non-Phi uses in block `bi`
         for idx in start..end {
-            if f.ops[idx] == Op.Phi || fused_skip[idx] || always_remat[idx] { continue }
+            if f.ops[idx] == Op.Phi || fused_skip[idx] || always_remat[idx] || er_producer[idx] != INVALID_ID { continue }
             let p = inst_pos[idx]
             let use_p = if f.ops[idx] == Op.AtomicRmw {
                 let aop = atomic_op_from_u32(f.aux[idx] & 255)
@@ -2288,51 +2646,93 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             while ui < eff_uses.len() {
                 let u = eff_uses[ui].to_u64()
                 if fused_skip[u] {
-                    collect_inst_uses(f, u, mut eff_uses)
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
                 } else if remat_ptr_base[u] != INVALID_ID {
                     let rb = remat_ptr_base[u].to_u64()
                     if !always_remat[rb] {
-                        if iv_start[rb] == INVALID_ID || use_p < iv_start[rb] { iv_start[rb] = use_p }
-                        if use_p > iv_end[rb] { iv_end[rb] = use_p }
+                        if blk_v_s[rb] == INVALID_ID {
+                            touched.push(rb.to_u32())
+                            blk_v_s[rb] = use_p
+                            blk_v_e[rb] = use_p
+                        } else {
+                            if use_p < blk_v_s[rb] { blk_v_s[rb] = use_p }
+                            if use_p > blk_v_e[rb] { blk_v_e[rb] = use_p }
+                        }
                     }
-                } else if !always_remat[u] {
-                    if iv_start[u] == INVALID_ID || use_p < iv_start[u] { iv_start[u] = use_p }
-                    if use_p > iv_end[u] { iv_end[u] = use_p }
+                } else if !always_remat[u] && !prod_only_er[u] {
+                    if blk_v_s[u] == INVALID_ID {
+                        touched.push(u.to_u32())
+                        blk_v_s[u] = use_p
+                        blk_v_e[u] = use_p
+                    } else {
+                        if use_p < blk_v_s[u] { blk_v_s[u] = use_p }
+                        if use_p > blk_v_e[u] { blk_v_e[u] = use_p }
+                    }
                 }
                 ui += 1
             }
         }
 
-        let row = bi * nwords
-        for w in 0..nwords {
-            let lin = live_in[row + w]
-            let lout = live_out[row + w]
-            let bits = lin | lout
-            while bits != 0 {
-                let tz = bits.trailing_zeros()
-                let v = (w << 6) + tz
-                if v < n {
-                    if (lin & (1u64 << tz)) != 0 {
-                        if iv_start[v] == INVALID_ID || bstart < iv_start[v] { iv_start[v] = bstart }
-                        if bstart > iv_end[v] { iv_end[v] = bstart }
-                    }
-                    if (lout & (1u64 << tz)) != 0 {
-                        if iv_start[v] == INVALID_ID || bend < iv_start[v] { iv_start[v] = bend }
-                        if bend > iv_end[v] { iv_end[v] = bend }
-                    }
+        // 5d. Flush per-block segments into per-value merged segment chains
+        for ti in 0..touched.len() {
+            let v = touched[ti].to_u64()
+            let s = blk_v_s[v]
+            let e = blk_v_e[v]
+            blk_v_s[v] = INVALID_ID
+            blk_v_e[v] = 0
+            if e <= s { e = s + 1 }
+            let prev = last_seg_idx[v]
+            if prev != INVALID_ID && raw_seg_e[prev.to_u64()] >= s {
+                if e > raw_seg_e[prev.to_u64()] {
+                    raw_seg_e[prev.to_u64()] = e
                 }
-                bits = bits & (bits - 1)
+            } else {
+                let seg_id = raw_seg_s.len().to_u32()
+                raw_seg_s.push(s)
+                raw_seg_e.push(e)
+                raw_seg_prev.push(prev)
+                last_seg_idx[v] = seg_id
+                val_seg_cnt[v] += 1
             }
+            if iv_start[v] == INVALID_ID || s < iv_start[v] { iv_start[v] = s }
+            if e > iv_end[v] { iv_end[v] = e }
         }
     }
 
-    // 5b. Compute register coalescing hints from Params, Rets, Calls, Phis (loop back-edge prioritized!), and copy-like ops.
+    // Flatten singly-linked reverse chains into contiguous sorted SoA `seg_starts`/`seg_ends`.
+    let total_segs = raw_seg_s.len()
+    let seg_starts: Vec<u32> = Vec.filled(total_segs, 0)
+    let seg_ends: Vec<u32> = Vec.filled(total_segs, 0)
+    let iv_seg_off: Vec<u32> = Vec.filled(n, 0)
+    let seg_cursor: u32 = 0
+    for v in 0..n {
+        let cnt = val_seg_cnt[v]
+        if cnt == 0 { continue }
+        iv_seg_off[v] = seg_cursor
+        let dst = (seg_cursor + cnt).to_u64()
+        let cur = last_seg_idx[v]
+        while cur != INVALID_ID {
+            dst -= 1
+            let cu = cur.to_u64()
+            seg_starts[dst] = raw_seg_s[cu]
+            seg_ends[dst] = raw_seg_e[cu]
+            cur = raw_seg_prev[cu]
+        }
+        seg_cursor += cnt
+    }
+
+    // 5b. Compute register coalescing hints from Params, Rets, Calls (args & results), Phis
+    // (loop back-edge prioritized!), copy-like ops, and dying-source reuse!
     let reg_hints: Vec<u8> = Vec.filled(n, 255)
     let phi_in_partner: Vec<u32> = Vec.filled(n, INVALID_ID)
     let phi_out_partner: Vec<u32> = Vec.filled(n, INVALID_ID)
     let phi_in_prio: Vec<u16> = Vec.filled(n, 0)
     let phi_out_prio: Vec<u16> = Vec.filled(n, 0)
     let copy_src_partner: Vec<u32> = Vec.filled(n, INVALID_ID)
+    let src_hint0: Vec<u32> = Vec.filled(n, INVALID_ID)
+    let src_hint1: Vec<u32> = Vec.filled(n, INVALID_ID)
     let rpo_pos_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
     for ri in 0..rpo.len() {
         rpo_pos_blk[rpo[ri].to_u64()] = ri.to_u32()
@@ -2369,7 +2769,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // Ret hints + Call arg hints + Loop-back-edge prioritized Phi partners + copy-like src hints
+    // Ret hints + Call arg/result hints + Loop-back-edge prioritized Phi partners + copy/dying-src hints
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
         let b = f.blocks[bi]
@@ -2387,6 +2787,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     if pb < nb && blk_in_rpo[pb] && !always_remat[pvu] && !fused_skip[pvu] && pvu != idx {
                         let is_back = rpo_pos_blk[pb] >= rpo_pos_blk[bi]
                         let is_iv_step = f.ops[pvu] == Op.Add || f.ops[pvu] == Op.Sub
+                            || (f.ops[pvu] == Op.ExtractResult && f.arg1[pvu] == 0 && f.ops[f.arg0[pvu].to_u64()] == Op.Intr && ovf_intr_cond(arch_intr_from_u32(f.arg0[f.arg0[pvu].to_u64()])) is .Some(_))
                         let prio: u16 = 1
                             + blk_loop_depth[pb].to_u16() * 8
                             + (if is_back { 4 } else { 0 })
@@ -2423,53 +2824,58 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     let rabi = compute_ret_abi(rtys.view_of())
                     for k in 0..rvals.len() {
                         let rv = rvals[k].to_u64()
-                        if rabi[k].is_reg && reg_hints[rv] == 255 {
+                        if rabi[k].is_reg && reg_hints[rv] == 255 && !val_crosses_call[rv] {
                             reg_hints[rv] = rabi[k].reg
                         }
                     }
                 }
-            } else if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
-                let sid = f.arg0[idx].to_u64()
+            } else if ((op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx])) || op == Op.IndirectCall {
+                let is_ind = op == Op.IndirectCall
+                let ax = f.aux[idx].to_u64()
+                let sid: u64 = if is_ind { f.aux_pool[ax].to_u64() } else { f.arg0[idx].to_u64() }
+                let arg_base = if is_ind { ax + 1 } else { ax }
                 let nargs = f.arg1[idx].to_u64()
+                let has_sig = sid < m.sigs.len()
                 if nargs > 0 {
-                    let ax = f.aux[idx].to_u64()
                     let atys: Vec<Ty> = Vec.with_capacity(nargs)
                     for k in 0..nargs {
-                        atys.push(f.tys[f.aux_pool[ax + k].to_u64()])
+                        atys.push(f.tys[f.aux_pool[arg_base + k].to_u64()])
                     }
-                    let is_fc = if sid < m.sigs.len() { m.sigs[sid].is_fastcc } else { false }
-                    let sret_sz = if sid < m.sigs.len() { m.sigs[sid].sret_size } else { 0 }
-                    let is_va = if sid < m.sigs.len() { m.sigs[sid].is_vararg } else { false }
-                    let nfix = if sid < m.sigs.len() { m.sigs[sid].param_tys.len() } else { nargs }
+                    let is_fc = if has_sig { m.sigs[sid].is_fastcc } else { false }
+                    let sret_sz = if has_sig { m.sigs[sid].sret_size } else { 0 }
+                    let is_va = if has_sig { m.sigs[sid].is_vararg } else { false }
+                    let nfix = if has_sig { m.sigs[sid].param_tys.len() } else { nargs }
                     let (alocs, _) = compute_arg_abi(atys.view_of(), is_fc, sret_sz, is_va, nfix)
                     for k in 0..nargs {
                         if alocs[k].is_reg {
-                            let av = f.aux_pool[ax + k].to_u64()
+                            let av = f.aux_pool[arg_base + k].to_u64()
                             if reg_hints[av] == 255 && !val_crosses_call[av] && !always_remat[av] && !fused_skip[av] {
                                 reg_hints[av] = alocs[k].reg
                             }
                         }
                     }
                 }
-            } else if op == Op.IndirectCall {
-                let nargs = f.arg1[idx].to_u64()
-                if nargs > 0 {
-                    let ax = f.aux[idx].to_u64()
-                    let sid = f.aux_pool[ax].to_u64()
-                    let atys: Vec<Ty> = Vec.with_capacity(nargs)
-                    for k in 0..nargs {
-                        atys.push(f.tys[f.aux_pool[ax + 1 + k].to_u64()])
+                // Call return-value ABI hints (X0/V0 and multi-return ExtractResults) when !crosses_call!
+                if f.tys[idx] != Ty.Void {
+                    let ret_tys: Vec<Ty> = if has_sig && !m.sigs[sid].ret_tys.is_empty() {
+                        m.sigs[sid].ret_tys.clone()
+                    } else {
+                        let v: Vec<Ty> = []
+                        v.push(f.tys[idx])
+                        v
                     }
-                    let is_fc = if sid < m.sigs.len() { m.sigs[sid].is_fastcc } else { false }
-                    let sret_sz = if sid < m.sigs.len() { m.sigs[sid].sret_size } else { 0 }
-                    let is_va = if sid < m.sigs.len() { m.sigs[sid].is_vararg } else { false }
-                    let nfix = if sid < m.sigs.len() { m.sigs[sid].param_tys.len() } else { nargs }
-                    let (alocs, _) = compute_arg_abi(atys.view_of(), is_fc, sret_sz, is_va, nfix)
-                    for k in 0..nargs {
-                        if alocs[k].is_reg {
-                            let av = f.aux_pool[ax + 1 + k].to_u64()
-                            if reg_hints[av] == 255 && !val_crosses_call[av] && !always_remat[av] && !fused_skip[av] {
-                                reg_hints[av] = alocs[k].reg
+                    let rabi = compute_ret_abi(ret_tys.view_of())
+                    if !prod_only_er[idx] && rabi.len() > 0 && rabi[0].is_reg && reg_hints[idx] == 255 && !val_crosses_call[idx] {
+                        reg_hints[idx] = rabi[0].reg
+                    }
+                    if has_er_children[idx] {
+                        let prod_u32 = idx.to_u32()
+                        for ek in (idx + 1)..end {
+                            if er_producer[ek] == prod_u32 && !fused_skip[ek] && !val_crosses_call[ek] && reg_hints[ek] == 255 {
+                                let ridx = f.arg1[ek].to_u64()
+                                if ridx < rabi.len() && rabi[ridx].is_reg {
+                                    reg_hints[ek] = rabi[ridx].reg
+                                }
                             }
                         }
                     }
@@ -2493,6 +2899,51 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 if !always_remat[acc_id.to_u64()] && !fused_skip[acc_id.to_u64()] {
                     copy_src_partner[idx] = acc_id
                 }
+            } else if op == Op.ExtractResult && f.arg1[idx] == 0 && er_producer[idx] != INVALID_ID {
+                // Dying-source hints for `ExtractResult(ovf, 0)` from the overflow op's operands!
+                let prod = er_producer[idx].to_u64()
+                if f.ops[prod] == Op.Intr && ovf_intr_cond(arch_intr_from_u32(f.arg0[prod])) is .Some(_) {
+                    let pax = f.aux[prod].to_u64()
+                    let oa0 = f.aux_pool[pax]
+                    let oa1 = f.aux_pool[pax + 1]
+                    if !always_remat[oa0.to_u64()] && !fused_skip[oa0.to_u64()] {
+                        src_hint0[idx] = oa0
+                    }
+                    if !always_remat[oa1.to_u64()] && !fused_skip[oa1.to_u64()] {
+                        src_hint1[idx] = oa1
+                    }
+                }
+            }
+
+            // Record dying-source hints for general non-Phi value-producing instructions
+            if op != Op.Phi && op != Op.ExtractResult && !fused_skip[idx] && !always_remat[idx] && !prod_only_er[idx] && f.tys[idx] != Ty.Void {
+                let dcls = ty_class(f.tys[idx])
+                if dcls == CLASS_GPR || dcls == CLASS_FPR {
+                    tmp_uses.clear()
+                    collect_inst_uses(f, idx, mut tmp_uses)
+                    for k in 0..tmp_uses.len() {
+                        let u = tmp_uses[k]
+                        let uu = u.to_u64()
+                        if !always_remat[uu] && !fused_skip[uu] && ty_class(f.tys[uu]) == dcls {
+                            if src_hint0[idx] == INVALID_ID {
+                                src_hint0[idx] = u
+                            } else if src_hint1[idx] == INVALID_ID && u != src_hint0[idx] {
+                                src_hint1[idx] = u
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate Ret/Call-arg ABI hint from a Phi's incoming value back to the Phi itself if unhinted!
+    for idx in 0..n {
+        if phi_out_partner[idx] != INVALID_ID && reg_hints[idx] != 255 {
+            let p = phi_out_partner[idx].to_u64()
+            if reg_hints[p] == 255 && !val_crosses_call[p] {
+                reg_hints[p] = reg_hints[idx]
             }
         }
     }
@@ -2503,7 +2954,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     let spill_items: Vec<SpillItem> = []
 
     for idx in 0..n {
-        if iv_start[idx] == INVALID_ID || fused_skip[idx] || always_remat[idx] { continue }
+        if iv_start[idx] == INVALID_ID || fused_skip[idx] || always_remat[idx] || prod_only_er[idx] { continue }
         let ty = f.tys[idx]
         let cls = ty_class(ty)
         if cls == CLASS_NONE { continue }
@@ -2517,6 +2968,8 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             inst: idx.to_u32()
             start: st
             end: en
+            seg_off: iv_seg_off[idx]
+            seg_len: val_seg_cnt[idx]
             cls: cls
             ty: ty
             crosses_call: val_crosses_call[idx]
@@ -2531,7 +2984,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // 7. Loop-depth weighted linear scan register allocation for GPRs and FPRs.
+    // 7. Wimmer-Mössenböck lifetime-hole linear scan with weighted eviction for GPRs and FPRs.
     let used_callee_gpr_mask: u32 = 0
     let used_callee_fpr_mask: u32 = 0
 
@@ -2543,28 +2996,66 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
     }
     let gpr_active: Vec<Interval> = []
-    let gpr_in_use: Vec<bool> = Vec.filled(32, false)
+    let gpr_inactive: Vec<Interval> = []
     let gpr_caller_order: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     let gpr_callee_order: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 
     for i in 0..gpr_ivs.len() {
         let iv = gpr_ivs[i]
-        let keep: Vec<Interval> = []
+        let iid = iv.inst.to_u64()
+        let cur_pos_s = iv.start
+
+        // Transition active -> handled / inactive (in-place compaction, 0 heap allocs!)
+        let active_mask: u32 = 0
+        let awi: u64 = 0
         for ai in 0..gpr_active.len() {
             let a = gpr_active[ai]
-            if a.end <= iv.start {
-                let r = locs[a.inst.to_u64()].reg
-                gpr_in_use[r.to_u64()] = false
+            if a.end <= cur_pos_s {
+                // handled
+            } else if !iv_covers_pos(a, cur_pos_s, seg_starts.view_of(), seg_ends.view_of()) {
+                gpr_inactive.push(a)
             } else {
-                keep.push(a)
+                gpr_active[awi] = a
+                awi += 1
+                active_mask = active_mask | (1u32 << locs[a.inst.to_u64()].reg.to_u32())
             }
         }
-        gpr_active = keep
+        while gpr_active.len() > awi {
+            let _ = gpr_active.pop() catch { NotFound => iv }
+        }
 
-        // Try coalescing hint registers first (Phi out, Phi in, copy src, ABI hint)
+        // Transition inactive -> handled / active (in-place compaction!)
+        let iwi: u64 = 0
+        for ii in 0..gpr_inactive.len() {
+            let a = gpr_inactive[ii]
+            if a.end <= cur_pos_s {
+                // handled
+            } else if iv_covers_pos(a, cur_pos_s, seg_starts.view_of(), seg_ends.view_of()) {
+                gpr_active.push(a)
+                active_mask = active_mask | (1u32 << locs[a.inst.to_u64()].reg.to_u32())
+            } else {
+                gpr_inactive[iwi] = a
+                iwi += 1
+            }
+        }
+        while gpr_inactive.len() > iwi {
+            let _ = gpr_inactive.pop() catch { NotFound => iv }
+        }
+
+        // Compute `blocked_mask` in ONE scan over `gpr_inactive` (skipping already-blocked regs!)
+        let blocked_mask: u32 = active_mask
+        for ii in 0..gpr_inactive.len() {
+            let a = gpr_inactive[ii]
+            let rbit: u32 = 1u32 << locs[a.inst.to_u64()].reg.to_u32()
+            if (blocked_mask & rbit) != 0 { continue }
+            if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                blocked_mask = blocked_mask | rbit
+            }
+        }
+
+        // Try coalescing hint registers first (Phi out, Phi in, copy src, ABI hint, dying srcs)
         let chosen: u8 = 255
-        let iid = iv.inst.to_u64()
-        let cand_regs: [u8; 4] = [255, 255, 255, iv.hint_reg]
+        let cand_regs: [u8; 6] = [255, 255, 255, iv.hint_reg, 255, 255]
         let po = phi_out_partner[iid]
         if po != INVALID_ID && locs[po.to_u64()].kind == LOC_REG {
             cand_regs[0] = locs[po.to_u64()].reg
@@ -2577,10 +3068,18 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if cs != INVALID_ID && locs[cs.to_u64()].kind == LOC_REG {
             cand_regs[2] = locs[cs.to_u64()].reg
         }
-        for ci in 0u64..4 {
+        let sh0 = src_hint0[iid]
+        if sh0 != INVALID_ID && locs[sh0.to_u64()].kind == LOC_REG {
+            cand_regs[4] = locs[sh0.to_u64()].reg
+        }
+        let sh1 = src_hint1[iid]
+        if sh1 != INVALID_ID && locs[sh1.to_u64()].kind == LOC_REG {
+            cand_regs[5] = locs[sh1.to_u64()].reg
+        }
+        for ci in 0u64..6 {
             let hr = cand_regs[ci]
             if hr == 255 { continue }
-            if gpr_in_use[hr.to_u64()] { continue }
+            if (blocked_mask & (1u32 << hr.to_u32())) != 0 { continue }
             if iv.crosses_call {
                 if hr >= 19 && hr <= 28 {
                     chosen = hr
@@ -2601,7 +3100,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if chosen == 255 && !iv.crosses_call {
             for k in 0u64..16 {
                 let r = gpr_caller_order[k]
-                if !gpr_in_use[r.to_u64()] {
+                if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
                 }
@@ -2610,7 +3109,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if chosen == 255 {
             for k in 0u64..10 {
                 let r = gpr_callee_order[k]
-                if !gpr_in_use[r.to_u64()] {
+                if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     // Do not allocate a brand-new callee-saved reg just for a remat_fallback const!
                     if iv.remat_fallback && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 {
                         continue
@@ -2622,7 +3121,6 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
 
         if chosen != 255 {
-            gpr_in_use[chosen.to_u64()] = true
             locs[iid] = loc_reg(chosen)
             if chosen >= 19 && chosen <= 28 {
                 used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << chosen.to_u32())
@@ -2632,47 +3130,116 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             // Never spill or evict for a rematerializable constant!
             locs[iid] = loc_remat(iv.inst)
         } else {
-            // Loop-depth weighted eviction: evict compatible active interval with lowest (weight, -end),
-            // preferring remat_fallback victims first!
-            let spill_idx: u64 = gpr_active.len()
-            let best_remat = false
-            let best_weight = iv.weight
-            let best_end = iv.end
-            for ai in 0..gpr_active.len() {
-                let a = gpr_active[ai]
-                let ar = locs[a.inst.to_u64()].reg
-                let compat = if iv.crosses_call { ar >= 19 && ar <= 28 } else { true }
-                if !compat { continue }
-                if a.remat_fallback {
-                    if !best_remat || a.weight < best_weight || (a.weight == best_weight && a.end > best_end) {
-                        best_remat = true
-                        best_weight = a.weight
-                        best_end = a.end
-                        spill_idx = ai
+            // Loop-depth weighted eviction across ALL legal GPRs (handling BOTH active & conflicting inactive!)
+            let best_r: u8 = 255
+            let best_all_remat = false
+            let best_weight: u64 = iv.weight
+            let best_end: u32 = iv.end
+            let iv_depth = max_loop_depth[iid]
+            let n_legal: u64 = if iv.crosses_call { 10 } else { 26 }
+            for li in 0..n_legal {
+                let r: u8 = if iv.crosses_call {
+                    gpr_callee_order[li]
+                } else if li < 16 {
+                    gpr_caller_order[li]
+                } else {
+                    gpr_callee_order[li - 16]
+                }
+                let total_w: u64 = 0
+                let all_remat = true
+                let cnt: u32 = 0
+                let max_e: u32 = 0
+                let max_occ_d: u8 = 0
+                for ai in 0..gpr_active.len() {
+                    let a = gpr_active[ai]
+                    if locs[a.inst.to_u64()].reg == r {
+                        total_w += a.weight
+                        if !a.remat_fallback {
+                            all_remat = false
+                            let ad = max_loop_depth[a.inst.to_u64()]
+                            if ad > max_occ_d { max_occ_d = ad }
+                        }
+                        cnt += 1
+                        if a.end > max_e { max_e = a.end }
                     }
-                } else if !best_remat {
-                    let strictly_weaker = a.weight < best_weight || (a.weight == best_weight && a.end > best_end)
-                    if strictly_weaker {
-                        best_weight = a.weight
-                        best_end = a.end
-                        spill_idx = ai
+                }
+                for ii in 0..gpr_inactive.len() {
+                    let a = gpr_inactive[ii]
+                    if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                        total_w += a.weight
+                        if !a.remat_fallback {
+                            all_remat = false
+                            let ad = max_loop_depth[a.inst.to_u64()]
+                            if ad > max_occ_d { max_occ_d = ad }
+                        }
+                        cnt += 1
+                        if a.end > max_e { max_e = a.end }
                     }
+                }
+                if cnt == 0 { continue }
+                // Never allow a depth-0 value to evict a hot loop value!
+                if !all_remat && iv_depth == 0 && max_occ_d > 0 { continue }
+                let can_evict = all_remat || total_w < iv.weight || (cnt == 1 && total_w == iv.weight && max_e > iv.end)
+                if !can_evict { continue }
+                let better = if best_r == 255 {
+                    true
+                } else if all_remat && !best_all_remat {
+                    true
+                } else if !all_remat && best_all_remat {
+                    false
+                } else {
+                    total_w < best_weight || (total_w == best_weight && max_e > best_end)
+                }
+                if better {
+                    best_r = r
+                    best_all_remat = all_remat
+                    best_weight = total_w
+                    best_end = max_e
                 }
             }
-            if spill_idx < gpr_active.len() {
-                let victim = gpr_active[spill_idx]
-                let vreg = locs[victim.inst.to_u64()].reg
-                if victim.remat_fallback {
-                    locs[victim.inst.to_u64()] = loc_remat(victim.inst)
-                } else {
-                    locs[victim.inst.to_u64()] = loc_spill(0)
-                    spill_items.push(SpillItem { inst: victim.inst, start: victim.start, end: victim.end, size_cls: 0 })
+            if best_r != 255 {
+                // Evict all conflicting occupants on `best_r` from both active & inactive
+                let awi2: u64 = 0
+                for ai in 0..gpr_active.len() {
+                    let a = gpr_active[ai]
+                    if locs[a.inst.to_u64()].reg == best_r {
+                        if a.remat_fallback {
+                            locs[a.inst.to_u64()] = loc_remat(a.inst)
+                        } else {
+                            locs[a.inst.to_u64()] = loc_spill(0)
+                            spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: 0 })
+                        }
+                    } else {
+                        gpr_active[awi2] = a
+                        awi2 += 1
+                    }
                 }
-                locs[iid] = loc_reg(vreg)
-                if vreg >= 19 && vreg <= 28 {
-                    used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << vreg.to_u32())
+                while gpr_active.len() > awi2 {
+                    let _ = gpr_active.pop() catch { NotFound => iv }
                 }
-                gpr_active[spill_idx] = iv
+                let iwi2: u64 = 0
+                for ii in 0..gpr_inactive.len() {
+                    let a = gpr_inactive[ii]
+                    if locs[a.inst.to_u64()].reg == best_r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                        if a.remat_fallback {
+                            locs[a.inst.to_u64()] = loc_remat(a.inst)
+                        } else {
+                            locs[a.inst.to_u64()] = loc_spill(0)
+                            spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: 0 })
+                        }
+                    } else {
+                        gpr_inactive[iwi2] = a
+                        iwi2 += 1
+                    }
+                }
+                while gpr_inactive.len() > iwi2 {
+                    let _ = gpr_inactive.pop() catch { NotFound => iv }
+                }
+                locs[iid] = loc_reg(best_r)
+                if best_r >= 19 && best_r <= 28 {
+                    used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << best_r.to_u32())
+                }
+                gpr_active.push(iv)
             } else {
                 locs[iid] = loc_spill(0)
                 spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: 0 })
@@ -2688,24 +3255,49 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
     }
     let fpr_active: Vec<Interval> = []
-    let fpr_in_use: Vec<bool> = Vec.filled(32, false)
+    let fpr_inactive: Vec<Interval> = []
     let fpr_caller_order: [u8; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     let fpr_callee_order: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
 
     for i in 0..fpr_ivs.len() {
         let iv = fpr_ivs[i]
         let iid = iv.inst.to_u64()
-        let keep: Vec<Interval> = []
+        let cur_pos_s = iv.start
+
+        let active_mask: u32 = 0
+        let awi: u64 = 0
         for ai in 0..fpr_active.len() {
             let a = fpr_active[ai]
-            if a.end <= iv.start {
-                let r = locs[a.inst.to_u64()].reg
-                fpr_in_use[r.to_u64()] = false
+            if a.end <= cur_pos_s {
+                // handled
+            } else if !iv_covers_pos(a, cur_pos_s, seg_starts.view_of(), seg_ends.view_of()) {
+                fpr_inactive.push(a)
             } else {
-                keep.push(a)
+                fpr_active[awi] = a
+                awi += 1
+                active_mask = active_mask | (1u32 << locs[a.inst.to_u64()].reg.to_u32())
             }
         }
-        fpr_active = keep
+        while fpr_active.len() > awi {
+            let _ = fpr_active.pop() catch { NotFound => iv }
+        }
+
+        let iwi: u64 = 0
+        for ii in 0..fpr_inactive.len() {
+            let a = fpr_inactive[ii]
+            if a.end <= cur_pos_s {
+                // handled
+            } else if iv_covers_pos(a, cur_pos_s, seg_starts.view_of(), seg_ends.view_of()) {
+                fpr_active.push(a)
+                active_mask = active_mask | (1u32 << locs[a.inst.to_u64()].reg.to_u32())
+            } else {
+                fpr_inactive[iwi] = a
+                iwi += 1
+            }
+        }
+        while fpr_inactive.len() > iwi {
+            let _ = fpr_inactive.pop() catch { NotFound => iv }
+        }
 
         // V128 crossing a call MUST spill (AAPCS64 only preserves D8..D15, not Q8..Q15!)
         if iv.crosses_call && iv.ty == Ty.V128 {
@@ -2714,8 +3306,18 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             continue
         }
 
+        let blocked_mask: u32 = active_mask
+        for ii in 0..fpr_inactive.len() {
+            let a = fpr_inactive[ii]
+            let rbit: u32 = 1u32 << locs[a.inst.to_u64()].reg.to_u32()
+            if (blocked_mask & rbit) != 0 { continue }
+            if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                blocked_mask = blocked_mask | rbit
+            }
+        }
+
         let chosen: u8 = 255
-        let cand_regs: [u8; 4] = [255, 255, 255, iv.hint_reg]
+        let cand_regs: [u8; 6] = [255, 255, 255, iv.hint_reg, 255, 255]
         let po = phi_out_partner[iid]
         if po != INVALID_ID && locs[po.to_u64()].kind == LOC_REG {
             cand_regs[0] = locs[po.to_u64()].reg
@@ -2728,10 +3330,18 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if cs != INVALID_ID && locs[cs.to_u64()].kind == LOC_REG {
             cand_regs[2] = locs[cs.to_u64()].reg
         }
-        for ci in 0u64..4 {
+        let sh0 = src_hint0[iid]
+        if sh0 != INVALID_ID && locs[sh0.to_u64()].kind == LOC_REG {
+            cand_regs[4] = locs[sh0.to_u64()].reg
+        }
+        let sh1 = src_hint1[iid]
+        if sh1 != INVALID_ID && locs[sh1.to_u64()].kind == LOC_REG {
+            cand_regs[5] = locs[sh1.to_u64()].reg
+        }
+        for ci in 0u64..6 {
             let hr = cand_regs[ci]
             if hr == 255 || hr >= 28 { continue }
-            if fpr_in_use[hr.to_u64()] { continue }
+            if (blocked_mask & (1u32 << hr.to_u32())) != 0 { continue }
             let is_callee = hr >= 8 && hr <= 15
             if iv.crosses_call {
                 if is_callee && iv.ty != Ty.V128 {
@@ -2753,7 +3363,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if chosen == 255 && !iv.crosses_call {
             for k in 0u64..20 {
                 let r = fpr_caller_order[k]
-                if !fpr_in_use[r.to_u64()] {
+                if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
                 }
@@ -2762,7 +3372,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         if chosen == 255 && iv.ty != Ty.V128 {
             for k in 0u64..8 {
                 let r = fpr_callee_order[k]
-                if !fpr_in_use[r.to_u64()] {
+                if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
                 }
@@ -2770,40 +3380,96 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
 
         if chosen != 255 {
-            fpr_in_use[chosen.to_u64()] = true
             locs[iid] = loc_reg(chosen)
             if chosen >= 8 && chosen <= 15 {
                 used_callee_fpr_mask = used_callee_fpr_mask | (1u32 << chosen.to_u32())
             }
             fpr_active.push(iv)
         } else {
-            // Loop-depth weighted FPR eviction
-            let spill_idx: u64 = fpr_active.len()
-            let best_weight = iv.weight
-            let best_end = iv.end
-            for ai in 0..fpr_active.len() {
-                let a = fpr_active[ai]
-                let ar = locs[a.inst.to_u64()].reg
-                let is_callee = ar >= 8 && ar <= 15
-                let compat = if iv.crosses_call { is_callee && iv.ty != Ty.V128 } else if iv.ty == Ty.V128 { !is_callee } else { true }
-                if !compat { continue }
-                if a.weight < best_weight || (a.weight == best_weight && a.end > best_end) {
-                    best_weight = a.weight
-                    best_end = a.end
-                    spill_idx = ai
+            // Loop-depth weighted FPR eviction across all legal FPRs (active + conflicting inactive)
+            let best_r: u8 = 255
+            let best_weight: u64 = iv.weight
+            let best_end: u32 = iv.end
+            let iv_depth = max_loop_depth[iid]
+            let n_legal: u64 = if iv.crosses_call { 8 } else if iv.ty == Ty.V128 { 20 } else { 28 }
+            for li in 0..n_legal {
+                let r: u8 = if iv.crosses_call {
+                    fpr_callee_order[li]
+                } else if li < 20 {
+                    fpr_caller_order[li]
+                } else {
+                    fpr_callee_order[li - 20]
+                }
+                let total_w: u64 = 0
+                let cnt: u32 = 0
+                let max_e: u32 = 0
+                let max_occ_d: u8 = 0
+                for ai in 0..fpr_active.len() {
+                    let a = fpr_active[ai]
+                    if locs[a.inst.to_u64()].reg == r {
+                        total_w += a.weight
+                        let ad = max_loop_depth[a.inst.to_u64()]
+                        if ad > max_occ_d { max_occ_d = ad }
+                        cnt += 1
+                        if a.end > max_e { max_e = a.end }
+                    }
+                }
+                for ii in 0..fpr_inactive.len() {
+                    let a = fpr_inactive[ii]
+                    if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                        total_w += a.weight
+                        let ad = max_loop_depth[a.inst.to_u64()]
+                        if ad > max_occ_d { max_occ_d = ad }
+                        cnt += 1
+                        if a.end > max_e { max_e = a.end }
+                    }
+                }
+                if cnt == 0 { continue }
+                if iv_depth == 0 && max_occ_d > 0 { continue }
+                let can_evict = total_w < iv.weight || (cnt == 1 && total_w == iv.weight && max_e > iv.end)
+                if !can_evict { continue }
+                if best_r == 255 || total_w < best_weight || (total_w == best_weight && max_e > best_end) {
+                    best_r = r
+                    best_weight = total_w
+                    best_end = max_e
                 }
             }
-            if spill_idx < fpr_active.len() {
-                let victim = fpr_active[spill_idx]
-                let vreg = locs[victim.inst.to_u64()].reg
-                let vsc: u8 = if victim.ty == Ty.V128 { 2 } else { 1 }
-                locs[victim.inst.to_u64()] = loc_spill(0)
-                spill_items.push(SpillItem { inst: victim.inst, start: victim.start, end: victim.end, size_cls: vsc })
-                locs[iid] = loc_reg(vreg)
-                if vreg >= 8 && vreg <= 15 {
-                    used_callee_fpr_mask = used_callee_fpr_mask | (1u32 << vreg.to_u32())
+            if best_r != 255 {
+                let awi2: u64 = 0
+                for ai in 0..fpr_active.len() {
+                    let a = fpr_active[ai]
+                    if locs[a.inst.to_u64()].reg == best_r {
+                        let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
+                        locs[a.inst.to_u64()] = loc_spill(0)
+                        spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                    } else {
+                        fpr_active[awi2] = a
+                        awi2 += 1
+                    }
                 }
-                fpr_active[spill_idx] = iv
+                while fpr_active.len() > awi2 {
+                    let _ = fpr_active.pop() catch { NotFound => iv }
+                }
+                let iwi2: u64 = 0
+                for ii in 0..fpr_inactive.len() {
+                    let a = fpr_inactive[ii]
+                    if locs[a.inst.to_u64()].reg == best_r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                        let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
+                        locs[a.inst.to_u64()] = loc_spill(0)
+                        spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                    } else {
+                        fpr_inactive[iwi2] = a
+                        iwi2 += 1
+                    }
+                }
+                while fpr_inactive.len() > iwi2 {
+                    let _ = fpr_inactive.pop() catch { NotFound => iv }
+                }
+                locs[iid] = loc_reg(best_r)
+                if best_r >= 8 && best_r <= 15 {
+                    used_callee_fpr_mask = used_callee_fpr_mask | (1u32 << best_r.to_u32())
+                }
+                fpr_active.push(iv)
             } else {
                 let isc: u8 = if iv.ty == Ty.V128 { 2 } else { 1 }
                 locs[iid] = loc_spill(0)
@@ -4021,7 +4687,7 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
         let pext: u8 = if has_sig && k < m.sigs[sid].param_ext.len() { m.sigs[sid].param_ext[k] } else { EXT_NONE }
         if pext == EXT_SIGN {
             emit_sext_subword(mut ec.cb, ty, false, aloc.reg, aloc.reg)
-        } else if pext == EXT_ZERO {
+        } else if pext == EXT_ZERO && !is_already_zext(m, f, arg_ids[k].to_u64(), ty) {
             emit_zext_subword(mut ec.cb, ty, aloc.reg, aloc.reg)
         }
     }
@@ -4071,7 +4737,7 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
 }
 
 /// Emit `Op.Intr` (all 28 `ArchIntr` variants).
-priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx: u64) {
+priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, blk: u32, idx: u64) {
     let intr = arch_intr_from_u32(f.arg0[idx])
     let ax = f.aux[idx].to_u64()
     let id = idx.to_u32()
@@ -4224,12 +4890,34 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
                 let len = f.consts[f.arg0[a2.to_u64()].to_u64()]
                 if len == 0 { return }
                 let dst_base: u8 = SCRATCH0
-                let dst_off0: u32 = 0
-                if alloc.remat_slot_id[a0.to_u64()] != INVALID_ID {
+                let dst_off0: i64 = 0
+                if bval == 0 && alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.PtrAdd {
+                    let pbase = f.arg0[a0.to_u64()]
+                    let oid = f.arg1[a0.to_u64()]
+                    let off = std.u64.cast_signed(f.consts[f.arg0[oid.to_u64()].to_u64()])
+                    if alloc.remat_slot_id[pbase.to_u64()] != INVALID_ID {
+                        let so = alloc.slot_sp_off[alloc.remat_slot_id[pbase.to_u64()].to_u64()] + alloc.remat_slot_off[pbase.to_u64()] + off
+                        if so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512)) {
+                            dst_base = SP
+                            dst_off0 = so
+                        } else {
+                            dst_base = get_gpr(mut ec.cb, f, alloc, pbase, SCRATCH0)
+                            dst_off0 = off
+                        }
+                    } else {
+                        dst_base = get_gpr(mut ec.cb, f, alloc, pbase, SCRATCH0)
+                        dst_off0 = off
+                    }
+                } else if alloc.remat_slot_id[a0.to_u64()] != INVALID_ID {
                     let so = alloc.slot_sp_off[alloc.remat_slot_id[a0.to_u64()].to_u64()] + alloc.remat_slot_off[a0.to_u64()]
-                    if so >= 0 && (so % 16) == 0 && so + 64 <= 504 {
+                    let ok_sp = if bval == 0 {
+                        so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512))
+                    } else {
+                        so >= 0 && (so % 16) == 0 && so + 64 <= 504
+                    }
+                    if ok_sp {
                         dst_base = SP
-                        dst_off0 = so.to_u32()
+                        dst_off0 = so
                     } else {
                         dst_base = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
                     }
@@ -4240,21 +4928,21 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
                 if bval == 0 {
                     while off < len {
                         let rem = len - off
-                        let doff = dst_off0 + off.to_u32()
+                        let doff_i = dst_off0 + off.to_i64()
                         if rem >= 16 {
-                            emit_stp_off(mut ec.cb, XZR, XZR, dst_base, doff.to_i16())
+                            emit_stp_off(mut ec.cb, XZR, XZR, dst_base, doff_i.to_i16())
                             off += 16
                         } else if rem >= 8 {
-                            emit_str(mut ec.cb, true, XZR, dst_base, doff)
+                            emit_str(mut ec.cb, true, XZR, dst_base, doff_i.to_u32())
                             off += 8
                         } else if rem >= 4 {
-                            emit_str(mut ec.cb, false, XZR, dst_base, doff)
+                            emit_str(mut ec.cb, false, XZR, dst_base, doff_i.to_u32())
                             off += 4
                         } else if rem >= 2 {
-                            emit_strh(mut ec.cb, XZR, dst_base, doff)
+                            emit_strh(mut ec.cb, XZR, dst_base, doff_i.to_u32())
                             off += 2
                         } else {
-                            emit_strb(mut ec.cb, XZR, dst_base, doff)
+                            emit_strb(mut ec.cb, XZR, dst_base, doff_i.to_u32())
                             off += 1
                         }
                     }
@@ -4262,7 +4950,7 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
                     emit_movi_v16b(mut ec.cb, VSCRATCH0, bval.to_u8())
                     while off < len {
                         let rem = len - off
-                        let doff = dst_off0 + off.to_u32()
+                        let doff = (dst_off0 + off.to_i64()).to_u32()
                         if rem >= 16 {
                             emit_str_q(mut ec.cb, VSCRATCH0, dst_base, doff)
                             off += 16
@@ -4303,6 +4991,103 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
         ArchIntr.UAddOvf | ArchIntr.SAddOvf | ArchIntr.USubOvf | ArchIntr.SSubOvf | ArchIntr.UMulOvf | ArchIntr.SMulOvf => {
             let a0 = f.aux_pool[ax]
             let a1 = f.aux_pool[ax + 1]
+            let ers = find_block_extract_results(f, blk, idx)
+            if (ty == Ty.I32 || ty == Ty.I64) && ovf_intr_cond(intr) is .Some(ovf_cond) {
+                // Fast path for 32/64-bit UAddOvf/SAddOvf/USubOvf/SSubOvf:
+                // Emit `ADDS`/`SUBS` directly into destination register (with `imm12` fast path!),
+                // skip `CSET` when all `ExtractResult(1)`s are fused into `CondBr`, and preserve
+                // NZCV flags across all value commits (`mov` / `str` / `add` never touch NZCV)!
+                let dloc0 = alloc.locs[idx]
+                let rd: u8 = if dloc0.kind == LOC_REG { dloc0.reg } else { 255 }
+                let need_cset = false
+                for ei in 0..ers.len() {
+                    let (ridx, er_id) = ers[ei]
+                    if ridx == 0 && rd == 255 && alloc.locs[er_id.to_u64()].kind == LOC_REG {
+                        rd = alloc.locs[er_id.to_u64()].reg
+                    }
+                    if ridx == 1 && !alloc.fused_skip[er_id.to_u64()] && alloc.locs[er_id.to_u64()].kind != LOC_NONE {
+                        need_cset = true
+                    }
+                }
+                if rd == 255 { rd = SCRATCH0 }
+
+                let is_add = intr == ArchIntr.UAddOvf || intr == ArchIntr.SAddOvf
+                let lhs = a0
+                let rhs = a1
+                if is_add && f.ops[lhs.to_u64()] == Op.Const && f.ops[rhs.to_u64()] != Op.Const {
+                    lhs = a1
+                    rhs = a0
+                }
+                let emitted_imm = false
+                if f.ops[rhs.to_u64()] == Op.Const {
+                    let raw = f.consts[f.arg0[rhs.to_u64()].to_u64()]
+                    let cv = if sf { raw } else { raw & 0xFFFF_FFFF }
+                    if cv <= 4095 {
+                        let ra = get_gpr(mut ec.cb, f, alloc, lhs, SCRATCH0)
+                        if is_add { emit_adds_imm(mut ec.cb, sf, rd, ra, cv.to_u16(), false) }
+                        else { emit_subs_imm(mut ec.cb, sf, rd, ra, cv.to_u16(), false) }
+                        emitted_imm = true
+                    } else if (cv & 0xFFF) == 0 && (cv >> 12) <= 4095 {
+                        let ra = get_gpr(mut ec.cb, f, alloc, lhs, SCRATCH0)
+                        if is_add { emit_adds_imm(mut ec.cb, sf, rd, ra, (cv >> 12).to_u16(), true) }
+                        else { emit_subs_imm(mut ec.cb, sf, rd, ra, (cv >> 12).to_u16(), true) }
+                        emitted_imm = true
+                    }
+                }
+                if !emitted_imm {
+                    let ra = get_gpr(mut ec.cb, f, alloc, lhs, SCRATCH0)
+                    let rb = get_gpr_or_xzr(mut ec.cb, f, alloc, rhs, SCRATCH1)
+                    if is_add { emit_adds_reg(mut ec.cb, sf, rd, ra, rb) }
+                    else { emit_subs_reg(mut ec.cb, sf, rd, ra, rb) }
+                }
+
+                if need_cset {
+                    emit_cset(mut ec.cb, false, SCRATCH1, ovf_cond)
+                }
+                let flag_saved = false
+                if dloc0.kind == LOC_REG {
+                    if dloc0.reg != rd { emit_mov_reg(mut ec.cb, true, dloc0.reg, rd) }
+                } else if dloc0.kind == LOC_SPILL {
+                    if need_cset && dloc0.sp_off > 32760 {
+                        emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, SCRATCH1)
+                        flag_saved = true
+                    }
+                    emit_store_mem(mut ec.cb, Ty.I64, rd, SP, dloc0.sp_off, SCRATCH1)
+                }
+                for ei in 0..ers.len() {
+                    let (ridx, er_id) = ers[ei]
+                    ec.er_emitted[er_id.to_u64()] = true
+                    if ridx == 0 {
+                        let vloc = alloc.locs[er_id.to_u64()]
+                        if vloc.kind == LOC_REG {
+                            if vloc.reg != rd { emit_mov_reg(mut ec.cb, true, vloc.reg, rd) }
+                        } else if vloc.kind == LOC_SPILL {
+                            if need_cset && vloc.sp_off > 32760 && !flag_saved {
+                                emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, SCRATCH1)
+                                flag_saved = true
+                            }
+                            emit_store_mem(mut ec.cb, Ty.I64, rd, SP, vloc.sp_off, SCRATCH1)
+                        }
+                    }
+                }
+                if flag_saved {
+                    emit_fmov_fp_to_gpr(mut ec.cb, true, SCRATCH1, VSCRATCH0)
+                }
+                if need_cset {
+                    for ei in 0..ers.len() {
+                        let (ridx, er_id) = ers[ei]
+                        if ridx == 1 && !alloc.fused_skip[er_id.to_u64()] {
+                            let floc = alloc.locs[er_id.to_u64()]
+                            if floc.kind == LOC_REG {
+                                emit_mov_reg(mut ec.cb, false, floc.reg, SCRATCH1)
+                            } else if floc.kind == LOC_SPILL {
+                                emit_store_mem(mut ec.cb, Ty.I64, SCRATCH1, SP, floc.sp_off, SCRATCH0)
+                            }
+                        }
+                    }
+                }
+                return
+            }
             let ra = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
             let rb = get_gpr(mut ec.cb, f, alloc, a1, SCRATCH1)
             // Compute (val -> SCRATCH0, flag -> SCRATCH1) using ONLY SCRATCH0/1 (+ VSCRATCH0/1 if needed).
@@ -4426,7 +5211,6 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
                 }
             }
             // Commit primary value (SCRATCH0) and flag ExtractResult(s) (SCRATCH1) safely with 2 scratches
-            let ers = find_block_extract_results(f, blk, idx)
             let dloc0 = alloc.locs[idx]
             let flag_saved = false
             if dloc0.kind == LOC_SPILL && dloc0.sp_off > 32760 {
@@ -4478,12 +5262,22 @@ priv fn emit_intr_inst(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx
             } else if ty == Ty.I32 {
                 emit_clz(mut ec.cb, false, rd, ra)
             } else if ty == Ty.I16 {
-                emit_uxth(mut ec.cb, rd, ra)
-                emit_clz(mut ec.cb, false, rd, rd)
+                let src_r = if is_already_zext(m, f, a0.to_u64(), ty) {
+                    ra
+                } else {
+                    emit_uxth(mut ec.cb, rd, ra)
+                    rd
+                }
+                emit_clz(mut ec.cb, false, rd, src_r)
                 emit_sub_imm(mut ec.cb, false, rd, rd, 16, false)
             } else {
-                emit_uxtb(mut ec.cb, rd, ra)
-                emit_clz(mut ec.cb, false, rd, rd)
+                let src_r = if is_already_zext(m, f, a0.to_u64(), ty) {
+                    ra
+                } else {
+                    emit_uxtb(mut ec.cb, rd, ra)
+                    rd
+                }
+                emit_clz(mut ec.cb, false, rd, src_r)
                 emit_sub_imm(mut ec.cb, false, rd, rd, 24, false)
             }
             commit_gpr(mut ec.cb, alloc, id, rd)
@@ -5128,10 +5922,24 @@ priv fn emit_cmpxchg(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx: 
 priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
     let op = f.ops[val_id]
     match sty {
-        Ty.Bool => op == Op.ICmp || op == Op.FCmp || op == Op.Trunc || op == Op.ZExt
+        Ty.Bool => {
+            if op == Op.ICmp || op == Op.FCmp || op == Op.Trunc || op == Op.ZExt { return true }
+            if op == Op.Const && f.consts[f.arg0[val_id].to_u64()] <= 1 { return true }
+            false
+        }
         Ty.I8 | Ty.I16 => {
-            if op == Op.Load || op == Op.Trunc || op == Op.ZExt || op == Op.ICmp || op == Op.FCmp {
+            if op == Op.Load || op == Op.Trunc || op == Op.ZExt || op == Op.ICmp || op == Op.FCmp || op == Op.VExtract {
                 return true
+            }
+            if op == Op.Const {
+                let cv = f.consts[f.arg0[val_id].to_u64()]
+                if (sty == Ty.I8 && cv <= 0xFF) || (sty == Ty.I16 && cv <= 0xFFFF) { return true }
+            }
+            if op == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[val_id])
+                if intr == ArchIntr.VReduceAdd || intr == ArchIntr.Ctlz || intr == ArchIntr.Cttz || intr == ArchIntr.Ctpop {
+                    return true
+                }
             }
             if op == Op.Param && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
                 let p_idx = f.arg0[val_id].to_u64()
@@ -5144,10 +5952,13 @@ priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
         }
         Ty.I32 => {
             if op == Op.Load || op == Op.Trunc || op == Op.ZExt || op == Op.ICmp || op == Op.FCmp
-                || op == Op.Const || op == Op.Add || op == Op.Sub || op == Op.Mul
+                || op == Op.VExtract || op == Op.Add || op == Op.Sub || op == Op.Mul
                 || op == Op.UDiv || op == Op.SDiv || op == Op.URem || op == Op.SRem
                 || op == Op.And || op == Op.Or || op == Op.Xor
                 || op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                return true
+            }
+            if op == Op.Const && f.consts[f.arg0[val_id].to_u64()] <= 0xFFFF_FFFF {
                 return true
             }
             if op == Op.Param && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
@@ -5601,12 +6412,18 @@ priv fn emit_block(
                     if is_signed {
                         emit_sext_subword(mut ec.cb, ty, false, SCRATCH0, ra)
                         emit_sext_subword(mut ec.cb, ty, false, SCRATCH1, rb)
+                        ra = SCRATCH0
+                        rb = SCRATCH1
                     } else {
-                        emit_zext_subword(mut ec.cb, ty, SCRATCH0, ra)
-                        emit_zext_subword(mut ec.cb, ty, SCRATCH1, rb)
+                        if !is_already_zext(m, f, a0.to_u64(), ty) {
+                            emit_zext_subword(mut ec.cb, ty, SCRATCH0, ra)
+                            ra = SCRATCH0
+                        }
+                        if !is_already_zext(m, f, a1.to_u64(), ty) {
+                            emit_zext_subword(mut ec.cb, ty, SCRATCH1, rb)
+                            rb = SCRATCH1
+                        }
                     }
-                    ra = SCRATCH0
-                    rb = SCRATCH1
                 }
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 if is_rem {
@@ -5827,7 +6644,7 @@ priv fn emit_block(
                 }
                 let ra = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
                 if ty_is_subword(ty) {
-                    if op == Op.LShr {
+                    if op == Op.LShr && !is_already_zext(m, f, a0.to_u64(), ty) {
                         emit_zext_subword(mut ec.cb, ty, SCRATCH0, ra)
                         ra = SCRATCH0
                     } else if op == Op.AShr {
@@ -6092,10 +6909,11 @@ priv fn emit_block(
                 if ty_is_subword(sty) {
                     if op == Op.SIToFP {
                         emit_sext_subword(mut ec.cb, sty, false, SCRATCH0, ra)
-                    } else {
+                        ra = SCRATCH0
+                    } else if !is_already_zext(m, f, a0.to_u64(), sty) {
                         emit_zext_subword(mut ec.cb, sty, SCRATCH0, ra)
+                        ra = SCRATCH0
                     }
-                    ra = SCRATCH0
                 }
                 let vd = dst_fpr(alloc, id, VSCRATCH0)
                 if op == Op.SIToFP {
@@ -6123,9 +6941,9 @@ priv fn emit_block(
                 let sty = f.tys[a0.to_u64()]
                 let ra = get_gpr_or_xzr(mut ec.cb, f, alloc, a0, SCRATCH0)
                 let rd = dst_gpr(alloc, id, SCRATCH0)
-                if ty_is_subword(sty) {
+                if ty_is_subword(sty) && !is_already_zext(m, f, a0.to_u64(), sty) {
                     emit_zext_subword(mut ec.cb, sty, rd, ra)
-                } else if sty == Ty.I32 {
+                } else if sty == Ty.I32 && !is_already_zext(m, f, a0.to_u64(), sty) {
                     emit_mov_reg(mut ec.cb, false, rd, ra)
                 } else if rd != ra {
                     emit_mov_reg(mut ec.cb, true, rd, ra)
@@ -6702,7 +7520,7 @@ priv fn emit_block(
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 emit_vshuffle(mut ec.cb, f, alloc, idx)
             }
-            Op.Intr => emit_intr_inst(mut ec, f, alloc, blk, idx)
+            Op.Intr => emit_intr_inst(mut ec, m, f, alloc, blk, idx)
             Op.ExtractResult => {}
             Op.Call | Op.TailCall | Op.IndirectCall => {
                 emit_call_inst(mut ec, m, f, alloc, blk, idx)
@@ -6792,6 +7610,13 @@ priv fn emit_block(
                     let cond = fcmp_single_cond(pred) ?? Cond.Eq
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     emit_cond_br_target(mut ec, eff_cond, br_target)
+                } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.ExtractResult {
+                    // Blood overflow-check branch fusion: NZCV flags were JUST set by `ADDS`/`SUBS`!
+                    let ovf_id = f.arg0[cond_id.to_u64()].to_u64()
+                    let intr = arch_intr_from_u32(f.arg0[ovf_id])
+                    let cond = ovf_intr_cond(intr) ?? Cond.Ne
+                    let eff_cond = if invert { cond_invert(cond) } else { cond }
+                    emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else {
                     let rc = get_gpr(mut ec.cb, f, alloc, cond_id, SCRATCH0)
                     if encode_logical_imm(false, 1) is .Some(enc) {
@@ -6818,7 +7643,7 @@ priv fn emit_block(
                 let vty = f.tys[val_id.to_u64()]
                 let vsf = ty_is_64_gpr(vty)
                 let rv = get_gpr(mut ec.cb, f, alloc, val_id, SCRATCH0)
-                if ty_is_subword(vty) {
+                if ty_is_subword(vty) && !is_already_zext(m, f, val_id.to_u64(), vty) {
                     emit_zext_subword(mut ec.cb, vty, SCRATCH0, rv)
                     rv = SCRATCH0
                 }
@@ -7014,7 +7839,7 @@ priv fn emit_block(
                         }
                         if rext == EXT_SIGN {
                             emit_sext_subword(mut ec.cb, ret_tys[0], false, rabi[0].reg, rabi[0].reg)
-                        } else if rext == EXT_ZERO {
+                        } else if rext == EXT_ZERO && !is_already_zext(m, f, ret_vals[0].to_u64(), ret_tys[0]) {
                             emit_zext_subword(mut ec.cb, ret_tys[0], rabi[0].reg, rabi[0].reg)
                         }
                     }
