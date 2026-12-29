@@ -2,7 +2,7 @@
 """Canonical macro-benchmark harness for Oxozone vs clang (-O3 & -O3 -flto=thin).
 
 Measures BOTH:
-  1. Compiled-Program Runtime Quality (1 warmup + N timed runs, median ms, 100% exact parity)
+  1. Compiled-Program Runtime Quality (adaptive warmup + N timed runs, median ms, 100% exact parity)
   2. Compile + Link Wall Time (parallel build at --jobs workers, cold ThinLTO)
 
 across 6 large real-world Blood 0.0.26 programs:
@@ -608,6 +608,32 @@ def build_oxozone_mode(
     return outcome
 
 
+WARMUP_FAST_THRESHOLD_MS = 50.0
+WARMUP_PROBE_MAX_MS = 500.0
+WARMUP_MAX_RUNS = 8
+WARMUP_BUDGET_MS = 250.0
+
+
+def should_continue_warmup(
+    warmup_count: int,
+    last_dt_ms: float,
+    post_cold_warmup_ms: float,
+    fast_seen: bool,
+) -> bool:
+    """Adaptive warmup to eliminate macOS fresh-inode / AMFI ramp tails on fast binaries.
+
+    Always runs at least 1 warmup. If warmup #1 is < 500 ms, always probes warmup #2 so a
+    first-exec fresh-inode / AMFI stall cannot mask a fast workload. Whenever warmup #1 or #2
+    runs in < 50 ms, continues up to WARMUP_MAX_RUNS (8) within WARMUP_BUDGET_MS (250 ms)
+    of post-first-exec warmup time.
+    """
+    if warmup_count >= WARMUP_MAX_RUNS:
+        return False
+    if warmup_count == 1:
+        return last_dt_ms < WARMUP_PROBE_MAX_MS
+    return fast_seen and (post_cold_warmup_ms + last_dt_ms <= WARMUP_BUDGET_MS)
+
+
 def run_cli_subworkload(
     name: str,
     cmd: list[str],
@@ -620,26 +646,47 @@ def run_cli_subworkload(
     samples: list[float] = []
     ref_digest: str | None = None
     ref_rc: int | None = None
-    total_iters = max(1, runs) + 1
+    timed_runs = max(1, runs)
 
-    for i in range(total_iters):
+    def _exec_once() -> tuple[float, str | None]:
+        nonlocal ref_digest, ref_rc
         t0 = time.perf_counter()
         res = run_cmd_bytes(cmd, cwd=cwd, env=env)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()
             out.exit_code = res.returncode
-            out.error = f"exit {res.returncode}: {err[:400]}"
-            return out
+            return dt_ms, f"exit {res.returncode}: {err[:400]}"
         digest = sha256_bytes(res.stdout)
         if ref_digest is None:
             ref_digest = digest
             ref_rc = res.returncode
         elif digest != ref_digest or res.returncode != ref_rc:
-            out.error = f"non-deterministic stdout hash: {ref_digest[:16]} vs {digest[:16]}"
+            return dt_ms, f"non-deterministic stdout hash: {ref_digest[:16]} vs {digest[:16]}"
+        return dt_ms, None
+
+    warmup_count = 0
+    post_cold_warmup_ms = 0.0
+    fast_seen = False
+    while True:
+        dt_ms, err = _exec_once()
+        if err is not None:
+            out.error = err
             return out
-        if i > 0:
-            samples.append(dt_ms)
+        warmup_count += 1
+        if warmup_count >= 2:
+            post_cold_warmup_ms += dt_ms
+        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+            fast_seen = True
+        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+            break
+
+    for _ in range(timed_runs):
+        dt_ms, err = _exec_once()
+        if err is not None:
+            out.error = err
+            return out
+        samples.append(dt_ms)
 
     out.ok = True
     out.samples_ms = samples
@@ -681,30 +728,50 @@ def run_bsqlite_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
     wall_samples: list[float] = []
     query_ns_samples: dict[str, list[int]] = {q: [] for q in BSQLITE_QUERIES}
     ref_sig: tuple[tuple[tuple[str, str], ...], str] | None = None
-    total_iters = max(1, runs) + 1
+    timed_runs = max(1, runs)
 
-    for i in range(total_iters):
+    def _exec_once() -> tuple[float, dict[str, tuple[int, str]], str | None]:
+        nonlocal ref_sig
         t0 = time.perf_counter()
         res = run_cmd_text([str(exe), "all", "30"])
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
-            out.error = f"exit {res.returncode}: {err[:400]}"
-            return out
+            return dt_ms, {}, f"exit {res.returncode}: {err[:400]}"
         queries, all_cs, err = parse_bsqlite_stdout(res.stdout)
         if err:
-            out.error = err
-            return out
+            return dt_ms, {}, err
         sig = (tuple((q, queries[q][1]) for q in BSQLITE_QUERIES), all_cs or "")
         if ref_sig is None:
             ref_sig = sig
         elif sig != ref_sig:
-            out.error = "non-deterministic bsqlite checksums across runs"
+            return dt_ms, {}, "non-deterministic bsqlite checksums across runs"
+        return dt_ms, queries, None
+
+    warmup_count = 0
+    post_cold_warmup_ms = 0.0
+    fast_seen = False
+    while True:
+        dt_ms, _queries, err = _exec_once()
+        if err is not None:
+            out.error = err
             return out
-        if i > 0:
-            wall_samples.append(dt_ms)
-            for q in BSQLITE_QUERIES:
-                query_ns_samples[q].append(queries[q][0])
+        warmup_count += 1
+        if warmup_count >= 2:
+            post_cold_warmup_ms += dt_ms
+        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+            fast_seen = True
+        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+            break
+
+    for _ in range(timed_runs):
+        dt_ms, queries, err = _exec_once()
+        if err is not None:
+            out.error = err
+            return out
+        wall_samples.append(dt_ms)
+        for q in BSQLITE_QUERIES:
+            query_ns_samples[q].append(queries[q][0])
 
     out.ok = True
     out.samples_ms = wall_samples
@@ -750,29 +817,51 @@ def run_compress_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
     sum_ms_samples: list[float] = []
     row_ns_samples: dict[str, list[int]] = {r: [] for r in COMPRESS_ROWS}
     ref_sig: tuple[tuple[str, int, int, int], ...] | None = None
-    total_iters = max(1, runs) + 1
+    timed_runs = max(1, runs)
 
-    for i in range(total_iters):
+    def _exec_once() -> tuple[float, dict[str, tuple[int, int, int, int]], str | None]:
+        nonlocal ref_sig
+        t0 = time.perf_counter()
         res = run_cmd_text([str(exe)], cwd=BLOOD_REPO_DIR)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
-            out.error = f"exit {res.returncode}: {err[:400]}"
-            return out
+            return dt_ms, {}, f"exit {res.returncode}: {err[:400]}"
         rows, err = parse_compress_stdout(res.stdout)
         if err:
-            out.error = err
-            return out
+            return dt_ms, {}, err
         sig = tuple((r, rows[r][0], rows[r][1], rows[r][3]) for r in COMPRESS_ROWS)
         if ref_sig is None:
             ref_sig = sig
         elif sig != ref_sig:
-            out.error = "non-deterministic compress (plain, coded, crc32) across runs"
+            return dt_ms, {}, "non-deterministic compress (plain, coded, crc32) across runs"
+        return dt_ms, rows, None
+
+    warmup_count = 0
+    post_cold_warmup_ms = 0.0
+    fast_seen = False
+    while True:
+        dt_ms, _rows, err = _exec_once()
+        if err is not None:
+            out.error = err
             return out
-        if i > 0:
-            total_ns = sum(rows[r][2] for r in COMPRESS_ROWS)
-            sum_ms_samples.append(total_ns / 1e6)
-            for r in COMPRESS_ROWS:
-                row_ns_samples[r].append(rows[r][2])
+        warmup_count += 1
+        if warmup_count >= 2:
+            post_cold_warmup_ms += dt_ms
+        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+            fast_seen = True
+        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+            break
+
+    for _ in range(timed_runs):
+        _dt_ms, rows, err = _exec_once()
+        if err is not None:
+            out.error = err
+            return out
+        total_ns = sum(rows[r][2] for r in COMPRESS_ROWS)
+        sum_ms_samples.append(total_ns / 1e6)
+        for r in COMPRESS_ROWS:
+            row_ns_samples[r].append(rows[r][2])
 
     out.ok = True
     out.samples_ms = sum_ms_samples
@@ -792,9 +881,10 @@ def run_oxozone_selfhost_mode(
     out = ModeRunOutcome(mode=mode)
     samples: list[float] = []
     ref_digest: str | None = None
-    total_iters = max(1, runs) + 1
+    timed_runs = max(1, runs)
 
-    for i in range(total_iters):
+    def _exec_once(check_codesign: bool) -> tuple[float, str | None]:
+        nonlocal ref_digest
         with tempfile.TemporaryDirectory(prefix=f"macro_oxo_run_{mode}_") as tmp:
             # Same basename `blood_bench` in every temp dir so ad-hoc codesig identifier matches bit-for-bit.
             out_bin = Path(tmp) / "blood_bench"
@@ -816,24 +906,42 @@ def run_oxozone_selfhost_mode(
             dt_ms = (time.perf_counter() - t0) * 1000.0
             if res.returncode != 0:
                 err = (res.stderr or res.stdout).strip()
-                out.error = f"exit {res.returncode}: {err[:400]}"
-                return out
+                return dt_ms, f"exit {res.returncode}: {err[:400]}"
             if not out_bin.is_file():
-                out.error = "oxozone produced no output binary"
-                return out
-            if i == 0:
+                return dt_ms, "oxozone produced no output binary"
+            if check_codesign:
                 cs_ok, cs_err = verify_codesign(out_bin)
                 if not cs_ok:
-                    out.error = f"produced blood_bench failed codesign: {cs_err}"
-                    return out
+                    return dt_ms, f"produced blood_bench failed codesign: {cs_err}"
             digest = sha256_file(out_bin)
             if ref_digest is None:
                 ref_digest = digest
             elif digest != ref_digest:
-                out.error = f"non-deterministic blood_bench output sha256: {ref_digest[:16]} vs {digest[:16]}"
-                return out
-            if i > 0:
-                samples.append(dt_ms)
+                return dt_ms, f"non-deterministic blood_bench output sha256: {ref_digest[:16]} vs {digest[:16]}"
+            return dt_ms, None
+
+    warmup_count = 0
+    post_cold_warmup_ms = 0.0
+    fast_seen = False
+    while True:
+        dt_ms, err = _exec_once(check_codesign=(warmup_count == 0))
+        if err is not None:
+            out.error = err
+            return out
+        warmup_count += 1
+        if warmup_count >= 2:
+            post_cold_warmup_ms += dt_ms
+        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+            fast_seen = True
+        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+            break
+
+    for _ in range(timed_runs):
+        dt_ms, err = _exec_once(check_codesign=False)
+        if err is not None:
+            out.error = err
+            return out
+        samples.append(dt_ms)
 
     out.ok = True
     out.samples_ms = samples
@@ -1081,7 +1189,7 @@ def fmt_x(v: float) -> str:
 
 def print_report(results: list[AppResult], jobs: int, runs: int) -> None:
     print()
-    print(f"## Table 1: Compiled-Program Runtime Quality (median of {runs} runs after 1 warmup; lower is better; 1.00× = parity)")
+    print(f"## Table 1: Compiled-Program Runtime Quality (median of {runs} runs after adaptive warmup; lower is better; 1.00× = parity)")
     print()
     print(
         "| App | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) "
@@ -1417,7 +1525,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--runs",
         type=int,
         default=3,
-        help="Number of timed runs per runtime workload after 1 warmup (default: 3)",
+        help="Number of timed runs per runtime workload after warmup (default: 3)",
     )
     p.add_argument(
         "--only",

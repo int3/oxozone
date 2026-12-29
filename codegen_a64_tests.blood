@@ -9030,3 +9030,467 @@ f:
     }
     assert ok
 }
+
+priv fn count_a64_ret_insns(code: [u8]) -> u64 {
+    let cnt: u64 = 0
+    let off: u64 = 0
+    while off + 4 <= code.len() {
+        let w = cc_read_u32_le(code, off)
+        if w == 0xD65F_03C0 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+/// Wave J0b codegen regression: `cold noinline` function modeling `brotli::dict_step_inline` collapses
+/// from >245 KiB stack frame + 2 `_memcpy` calls to `< 256 B` frame and `0` `_memcpy` calls.
+test "wave_j0b_cold_dead_slot_codegen_frame_collapse" {
+    let ll = """
+target triple = "arm64-apple-macosx15.0"
+@dict_ext = external hidden constant [122784 x i8]
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define hidden fastcc i64 @cold_dict_step_cg(i64 %x) cold noinline {
+entry:
+  %a0 = alloca [122784 x i8], align 1
+  %a1 = alloca [122784 x i8], align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %a0, ptr @dict_ext, i64 122784, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %a1, ptr @dict_ext, i64 122784, i1 false)
+  %r = add i64 %x, 7
+  ret i64 %r
+}
+"""
+    let m = parse_llvm_ir(ll)?
+    optimize_module(mut m, 3)
+    let f = m.funcs[0]
+    assert f.slots.len() == 0
+    let empty_set: Set<str> = Set.new()
+    let alloc = allocate_func_with_opts(m, f, empty_set, empty_set, CompileOpts { verify_alloc: true, stress_regs: 0 })
+    assert alloc.frame_size < 256
+    let (_code, relocs) = compile_func(m, f, empty_set, empty_set)
+    for ri in 0..relocs.len() {
+        assert relocs[ri].sym_name != "memcpy" && relocs[ri].sym_name != "_memcpy"
+    }
+}
+
+/// Wave J0c: Shared multi-`ret` epilogues (callee-saved + large frame, multi-value + sibling tail call,
+/// frameless leaf NOT shared, and negative mid-epilogue branch verifier check).
+test "wave_j0c_shared_epilogue_and_mid_epilogue_verifier" {
+    provide { std.sys.Host } {
+        // 1. Multi-ret function with callee-saved regs + large frame: assert ret_count == 1,
+        //    verify_alloc OK, verify_cc_contract_machine_code OK, and exact execution parity.
+        let ll_multi = """
+target triple = "arm64-apple-macosx15.0"
+declare i64 @ext_work(i64)
+
+define i64 @j0c_multi_ret(i64 %a, i64 %b, i64 %c, i64 %k) {
+entry:
+  %buf = alloca [1024 x i8], align 8
+  store i64 %a, ptr %buf, align 8
+  %v0 = call i64 @ext_work(i64 %a)
+  %v1 = call i64 @ext_work(i64 %b)
+  %v2 = call i64 @ext_work(i64 %c)
+  %ld = load i64, ptr %buf, align 8
+  %s0 = add i64 %v0, %v1
+  %s1 = add i64 %s0, %v2
+  %s2 = add i64 %s1, %ld
+  switch i64 %k, label %r3 [
+    i64 0, label %r0
+    i64 1, label %r1
+    i64 2, label %r2
+  ]
+r0:
+  %t0 = add i64 %s2, 11
+  ret i64 %t0
+r1:
+  %t1 = add i64 %s2, 22
+  ret i64 %t1
+r2:
+  %t2 = add i64 %s2, 33
+  ret i64 %t2
+r3:
+  %t3 = add i64 %s2, 44
+  ret i64 %t3
+}
+"""
+        let m1 = parse_llvm_ir(ll_multi)?
+        optimize_module(mut m1, 3)
+        let f1 = m1.funcs[0]
+        let empty_set: Set<str> = Set.new()
+        let (code1, relocs1) = compile_func(m1, f1, empty_set, empty_set)
+        assert count_a64_ret_insns(code1.view_of()) == 1
+
+        // Also verify under CC_PRESERVE_MOST contract!
+        let m1_cc = parse_llvm_ir(ll_multi)?
+        optimize_module(mut m1_cc, 3)
+        m1_cc.funcs[0].cc_contract = CC_PRESERVE_MOST
+        m1_cc.sigs[m1_cc.funcs[0].sig_id.to_u64()].cc_contract = CC_PRESERVE_MOST
+        let (code1_cc, relocs1_cc) = compile_func(m1_cc, m1_cc.funcs[0], empty_set, empty_set)
+        assert count_a64_ret_insns(code1_cc.view_of()) == 1
+        assert verify_cc_contract_machine_code(m1_cc, m1_cc.funcs[0], code1_cc.view_of(), relocs1_cc.view_of()).is_ok()
+
+        // Negative test for verify_cc_contract_machine_code: corrupt an internal `B shared_epi`
+        // to jump into the strict interior `(epi_start, exit_ii]` (+1 insn, and directly to RET)!
+        let ret_ii: u64 = 0
+        let n_i1 = code1_cc.len() / 4
+        for ii in 0..n_i1 {
+            if cc_read_u32_le(code1_cc.view_of(), ii * 4) == 0xD65F_03C0 {
+                ret_ii = ii
+                break
+            }
+        }
+        assert ret_ii > 0
+        // Find the exact start of the shared epilogue (`epi_start`) and an internal `B` targeting it.
+        let epi_start: u64 = ret_ii
+        while epi_start > 0 && cc_is_epilogue_step(cc_read_u32_le(code1_cc.view_of(), (epi_start - 1) * 4)) {
+            epi_start -= 1
+        }
+        assert epi_start < ret_ii
+        let patch_ii: u64 = n_i1
+        let orig_delta: i64 = 0
+        for ii in 0..epi_start {
+            let w = cc_read_u32_le(code1_cc.view_of(), ii * 4)
+            if (w & 0xFC00_0000) == 0x1400_0000 {
+                let d = cc_sext(w & 0x03FF_FFFF, 26)
+                let tgt = ii.to_i64() + d
+                if tgt == epi_start.to_i64() {
+                    patch_ii = ii
+                    orig_delta = d
+                    break
+                }
+            }
+        }
+        assert patch_ii < epi_start
+        // Case A: jump to `epi_start + 1` (skips first restore instruction!)
+        let bad_mid = code1_cc.clone()
+        let w_mid = enc_b((orig_delta + 1).to_i32())
+        bad_mid[patch_ii * 4] = (w_mid & 0xFF).to_u8()
+        bad_mid[patch_ii * 4 + 1] = ((w_mid >> 8) & 0xFF).to_u8()
+        bad_mid[patch_ii * 4 + 2] = ((w_mid >> 16) & 0xFF).to_u8()
+        bad_mid[patch_ii * 4 + 3] = ((w_mid >> 24) & 0xFF).to_u8()
+        let res_mid = verify_cc_contract_machine_code(m1_cc, m1_cc.funcs[0], bad_mid.view_of(), relocs1_cc.view_of())
+        assert res_mid.is_err()
+        if res_mid is .Err(emsg) {
+            assert emsg.contains("illegal mid-epilogue branch") || emsg.contains("epilogue missing") || emsg.contains("SP/FP frame mismatch")
+        }
+        // Case B: jump directly to `RET` (`exit_ii`, skips entire epilogue!)
+        let bad_ret = code1_cc.clone()
+        let w_ret = enc_b((ret_ii.to_i64() - patch_ii.to_i64()).to_i32())
+        bad_ret[patch_ii * 4] = (w_ret & 0xFF).to_u8()
+        bad_ret[patch_ii * 4 + 1] = ((w_ret >> 8) & 0xFF).to_u8()
+        bad_ret[patch_ii * 4 + 2] = ((w_ret >> 16) & 0xFF).to_u8()
+        bad_ret[patch_ii * 4 + 3] = ((w_ret >> 24) & 0xFF).to_u8()
+        let res_ret = verify_cc_contract_machine_code(m1_cc, m1_cc.funcs[0], bad_ret.view_of(), relocs1_cc.view_of())
+        assert res_ret.is_err()
+        if res_ret is .Err(emsg) {
+            assert emsg.contains("illegal mid-epilogue branch") || emsg.contains("epilogue missing") || emsg.contains("SP/FP frame mismatch")
+        }
+
+        let c_multi = """
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t j0c_multi_ret(int64_t a, int64_t b, int64_t c, int64_t k);
+int64_t ext_work(int64_t x) { return x * 3 + 1; }
+int main(void) {
+    for (int64_t k = 0; k < 4; k++) {
+        printf("%lld ", (long long)j0c_multi_ret(10, 20, 30, k));
+    }
+    printf("\\n");
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-j0c-multi", ll_multi, c_multi, 3, CompileOpts { verify_alloc: true, stress_regs: 0 })?
+        assert_diff_exec_opts("oxo-j0c-multi-s6", ll_multi, c_multi, 3, CompileOpts { verify_alloc: true, stress_regs: 6 })?
+
+        // 2. Multi-value return ({i64, i64}) + sibling tail call in same multi-ret function
+        let ll_mv = """
+target triple = "arm64-apple-macosx15.0"
+declare i64 @ext_mv_helper(i64)
+declare { i64, i64 } @ext_mv_tail(i64, i64)
+
+define { i64, i64 } @j0c_mv_tail(i64 %a, i64 %b, i64 %k) {
+entry:
+  %h0 = call i64 @ext_mv_helper(i64 %a)
+  %h1 = call i64 @ext_mv_helper(i64 %b)
+  %sum = add i64 %h0, %h1
+  %diff = sub i64 %h0, %h1
+  switch i64 %k, label %do_tail [
+    i64 0, label %r0
+    i64 1, label %r1
+    i64 2, label %r2
+  ]
+r0:
+  %p0a = insertvalue { i64, i64 } undef, i64 %sum, 0
+  %p0b = insertvalue { i64, i64 } %p0a, i64 %diff, 1
+  ret { i64, i64 } %p0b
+r1:
+  %p1a = insertvalue { i64, i64 } undef, i64 %diff, 0
+  %p1b = insertvalue { i64, i64 } %p1a, i64 %sum, 1
+  ret { i64, i64 } %p1b
+r2:
+  %s2 = add i64 %sum, 99
+  %p2a = insertvalue { i64, i64 } undef, i64 %s2, 0
+  %p2b = insertvalue { i64, i64 } %p2a, i64 %h0, 1
+  ret { i64, i64 } %p2b
+do_tail:
+  %tr = tail call { i64, i64 } @ext_mv_tail(i64 %sum, i64 %diff)
+  ret { i64, i64 } %tr
+}
+"""
+        let m2 = parse_llvm_ir(ll_mv)?
+        optimize_module(mut m2, 3)
+        let (code2, _relocs2) = compile_func(m2, m2.funcs[0], empty_set, empty_set)
+        assert count_a64_ret_insns(code2.view_of()) == 1
+        let c_mv = """
+#include <stdint.h>
+#include <stdio.h>
+typedef struct { int64_t a, b; } Pair;
+extern Pair j0c_mv_tail(int64_t a, int64_t b, int64_t k);
+int64_t ext_mv_helper(int64_t x) { return x * 5 - 3; }
+Pair ext_mv_tail(int64_t x, int64_t y) { Pair p = { x + 1000, y - 1000 }; return p; }
+int main(void) {
+    for (int64_t k = 0; k < 4; k++) {
+        Pair p = j0c_mv_tail(7, 13, k);
+        printf("(%lld,%lld) ", (long long)p.a, (long long)p.b);
+    }
+    printf("\\n");
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-j0c-mv", ll_mv, c_mv, 3, CompileOpts { verify_alloc: true, stress_regs: 0 })?
+
+        // 3. Frameless leaf with 3 Rets: assert ret_count == 3 (NOT shared!)
+        let ll_leaf = """
+target triple = "arm64-apple-macosx15.0"
+define i64 @j0c_frameless_leaf(i64 %x, i64 %y) {
+entry:
+  %c0 = icmp eq i64 %x, 0
+  br i1 %c0, label %r0, label %chk1
+r0:
+  %a0 = add i64 %y, 1
+  ret i64 %a0
+chk1:
+  %c1 = icmp eq i64 %x, 1
+  br i1 %c1, label %r1, label %r2
+r1:
+  %a1 = add i64 %y, 2
+  ret i64 %a1
+r2:
+  %a2 = add i64 %y, 3
+  ret i64 %a2
+}
+"""
+        let m3 = parse_llvm_ir(ll_leaf)?
+        optimize_module(mut m3, 1) // -O1 keeps 3 separate ret blocks without if-conversion
+        let (code3, _relocs3) = compile_func(m3, m3.funcs[0], empty_set, empty_set)
+        assert count_a64_ret_insns(code3.view_of()) == 3
+    }
+}
+
+/// Opus M1 + M2 audit regressions for `verify_cc_contract_machine_code_with_ranges`:
+/// 1) M1: Contracted single-`ret` function whose fallthrough predecessor ends in an `X9` stack
+///    reload, with another branch jumping directly to the `ret` block -> MUST ACCEPT; plus SP/FP
+///    frame check even when `extra_save_gprs == 0 && extra_save_qs == 0`.
+/// 2) M2: Mutation tests retargeting `B`, `CBZ`, `TBZ`, and a jump-table entry into the interior
+///    of an epilogue, plus out-of-bounds internal branch/JT entry and unpatched `B #0` -> ALL `.Err`.
+test "wave_j0_opus_m1_m2_contract_verifier_regressions" {
+    let m_empty = module_new()
+    let no_relocs: Vec<PendingReloc> = []
+    let f_pm = func_new("m1_m2_pm")
+    f_pm.cc_contract = CC_PRESERVE_MOST
+
+    // --- 1A. Opus M1: fallthrough predecessor ends in `ldr x9, [sp, #0]` immediately before
+    //     branch-targeted `<epilogue>; ret` -> MUST PASS!
+    let cb_m1 = codebuf_new()
+    emit_sub_sp(mut cb_m1, 32)                  // PC 0
+    emit_stp_off(mut cb_m1, 9, 10, SP, 16)      // PC 1
+    emit_cbz(mut cb_m1, true, 0, 3)             // PC 2 -> targets PC 5 (.Lret)
+    emit_add_imm(mut cb_m1, true, 9, 0, 1, false) // PC 3
+    emit_ldr(mut cb_m1, true, 9, SP, 0)         // PC 4: fallthrough X9 stack reload!
+    emit_ldp_off(mut cb_m1, 9, 10, SP, 16)      // PC 5 (.Lret): actual epilogue start
+    emit_add_sp(mut cb_m1, 32)                  // PC 6
+    emit_ret(mut cb_m1)                         // PC 7
+    let code_m1 = std.bytes.Bytes.into_vec(move cb_m1.bytes)
+    assert verify_cc_contract_machine_code(m_empty, f_pm, code_m1.view_of(), no_relocs.view_of()).is_ok()
+
+    // --- 1B. M1 zero-extra-save SP/FP replay: valid passes, mid-epilogue jump caught even with
+    //     req_gpr_mask == 0 && req_q_mask == 0!
+    let cb_z = codebuf_new()
+    emit_sub_sp(mut cb_z, 32)                   // PC 0
+    emit_stp_off(mut cb_z, FP, LR, SP, 16)      // PC 1
+    emit_cbz(mut cb_z, true, 0, 2)              // PC 2 -> targets PC 4 (.Lret)
+    emit_add_imm(mut cb_z, true, 0, 0, 1, false) // PC 3
+    emit_ldp_off(mut cb_z, FP, LR, SP, 16)      // PC 4 (.Lret)
+    emit_add_sp(mut cb_z, 32)                   // PC 5
+    emit_ret(mut cb_z)                          // PC 6
+    let code_z = std.bytes.Bytes.into_vec(move cb_z.bytes)
+    assert verify_cc_contract_machine_code(m_empty, f_pm, code_z.view_of(), no_relocs.view_of()).is_ok()
+    // Mutate CBZ at PC 2 to skip `ldp fp, lr` (target PC 5) -> MUST FAIL!
+    let bad_z1 = code_z.clone()
+    let wz1 = enc_cbz(true, 0, 3)
+    bad_z1[8] = (wz1 & 0xFF).to_u8()
+    bad_z1[9] = ((wz1 >> 8) & 0xFF).to_u8()
+    bad_z1[10] = ((wz1 >> 16) & 0xFF).to_u8()
+    bad_z1[11] = ((wz1 >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, bad_z1.view_of(), no_relocs.view_of()).is_err()
+    // Mutate CBZ at PC 2 to jump straight to `ret` (target PC 6, skips SP restore too) -> MUST FAIL!
+    let bad_z2 = code_z.clone()
+    let wz2 = enc_cbz(true, 0, 4)
+    bad_z2[8] = (wz2 & 0xFF).to_u8()
+    bad_z2[9] = ((wz2 >> 8) & 0xFF).to_u8()
+    bad_z2[10] = ((wz2 >> 16) & 0xFF).to_u8()
+    bad_z2[11] = ((wz2 >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, bad_z2.view_of(), no_relocs.view_of()).is_err()
+
+    // --- 2A. Opus M2: Mutation tests retargeting B, CBZ, TBZ into epilogue interior, OOB, and B #0!
+    let cb_m2 = codebuf_new()
+    emit_sub_sp(mut cb_m2, 32)                  // PC 0
+    emit_stp_off(mut cb_m2, 9, 10, SP, 16)      // PC 1
+    emit_cbz(mut cb_m2, true, 0, 4)             // PC 2 -> targets PC 6 (.Lret)
+    emit_tbz(mut cb_m2, 1, 0, 3)                // PC 3 -> targets PC 6 (.Lret)
+    emit_add_imm(mut cb_m2, true, 9, 0, 1, false) // PC 4
+    emit_b(mut cb_m2, 1)                        // PC 5 -> targets PC 6 (.Lret)
+    emit_ldp_off(mut cb_m2, 9, 10, SP, 16)      // PC 6 (.Lret)
+    emit_add_sp(mut cb_m2, 32)                  // PC 7
+    emit_ret(mut cb_m2)                         // PC 8
+    let code_m2 = std.bytes.Bytes.into_vec(move cb_m2.bytes)
+    assert verify_cc_contract_machine_code(m_empty, f_pm, code_m2.view_of(), no_relocs.view_of()).is_ok()
+
+    // Retarget B (PC 5) -> PC 7 (interior of epilogue) -> MUST FAIL!
+    let mut_b = code_m2.clone()
+    let wb = enc_b(2)
+    mut_b[20] = (wb & 0xFF).to_u8()
+    mut_b[21] = ((wb >> 8) & 0xFF).to_u8()
+    mut_b[22] = ((wb >> 16) & 0xFF).to_u8()
+    mut_b[23] = ((wb >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, mut_b.view_of(), no_relocs.view_of()).is_err()
+
+    // Retarget CBZ (PC 2) -> PC 7 (interior of epilogue) -> MUST FAIL!
+    let mut_cbz = code_m2.clone()
+    let wcbz = enc_cbz(true, 0, 5)
+    mut_cbz[8] = (wcbz & 0xFF).to_u8()
+    mut_cbz[9] = ((wcbz >> 8) & 0xFF).to_u8()
+    mut_cbz[10] = ((wcbz >> 16) & 0xFF).to_u8()
+    mut_cbz[11] = ((wcbz >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, mut_cbz.view_of(), no_relocs.view_of()).is_err()
+
+    // Retarget TBZ (PC 3) -> PC 7 (interior of epilogue) -> MUST FAIL!
+    let mut_tbz = code_m2.clone()
+    let wtbz = enc_tbz(1, 0, 4)
+    mut_tbz[12] = (wtbz & 0xFF).to_u8()
+    mut_tbz[13] = ((wtbz >> 8) & 0xFF).to_u8()
+    mut_tbz[14] = ((wtbz >> 16) & 0xFF).to_u8()
+    mut_tbz[15] = ((wtbz >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, mut_tbz.view_of(), no_relocs.view_of()).is_err()
+
+    // Out-of-bounds CBZ (PC 2 -> +100) -> MUST FAIL!
+    let mut_oob = code_m2.clone()
+    let woob = enc_cbz(true, 0, 100)
+    mut_oob[8] = (woob & 0xFF).to_u8()
+    mut_oob[9] = ((woob >> 8) & 0xFF).to_u8()
+    mut_oob[10] = ((woob >> 16) & 0xFF).to_u8()
+    mut_oob[11] = ((woob >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, mut_oob.view_of(), no_relocs.view_of()).is_err()
+
+    // Unpatched B #0 self-branch in function with no self-loop -> MUST FAIL!
+    let mut_b0 = code_m2.clone()
+    let wb0 = enc_b(0)
+    mut_b0[20] = (wb0 & 0xFF).to_u8()
+    mut_b0[21] = ((wb0 >> 8) & 0xFF).to_u8()
+    mut_b0[22] = ((wb0 >> 16) & 0xFF).to_u8()
+    mut_b0[23] = ((wb0 >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code(m_empty, f_pm, mut_b0.view_of(), no_relocs.view_of()).is_err()
+
+    // --- 2B. Opus M2: Real compiled jump-table switch under CC_PRESERVE_MOST (negative 32-bit
+    //     signed deltas at end of function) -> unmutated passes, JT entry retargeted into
+    //     epilogue interior or OOB fails!
+    let ll_jt = """
+target triple = "arm64-apple-macosx15.0"
+declare i64 @jt_ext(i64)
+
+define i64 @m2_jt_switch(i64 %k, i64 %a, i64 %b) {
+entry:
+  %v0 = call i64 @jt_ext(i64 %a)
+  %v1 = call i64 @jt_ext(i64 %b)
+  %sum = add i64 %v0, %v1
+  switch i64 %k, label %def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+    i64 3, label %c3
+    i64 4, label %c4
+    i64 5, label %c5
+  ]
+c0:
+  %r0 = add i64 %sum, 10
+  ret i64 %r0
+c1:
+  %r1 = add i64 %sum, 20
+  ret i64 %r1
+c2:
+  %r2 = add i64 %sum, 30
+  ret i64 %r2
+c3:
+  %r3 = add i64 %sum, 40
+  ret i64 %r3
+c4:
+  %r4 = add i64 %sum, 50
+  ret i64 %r4
+c5:
+  %r5 = add i64 %sum, 60
+  ret i64 %r5
+def:
+  %rd = add i64 %sum, 99
+  ret i64 %rd
+}
+"""
+    let m_jt = parse_llvm_ir(ll_jt) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut m_jt, 3)
+    m_jt.funcs[0].cc_contract = CC_PRESERVE_MOST
+    m_jt.sigs[m_jt.funcs[0].sig_id.to_u64()].cc_contract = CC_PRESERVE_MOST
+    let empty_s: Set<str> = Set.new()
+    let alloc_jt = allocate_func_with_opts(m_jt, m_jt.funcs[0], empty_s, empty_s, compile_opts_default())
+    let (jt_code, jt_relocs, jt_ranges): (Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>) = match emit_func_body_relaxed(m_jt, m_jt.funcs[0], mut alloc_jt, empty_s, empty_s, false, false) {
+        EmitBodyResult.Ok(c, r, dr) => (c, r, dr)
+        _ => {
+            assert false
+            let ec: Vec<u8> = []
+            let er: Vec<PendingReloc> = []
+            let ed: Vec<(u64, u64)> = []
+            (ec, er, ed)
+        }
+    }
+    assert !jt_ranges.is_empty()
+    assert verify_cc_contract_machine_code_with_ranges(m_jt, m_jt.funcs[0], jt_code.view_of(), jt_relocs.view_of(), jt_ranges.view_of()).is_ok()
+
+    // Find the RET instruction offset
+    let jt_ret_off: u64 = 0
+    let jt_n = jt_code.len() / 4
+    for ii in 0..jt_n {
+        if !cc_in_ranges(ii * 4, jt_ranges.view_of()) && cc_read_u32_le(jt_code.view_of(), ii * 4) == 0xD65F_03C0 {
+            jt_ret_off = ii * 4
+            break
+        }
+    }
+    assert jt_ret_off > 0
+    let (jt_rs, _jt_re) = jt_ranges[0]
+    // Mutate jump-table entry 0 to target RET directly (negative signed 32-bit delta into epilogue!)
+    let bad_jt_epi = jt_code.clone()
+    let bad_delta = (jt_ret_off.to_i64() - jt_rs.to_i64()).to_i32().to_u32()
+    bad_jt_epi[jt_rs] = (bad_delta & 0xFF).to_u8()
+    bad_jt_epi[jt_rs + 1] = ((bad_delta >> 8) & 0xFF).to_u8()
+    bad_jt_epi[jt_rs + 2] = ((bad_delta >> 16) & 0xFF).to_u8()
+    bad_jt_epi[jt_rs + 3] = ((bad_delta >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code_with_ranges(m_jt, m_jt.funcs[0], bad_jt_epi.view_of(), jt_relocs.view_of(), jt_ranges.view_of()).is_err()
+
+    // Mutate jump-table entry 0 to target out-of-bounds (+0x10000) -> MUST FAIL!
+    let bad_jt_oob = jt_code.clone()
+    let oob_delta: u32 = 0x0001_0000
+    bad_jt_oob[jt_rs] = (oob_delta & 0xFF).to_u8()
+    bad_jt_oob[jt_rs + 1] = ((oob_delta >> 8) & 0xFF).to_u8()
+    bad_jt_oob[jt_rs + 2] = ((oob_delta >> 16) & 0xFF).to_u8()
+    bad_jt_oob[jt_rs + 3] = ((oob_delta >> 24) & 0xFF).to_u8()
+    assert verify_cc_contract_machine_code_with_ranges(m_jt, m_jt.funcs[0], bad_jt_oob.view_of(), jt_relocs.view_of(), jt_ranges.view_of()).is_err()
+}

@@ -6328,6 +6328,10 @@ priv struct EmitCtx {
     sc: ScratchCache
     relax_short_branches: bool
     relax_cond_branches: bool
+    use_shared_epilogue: bool
+    epilogue_b_patches: Vec<u64>
+    has_fallthrough_ret: bool
+    fallthrough_ret_end: u64
 }
 
 /// Emit a conditional branch to `target_blk` (±1 MiB range), automatically expanding to
@@ -12794,7 +12798,19 @@ priv fn emit_block(
                         }
                     }
                 }
-                emit_epilogue(mut ec.cb, alloc)
+                if ec.use_shared_epilogue {
+                    if next_blk != INVALID_ID {
+                        let off = codebuf_len(ec.cb)
+                        emit_b(mut ec.cb, 0)
+                        ec.epilogue_b_patches.push(off)
+                    } else {
+                        assert !ec.has_fallthrough_ret
+                        ec.has_fallthrough_ret = true
+                        ec.fallthrough_ret_end = codebuf_len(ec.cb)
+                    }
+                } else {
+                    emit_epilogue(mut ec.cb, alloc)
+                }
             }
         }
     }
@@ -12826,6 +12842,21 @@ priv fn emit_func_body_relaxed(
     } else {
         false
     }
+    let ret_count: u64 = 0
+    for ri in 0..alloc.rpo.len() {
+        let b = f.blocks[alloc.rpo[ri].to_u64()]
+        if b.inst_len > 0 && f.ops[(b.inst_start + b.inst_len - 1).to_u64()] == Op.Ret {
+            ret_count += 1
+        }
+    }
+    let use_shared_epilogue = if ret_count >= 2 {
+        let epi_cb = codebuf_new()
+        emit_epilogue(mut epi_cb, alloc)
+        let epi_insns = codebuf_len(epi_cb) / 4
+        epi_insns >= 3 && (ret_count - 1) * (epi_insns - 1) >= 6
+    } else {
+        false
+    }
     let ec = EmitCtx {
         cb: codebuf_new()
         relocs: []
@@ -12839,6 +12870,10 @@ priv fn emit_func_body_relaxed(
         sc: scratch_cache_new(true)
         relax_short_branches: relax_short_branches
         relax_cond_branches: relax_cond_branches
+        use_shared_epilogue: use_shared_epilogue
+        epilogue_b_patches: []
+        has_fallthrough_ret: false
+        fallthrough_ret_end: 0
     }
 
     emit_prologue(mut ec.cb, alloc)
@@ -12864,6 +12899,31 @@ priv fn emit_func_body_relaxed(
                 let v = alloc.region_ovr_val[ok].to_u64()
                 alloc.locs[v] = alloc.home_locs[v]
             }
+        }
+    }
+
+    // Wave J0c (C1 + L1 + L3): Emit single shared epilogue right after the RPO loop
+    // (only when at least one Ret reaches it) and patch + verify every `B shared_epi`.
+    if ec.use_shared_epilogue && (!ec.epilogue_b_patches.is_empty() || ec.has_fallthrough_ret) {
+        ec.sc.enabled = false
+        sc_clear(mut ec)
+        if ec.has_fallthrough_ret {
+            assert ec.fallthrough_ret_end == codebuf_len(ec.cb)
+        }
+        let shared_epi_off = codebuf_len(ec.cb)
+        emit_epilogue(mut ec.cb, alloc)
+        for epi_i in 0..ec.epilogue_b_patches.len() {
+            let p_off = ec.epilogue_b_patches[epi_i]
+            let delta_bytes = shared_epi_off.to_i64() - p_off.to_i64()
+            assert (delta_bytes & 3) == 0
+            let delta_words = delta_bytes / 4
+            assert delta_words >= -33_554_432 && delta_words <= 33_554_431
+            codebuf_patch32(mut ec.cb, p_off, enc_b(delta_words.to_i32()))
+            // L1: Verify patched `B` lands exactly on `shared_epi_off` (applies to CC_STANDARD too!).
+            let patched_w = cc_read_u32_le(ec.cb.bytes.view_of(), p_off)
+            assert (patched_w & 0xFC00_0000) == 0x1400_0000
+            let decoded_tgt = p_off.to_i64() + cc_sext(patched_w & 0x03FF_FFFF, 26) * 4
+            assert decoded_tgt == shared_epi_off.to_i64()
         }
     }
 
@@ -13429,6 +13489,7 @@ priv fn cc_record_save_or_restore(
             if mode == 1 || mode == 3 {
                 tr.sp_delta += imm7 * 8
             }
+            gpr_mask = gpr_mask | (1u32 << FP.to_u32()) | (1u32 << LR.to_u32())
             return (true, gpr_mask, q_mask)
         }
         if mode != 2 { return (false, gpr_mask, q_mask) }
@@ -13441,15 +13502,14 @@ priv fn cc_record_save_or_restore(
             let ok1 = (rt1 >= 9 && rt1 <= 15) || (rt1 >= 19 && rt1 <= 28) || rt1 == FP || rt1 == LR
             let ok2 = (rt2 >= 9 && rt2 <= 15) || (rt2 >= 19 && rt2 <= 28) || rt2 == FP || rt2 == LR
             if !ok1 || !ok2 { return (false, gpr_mask, q_mask) }
+            gpr_mask = gpr_mask | (1u32 << rt1.to_u32()) | (1u32 << rt2.to_u32())
             if rt1 >= 9 && rt1 <= 15 {
                 let k = (rt1 - 9).to_u64()
-                gpr_mask = gpr_mask | (1u32 << rt1.to_u32())
                 gpr_base[k] = bk
                 gpr_off[k] = off0
             }
             if rt2 >= 9 && rt2 <= 15 {
                 let k = (rt2 - 9).to_u64()
-                gpr_mask = gpr_mask | (1u32 << rt2.to_u32())
                 gpr_base[k] = bk
                 gpr_off[k] = off1
             }
@@ -13458,6 +13518,7 @@ priv fn cc_record_save_or_restore(
         if is_fp && opc == 1 {
             // 64-bit D pair (standard callee-saved D8..D15 only — NOT valid for Q16..Q27!)
             if rt1 >= 8 && rt1 <= 15 && rt2 >= 8 && rt2 <= 15 {
+                q_mask = q_mask | (1u32 << rt1.to_u32()) | (1u32 << rt2.to_u32())
                 return (true, gpr_mask, q_mask)
             }
             return (false, gpr_mask, q_mask)
@@ -13499,9 +13560,9 @@ priv fn cc_record_save_or_restore(
             let ok = (rt >= 9 && rt <= 15) || (rt >= 19 && rt <= 28) || rt == FP || rt == LR
             if !ok { return (false, gpr_mask, q_mask) }
             let off = if is_uimm { bo + (((insn >> 10) & 0xFFF).to_i64()) * 8 } else { bo + cc_sext((insn >> 12) & 0x1FF, 9) }
+            gpr_mask = gpr_mask | (1u32 << rt.to_u32())
             if rt >= 9 && rt <= 15 {
                 let k = (rt - 9).to_u64()
-                gpr_mask = gpr_mask | (1u32 << rt.to_u32())
                 gpr_base[k] = bk
                 gpr_off[k] = off
             }
@@ -13511,7 +13572,10 @@ priv fn cc_record_save_or_restore(
         if is_fp && size == 3 && (opc == 0 || opc == 1) {
             let is_load = opc == 1
             if is_load != want_load { return (false, gpr_mask, q_mask) }
-            if rt >= 8 && rt <= 15 { return (true, gpr_mask, q_mask) }
+            if rt >= 8 && rt <= 15 {
+                q_mask = q_mask | (1u32 << rt.to_u32())
+                return (true, gpr_mask, q_mask)
+            }
             return (false, gpr_mask, q_mask)
         }
         // Full 128-bit Q STR/LDR (`size == 0`, `opc == 2` store / `opc == 3` load)!
@@ -13528,6 +13592,63 @@ priv fn cc_record_save_or_restore(
         }
     }
     (false, gpr_mask, q_mask)
+}
+
+/// True iff `insn` could belong to an epilogue address-setup or callee-save restore sequence.
+priv fn cc_is_epilogue_step(insn: u32) -> bool {
+    let dummy_gb: Vec<u8> = Vec.filled(7, 0)
+    let dummy_go: Vec<i64> = Vec.filled(7, 0)
+    let dummy_qb: Vec<u8> = Vec.filled(12, 0)
+    let dummy_qo: Vec<i64> = Vec.filled(12, 0)
+    let probe_tr = CcFrameTrack {
+        sp_delta: 0, fp_valid: false, fp_sp_delta: 0,
+        x16_base: 1, x16_off: 0, x16_const_ok: true, x16_const: 0, x17_const_ok: true, x17_const: 0
+    }
+    if cc_track_step_addr(mut probe_tr, insn) {
+        return true
+    }
+    let (is_ld, _, _) = cc_record_save_or_restore(
+        mut probe_tr, insn, true, 0, mut dummy_gb, mut dummy_go, 0, mut dummy_qb, mut dummy_qo,
+    )
+    is_ld
+}
+
+priv enum CcBranchDecode {
+    NotBranch
+    Target(u64)
+    OutOfBounds(i64)
+}
+
+/// Decode an internal PC-relative branch (`B`, `B.cond`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`), returning
+/// `Target(target_insn_idx)` for in-function targets or `OutOfBounds(tgt)` if outside `[0, n_insns)`.
+priv fn cc_decode_internal_branch_target(insn: u32, ii: u64, n_insns: u64, is_ext_reloc: bool) -> CcBranchDecode {
+    let delta_words: i64 = 0
+    let matched = false
+    if (insn & 0xFC00_0000) == 0x1400_0000 && !is_ext_reloc {
+        // B imm26
+        delta_words = cc_sext(insn & 0x03FF_FFFF, 26)
+        matched = true
+    } else if (insn & 0xFF00_0010) == 0x5400_0000 {
+        // B.cond imm19
+        delta_words = cc_sext((insn >> 5) & 0x7FFFF, 19)
+        matched = true
+    } else if (insn & 0x7E00_0000) == 0x3400_0000 {
+        // CBZ / CBNZ imm19
+        delta_words = cc_sext((insn >> 5) & 0x7FFFF, 19)
+        matched = true
+    } else if (insn & 0x7E00_0000) == 0x3600_0000 {
+        // TBZ / TBNZ imm14
+        delta_words = cc_sext((insn >> 5) & 0x3FFF, 14)
+        matched = true
+    }
+    if !matched {
+        return CcBranchDecode.NotBranch
+    }
+    let tgt = ii.to_i64() + delta_words
+    if tgt >= 0 && tgt < n_insns.to_i64() {
+        return CcBranchDecode.Target(tgt.to_u64())
+    }
+    CcBranchDecode.OutOfBounds(tgt)
 }
 
 /// Standalone zero-trust machine-code verifier for Wave I1 calling convention contracts.
@@ -13614,11 +13735,45 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     let written_fpr: u32 = 0
     let has_ret_std_call = false
     let exit_sites: Vec<u64> = [] // instruction indices of every RET and contracted tail-call B
+    let internal_branches: Vec<(u64, u64)> = [] // (src_insn_idx, tgt_insn_idx)
+
+    // Determine whether IR contains any self-loop block (the only legitimate source of a 1-insn `B #0`).
+    let has_self_loop_blk = for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.inst_len > 0 {
+            let term = (b.inst_start + b.inst_len - 1).to_u64()
+            let top = f.ops[term]
+            if top == Op.Br && f.arg0[term].to_u64() == bi {
+                break true
+            }
+            if top == Op.CondBr && (f.arg1[term].to_u64() == bi || f.aux[term].to_u64() == bi) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
 
     for ii in 0..n_insns {
         let off = ii * 4
         if cc_in_ranges(off, data_ranges) { continue }
         let insn = cc_read_u32_le(code, off)
+        let is_ext_reloc = reloc_by_off.contains(off.to_u32())
+        match cc_decode_internal_branch_target(insn, ii, n_insns, is_ext_reloc) {
+            CcBranchDecode.NotBranch => {}
+            CcBranchDecode.OutOfBounds(tgt) => {
+                return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${off}: out-of-bounds internal branch target insn ${tgt}")
+            }
+            CcBranchDecode.Target(tgt_ii) => {
+                if !is_ext_reloc && insn == 0x1400_0000 && !has_self_loop_blk {
+                    return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${off}: unpatched B #0 self-branch")
+                }
+                if cc_in_ranges(tgt_ii * 4, data_ranges) {
+                    return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${off}: internal branch targets jump-table data range +0x${tgt_ii * 4}")
+                }
+                internal_branches.push((ii, tgt_ii))
+            }
+        }
         let (gmask, fmask, kind) = cc_decode_insn(insn)
         written_gpr = written_gpr | gmask
         written_fpr = written_fpr | fmask
@@ -13721,59 +13876,125 @@ pub fn verify_cc_contract_machine_code_with_ranges(
         return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing 128-bit Q save for mask 0x${miss_q} (req=0x${req_q_mask}, saved=0x${p_q_mask})")
     }
 
-    // 4. Verify EVERY exit (`RET` or contracted tail-call `B`) restores every required register
-    //    from the EXACT SAME canonical `(base, off)` slot saved by the prologue!
-    if req_gpr_mask != 0 || req_q_mask != 0 {
-        let dummy_gb: Vec<u8> = Vec.filled(7, 0)
-        let dummy_go: Vec<i64> = Vec.filled(7, 0)
-        let dummy_qb: Vec<u8> = Vec.filled(12, 0)
-        let dummy_qo: Vec<i64> = Vec.filled(12, 0)
-        for ei in 0..exit_sites.len() {
-            let exit_ii = exit_sites[ei]
-            // Scan backwards to find the start of the contiguous epilogue sequence
-            let epi_start = exit_ii
-            while epi_start > 0 {
-                let prev = epi_start - 1
-                let poff = prev * 4
-                if cc_in_ranges(poff, data_ranges) { break }
-                let pinsn = cc_read_u32_le(code, poff)
-                let probe_tr = CcFrameTrack {
-                    sp_delta: 0, fp_valid: false, fp_sp_delta: 0,
-                    x16_base: 1, x16_off: 0, x16_const_ok: true, x16_const: 0, x17_const_ok: true, x17_const: 0
-                }
-                let is_addr = cc_track_step_addr(mut probe_tr, pinsn)
-                let (is_ld, _, _) = cc_record_save_or_restore(
-                    mut probe_tr, pinsn, true, 0, mut dummy_gb, mut dummy_go, 0, mut dummy_qb, mut dummy_qo,
-                )
-                if is_addr || is_ld {
-                    epi_start = prev
-                } else {
-                    break
+    // Also include all jump-table targets as internal branch targets.
+    // `data_ranges` contains strictly jump-table byte ranges `(tbl_off, tbl_off + len * 4)`
+    // (alignment NOP padding is emitted before `tbl_off`, and oxozone emits no inline literal pools).
+    for dri in 0..data_ranges.len() {
+        let (rs, re) = data_ranges[dri]
+        if (rs & 3) != 0 || (re & 3) != 0 || rs > re || re > code.len() {
+            return .Err("contract cc=${f.cc_contract} @${f.name}: malformed jump-table data range [${rs}, ${re}) for code len ${code.len()}")
+        }
+        let pos = rs
+        while pos + 4 <= re {
+            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+            let tgt_off = rs.to_i64() + delta
+            if tgt_off < 0 || (tgt_off & 3) != 0 || tgt_off >= code.len().to_i64() {
+                return .Err("contract cc=${f.cc_contract} @${f.name}: out-of-bounds jump-table entry at +0x${pos} -> ${tgt_off}")
+            }
+            if cc_in_ranges(tgt_off.to_u64(), data_ranges) {
+                return .Err("contract cc=${f.cc_contract} @${f.name}: jump-table entry at +0x${pos} targets data range +0x${tgt_off}")
+            }
+            internal_branches.push((pos / 4, tgt_off.to_u64() / 4))
+            pos += 4
+        }
+    }
+
+    // M1: Precompute all internal branch & jump-table target PCs BEFORE backward epilogue scans
+    // so the backward scan never crosses a branch target into an unrelated fallthrough predecessor.
+    let is_branch_target: Vec<bool> = Vec.filled(n_insns, false)
+    for bi in 0..internal_branches.len() {
+        let (_src_ii, tgt_ii) = internal_branches[bi]
+        is_branch_target[tgt_ii] = true
+    }
+
+    // 4. Verify EVERY exit (`RET` or contracted tail-call `B`):
+    //    (a) Stop backward epilogue scan at any internal branch target so predecessor reloads are
+    //        never absorbed, and reject any branch landing inside `(epi_start, exit_ii]`.
+    //    (b) Always replay epilogue forward to verify SP/FP balance, standard callee-save restores,
+    //        and exact canonical `(base, off)` slot matching for every required contract register!
+    let dummy_gb: Vec<u8> = Vec.filled(7, 0)
+    let dummy_go: Vec<i64> = Vec.filled(7, 0)
+    let dummy_qb: Vec<u8> = Vec.filled(12, 0)
+    let dummy_qo: Vec<i64> = Vec.filled(12, 0)
+    for ei in 0..exit_sites.len() {
+        let exit_ii = exit_sites[ei]
+        // Scan backwards to find the start of the contiguous epilogue sequence, stopping as soon as
+        // `epi_start` is an internal branch target (includes `epi_start`, never steps past it).
+        let epi_start = exit_ii
+        while epi_start > 0 && !is_branch_target[epi_start] {
+            let prev = epi_start - 1
+            let poff = prev * 4
+            if cc_in_ranges(poff, data_ranges) { break }
+            let pinsn = cc_read_u32_le(code, poff)
+            let probe_tr = CcFrameTrack {
+                sp_delta: 0, fp_valid: false, fp_sp_delta: 0,
+                x16_base: 1, x16_off: 0, x16_const_ok: true, x16_const: 0, x17_const_ok: true, x17_const: 0
+            }
+            let is_addr = cc_track_step_addr(mut probe_tr, pinsn)
+            let (is_ld, _, _) = cc_record_save_or_restore(
+                mut probe_tr, pinsn, true, 0, mut dummy_gb, mut dummy_go, 0, mut dummy_qb, mut dummy_qo,
+            )
+            if is_addr || is_ld {
+                epi_start = prev
+            } else {
+                break
+            }
+        }
+
+        if epi_start < exit_ii {
+            for bi in 0..internal_branches.len() {
+                let (src_ii, tgt_ii) = internal_branches[bi]
+                if tgt_ii > epi_start && tgt_ii <= exit_ii {
+                    return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${src_ii * 4}: illegal mid-epilogue branch targeting +0x${tgt_ii * 4} inside exit restore (+0x${epi_start * 4}, +0x${exit_ii * 4}]")
                 }
             }
+        }
 
-            // Replay epilogue forward from `epi_start` to `exit_ii` with exact SP-delta & FP tracking!
-            let e_track = cc_track_new()
-            let e_gpr_mask: u32 = 0
-            let e_gpr_base: Vec<u8> = Vec.filled(7, 0)
-            let e_gpr_off: Vec<i64> = Vec.filled(7, 0)
-            let e_q_mask: u32 = 0
-            let e_q_base: Vec<u8> = Vec.filled(12, 0)
-            let e_q_off: Vec<i64> = Vec.filled(12, 0)
-            for k in epi_start..exit_ii {
-                let koff = k * 4
-                if cc_in_ranges(koff, data_ranges) { continue }
-                let kinsn = cc_read_u32_le(code, koff)
-                if cc_track_step_addr(mut e_track, kinsn) {
-                    continue
-                }
-                let (_ok, ngm, nqm) = cc_record_save_or_restore(
-                    mut e_track, kinsn, true, e_gpr_mask, mut e_gpr_base, mut e_gpr_off, e_q_mask, mut e_q_base, mut e_q_off,
-                )
-                e_gpr_mask = ngm
-                e_q_mask = nqm
+        // Replay epilogue forward from `epi_start` to `exit_ii` with exact SP-delta & FP tracking,
+        // even when both `req_gpr_mask` and `req_q_mask` are 0!
+        let e_track = cc_track_new()
+        let e_gpr_mask: u32 = 0
+        let e_gpr_base: Vec<u8> = Vec.filled(7, 0)
+        let e_gpr_off: Vec<i64> = Vec.filled(7, 0)
+        let e_q_mask: u32 = 0
+        let e_q_base: Vec<u8> = Vec.filled(12, 0)
+        let e_q_off: Vec<i64> = Vec.filled(12, 0)
+        for k in epi_start..exit_ii {
+            let koff = k * 4
+            if cc_in_ranges(koff, data_ranges) { continue }
+            let kinsn = cc_read_u32_le(code, koff)
+            if cc_track_step_addr(mut e_track, kinsn) {
+                continue
             }
+            let (_ok, ngm, nqm) = cc_record_save_or_restore(
+                mut e_track, kinsn, true, e_gpr_mask, mut e_gpr_base, mut e_gpr_off, e_q_mask, mut e_q_base, mut e_q_off,
+            )
+            e_gpr_mask = ngm
+            e_q_mask = nqm
+        }
 
+        // Verify SP/FP frame balance between prologue and epilogue.
+        let sp_balanced = if e_track.fp_valid {
+            p_track.fp_valid && (e_track.fp_sp_delta - e_track.sp_delta) == p_track.fp_sp_delta
+        } else {
+            (p_track.sp_delta + e_track.sp_delta) == 0
+        }
+        if !sp_balanced {
+            return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue SP/FP frame mismatch (prologue sp=${p_track.sp_delta} fp=${p_track.fp_sp_delta} vs epilogue sp=${e_track.sp_delta} fp=${e_track.fp_sp_delta})")
+        }
+
+        let req_exit_g = req_gpr_mask | p_gpr_mask
+        let req_exit_q = req_q_mask | p_q_mask
+        let e_miss_g = req_exit_g & (~e_gpr_mask)
+        if e_miss_g != 0 {
+            return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing GPR restore mask 0x${e_miss_g}")
+        }
+        let e_miss_q = req_exit_q & (~e_q_mask)
+        if e_miss_q != 0 {
+            return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing 128-bit Q/FP restore mask 0x${e_miss_q}")
+        }
+
+        if req_gpr_mask != 0 || req_q_mask != 0 {
             // Normalize every epilogue slot onto entry-SP coordinates (at exit, SP == entry SP,
             // so epilogue coordinate `e_track.sp_delta` corresponds to entry-SP `0`!).
             let epi_end_sp = e_track.sp_delta
@@ -13794,14 +14015,6 @@ pub fn verify_cc_contract_machine_code_with_ranges(
                 }
             }
 
-            let e_miss_g = req_gpr_mask & (~e_gpr_mask)
-            if e_miss_g != 0 {
-                return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing GPR restore mask 0x${e_miss_g}")
-            }
-            let e_miss_q = req_q_mask & (~e_q_mask)
-            if e_miss_q != 0 {
-                return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing 128-bit Q restore mask 0x${e_miss_q}")
-            }
             for r in 9u8..16 {
                 let bit = 1u32 << r.to_u32()
                 if (req_gpr_mask & bit) != 0 {
