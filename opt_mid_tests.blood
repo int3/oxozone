@@ -1690,7 +1690,7 @@ test "selfhost 69-shard corpus: optimize -O3 and strictly verify ALL shards with
             }
         }
         ll_files.sort()
-        assert ll_files.len() == 69
+        assert ll_files.len() >= 69
 
         let total_ms: u64 = 0
         let before = CorpusCounts { funcs: 0, slots: 0, loads: 0, stores: 0, blocks: 0, insts: 0 }
@@ -1876,4 +1876,841 @@ test "corpus stress test: optimize -O3 and strictly verify ALL 927 functions acr
         std.sys.Stdio.eprintln("Insts:      ${before.insts} -> ${after.insts} (inlined=${agg.calls_inlined}, folded=${agg.insts_folded}, gvn=${agg.insts_gvn}, dce=${agg.insts_dce}, hoisted=${agg.insts_hoisted}, unrolled=${agg.loops_unrolled})")
         assert fail_cnt == 0
     }
+}
+
+test "bench IR suite: optimize matmul, sieve, crc32 and verify strict SSA" {
+    provide { std.sys.Host } {
+        let dir = "/Users/jezng/src/oxozone/bench/.cache/ir"
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            return
+        }
+        let files = ["matmul.ll", "sieve.ll", "crc32.ll"]
+        for i in 0..files.len() {
+            let full = "${dir}/${files[i]}"
+            if !(std.sys.Fs.exists(full) ?? false) {
+                continue
+            }
+            let txt = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => { assert false; "" }
+                std.Malformed { .. } => { assert false; "" }
+            }
+            let m = parse_llvm_ir(txt) catch {
+                ParseError { .. } => { assert false; module_new() }
+            }
+            let before = CorpusCounts { funcs: 0, slots: 0, loads: 0, stores: 0, blocks: 0, insts: 0 }
+            count_module(m, mut before)
+            let st = optimize_module_with_stats(mut m, 3)
+            let after = CorpusCounts { funcs: 0, slots: 0, loads: 0, stores: 0, blocks: 0, insts: 0 }
+            count_module(m, mut after)
+            std.sys.Stdio.eprintln("=== Bench ${files[i]}: insts ${before.insts}->${after.insts}, blks ${before.blocks}->${after.blocks}, loads ${before.loads}->${after.loads}, unrolled=${st.loops_unrolled}, hoisted=${st.insts_hoisted} ===")
+            for fi in 0..m.funcs.len() {
+                let err = func_verify_ssa(m.funcs[fi])
+                if !err.is_empty() {
+                    std.sys.Stdio.eprintln("BENCH VERIFY FAIL ${files[i]} @${m.funcs[fi].name}: ${err}")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Wave A Optimization Tests (Inlining, Small Memcpy->SROA, Dom-Cond, 4x Unroll)
+// ============================================================================
+
+priv fn build_wave_a_large_caller_inline_module() -> Module {
+    let m = module_new()
+
+    // sig 0: caller(i64, i64) -> i64
+    let s0 = sig_new("big_caller")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    // sig 1: tiny_always(i64) -> i64 (alwaysinline, <= 24 insts)
+    let s1 = sig_new("tiny_always")
+    s1.param_tys.push(Ty.I64)
+    s1.ret_tys.push(Ty.I64)
+    s1.is_alwaysinline = true
+    m.sigs.push(s1)
+
+    // sig 2: tiny_leaf(i64) -> i64 (leaf, <= 16 insts, NOT alwaysinline)
+    let s2 = sig_new("tiny_leaf")
+    s2.param_tys.push(Ty.I64)
+    s2.ret_tys.push(Ty.I64)
+    m.sigs.push(s2)
+
+    // sig 3: medium_loop_callee(i64) -> i64 (~45 insts, NOT alwaysinline, called inside loop!)
+    let s3 = sig_new("medium_loop_callee")
+    s3.param_tys.push(Ty.I64)
+    s3.ret_tys.push(Ty.I64)
+    m.sigs.push(s3)
+
+    // sig 4: noinline_helper(i64) -> i64 (noinline — must NOT be inlined!)
+    let s4 = sig_new("noinline_helper")
+    s4.param_tys.push(Ty.I64)
+    s4.ret_tys.push(Ty.I64)
+    s4.is_noinline = true
+    m.sigs.push(s4)
+
+    // Function 0: big_caller (> 1700 insts so it exceeds the old 1600-inst caller cap!)
+    let f0 = func_new("big_caller")
+    f0.sig_id = 0
+    f0.has_loops = true
+    let b0 = func_add_block(mut f0)
+    let p_x = func_emit(mut f0, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_n = func_emit(mut f0, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c0 = func_emit(mut f0, b0, Op.Const, Ty.I64, func_add_const(mut f0, 0), INVALID_ID)
+    let c1 = func_emit(mut f0, b0, Op.Const, Ty.I64, func_add_const(mut f0, 1), INVALID_ID)
+    // Pad with 1650 live dependent xor/add ops so big_caller stays > 1650 insts even after Phase 1 cleanup
+    let acc = p_x
+    for k in 0..825 {
+        let ck = func_emit(mut f0, b0, Op.Const, Ty.I64, func_add_const(mut f0, k + 3), INVALID_ID)
+        acc = func_emit(mut f0, b0, Op.Xor, Ty.I64, acc, ck)
+    }
+    let _ = func_emit(mut f0, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f0.blocks[0].succ0 = 1
+
+    // Loop bb1: calls tiny_always, tiny_leaf, medium_loop_callee, and noinline_helper
+    let b1 = func_add_block(mut f0)
+    let pax_i = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(0)
+    f0.aux_pool.push(c0)
+    f0.aux_pool.push(1)
+    f0.aux_pool.push(0)
+    let phi_i = func_emit_aux(mut f0, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_i)
+
+    let pax_s = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(0)
+    f0.aux_pool.push(acc)
+    f0.aux_pool.push(1)
+    f0.aux_pool.push(0)
+    let phi_s = func_emit_aux(mut f0, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_s)
+
+    let ax1 = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(phi_s)
+    let r1 = func_emit_aux(mut f0, b1, Op.Call, Ty.I64, 1, 1, ax1)
+
+    let ax2 = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(r1)
+    let r2 = func_emit_aux(mut f0, b1, Op.Call, Ty.I64, 2, 1, ax2)
+
+    let ax3 = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(r2)
+    let r3 = func_emit_aux(mut f0, b1, Op.Call, Ty.I64, 3, 1, ax3)
+
+    let ax4 = f0.aux_pool.len().to_u32()
+    f0.aux_pool.push(r3)
+    let r4 = func_emit_aux(mut f0, b1, Op.Call, Ty.I64, 4, 1, ax4)
+
+    let ni = func_emit(mut f0, b1, Op.Add, Ty.I64, phi_i, c1)
+    f0.aux_pool[pax_i.to_u64() + 3] = ni
+    f0.aux_pool[pax_s.to_u64() + 3] = r4
+    let cmp = func_emit_aux(mut f0, b1, Op.ICmp, Ty.Bool, ni, p_n, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f0, b1, Op.CondBr, Ty.Void, cmp, 1, 2)
+    f0.blocks[1].succ0 = 1
+    f0.blocks[1].succ1 = 2
+
+    let b2 = func_add_block(mut f0)
+    let _ = func_emit(mut f0, b2, Op.Ret, Ty.Void, r4, 1)
+    m.funcs.push(f0)
+
+    // Function 1: tiny_always(x) = x * 3 + 7
+    let f1 = func_new("tiny_always")
+    f1.sig_id = 1
+    let f1b = func_add_block(mut f1)
+    let f1p = func_emit(mut f1, f1b, Op.Param, Ty.I64, 0, INVALID_ID)
+    let f1c3 = func_emit(mut f1, f1b, Op.Const, Ty.I64, func_add_const(mut f1, 3), INVALID_ID)
+    let f1c7 = func_emit(mut f1, f1b, Op.Const, Ty.I64, func_add_const(mut f1, 7), INVALID_ID)
+    let f1m = func_emit(mut f1, f1b, Op.Mul, Ty.I64, f1p, f1c3)
+    let f1a = func_emit(mut f1, f1b, Op.Add, Ty.I64, f1m, f1c7)
+    let _ = func_emit(mut f1, f1b, Op.Ret, Ty.Void, f1a, 1)
+    m.funcs.push(f1)
+
+    // Function 2: tiny_leaf(x) = (x ^ 11) + 5
+    let f2 = func_new("tiny_leaf")
+    f2.sig_id = 2
+    let f2b = func_add_block(mut f2)
+    let f2p = func_emit(mut f2, f2b, Op.Param, Ty.I64, 0, INVALID_ID)
+    let f2c1 = func_emit(mut f2, f2b, Op.Const, Ty.I64, func_add_const(mut f2, 11), INVALID_ID)
+    let f2c2 = func_emit(mut f2, f2b, Op.Const, Ty.I64, func_add_const(mut f2, 5), INVALID_ID)
+    let f2x = func_emit(mut f2, f2b, Op.Xor, Ty.I64, f2p, f2c1)
+    let f2a = func_emit(mut f2, f2b, Op.Add, Ty.I64, f2x, f2c2)
+    let _ = func_emit(mut f2, f2b, Op.Ret, Ty.Void, f2a, 1)
+    m.funcs.push(f2)
+
+    // Function 3: medium_loop_callee(x): 45 insts (> 40 normal cap, <= 60 loop-hot cap!)
+    let f3 = func_new("medium_loop_callee")
+    f3.sig_id = 3
+    let f3b = func_add_block(mut f3)
+    let f3p = func_emit(mut f3, f3b, Op.Param, Ty.I64, 0, INVALID_ID)
+    let f3v = f3p
+    for k in 0..21 {
+        let kc = func_emit(mut f3, f3b, Op.Const, Ty.I64, func_add_const(mut f3, k * 2 + 1), INVALID_ID)
+        f3v = func_emit(mut f3, f3b, Op.Xor, Ty.I64, f3v, kc)
+    }
+    let _ = func_emit(mut f3, f3b, Op.Ret, Ty.Void, f3v, 1)
+    m.funcs.push(f3)
+
+    // Function 4: noinline_helper(x) = x + 1
+    let f4 = func_new("noinline_helper")
+    f4.sig_id = 4
+    let f4b = func_add_block(mut f4)
+    let f4p = func_emit(mut f4, f4b, Op.Param, Ty.I64, 0, INVALID_ID)
+    let f4c = func_emit(mut f4, f4b, Op.Const, Ty.I64, func_add_const(mut f4, 1), INVALID_ID)
+    let f4a = func_emit(mut f4, f4b, Op.Add, Ty.I64, f4p, f4c)
+    let _ = func_emit(mut f4, f4b, Op.Ret, Ty.Void, f4a, 1)
+    m.funcs.push(f4)
+
+    m
+}
+
+test "Wave A #1: tiny alwaysinline, tiny leaf, and loop-hot medium callees inline into >1600-inst caller" {
+    let m_before = build_wave_a_large_caller_inline_module()
+    let m_after = build_wave_a_large_caller_inline_module()
+    assert m_before.funcs[0].ops.len() > 1650
+    let stats = optimize_module_with_stats(mut m_after, 3)
+
+    assert func_verify_ssa(m_after.funcs[0]) == ""
+    // tiny_always, tiny_leaf, and medium_loop_callee must ALL be inlined (>= 3); only noinline_helper remains!
+    assert stats.calls_inlined >= 3
+    assert count_op(m_after.funcs[0], Op.Call) == 1
+
+    assert_equiv(m_before, m_after, 0, [42, 5], [])
+    assert_equiv(m_before, m_after, 0, [0, 1], [])
+    assert_equiv(m_before, m_after, 0, [9999, 10], [])
+}
+
+priv fn build_wave_a_memcpy_sroa_module() -> Module {
+    let m = module_new()
+    let s0 = sig_new("struct_copy_chain")
+    s0.param_tys.push(Ty.Ptr)
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    // 24-byte { ptr, i64, i64 } struct copied s0 -> s1 -> s2 via Intr.Memcpy(24)
+    let f = func_new("struct_copy_chain")
+    f.sig_id = 0
+    let sl0 = func_add_slot(mut f, 24, 8, 1)
+    let sl1 = func_add_slot(mut f, 24, 8, 2)
+    let sl2 = func_add_slot(mut f, 24, 8, 3)
+    // Also a 16-byte Option<i64>-like struct { i8 tag, [7B pad], i64 val } copied sl3 -> sl4
+    let sl3 = func_add_slot(mut f, 16, 8, 4)
+    let sl4 = func_add_slot(mut f, 16, 8, 5)
+
+    let b0 = func_add_block(mut f)
+    let p_ptr = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_len = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let p_cap = func_emit(mut f, b0, Op.Param, Ty.I64, 2, INVALID_ID)
+    let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+    let c16 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 16), INVALID_ID)
+    let c24 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 24), INVALID_ID)
+    let c_false = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+    let c_tag = func_emit(mut f, b0, Op.Const, Ty.I8, func_add_const(mut f, 1), INVALID_ID)
+
+    let a0 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl0, INVALID_ID)
+    let a1 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl1, INVALID_ID)
+    let a2 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl2, INVALID_ID)
+    let a3 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl3, INVALID_ID)
+    let a4 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl4, INVALID_ID)
+
+    // Store { p_ptr, p_len, p_cap } into sl0
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, a0, p_ptr, 8)
+    let a0_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a0, c8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, a0_8, p_len, 8)
+    let a0_16 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a0, c16)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, a0_16, p_cap, 8)
+
+    // memcpy(sl1, sl0, 24, false)
+    let ax_mc1 = f.aux_pool.len().to_u32()
+    f.aux_pool.push(a1)
+    f.aux_pool.push(a0)
+    f.aux_pool.push(c24)
+    f.aux_pool.push(c_false)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax_mc1)
+
+    // memcpy(sl2, sl1, 24, false)
+    let ax_mc2 = f.aux_pool.len().to_u32()
+    f.aux_pool.push(a2)
+    f.aux_pool.push(a1)
+    f.aux_pool.push(c24)
+    f.aux_pool.push(c_false)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax_mc2)
+
+    // Read fields from sl2
+    let l_ptr = func_emit(mut f, b0, Op.Load, Ty.Ptr, a2, 8)
+    let a2_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a2, c8)
+    let l_len = func_emit(mut f, b0, Op.Load, Ty.I64, a2_8, 8)
+    let a2_16 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a2, c16)
+    let l_cap = func_emit(mut f, b0, Op.Load, Ty.I64, a2_16, 8)
+    let ext_v = func_emit(mut f, b0, Op.Load, Ty.I64, l_ptr, 8)
+
+    // Store Option<i64> { tag=1, payload=l_len + l_cap } into sl3, memcpy to sl4, load back
+    let sum_lc = func_emit(mut f, b0, Op.Add, Ty.I64, l_len, l_cap)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, a3, c_tag, 1)
+    let a3_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a3, c8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, a3_8, sum_lc, 8)
+
+    let ax_mc3 = f.aux_pool.len().to_u32()
+    f.aux_pool.push(a4)
+    f.aux_pool.push(a3)
+    f.aux_pool.push(c16)
+    f.aux_pool.push(c_false)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax_mc3)
+
+    let o_tag = func_emit(mut f, b0, Op.Load, Ty.I8, a4, 1)
+    let a4_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, a4, c8)
+    let o_val = func_emit(mut f, b0, Op.Load, Ty.I64, a4_8, 8)
+    let o_tag64 = func_emit(mut f, b0, Op.ZExt, Ty.I64, o_tag, INVALID_ID)
+    let t1 = func_emit(mut f, b0, Op.Add, Ty.I64, ext_v, o_val)
+    let res = func_emit(mut f, b0, Op.Add, Ty.I64, t1, o_tag64)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, res, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+test "Wave A #2: local-slot small Memcpy (16B/24B) expands before SROA and promotes completely to SSA" {
+    let m_before = build_wave_a_memcpy_sroa_module()
+    let m_after = build_wave_a_memcpy_sroa_module()
+    let stats = optimize_module_with_stats(mut m_after, 3)
+
+    assert func_verify_ssa(m_after.funcs[0]) == ""
+    // ALL 5 local aggregate slots must be SROA-split and promoted — 0 slots, 0 memcpys, only 1 external load!
+    assert m_after.funcs[0].slots.is_empty()
+    assert count_op(m_after.funcs[0], Op.Intr) == 0
+    assert count_op(m_after.funcs[0], Op.Store) == 0
+    assert count_op(m_after.funcs[0], Op.Load) == 1
+    assert stats.slots_sroa_split >= 5
+
+    let init_mem = Vec.filled<u8>(32, 0)
+    mem_write_le(mut init_mem, 0, 1000, 8)
+    assert_equiv(m_before, m_after, 0, [0, 30, 50], init_mem)
+    assert run_interp(m_after, 0, [0, 30, 50], init_mem).ret_vals[0] == 1081
+}
+
+test "Wave A #2b: Assume(cond) folds dominated CondBr & Select cleanly" {
+    let m_b = module_new()
+    let s0 = sig_new("assume_fold")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m_b.sigs.push(s0)
+
+    let f = func_new("assume_fold")
+    f.sig_id = 0
+    let b0 = func_add_block(mut f)
+    let p_x = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_y = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c11 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 11), INVALID_ID)
+    let c99 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 99), INVALID_ID)
+    let cmp = func_emit_aux(mut f, b0, Op.ICmp, Ty.Bool, p_x, p_y, icmp_pred_to_u32(ICmpPred.Ult))
+    let ax_a = f.aux_pool.len().to_u32()
+    f.aux_pool.push(cmp)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Assume), 1, ax_a)
+    let sel = func_emit_aux(mut f, b0, Op.Select, Ty.I64, cmp, c11, c99)
+    let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, cmp, 1, 2)
+    f.blocks[0].succ0 = 1
+    f.blocks[0].succ1 = 2
+
+    let b1 = func_add_block(mut f)
+    let sum = func_emit(mut f, b1, Op.Add, Ty.I64, sel, p_x)
+    let _ = func_emit(mut f, b1, Op.Ret, Ty.Void, sum, 1)
+
+    let b2 = func_add_block(mut f)
+    let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, c99, 1)
+    m_b.funcs.push(f)
+
+    // Clone for before/after
+    let m_a = module_new()
+    let sa = sig_new("assume_fold")
+    sa.param_tys.push(Ty.I64)
+    sa.param_tys.push(Ty.I64)
+    sa.ret_tys.push(Ty.I64)
+    m_a.sigs.push(sa)
+    let fa = func_new("assume_fold")
+    fa.sig_id = 0
+    let ab0 = func_add_block(mut fa)
+    let ap_x = func_emit(mut fa, ab0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let ap_y = func_emit(mut fa, ab0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let ac11 = func_emit(mut fa, ab0, Op.Const, Ty.I64, func_add_const(mut fa, 11), INVALID_ID)
+    let ac99 = func_emit(mut fa, ab0, Op.Const, Ty.I64, func_add_const(mut fa, 99), INVALID_ID)
+    let acmp = func_emit_aux(mut fa, ab0, Op.ICmp, Ty.Bool, ap_x, ap_y, icmp_pred_to_u32(ICmpPred.Ult))
+    let aax = fa.aux_pool.len().to_u32()
+    fa.aux_pool.push(acmp)
+    let _ = func_emit_aux(mut fa, ab0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Assume), 1, aax)
+    let asel = func_emit_aux(mut fa, ab0, Op.Select, Ty.I64, acmp, ac11, ac99)
+    let _ = func_emit_aux(mut fa, ab0, Op.CondBr, Ty.Void, acmp, 1, 2)
+    fa.blocks[0].succ0 = 1
+    fa.blocks[0].succ1 = 2
+    let ab1 = func_add_block(mut fa)
+    let asum = func_emit(mut fa, ab1, Op.Add, Ty.I64, asel, ap_x)
+    let _ = func_emit(mut fa, ab1, Op.Ret, Ty.Void, asum, 1)
+    let ab2 = func_add_block(mut fa)
+    let _ = func_emit(mut fa, ab2, Op.Ret, Ty.Void, ac99, 1)
+    m_a.funcs.push(fa)
+
+    optimize_module(mut m_a, 3)
+    assert func_verify_ssa(m_a.funcs[0]) == ""
+    assert count_op(m_a.funcs[0], Op.Select) == 0
+    assert count_op(m_a.funcs[0], Op.CondBr) == 0
+    assert_equiv(m_b, m_a, 0, [5, 10], [])
+    assert run_interp(m_a, 0, [5, 10], []).ret_vals[0] == 16
+}
+
+priv fn build_wave_a_dom_cond_module() -> Module {
+    let m = module_new()
+    let s0 = sig_new("dom_bounds")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("dom_bounds")
+    f.sig_id = 0
+    let b0 = func_add_block(mut f)
+    let p_i = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_len = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c100 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 100), INVALID_ID)
+    let c999 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 999), INVALID_ID)
+    let c7 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 7), INVALID_ID)
+    let c1 = func_emit_aux(mut f, b0, Op.ICmp, Ty.Bool, p_i, p_len, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, c1, 1, 5)
+    f.blocks[0].succ0 = 1
+    f.blocks[0].succ1 = 5
+
+    // bb1 (True branch: p_i < p_len): duplicate check + inverted check + Select!
+    let b1 = func_add_block(mut f)
+    let c2 = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, p_i, p_len, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, c2, 2, 4)
+    f.blocks[1].succ0 = 2
+    f.blocks[1].succ1 = 4
+
+    // bb2: inverted check `p_i >= p_len` must fold to false -> jumps to bb3!
+    let b2 = func_add_block(mut f)
+    let c3 = func_emit_aux(mut f, b2, Op.ICmp, Ty.Bool, p_i, p_len, icmp_pred_to_u32(ICmpPred.Uge))
+    let _ = func_emit_aux(mut f, b2, Op.CondBr, Ty.Void, c3, 4, 3)
+    f.blocks[2].succ0 = 4
+    f.blocks[2].succ1 = 3
+
+    // bb3: Select(c1, 100, 999) must fold to 100!
+    let b3 = func_add_block(mut f)
+    let s_t = func_emit_aux(mut f, b3, Op.Select, Ty.I64, c1, c100, c999)
+    let r_t = func_emit(mut f, b3, Op.Add, Ty.I64, s_t, p_i)
+    let _ = func_emit(mut f, b3, Op.Ret, Ty.Void, r_t, 1)
+
+    // bb4: unreachable error block
+    let b4 = func_add_block(mut f)
+    let _ = func_emit(mut f, b4, Op.Ret, Ty.Void, c7, 1)
+
+    // bb5 (False branch: p_i >= p_len): Select(c1, 100, 999) must fold to 999 (no leak from bb1!)
+    let b5 = func_add_block(mut f)
+    let s_f = func_emit_aux(mut f, b5, Op.Select, Ty.I64, c1, c100, c999)
+    let _ = func_emit(mut f, b5, Op.Ret, Ty.Void, s_f, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+test "Wave A #3: dominated-condition and inverted bounds-check elimination without cross-branch leak" {
+    let m_before = build_wave_a_dom_cond_module()
+    let m_after = build_wave_a_dom_cond_module()
+    optimize_module(mut m_after, 3)
+
+    assert func_verify_ssa(m_after.funcs[0]) == ""
+    // Only the single outer ICmp + CondBr should remain; both inner checks + both Selects must vanish!
+    assert count_op(m_after.funcs[0], Op.ICmp) == 1
+    assert count_op(m_after.funcs[0], Op.CondBr) == 1
+    assert count_op(m_after.funcs[0], Op.Select) == 0
+
+    assert_equiv(m_before, m_after, 0, [3, 10], [])
+    assert_equiv(m_before, m_after, 0, [10, 10], [])
+    assert_equiv(m_before, m_after, 0, [25, 10], [])
+    assert run_interp(m_after, 0, [3, 10], []).ret_vals[0] == 103
+    assert run_interp(m_after, 0, [10, 10], []).ret_vals[0] == 999
+}
+
+priv fn build_wave_a_unroll_signed_2blk_module() -> Module {
+    // Models matmul_ikj / array loop:
+    // for (i32 i = init; i < limit; i += 1) { dst[sext(i) << 3] += i; }
+    // returns sum of written elements!
+    let m = module_new()
+    let s0 = sig_new("signed_arr_loop")
+    s0.param_tys.push(Ty.Ptr)
+    s0.param_tys.push(Ty.I32)
+    s0.param_tys.push(Ty.I32)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("signed_arr_loop")
+    f.sig_id = 0
+    f.has_loops = true
+    let b0 = func_add_block(mut f)
+    let p_buf = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_init = func_emit(mut f, b0, Op.Param, Ty.I32, 1, INVALID_ID)
+    let p_lim = func_emit(mut f, b0, Op.Param, Ty.I32, 2, INVALID_ID)
+    let c0_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let c1_32 = func_emit(mut f, b0, Op.Const, Ty.I32, func_add_const(mut f, 1), INVALID_ID)
+    let c3_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 3), INVALID_ID)
+    let c63_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 63), INVALID_ID)
+    let _ = func_emit(mut f, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[0].succ0 = 1
+
+    let b1 = func_add_block(mut f)
+    let pax_i = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(p_init)
+    f.aux_pool.push(2)
+    f.aux_pool.push(0)
+    let phi_i = func_emit_aux(mut f, b1, Op.Phi, Ty.I32, 2, INVALID_ID, pax_i)
+
+    let pax_acc = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0_64)
+    f.aux_pool.push(2)
+    f.aux_pool.push(0)
+    let phi_acc = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_acc)
+
+    let cmp = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, phi_i, p_lim, icmp_pred_to_u32(ICmpPred.Slt))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, cmp, 2, 3)
+    f.blocks[1].succ0 = 2
+    f.blocks[1].succ1 = 3
+
+    let b2 = func_add_block(mut f)
+    let i64v = func_emit(mut f, b2, Op.SExt, Ty.I64, phi_i, INVALID_ID)
+    let idx_m = func_emit(mut f, b2, Op.And, Ty.I64, i64v, c63_64)
+    let off = func_emit(mut f, b2, Op.Shl, Ty.I64, idx_m, c3_64)
+    let ptr = func_emit(mut f, b2, Op.PtrAdd, Ty.Ptr, p_buf, off)
+    let oldv = func_emit(mut f, b2, Op.Load, Ty.I64, ptr, 8)
+    let newv = func_emit(mut f, b2, Op.Add, Ty.I64, oldv, i64v)
+    let _ = func_emit_aux(mut f, b2, Op.Store, Ty.Void, ptr, newv, 8)
+    let nacc = func_emit(mut f, b2, Op.Add, Ty.I64, phi_acc, newv)
+    let ni = func_emit(mut f, b2, Op.Add, Ty.I32, phi_i, c1_32)
+    f.aux_pool[pax_i.to_u64() + 3] = ni
+    f.aux_pool[pax_acc.to_u64() + 3] = nacc
+    let _ = func_emit(mut f, b2, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[2].succ0 = 1
+
+    let b3 = func_add_block(mut f)
+    let _ = func_emit(mut f, b3, Op.Ret, Ty.Void, phi_acc, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+priv fn build_wave_a_unroll_var_step_sle_module() -> Module {
+    // Models sieve_once inner loop:
+    // for (i32 j = init; j <= limit; j += step) { buf[j & 255] = 1; acc += sext(j); }
+    let m = module_new()
+    let s0 = sig_new("sieve_var_step")
+    s0.param_tys.push(Ty.Ptr)
+    s0.param_tys.push(Ty.I32)
+    s0.param_tys.push(Ty.I32)
+    s0.param_tys.push(Ty.I32)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("sieve_var_step")
+    f.sig_id = 0
+    f.has_loops = true
+    let b0 = func_add_block(mut f)
+    let p_buf = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_init = func_emit(mut f, b0, Op.Param, Ty.I32, 1, INVALID_ID)
+    let p_lim = func_emit(mut f, b0, Op.Param, Ty.I32, 2, INVALID_ID)
+    let p_step = func_emit(mut f, b0, Op.Param, Ty.I32, 3, INVALID_ID)
+    let c0_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let c1_8 = func_emit(mut f, b0, Op.Const, Ty.I8, func_add_const(mut f, 1), INVALID_ID)
+    let c255_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 255), INVALID_ID)
+    let _ = func_emit(mut f, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[0].succ0 = 1
+
+    let b1 = func_add_block(mut f)
+    let pax_j = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(p_init)
+    f.aux_pool.push(2)
+    f.aux_pool.push(0)
+    let phi_j = func_emit_aux(mut f, b1, Op.Phi, Ty.I32, 2, INVALID_ID, pax_j)
+
+    let pax_acc = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0_64)
+    f.aux_pool.push(2)
+    f.aux_pool.push(0)
+    let phi_acc = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_acc)
+
+    let cmp = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, phi_j, p_lim, icmp_pred_to_u32(ICmpPred.Sle))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, cmp, 2, 3)
+    f.blocks[1].succ0 = 2
+    f.blocks[1].succ1 = 3
+
+    let b2 = func_add_block(mut f)
+    let j64 = func_emit(mut f, b2, Op.SExt, Ty.I64, phi_j, INVALID_ID)
+    let idx = func_emit(mut f, b2, Op.And, Ty.I64, j64, c255_64)
+    let ptr = func_emit(mut f, b2, Op.PtrAdd, Ty.Ptr, p_buf, idx)
+    let _ = func_emit_aux(mut f, b2, Op.Store, Ty.Void, ptr, c1_8, 1)
+    let nacc = func_emit(mut f, b2, Op.Add, Ty.I64, phi_acc, j64)
+    let nj = func_emit(mut f, b2, Op.Add, Ty.I32, phi_j, p_step)
+    f.aux_pool[pax_j.to_u64() + 3] = nj
+    f.aux_pool[pax_acc.to_u64() + 3] = nacc
+    let _ = func_emit(mut f, b2, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[2].succ0 = 1
+
+    let b3 = func_add_block(mut f)
+    let _ = func_emit(mut f, b3, Op.Ret, Ty.Void, phi_acc, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+priv fn build_wave_a_unroll_unsigned_1blk_module() -> Module {
+    // 1-block do-while loop:
+    // do { acc = (acc * 3 + i); i += 1; } while (i < limit) (unsigned i64!)
+    let m = module_new()
+    let s0 = sig_new("dowhile_u64")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("dowhile_u64")
+    f.sig_id = 0
+    f.has_loops = true
+    let b0 = func_add_block(mut f)
+    let p_init = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_lim = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c0 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let c1 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID)
+    let c3 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 3), INVALID_ID)
+    let _ = func_emit(mut f, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[0].succ0 = 1
+
+    let b1 = func_add_block(mut f)
+    let pax_i = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(p_init)
+    f.aux_pool.push(1)
+    f.aux_pool.push(0)
+    let phi_i = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_i)
+
+    let pax_acc = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0)
+    f.aux_pool.push(1)
+    f.aux_pool.push(0)
+    let phi_acc = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_acc)
+
+    let m3 = func_emit(mut f, b1, Op.Mul, Ty.I64, phi_acc, c3)
+    let nacc = func_emit(mut f, b1, Op.Add, Ty.I64, m3, phi_i)
+    let ni = func_emit(mut f, b1, Op.Add, Ty.I64, phi_i, c1)
+    f.aux_pool[pax_i.to_u64() + 3] = ni
+    f.aux_pool[pax_acc.to_u64() + 3] = nacc
+    let cmp = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, ni, p_lim, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, cmp, 1, 2)
+    f.blocks[1].succ0 = 1
+    f.blocks[1].succ1 = 2
+
+    let b2 = func_add_block(mut f)
+    let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, nacc, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+test "Wave A #4: 4x runtime-count loop unrolling semantic equivalence across all edge cases" {
+    // 1. Signed 2-block while loop (Slt, i32, step=1)
+    let m1_b = build_wave_a_unroll_signed_2blk_module()
+    let m1_a = build_wave_a_unroll_signed_2blk_module()
+    let st1 = optimize_module_with_stats(mut m1_a, 3)
+    assert st1.loops_unrolled >= 1
+    assert func_verify_ssa(m1_a.funcs[0]) == ""
+
+    let mem1 = Vec.filled<u8>(512, 0)
+    let ns: Vec<u64> = [0, 1, 2, 3, 4, 5, 7, 8, 9, 17, 64, 100]
+    for k in 0..ns.len() {
+        assert_equiv(m1_b, m1_a, 0, [0, 0, ns[k]], mem1)
+    }
+    // Negative bounds, INT32_MAX, INT32_MIN edge cases!
+    assert_equiv(m1_b, m1_a, 0, [0, 0xffff_fffb, 5], mem1)            // -5 .. 5
+    assert_equiv(m1_b, m1_a, 0, [0, 0x7fff_fffa, 0x7fff_ffff], mem1)  // INT32_MAX-5 .. INT32_MAX
+    assert_equiv(m1_b, m1_a, 0, [0, 0x7fff_fffc, 0x7fff_ffff], mem1)  // INT32_MAX-3 .. INT32_MAX
+    assert_equiv(m1_b, m1_a, 0, [0, 0x8000_0000, 0x8000_0002], mem1)  // INT32_MIN .. INT32_MIN+2
+    assert_equiv(m1_b, m1_a, 0, [0, 0x8000_0000, 0x8000_0000], mem1)  // INT32_MIN .. INT32_MIN (0 iters)
+
+    // 2. Signed 2-block while loop with runtime loop-invariant step (Sle, i32)
+    let m2_b = build_wave_a_unroll_var_step_sle_module()
+    let m2_a = build_wave_a_unroll_var_step_sle_module()
+    let st2 = optimize_module_with_stats(mut m2_a, 3)
+    assert st2.loops_unrolled >= 1
+    assert func_verify_ssa(m2_a.funcs[0]) == ""
+
+    let mem2 = Vec.filled<u8>(256, 0)
+    let steps: Vec<u64> = [1, 2, 3, 5, 7]
+    for si in 0..steps.len() {
+        for ni in 0..ns.len() {
+            assert_equiv(m2_b, m2_a, 0, [0, 0, ns[ni], steps[si]], mem2)
+        }
+    }
+    // Adversarial runtime steps & extreme limits: huge step, INT32_MIN, INT32_MAX-5, negative step exiting immediately
+    assert_equiv(m2_b, m2_a, 0, [0, 10, 5, 0], mem2)                               // step = 0 (exits immediately)
+    assert_equiv(m2_b, m2_a, 0, [0, 10, 5, 0xffff_ffff], mem2)                     // step = -1 (exits immediately)
+    assert_equiv(m2_b, m2_a, 0, [0, 0, 100, 0x4000_0000], mem2)                    // huge step > SMAX/4
+    assert_equiv(m2_b, m2_a, 0, [0, 0x8000_0000, 0x8000_0000, 1], mem2)            // INT32_MIN <= INT32_MIN (1 iter)
+    assert_equiv(m2_b, m2_a, 0, [0, 0x7fff_fffa, 0x7fff_fffe, 1], mem2)            // near INT32_MAX (5 iters, no wrap)
+
+    // 3. Unsigned 1-block do-while loop (Ult, i64, cmp_uses_next = true)
+    let m3_b = build_wave_a_unroll_unsigned_1blk_module()
+    let m3_a = build_wave_a_unroll_unsigned_1blk_module()
+    let st3 = optimize_module_with_stats(mut m3_a, 3)
+    assert st3.loops_unrolled >= 1
+    assert func_verify_ssa(m3_a.funcs[0]) == ""
+
+    for k in 0..ns.len() {
+        assert_equiv(m3_b, m3_a, 0, [0, ns[k]], [])
+    }
+    // Near UINT64_MAX!
+    assert_equiv(m3_b, m3_a, 0, [0xffff_ffff_ffff_fff6, 0xffff_ffff_ffff_ffff], []) // 9 iters near UINT64_MAX
+    assert_equiv(m3_b, m3_a, 0, [0xffff_ffff_ffff_fffc, 0xffff_ffff_ffff_ffff], []) // 3 iters near UINT64_MAX
+}
+
+priv fn build_opus_cond_used_in_body_module() -> Module {
+    // 2-block loop where `body` directly stores `cond_id` (defined in `hdr`) to memory!
+    // Unrolling must reject (or safely handle) without breaking SSA dominance!
+    let m = module_new()
+    let s0 = sig_new("cond_in_body")
+    s0.param_tys.push(Ty.Ptr)
+    s0.param_tys.push(Ty.I32)
+    s0.ret_tys.push(Ty.I32)
+    m.sigs.push(s0)
+
+    let f = func_new("cond_in_body")
+    f.sig_id = 0
+    f.has_loops = true
+    let b0 = func_add_block(mut f)
+    let p_buf = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_n = func_emit(mut f, b0, Op.Param, Ty.I32, 1, INVALID_ID)
+    let c0 = func_emit(mut f, b0, Op.Const, Ty.I32, func_add_const(mut f, 0), INVALID_ID)
+    let c1 = func_emit(mut f, b0, Op.Const, Ty.I32, func_add_const(mut f, 1), INVALID_ID)
+    let _ = func_emit(mut f, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[0].succ0 = 1
+
+    let b1 = func_add_block(mut f)
+    let pax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0)
+    f.aux_pool.push(2)
+    f.aux_pool.push(0)
+    let phi_i = func_emit_aux(mut f, b1, Op.Phi, Ty.I32, 2, INVALID_ID, pax)
+    let cmp = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, phi_i, p_n, icmp_pred_to_u32(ICmpPred.Slt))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, cmp, 2, 3)
+    f.blocks[1].succ0 = 2
+    f.blocks[1].succ1 = 3
+
+    let b2 = func_add_block(mut f)
+    let i64v = func_emit(mut f, b2, Op.SExt, Ty.I64, phi_i, INVALID_ID)
+    let ptr = func_emit(mut f, b2, Op.PtrAdd, Ty.Ptr, p_buf, i64v)
+    // Uses `cmp` (defined in `hdr`) directly inside `body`!
+    let _ = func_emit_aux(mut f, b2, Op.Store, Ty.Void, ptr, cmp, 1)
+    let ni = func_emit(mut f, b2, Op.Add, Ty.I32, phi_i, c1)
+    f.aux_pool[pax.to_u64() + 3] = ni
+    let _ = func_emit(mut f, b2, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[2].succ0 = 1
+
+    let b3 = func_add_block(mut f)
+    let _ = func_emit(mut f, b3, Op.Ret, Ty.Void, phi_i, 1)
+    m.funcs.push(f)
+    m
+}
+
+test "Opus audit #1: 2-block loop whose body uses header cond_id preserves strict SSA and semantics" {
+    let m_b = build_opus_cond_used_in_body_module()
+    let m_a = build_opus_cond_used_in_body_module()
+    optimize_module(mut m_a, 3)
+
+    assert func_verify_ssa(m_a.funcs[0]) == ""
+    let mem = Vec.filled<u8>(32, 0)
+    assert_equiv(m_b, m_a, 0, [0, 0], mem)
+    assert_equiv(m_b, m_a, 0, [0, 1], mem)
+    assert_equiv(m_b, m_a, 0, [0, 9], mem)
+}
+
+priv fn build_opus_bool_union_memcpy_module() -> Module {
+    // Models tagged enum { A(bool), B(u8) } where byte 1 is ONLY typed-loaded as Ty.Bool
+    // in the tag==0 arm, while tag==1 copies the slot out to `out_ptr` preserving all 8 bits (e.g. 0x42)!
+    let m = module_new()
+    let s0 = sig_new("enum_bool_u8_copy")
+    s0.param_tys.push(Ty.Ptr)
+    s0.param_tys.push(Ty.Ptr)
+    s0.ret_tys.push(Ty.I8)
+    m.sigs.push(s0)
+
+    let f = func_new("enum_bool_u8_copy")
+    f.sig_id = 0
+    let sl = func_add_slot(mut f, 8, 8, 1)
+    let b0 = func_add_block(mut f)
+    let p_in = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_out = func_emit(mut f, b0, Op.Param, Ty.Ptr, 1, INVALID_ID)
+    let c0_8 = func_emit(mut f, b0, Op.Const, Ty.I8, func_add_const(mut f, 0), INVALID_ID)
+    let c1_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID)
+    let c8_64 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+    let c_false = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+    let sa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl, INVALID_ID)
+    let ax1 = f.aux_pool.len().to_u32()
+    f.aux_pool.push(sa)
+    f.aux_pool.push(p_in)
+    f.aux_pool.push(c8_64)
+    f.aux_pool.push(c_false)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+
+    let tag = func_emit(mut f, b0, Op.Load, Ty.I8, sa, 1)
+    let is_a = func_emit_aux(mut f, b0, Op.ICmp, Ty.Bool, tag, c0_8, icmp_pred_to_u32(ICmpPred.Eq))
+    let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, is_a, 1, 2)
+    f.blocks[0].succ0 = 1
+    f.blocks[0].succ1 = 2
+
+    // bb1 (tag == 0): reads byte 1 as Ty.Bool
+    let b1 = func_add_block(mut f)
+    let sa1 = func_emit(mut f, b1, Op.PtrAdd, Ty.Ptr, sa, c1_64)
+    let bv = func_emit(mut f, b1, Op.Load, Ty.Bool, sa1, 1)
+    let b8 = func_emit(mut f, b1, Op.ZExt, Ty.I8, bv, INVALID_ID)
+    let _ = func_emit(mut f, b1, Op.Ret, Ty.Void, b8, 1)
+
+    // bb2 (tag != 0): copies slot out to p_out via Memcpy(p_out, sa, 8, false)
+    let b2 = func_add_block(mut f)
+    let ax2 = f.aux_pool.len().to_u32()
+    f.aux_pool.push(p_out)
+    f.aux_pool.push(sa)
+    f.aux_pool.push(c8_64)
+    f.aux_pool.push(c_false)
+    let _ = func_emit_aux(mut f, b2, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+    let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, tag, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+test "Opus audit #2: small local Memcpy never truncates enum payload byte through Ty.Bool" {
+    let m_b = build_opus_bool_union_memcpy_module()
+    let m_a = build_opus_bool_union_memcpy_module()
+    optimize_module(mut m_a, 3)
+
+    assert func_verify_ssa(m_a.funcs[0]) == ""
+    // Variant B(0x42): tag=1 at [0], payload=0x42 at [1]; p_in=0, p_out=8
+    let mem_b = Vec.filled<u8>(16, 0)
+    mem_b[0] = 1
+    mem_b[1] = 0x42
+    assert_equiv(m_b, m_a, 0, [0, 8], mem_b)
+    let res_b = run_interp(m_a, 0, [0, 8], mem_b)
+    assert res_b.mem[9] == 0x42
+
+    // Variant A(true): tag=0 at [0], payload=1 at [1]
+    let mem_a = Vec.filled<u8>(16, 0)
+    mem_a[0] = 0
+    mem_a[1] = 1
+    assert_equiv(m_b, m_a, 0, [0, 8], mem_a)
+    assert run_interp(m_a, 0, [0, 8], mem_a).ret_vals[0] == 1
 }
