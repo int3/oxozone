@@ -4892,7 +4892,7 @@ canary_ok:
     mv_lines.append(f"  ret i64 {prev_h}")
 
     # Build pass calls in main() for all 16 frame functions + 4 memop sweep functions
-    # Total 20 functions, run under 0x55 and 0xAA 72KB stack poisoning!
+    # Total 21 functions, run under 0x55 and 0xAA 72KB stack poisoning!
     all_tests: List[Tuple[str, str]] = (
         [(fn, f"call i64 @{fn}(i64 %s0, ptr %err)") for fn, _, _ in frame_funcs]
         + [
@@ -4900,6 +4900,7 @@ canary_ok:
             ("test_const_memset", "call i64 @test_const_memset(i64 %s0, ptr %err)"),
             ("test_const_memmove", "call i64 @test_const_memmove(i64 %s0, ptr %err)"),
             ("test_dynamic_memops", "call i64 @test_dynamic_memops(i64 %s0, ptr %err)"),
+            ("test_escaped_memmove_and_shuffled_cfg", "call i64 @test_escaped_memmove_and_shuffled_cfg(i64 %s0)"),
         ]
     )
 
@@ -5153,6 +5154,78 @@ loop:
 
 exit:
   ret i64 %acc_next
+}}
+
+; ---- Part F: Escaped/Dynamically-Indexed Small Memmove + Shuffled Acyclic CFG Blocks ----
+define internal i64 @test_escaped_memmove_and_shuffled_cfg(i64 %seed) noinline {{
+entry:
+  %buf = alloca [64 x i8], align 8
+  %k0 = xor i64 %seed, 123456789012345
+  %k1 = mul i64 %seed, 6364136223846793005
+  %k2 = add i64 %k0, %k1
+  %k3 = xor i64 %k1, %k2
+  store i64 %k0, ptr %buf, align 8
+  %p8 = getelementptr inbounds i8, ptr %buf, i64 8
+  store i64 %k1, ptr %p8, align 8
+  %p16 = getelementptr inbounds i8, ptr %buf, i64 16
+  store i64 %k2, ptr %p16, align 8
+  %p24 = getelementptr inbounds i8, ptr %buf, i64 24
+  store i64 %k3, ptr %p24, align 8
+  %p32 = getelementptr inbounds i8, ptr %buf, i64 32
+  store i64 %seed, ptr %p32, align 8
+  %p40 = getelementptr inbounds i8, ptr %buf, i64 40
+  store i64 %k0, ptr %p40, align 8
+  %p48 = getelementptr inbounds i8, ptr %buf, i64 48
+  store i64 %k1, ptr %p48, align 8
+  %p56 = getelementptr inbounds i8, ptr %buf, i64 56
+  store i64 %k2, ptr %p56, align 8
+  %bit = and i64 %seed, 1
+  %is_z = icmp eq i64 %bit, 0
+  ; Jump forward to out-of-order acyclic blocks (entry -> bb_hi -> bb_mid -> bb_lo -> done)
+  br i1 %is_z, label %bb_hi, label %bb_mid
+
+done:
+  %d0 = phi i64 [ %m_lo, %bb_lo ]
+  %r0 = load i64, ptr %buf, align 8
+  %r1 = load i64, ptr %p8, align 8
+  %r2 = load i64, ptr %p16, align 8
+  %r3 = load i64, ptr %p24, align 8
+  %r4 = load i64, ptr %p32, align 8
+  %r5 = load i64, ptr %p40, align 8
+  %x0 = xor i64 %d0, %r0
+  %x1 = add i64 %x0, %r1
+  %x2 = xor i64 %x1, %r2
+  %x3 = add i64 %x2, %r3
+  %x4 = xor i64 %x3, %r4
+  %x5 = add i64 %x4, %r5
+  ret i64 %x5
+
+bb_lo:
+  %lo_in = phi i64 [ %m_mid, %bb_mid ]
+  %off2 = and i64 %lo_in, 15
+  %dp2 = getelementptr inbounds i8, ptr %buf, i64 %off2
+  ; Forward overlapping dynamic small memmove (32B) with surrounding stores
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %dp2, ptr align 1 %buf, i64 32, i1 false)
+  store i64 %lo_in, ptr %p16, align 8
+  %m_lo = call i64 @cold_frame_clobber(i64 %lo_in, i64 %k3)
+  br label %done
+
+bb_mid:
+  %mid_in = phi i64 [ %k2, %entry ], [ %m_hi, %bb_hi ]
+  %off1 = and i64 %mid_in, 31
+  %sp1 = getelementptr inbounds i8, ptr %buf, i64 %off1
+  ; Backward overlapping dynamic small memmove (32B) with surrounding stores
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %buf, ptr align 1 %sp1, i64 32, i1 false)
+  store i64 %k0, ptr %sp1, align 1
+  %m_mid = call i64 @cold_frame_clobber(i64 %mid_in, i64 %k1)
+  br label %bb_lo
+
+bb_hi:
+  %off0 = and i64 %k1, 23
+  %sp0 = getelementptr inbounds i8, ptr %buf, i64 %off0
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %sp0, ptr align 1 %p8, i64 24, i1 false)
+  %m_hi = call i64 @cold_frame_clobber(i64 %k0, i64 %k2)
+  br label %bb_mid
 }}
 
 define i32 @main() {{

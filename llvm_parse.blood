@@ -106,6 +106,7 @@ priv struct Parser {
     attr_groups: Map<u32, AttrGroup>
     sig_attr_refs: Vec<(u32, u32)>   // (sig_id, attr_group_id)
     func_attr_refs: Vec<(u32, u32)>  // (func_idx, attr_group_id)
+    call_attr_refs: Vec<(u32, u32, u32)> // (func_idx, inst_id, attr_group_id)
     // Metadata tables (!0, !1, ...)
     prof_meta: Map<u32, ProfWeights>
     range_meta: Map<u32, RangeMeta>
@@ -146,6 +147,7 @@ priv fn parser_new(src: str) -> Parser {
         attr_groups: Map.new()
         sig_attr_refs: []
         func_attr_refs: []
+        call_attr_refs: []
         prof_meta: Map.new()
         range_meta: Map.new()
         alias_scope_bits: Map.new()
@@ -1920,7 +1922,7 @@ priv fn emit_global_init(mut p: Parser, tid: u32, mut bytes: Vec<u8>, mut relocs
     }
 }
 
-priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool) fails { ParseError } {
+priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool, bool) fails { ParseError } {
     let link = Linkage.Global
     let has_hidden = false
     let is_extern = false
@@ -1931,12 +1933,24 @@ priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool) fails { ParseE
             link = Linkage.Internal
             continue
         }
-        if consume_kw(mut p, "weak_odr") || consume_kw(mut p, "weak") {
+        if consume_kw(mut p, "weak_odr") {
             link = Linkage.WeakOdr
             continue
         }
-        if consume_kw(mut p, "linkonce_odr") || consume_kw(mut p, "linkonce") {
+        if consume_kw(mut p, "weak") {
+            link = Linkage.Weak
+            continue
+        }
+        if consume_kw(mut p, "linkonce_odr") {
             link = Linkage.LinkonceOdr
+            continue
+        }
+        if consume_kw(mut p, "linkonce") {
+            link = Linkage.Linkonce
+            continue
+        }
+        if consume_kw(mut p, "common") {
+            link = Linkage.Weak
             continue
         }
         if consume_kw(mut p, "available_externally") {
@@ -1947,7 +1961,7 @@ priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool) fails { ParseE
             link = Linkage.Appending
             continue
         }
-        if consume_kw(mut p, "external") || consume_kw(mut p, "extern_weak") || consume_kw(mut p, "common") {
+        if consume_kw(mut p, "external") || consume_kw(mut p, "extern_weak") {
             is_extern = true
             continue
         }
@@ -1978,13 +1992,13 @@ priv fn parse_linkage_vis(mut p: Parser) -> (Linkage, bool, bool) fails { ParseE
     if has_hidden && link == Linkage.Global {
         link = Linkage.Hidden
     }
-    (link, is_extern, is_tls)
+    (link, is_extern, is_tls, has_hidden)
 }
 
 priv fn parse_global_def(mut p: Parser) fails { ParseError } {
     let name = parse_sigil_name(mut p, 64)?
     expect_byte(mut p, 61)? // '='
-    let (link, is_extern_kw, is_tls) = parse_linkage_vis(mut p)?
+    let (link, is_extern_kw, is_tls, is_hidden) = parse_linkage_vis(mut p)?
     skip_ws(mut p)
     let is_const = false
     if consume_kw(mut p, "constant") {
@@ -2052,13 +2066,14 @@ priv fn parse_global_def(mut p: Parser) fails { ParseError } {
             }
         }
     }
-    if is_const {
+    if is_const && !linkage_is_interposable(link) {
         p.const_globals.insert(name.clone())
     }
     let size = if init_bytes.len() > lay.size { init_bytes.len() } else { lay.size }
     p.mod_out.globals.push(Global {
         name: name
         linkage: link
+        is_hidden: is_hidden
         is_const: is_const
         is_tls: is_tls
         is_extern: is_extern
@@ -2088,6 +2103,7 @@ priv struct ParamDecl {
 priv struct FnHeader {
     name: str
     linkage: Linkage
+    is_hidden: bool
     ret_tid: u32
     ret_ext: u8
     params: Vec<ParamDecl>
@@ -2112,7 +2128,7 @@ priv fn parse_cc(mut p: Parser) -> bool fails { ParseError } {
 }
 
 priv fn parse_fn_header(mut p: Parser, is_define: bool) -> FnHeader fails { ParseError } {
-    let (link, _is_ext, _is_tls) = parse_linkage_vis(mut p)?
+    let (link, _is_ext, _is_tls, is_hidden) = parse_linkage_vis(mut p)?
     let is_fastcc = parse_cc(mut p)?
     let ret_attrs = parsed_attrs_new()
     parse_param_or_ret_attrs(mut p, mut ret_attrs)?
@@ -2166,6 +2182,7 @@ priv fn parse_fn_header(mut p: Parser, is_define: bool) -> FnHeader fails { Pars
     FnHeader {
         name: name
         linkage: link
+        is_hidden: is_hidden
         ret_tid: ret_tid
         ret_ext: ret_attrs.ext
         params: params
@@ -2339,6 +2356,7 @@ priv struct FuncCtx {
 priv fn fctx_new(name: str, func_idx: u32, sig_id: u32, hdr: FnHeader, has_prologue: bool) -> FuncCtx {
     let f = func_new(name)
     f.linkage = hdr.linkage
+    f.is_hidden = hdr.is_hidden
     f.sig_id = sig_id
     f.is_cold = hdr.attrs.is_cold
     f.is_fastcc = hdr.is_fastcc
@@ -3969,10 +3987,7 @@ priv fn parse_trailing_meta_pair(mut p: Parser, mut fc: FuncCtx, inst_id: u32, i
                 p.pending_prof_br.push((fc.func_idx, br_t, br_f, mid))
             }
         } else if span_eq(p, ws, we, "llvm.loop") {
-            fc.f.has_loops = true
-            if is_br && br_t != INVALID_ID {
-                fc.f.blocks[br_t.to_u64()].is_loop_hdr = true
-            }
+            // Exact loop / back-edge detection is computed via 3-color DFS at end of parse_define.
         }
     }
 }
@@ -4409,6 +4424,17 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
     } else if tail_kind == 3 {
         fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_NOTAIL
     }
+    if is_direct {
+        if cattrs.is_noinline {
+            fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_CALL_NOINLINE
+        }
+        if cattrs.is_alwaysinline {
+            fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_CALL_ALWAYSINLINE
+        }
+        if cattrs.has_attr_group {
+            p.call_attr_refs.push((fc.func_idx, inst, cattrs.attr_group))
+        }
+    }
     if ret_attrs.is_nonnull {
         fc.f.facts[inst.to_u64()].nonnull = true
         fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_NONNULL
@@ -4786,10 +4812,6 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             let tname = parse_sigil_name(mut p, 37)?
             let tbid = fctx_get_or_create_block(mut fc, tname)
             fc.f.blocks[blk.to_u64()].succ0 = tbid
-            if fc.block_started[tbid.to_u64()] {
-                fc.f.has_loops = true
-                fc.f.blocks[tbid.to_u64()].is_loop_hdr = true
-            }
             let inst = func_emit(mut fc.f, blk, Op.Br, Ty.Void, tbid, INVALID_ID)
             parse_trailing_meta(mut p, mut fc, inst, true, tbid, INVALID_ID)?
             return
@@ -4808,14 +4830,6 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let fbid = fctx_get_or_create_block(mut fc, fname)
         fc.f.blocks[blk.to_u64()].succ0 = tbid
         fc.f.blocks[blk.to_u64()].succ1 = fbid
-        if fc.block_started[tbid.to_u64()] {
-            fc.f.has_loops = true
-            fc.f.blocks[tbid.to_u64()].is_loop_hdr = true
-        }
-        if fc.block_started[fbid.to_u64()] {
-            fc.f.has_loops = true
-            fc.f.blocks[fbid.to_u64()].is_loop_hdr = true
-        }
         let inst = func_emit_aux(mut fc.f, blk, Op.CondBr, Ty.Void, val_strict_scalar(p, cv, "br")?, tbid, fbid)
         parse_trailing_meta(mut p, mut fc, inst, true, tbid, fbid)?
         return
@@ -4848,10 +4862,6 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             let _ = consume_kw(mut p, "label")
             let cname = parse_sigil_name(mut p, 37)?
             let cbid = fctx_get_or_create_block(mut fc, cname)
-            if fc.block_started[cbid.to_u64()] {
-                fc.f.has_loops = true
-                fc.f.blocks[cbid.to_u64()].is_loop_hdr = true
-            }
             cases_cidx.push(func_add_const(mut fc.f, cval))
             cases_blk.push(cbid)
         }
@@ -7374,6 +7384,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
     // Patch all pending Phi nodes (and finalize prologue block if present)
     resolve_phis(mut p, mut fc)?
 
+    // Compute exact CFG loop / back-edge status via 3-color DFS from entry block 0.
+    func_recompute_has_loops(mut fc.f)
+
     if hdr.attrs.has_attr_group {
         p.func_attr_refs.push((func_idx, hdr.attrs.attr_group))
     }
@@ -7417,6 +7430,25 @@ priv fn apply_deferred_attrs_and_meta(mut p: Parser) {
                 ag.mem_writes,
                 ag.is_willreturn
             )
+        }
+    }
+    // Propagate callsite attributes #N to Call/TailCall instructions
+    for i in 0..p.call_attr_refs.len() {
+        let (fidx, iid, gid) = p.call_attr_refs[i]
+        if p.attr_groups.lookup(gid) is .Some(ag) {
+            let fi = fidx.to_u64()
+            let ii = iid.to_u64()
+            if fi < p.mod_out.funcs.len() && ii < p.mod_out.funcs[fi].ops.len() {
+                let cop = p.mod_out.funcs[fi].ops[ii]
+                if cop == Op.Call || cop == Op.TailCall {
+                    if ag.is_noinline {
+                        p.mod_out.funcs[fi].flags[ii] = p.mod_out.funcs[fi].flags[ii] | INST_CALL_NOINLINE
+                    }
+                    if ag.is_alwaysinline {
+                        p.mod_out.funcs[fi].flags[ii] = p.mod_out.funcs[fi].flags[ii] | INST_CALL_ALWAYSINLINE
+                    }
+                }
+            }
         }
     }
     // Propagate !prof branch weights -> mark cold branch targets

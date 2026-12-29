@@ -946,12 +946,12 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
                             return f"vreduce_add_ret:{inst.ty}", set(), set(), False, False
                         if sname == "vreduce_or" and inst.ty not in ("bool", "i8", "i16", "i32", "i64"):
                             return f"vreduce_or_ret:{inst.ty}", set(), set(), False, False
-                elif sname in ("memcpy", "memset"):
+                elif sname in ("memcpy", "memmove", "memset"):
                     uses_mem = True
                     if len(inst.args) < 3:
                         return f"intr_arity:{sname}", set(), set(), False, False
                     len_inst = func.inst_by_vid.get(inst.args[2])
-                    if sname == "memcpy":
+                    if sname in ("memcpy", "memmove"):
                         if len_inst is None or len_inst.op != "const" or len_inst.const_val is None:
                             return f"nonconst_{sname}", set(), set(), False, False
                         if len_inst.const_val > 128:
@@ -991,7 +991,7 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
                     return "slot_addr_stored", set(), set(), False, False
                 if ptr_v not in vid_slot:
                     has_ext_store = True
-            elif op == "intr" and inst.subop in ("memcpy", "memset"):
+            elif op == "intr" and inst.subop in ("memcpy", "memmove", "memset"):
                 if inst.args[0] not in vid_slot:
                     has_ext_store = True
             elif op == "ret":
@@ -1318,10 +1318,10 @@ def collect_partitionable_ext_regs(func: FuncIR, topo: List[int], slot_derived: 
                     if inst.reg is None or inst.reg == 0:
                         return None
                     regs.add(inst.reg)
-            elif inst.op == "intr" and inst.subop in ("memcpy", "memset"):
+            elif inst.op == "intr" and inst.subop in ("memcpy", "memmove", "memset"):
                 if inst.args[0] not in slot_derived:
                     return None
-                if inst.subop == "memcpy" and inst.args[1] not in slot_derived:
+                if inst.subop in ("memcpy", "memmove") and inst.args[1] not in slot_derived:
                     return None
     return regs
 
@@ -1796,7 +1796,7 @@ def encode_func_smt(
                     else:
                         raise ValueError(sname)
                     ovf_flag_var[inst.vid] = sb.bind(f"{vname}_ovf", "(_ BitVec 1)", ovf_expr)
-                elif sname == "memcpy":
+                elif sname in ("memcpy", "memmove"):
                     dst_vid, src_vid, len_vid = inst.args[0], inst.args[1], inst.args[2]
                     nbytes = func.inst_by_vid[len_vid].const_val
                     assert nbytes is not None
@@ -2293,6 +2293,7 @@ declare i64 @llvm.fshr.i64(i64, i64, i64)
 declare i32 @llvm.fshl.i32(i32, i32, i32)
 declare i32 @llvm.fshr.i32(i32, i32, i32)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare void @llvm.assume(i1)
 declare void @llvm.lifetime.start.p0(i64, ptr)
@@ -2683,6 +2684,54 @@ entry:
   %d1 = load i64, ptr %d1p, align 8
   %res = sub i64 %d0, %d1
   ret i64 %res
+}
+""",
+    # 21b. Adversarial small local memmove with forward overlap (dst > src)
+    "memmove_fwd_overlap": """
+define i64 @memmove_fwd_overlap(i64 %a, i64 %b, i64 %c) {
+entry:
+  %buf = alloca [32 x i8], align 8
+  store i64 %a, ptr %buf, align 8
+  %p8 = getelementptr i8, ptr %buf, i64 8
+  store i64 %b, ptr %p8, align 8
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i64 %c, ptr %p16, align 8
+  %p24 = getelementptr i8, ptr %buf, i64 24
+  store i64 0, ptr %p24, align 8
+  %p4 = getelementptr i8, ptr %buf, i64 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p4, ptr %buf, i64 20, i1 false)
+  %r0 = load i64, ptr %buf, align 8
+  %r1 = load i64, ptr %p8, align 8
+  %r2 = load i64, ptr %p16, align 8
+  %r3 = load i64, ptr %p24, align 8
+  %t1 = xor i64 %r0, %r1
+  %t2 = add i64 %t1, %r2
+  %t3 = xor i64 %t2, %r3
+  ret i64 %t3
+}
+""",
+    # 21c. Adversarial small local memmove with backward overlap (dst < src)
+    "memmove_bwd_overlap": """
+define i64 @memmove_bwd_overlap(i64 %a, i64 %b, i64 %c, i64 %d) {
+entry:
+  %buf = alloca [32 x i8], align 8
+  store i64 %a, ptr %buf, align 8
+  %p8 = getelementptr i8, ptr %buf, i64 8
+  store i64 %b, ptr %p8, align 8
+  %p16 = getelementptr i8, ptr %buf, i64 16
+  store i64 %c, ptr %p16, align 8
+  %p24 = getelementptr i8, ptr %buf, i64 24
+  store i64 %d, ptr %p24, align 8
+  %p5 = getelementptr i8, ptr %buf, i64 5
+  call void @llvm.memmove.p0.p0.i64(ptr %buf, ptr %p5, i64 23, i1 false)
+  %r0 = load i64, ptr %buf, align 8
+  %r1 = load i64, ptr %p8, align 8
+  %r2 = load i64, ptr %p16, align 8
+  %r3 = load i64, ptr %p24, align 8
+  %t1 = add i64 %r0, %r1
+  %t2 = xor i64 %t1, %r2
+  %t3 = add i64 %t2, %r3
+  ret i64 %t3
 }
 """,
     # 22. known_bool branch folding & inverted predicates

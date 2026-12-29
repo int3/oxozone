@@ -22,8 +22,9 @@ pub const EXT_ZERO: u8 = 2
 
 /// Per-instruction flag bitmasks (u16).
 /// Bits 11..13 encode AtomicOrdering (0..7) for atomic memory ops.
+/// On `Op.Call`/`Op.TailCall`, bit 11 (`INST_CALL_NOINLINE`) and bit 12 (`INST_CALL_ALWAYSINLINE`) preserve callsite inline attributes.
 /// Bit 14 (`INST_V128_F32`) marks `<4 x float>` V128 FP ops (`FAdd`/`FSub`/`FMul`/`FDiv`/`FNeg`/`Fma`); clear means `<2 x double>`.
-/// Bit 15 is op-specific: `INST_NOTAIL` on `Op.Call`/`Op.TailCall`, and `INST_SAFE_DCE_LOAD` on non-volatile/non-atomic `Op.Load` synthesized from a non-volatile `Op.Memcpy`.
+/// Bit 15 is op-specific: `INST_NOTAIL` on `Op.Call`/`Op.TailCall`/`Op.IndirectCall`, and `INST_SAFE_DCE_LOAD` on non-volatile/non-atomic `Op.Load` synthesized from a non-volatile `Op.Memcpy`/`Op.Memmove`.
 pub const INST_NONE: u16 = 0
 pub const INST_DEAD: u16 = 1
 pub const INST_PINNED: u16 = 2
@@ -36,6 +37,8 @@ pub const INST_FAST_MATH: u16 = 128
 pub const INST_INBOUNDS: u16 = 256
 pub const INST_TAIL: u16 = 512
 pub const INST_MUSTTAIL: u16 = 1024
+pub const INST_CALL_NOINLINE: u16 = 2048
+pub const INST_CALL_ALWAYSINLINE: u16 = 4096
 pub const INST_V128_F32: u16 = 16384
 pub const INST_NOTAIL: u16 = 32768
 pub const INST_SAFE_DCE_LOAD: u16 = 32768
@@ -735,6 +738,8 @@ pub enum Linkage {
     Internal
     Hidden
     Global
+    Weak
+    Linkonce
     WeakOdr
     LinkonceOdr
     AvailableExternally
@@ -746,10 +751,52 @@ pub fn linkage_name(l: Linkage) -> str {
         Linkage.Internal => "internal"
         Linkage.Hidden => "hidden"
         Linkage.Global => "global"
+        Linkage.Weak => "weak"
+        Linkage.Linkonce => "linkonce"
         Linkage.WeakOdr => "weak_odr"
         Linkage.LinkonceOdr => "linkonce_odr"
         Linkage.AvailableExternally => "available_externally"
         Linkage.Appending => "appending"
+    }
+}
+
+/// True iff the symbol's definition may be replaced by a semantically different body at link time.
+/// `WeakOdr` and `LinkonceOdr` are ODR-equivalent across TUs (NOT interposable).
+pub fn linkage_is_interposable(l: Linkage) -> bool {
+    match l {
+        Linkage.Weak | Linkage.Linkonce | Linkage.Appending => true
+        _ => false
+    }
+}
+
+/// True iff the symbol is ODR-mergeable (`weak_odr` or `linkonce_odr`).
+pub fn linkage_is_odr_mergeable(l: Linkage) -> bool {
+    match l {
+        Linkage.WeakOdr | Linkage.LinkonceOdr => true
+        _ => false
+    }
+}
+
+/// True iff the symbol has any weak/linkonce Mach-O coalesced definition linkage.
+pub fn linkage_is_weak_any(l: Linkage) -> bool {
+    match l {
+        Linkage.Weak | Linkage.Linkonce | Linkage.WeakOdr | Linkage.LinkonceOdr => true
+        _ => false
+    }
+}
+
+/// True iff the symbol's definition is guaranteed to be the exact body executed at runtime
+/// (LLVM `hasExactDefinition()` / `!mayBeDerefined()`), permitting symbol-level attribute
+/// inference (`effects`, `noreturn`, `nocapture`, `desc_ro_nocap`, `byte_demands`).
+/// - `Internal`, `Hidden`, `Global`: exact strong definitions within the linkage unit.
+/// - `WeakOdr`, `LinkonceOdr`: exact ONLY in closed-world LTO on the single prevailing copy
+///   (outside closed-world, an external linker may select a differently-refined ODR copy).
+/// - `Weak`, `Linkonce`, `Appending`, `AvailableExternally`: NEVER exact.
+pub fn linkage_has_exact_def(l: Linkage, is_closed_world: bool, is_prevailing: bool) -> bool {
+    match l {
+        Linkage.Internal | Linkage.Hidden | Linkage.Global => true
+        Linkage.WeakOdr | Linkage.LinkonceOdr => is_closed_world && is_prevailing
+        Linkage.Weak | Linkage.Linkonce | Linkage.Appending | Linkage.AvailableExternally => false
     }
 }
 
@@ -828,6 +875,7 @@ pub struct GlobalReloc {
 pub struct Global {
     pub name: str
     pub linkage: Linkage
+    pub is_hidden: bool
     pub is_const: bool
     pub is_tls: bool
     pub is_extern: bool
@@ -898,6 +946,7 @@ pub fn sig_new(name: str) -> Sig {
 pub struct Func {
     pub name: str
     pub linkage: Linkage
+    pub is_hidden: bool
     pub sig_id: u32
     pub is_cold: bool
     pub has_loops: bool
@@ -964,6 +1013,7 @@ pub fn func_new(name: str) -> Func {
     Func {
         name: name.clone()
         linkage: Linkage.Hidden
+        is_hidden: false
         sig_id: INVALID_ID
         is_cold: false
         has_loops: false
@@ -1115,6 +1165,58 @@ pub fn func_verify_detail(f: Func) -> str {
             let a0 = f.arg0[idx]
             let a1 = f.arg1[idx]
             let ax = f.aux[idx]
+            let flg = f.flags[idx]
+            // Enforce op-specific flag bit invariants for bits 11..15 (0xF800).
+            if (flg & 0xf800) != 0 {
+                match op {
+                    Op.Call | Op.TailCall => {
+                        if (flg & (8192 | INST_V128_F32)) != 0 {
+                            return "inst ${idx} (${op_name(op)}) has invalid upper flag bits ${flg}"
+                        }
+                    }
+                    Op.IndirectCall => {
+                        if (flg & 0x7800) != 0 {
+                            return "inst ${idx} (${op_name(op)}) has invalid upper flag bits ${flg}"
+                        }
+                    }
+                    Op.Load => {
+                        if (flg & INST_ATOMIC) != 0 {
+                            if (flg & (INST_V128_F32 | INST_SAFE_DCE_LOAD)) != 0 {
+                                return "inst ${idx} atomic load has invalid upper flag bits ${flg}"
+                            }
+                        } else {
+                            if (flg & 0x7800) != 0 {
+                                return "inst ${idx} non-atomic load has non-zero ordering/f32 bits ${flg}"
+                            }
+                            if (flg & INST_VOLATILE) != 0 && (flg & INST_SAFE_DCE_LOAD) != 0 {
+                                return "inst ${idx} volatile load illegally sets INST_SAFE_DCE_LOAD"
+                            }
+                        }
+                    }
+                    Op.Store => {
+                        if (flg & INST_ATOMIC) != 0 {
+                            if (flg & 0xc000) != 0 {
+                                return "inst ${idx} atomic store has invalid upper flag bits ${flg}"
+                            }
+                        } else {
+                            return "inst ${idx} non-atomic store has invalid upper flag bits ${flg}"
+                        }
+                    }
+                    Op.AtomicRmw | Op.CmpXchg | Op.Fence => {
+                        if (flg & 0xc000) != 0 {
+                            return "inst ${idx} (${op_name(op)}) has invalid upper flag bits ${flg}"
+                        }
+                    }
+                    Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.FNeg | Op.FCmp | Op.Intr => {
+                        if (flg & (0x3800 | 32768)) != 0 {
+                            return "inst ${idx} (${op_name(op)}) has invalid upper flag bits ${flg}"
+                        }
+                    }
+                    _ => {
+                        return "inst ${idx} (${op_name(op)}) has invalid upper flag bits ${flg}"
+                    }
+                }
+            }
             match op {
                 Op.Const | Op.FConst => {
                     if a0 >= nc_u32 {
@@ -1398,11 +1500,208 @@ pub fn func_verify_detail(f: Func) -> str {
             }
         }
     }
+    // Verify `has_loops == false` soundness invariant: no reachable CFG cycle may exist when `has_loops == false`.
+    if !f.has_loops {
+        let succ_off = Vec.filled<u32>(nb + 1, 0)
+        let succ_flat: Vec<u32> = []
+        for bi in 0..nb {
+            succ_off[bi] = succ_flat.len().to_u32()
+            let b = f.blocks[bi]
+            let term = (b.inst_start + b.inst_len - 1).to_u64()
+            match f.ops[term] {
+                Op.Br => {
+                    succ_flat.push(f.arg0[term])
+                }
+                Op.CondBr => {
+                    let t0 = f.arg1[term]
+                    let t1 = f.aux[term]
+                    succ_flat.push(t0)
+                    if t1 != t0 {
+                        succ_flat.push(t1)
+                    }
+                }
+                Op.Switch => {
+                    succ_flat.push(f.arg1[term])
+                    let ax = f.aux[term].to_u64()
+                    let ncases = f.aux_pool[ax].to_u64()
+                    for k in 0..ncases {
+                        succ_flat.push(f.aux_pool[ax + 1 + k * 2 + 1])
+                    }
+                }
+                _ => {}
+            }
+        }
+        succ_off[nb] = succ_flat.len().to_u32()
+        let color = Vec.filled<u8>(nb, 0)
+        let stk_blk: Vec<u32> = []
+        let stk_idx: Vec<u32> = []
+        color[0] = 1
+        stk_blk.push(0)
+        stk_idx.push(succ_off[0])
+        while !stk_blk.is_empty() {
+            let top = stk_blk.len() - 1
+            let u = stk_blk[top].to_u64()
+            let cur = stk_idx[top]
+            let end = succ_off[u + 1]
+            if cur < end {
+                stk_idx[top] = cur + 1
+                let v = succ_flat[cur.to_u64()]
+                let vu = v.to_u64()
+                let c = color[vu]
+                if c == 1 {
+                    return "function has reachable CFG cycle (back-edge to block ${v}) but has_loops == false"
+                } else if c == 0 {
+                    color[vu] = 1
+                    stk_blk.push(v)
+                    stk_idx.push(succ_off[vu])
+                }
+            } else {
+                color[u] = 2
+                let _ = stk_blk.pop() catch { NotFound { .. } => 0 }
+                let _ = stk_idx.pop() catch { NotFound { .. } => 0 }
+            }
+        }
+    }
     ""
 }
 
 pub fn func_verify(f: Func) -> bool {
     func_verify_detail(f).is_empty()
+}
+
+/// Exact O(V+E) iterative 3-color DFS cycle detector from entry block 0.
+/// Sets `f.has_loops` to `true` iff any reachable CFG cycle exists (handles both
+/// reducible and irreducible loops; never false-positives on out-of-order acyclic blocks),
+/// marks DFS back-edge targets with `is_loop_hdr = true`, and fails CLOSED (`has_loops = true`)
+/// if any reachable block is empty, has out-of-range insts/targets, or ends in an unrecognized op.
+pub fn func_recompute_has_loops(mut f: Func) {
+    let nb = f.blocks.len()
+    f.has_loops = false
+    if nb == 0 {
+        return
+    }
+    for bi in 0..nb {
+        f.blocks[bi].is_loop_hdr = false
+    }
+    let succ_off = Vec.filled<u32>(nb + 1, 0)
+    let succ_flat: Vec<u32> = []
+    let bad_blk = Vec.filled<bool>(nb, false)
+    let nb_u32 = nb.to_u32()
+    let trap_id = arch_intr_to_u32(ArchIntr.Trap)
+    for bi in 0..nb {
+        succ_off[bi] = succ_flat.len().to_u32()
+        let b = f.blocks[bi]
+        if b.inst_len == 0 {
+            bad_blk[bi] = true
+            continue
+        }
+        let end_inst = b.inst_start.to_u64() + b.inst_len.to_u64()
+        if end_inst > f.ops.len() {
+            bad_blk[bi] = true
+            continue
+        }
+        let term = end_inst - 1
+        match f.ops[term] {
+            Op.Br => {
+                let t = f.arg0[term]
+                if t < nb_u32 {
+                    succ_flat.push(t)
+                } else {
+                    bad_blk[bi] = true
+                }
+            }
+            Op.CondBr => {
+                let t0 = f.arg1[term]
+                let t1 = f.aux[term]
+                if t0 < nb_u32 {
+                    succ_flat.push(t0)
+                } else {
+                    bad_blk[bi] = true
+                }
+                if t1 < nb_u32 {
+                    if t1 != t0 {
+                        succ_flat.push(t1)
+                    }
+                } else {
+                    bad_blk[bi] = true
+                }
+            }
+            Op.Switch => {
+                let def_b = f.arg1[term]
+                if def_b < nb_u32 {
+                    succ_flat.push(def_b)
+                } else {
+                    bad_blk[bi] = true
+                }
+                let ax = f.aux[term]
+                if ax != INVALID_ID && ax.to_u64() < f.aux_pool.len() {
+                    let ncases = f.aux_pool[ax.to_u64()].to_u64()
+                    if ax.to_u64() + 1 + ncases * 2 > f.aux_pool.len() {
+                        bad_blk[bi] = true
+                    } else {
+                        for k in 0..ncases {
+                            let pos = ax.to_u64() + 1 + k * 2 + 1
+                            let tgt = f.aux_pool[pos]
+                            if tgt < nb_u32 {
+                                succ_flat.push(tgt)
+                            } else {
+                                bad_blk[bi] = true
+                            }
+                        }
+                    }
+                } else {
+                    bad_blk[bi] = true
+                }
+            }
+            Op.Ret | Op.Unreachable | Op.TailCall => {}
+            Op.Intr => {
+                if f.arg0[term] != trap_id {
+                    bad_blk[bi] = true
+                }
+            }
+            _ => {
+                bad_blk[bi] = true
+            }
+        }
+    }
+    succ_off[nb] = succ_flat.len().to_u32()
+
+    if bad_blk[0] {
+        f.has_loops = true
+    }
+    let color = Vec.filled<u8>(nb, 0)
+    let stk_blk: Vec<u32> = []
+    let stk_idx: Vec<u32> = []
+    color[0] = 1
+    stk_blk.push(0)
+    stk_idx.push(succ_off[0])
+    while !stk_blk.is_empty() {
+        let top = stk_blk.len() - 1
+        let u = stk_blk[top].to_u64()
+        let cur = stk_idx[top]
+        let end = succ_off[u + 1]
+        if cur < end {
+            stk_idx[top] = cur + 1
+            let v = succ_flat[cur.to_u64()]
+            let vu = v.to_u64()
+            if bad_blk[vu] {
+                f.has_loops = true
+            }
+            let c = color[vu]
+            if c == 1 {
+                f.has_loops = true
+                f.blocks[vu].is_loop_hdr = true
+            } else if c == 0 {
+                color[vu] = 1
+                stk_blk.push(v)
+                stk_idx.push(succ_off[vu])
+            }
+        } else {
+            color[u] = 2
+            let _ = stk_blk.pop() catch { NotFound { .. } => 0 }
+            let _ = stk_idx.pop() catch { NotFound { .. } => 0 }
+        }
+    }
 }
 
 /// Readable textual IR printer for debugging and golden tests.
@@ -1724,6 +2023,12 @@ pub fn func_dump(m: Module, f: Func) -> str {
                         out.push_u64(f.aux_pool[ax.to_u64() + k].to_u64())
                     }
                     out.push_str(")")
+                    if (f.flags[idx] & INST_CALL_NOINLINE) != 0 {
+                        out.push_str(" noinline")
+                    }
+                    if (f.flags[idx] & INST_CALL_ALWAYSINLINE) != 0 {
+                        out.push_str(" alwaysinline")
+                    }
                 }
                 Op.IndirectCall => {
                     out.push_str(" %v")

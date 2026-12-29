@@ -89,7 +89,7 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
 
     // Phase 2.5: Conservative shallow-descriptor call summaries (desc_ro_nocap_mask)
     if level >= 2 {
-        compute_module_desc_summaries(mut m)
+        compute_module_desc_summaries(mut m, false)
         let _ = opt_run_agg_proj_module(mut m, mut stats)
     }
 
@@ -198,6 +198,7 @@ pub fn optimize_module_thin_lto(
     no_clone_flags: [u8],
     caller_is_recursive: [u8],
     approved_edges: Map<u64, u8>,
+    is_closed_world: bool,
 ) -> (OptStats, u64) {
     let stats = opt_stats_new()
     stats.funcs_total = m.funcs.len()
@@ -238,7 +239,7 @@ pub fn optimize_module_thin_lto(
 
     // Phase 2.5: Refresh intra-module shallow-descriptor summaries (preserving cross-shard ThinLTO masks)
     if level >= 2 {
-        compute_module_desc_summaries(mut m)
+        compute_module_desc_summaries(mut m, is_closed_world)
     }
 
     // Phase 3 & 4: Per-function Fused Super-Pass + Gated Loop Pass (skip AvailableExternally!)
@@ -2307,10 +2308,11 @@ priv fn memcpy_convert_scalar(mut f: Func, blk: u32, val: u32, src_ty: Ty, dst_t
     val
 }
 
-/// Pre-SROA pass: expand small (`<= 32` bytes) non-volatile `Intr.Memcpy` calls involving a
-/// local `StackSlot` into aligned scalar `PtrAdd` + `Load` + `Store` chunks (all loads before
-/// all stores) matching existing slot field types so `run_scalar_sroa` + `run_mem2reg` promote
-/// copied 16B/24B/32B structs straight into SSA registers.
+/// Pre-SROA pass: expand small (`<= 64` bytes) non-volatile `Intr.Memcpy` and `Intr.Memmove`
+/// calls involving a local `StackSlot` into aligned scalar `PtrAdd` + `Load` + `Store` chunks
+/// (emitting ALL source loads strictly BEFORE ANY destination store, which preserves exact
+/// overlapping `Memmove` semantics in both directions) matching existing slot field types so
+/// `run_scalar_sroa` + `run_mem2reg` promote copied 16B/24B/32B/64B structs straight into SSA registers.
 priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     let ns = f.slots.len()
     let n = f.ops.len()
@@ -2318,8 +2320,9 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
         return false
     }
     let mc_intr_id = arch_intr_to_u32(ArchIntr.Memcpy)
+    let mm_intr_id = arch_intr_to_u32(ArchIntr.Memmove)
     let has_mc = for i in 0..n {
-        if f.ops[i] == Op.Intr && f.arg0[i] == mc_intr_id && f.arg1[i] == 4 {
+        if f.ops[i] == Op.Intr && (f.arg0[i] == mc_intr_id || f.arg0[i] == mm_intr_id) && f.arg1[i] == 4 {
             break true
         }
     } else {
@@ -2437,7 +2440,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                             slot_escaped[s] = 1
                         }
                     }
-                } else if intr == ArchIntr.Memcpy && argc == 4 {
+                } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) && argc == 4 {
                     let dst = f.aux_pool[ax].to_u64()
                     let src = f.aux_pool[ax + 1].to_u64()
                     let len = f.aux_pool[ax + 2].to_u64()
@@ -2449,8 +2452,8 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                         let c_len = f.consts[f.arg0[len].to_u64()]
                         if c_len <= 64 {
                             let cl = c_len.to_u32()
-                            let d_ok = d_sid == INVALID_ID || (ptr_off[dst] + cl <= f.slots[d_sid.to_u64()].size)
-                            let s_ok = s_sid == INVALID_ID || (ptr_off[src] + cl <= f.slots[s_sid.to_u64()].size)
+                            let d_ok = d_sid == INVALID_ID || (ptr_off[dst].to_u64() + c_len <= f.slots[d_sid.to_u64()].size.to_u64())
+                            let s_ok = s_sid == INVALID_ID || (ptr_off[src].to_u64() + c_len <= f.slots[s_sid.to_u64()].size.to_u64())
                             if d_ok && s_ok {
                                 cand_mc.push(i.to_u32())
                                 cand_len.push(cl)
@@ -2500,11 +2503,15 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
         let src = f.aux_pool[ax + 1].to_u64()
         let d_sid = ptr_slot[dst]
         let s_sid = ptr_slot[src]
+        let is_memmove = f.arg0[mi] == mm_intr_id
         let sound = false
         if cl == 0 {
             sound = true
         } else if d_sid != INVALID_ID && s_sid != INVALID_ID {
-            if d_sid != s_sid {
+            // Case A: Both dst and src resolve to constant-offset in-bounds local StackSlots.
+            // For Memmove (including same-slot overlap), Step 5 emits ALL loads strictly before
+            // ALL stores under the same slot region, preserving exact overlap semantics in both directions.
+            if is_memmove || d_sid != s_sid {
                 sound = true
             } else {
                 let d0 = ptr_off[dst]
@@ -2514,10 +2521,12 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 }
             }
         } else if d_sid != INVALID_ID {
+            // Case B: Non-escaped local dst slot is guaranteed disjoint from any REGION_GLOBAL src pointer!
             if slot_escaped[d_sid.to_u64()] == 0 {
                 sound = true
             }
         } else if s_sid != INVALID_ID {
+            // Case B: Non-escaped local src slot is guaranteed disjoint from any REGION_GLOBAL dst pointer!
             if slot_escaped[s_sid.to_u64()] == 0 {
                 sound = true
             }
@@ -2614,6 +2623,11 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
             let s_sid = ptr_slot[src]
             let d_base_off = ptr_off[dst]
             let s_base_off = ptr_off[src]
+            if d_sid != INVALID_ID && d_sid == s_sid && d_base_off == s_base_off {
+                continue
+            }
+            let orig_scope = f.scopes[idx]
+            let keep_scope = (orig_scope.scope_mask & orig_scope.noalias_mask) == 0
             let d_reg = if d_sid != INVALID_ID { f.slots[d_sid.to_u64()].region_id } else { REGION_GLOBAL }
             let s_reg = if s_sid != INVALID_ID { f.slots[s_sid.to_u64()].region_id } else { REGION_GLOBAL }
             let d_al_base = if d_sid != INVALID_ID { f.slots[d_sid.to_u64()].align.to_u32() } else { 1 }
@@ -2744,6 +2758,9 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 let lal = memcpy_align_at(s_al_base, s_base_off + rel, sz)
                 let ld = raw_emit(mut f, b_u32, Op.Load, lty, sp, lal, INVALID_ID)
                 f.regions[ld.to_u64()] = s_reg
+                if keep_scope {
+                    f.scopes[ld.to_u64()] = orig_scope
+                }
                 f.flags[ld.to_u64()] = INST_SAFE_DCE_LOAD
                 new_blk_insts[bi].push(ld)
                 let conv = memcpy_convert_scalar(mut f, b_u32, ld, lty, sty, mut new_blk_insts[bi])
@@ -2768,6 +2785,9 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 let dal = memcpy_align_at(d_al_base, d_base_off + rel, sz)
                 let st = raw_emit(mut f, b_u32, Op.Store, Ty.Void, dp, loaded_vals[ci], dal)
                 f.regions[st.to_u64()] = d_reg
+                if keep_scope {
+                    f.scopes[st.to_u64()] = orig_scope
+                }
                 new_blk_insts[bi].push(st)
             }
         }
@@ -4310,8 +4330,21 @@ priv fn opt_inline_score(
     sc
 }
 
-priv fn linkage_is_non_interposable(l: Linkage) -> bool {
-    l == Linkage.Internal || l == Linkage.Hidden || l == Linkage.AvailableExternally
+/// True iff the callee's body may be safely inlined/cloned at direct call sites
+/// (any non-interposable linkage, including ODR-equivalent `WeakOdr`/`LinkonceOdr` and `AvailableExternally`).
+priv fn can_inline_body(l: Linkage) -> bool {
+    !linkage_is_interposable(l)
+}
+
+/// True iff a single-shard pass may assume no external TU can reference the symbol
+/// (so single-caller move-inlining / body discarding is safe without whole-program LTO).
+priv fn can_discard_body(l: Linkage) -> bool {
+    l == Linkage.Internal
+}
+
+/// Heuristic bonus tier for local / hidden / ODR / available_externally callees.
+priv fn is_inline_bonus_linkage(l: Linkage) -> bool {
+    l == Linkage.Internal || l == Linkage.Hidden || l == Linkage.WeakOdr || l == Linkage.LinkonceOdr || l == Linkage.AvailableExternally
 }
 
 priv fn populate_loop_depths(mut f: Func) {
@@ -4425,7 +4458,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
         for fi in 0..nf {
             let f_ref = m.funcs[fi]
             let clink = f_ref.linkage
-            let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || clink == Linkage.WeakOdr || clink == Linkage.Appending
+            let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || !can_inline_body(clink)
             let own_always = false
             let own_hint = false
             let osid = f_ref.sig_id.to_u64()
@@ -4494,13 +4527,14 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                 let best_score: i64 = -1_000_000
                 let best_is_spec = false
                 let best_is_single = false
+                let best_is_always = false
                 let cur_n = m.funcs[fi].ops.len()
                 for idx in 0..cur_n {
                     let op = m.funcs[fi].ops[idx]
                     if op != Op.Call && op != Op.TailCall {
                         continue
                     }
-                    if (m.funcs[fi].flags[idx] & INST_MUSTTAIL) != 0 {
+                    if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
                         continue
                     }
                     let sid = m.funcs[fi].arg0[idx].to_u64()
@@ -4533,10 +4567,11 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                         continue
                     }
 
-                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0
+                    let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
                     let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
                     let clink = m.funcs[cidx].linkage
-                    let is_non_interp = linkage_is_non_interposable(clink)
+                    let is_non_interp = is_inline_bonus_linkage(clink)
                     let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
                     let (has_const_arg, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
 
@@ -4553,7 +4588,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
                     let leaf_or_always = is_zero_or_tls || is_always || (in_loop && c_cost.non_tail_hot_calls == 0)
                     let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
-                    let is_single_internal = clink == Linkage.Internal && call_sites[cidx] == 1 && single_done[cidx] == 0
+                    let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
                         && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
 
                     let elig = false
@@ -4649,13 +4684,14 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     best_score = score
                     best_is_spec = is_spec
                     best_is_single = is_single_internal && !is_spec
+                    best_is_always = is_always
                 }
 
                 if best_call == INVALID_ID {
                     break
                 }
                 let bc = best_callee.to_u64()
-                let bc_always = fn_is_always[bc] != 0
+                let bc_always = best_is_always
                 let bc_multi_blk = m.funcs[bc].blocks.len() > 1
                 let added = opt_inline_growth_cost(fn_cost[bc], bc_always)
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
@@ -4688,12 +4724,16 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
 
             if per_fn_inlines > 0 {
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
+                let _ = run_call_slot_opt(m, mut caller, mut stats)
                 let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
                 }
                 let _ = run_cfg_cleanup(mut caller, mut stats)
                 let _ = run_dce(m, mut caller, mut stats)
+                if did_specialize && !caller.slots.is_empty() {
+                    let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                }
                 // Always refresh `fn_cost[fi]` immediately so later callers in the same round
                 // (including Round 0!) see updated `eff_ops` & `alloca_bytes` (prevents exponential blowup!).
                 let updated_cost = opt_compute_func_cost(m, caller)
@@ -4812,7 +4852,7 @@ priv fn inline_module_with_hints(
         for fi in 0..nf {
             let f_ref = m.funcs[fi]
             let clink = f_ref.linkage
-            let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || clink == Linkage.WeakOdr || clink == Linkage.Appending
+            let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || !can_inline_body(clink)
             let own_always = false
             let own_hint = false
             let osid = f_ref.sig_id.to_u64()
@@ -4878,13 +4918,14 @@ priv fn inline_module_with_hints(
                 let best_is_spec = false
                 let best_is_move = false
                 let best_is_single = false
+                let best_is_always = false
                 let cur_n = m.funcs[fi].ops.len()
                 for idx in 0..cur_n {
                     let op = m.funcs[fi].ops[idx]
                     if op != Op.Call && op != Op.TailCall {
                         continue
                     }
-                    if (m.funcs[fi].flags[idx] & INST_MUSTTAIL) != 0 {
+                    if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
                         continue
                     }
                     let sid = m.funcs[fi].arg0[idx].to_u64()
@@ -4925,10 +4966,11 @@ priv fn inline_module_with_hints(
                         continue
                     }
 
-                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0
+                    let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
                     let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
                     let clink = m.funcs[cidx].linkage
-                    let is_non_interp = linkage_is_non_interposable(clink)
+                    let is_non_interp = is_inline_bonus_linkage(clink)
                     let is_imported = cidx < imported_flags.len() && imported_flags[cidx] != 0
                     let is_no_clone = cidx < no_clone_flags.len() && no_clone_flags[cidx] != 0
                     let edge_key = (fi << 32) | cidx
@@ -5005,7 +5047,7 @@ priv fn inline_module_with_hints(
                         }
                     } else {
                         // Same-shard non-imported callee: apply G3b/G3c local rules!
-                        let is_single_internal = clink == Linkage.Internal && call_sites[cidx] == 1 && single_done[cidx] == 0
+                        let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
                             && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
                         if caller_is_huge {
                             if ((c_cost.hot_returning_calls == 0 && c_eff <= 24) || is_tiny_always_fast) && caller_growth[fi] + g_cost <= growth_cap {
@@ -5092,13 +5134,14 @@ priv fn inline_module_with_hints(
                     best_is_spec = is_spec
                     best_is_move = chosen_move
                     best_is_single = chosen_single
+                    best_is_always = is_always
                 }
 
                 if best_call == INVALID_ID {
                     break
                 }
                 let bc = best_callee.to_u64()
-                let bc_always = fn_is_always[bc] != 0
+                let bc_always = best_is_always
                 let bc_multi_blk = m.funcs[bc].blocks.len() > 1
                 let added = opt_inline_growth_cost(fn_cost[bc], bc_always)
                 let added_ab = fn_cost[bc].alloca_bytes
@@ -5156,12 +5199,16 @@ priv fn inline_module_with_hints(
 
             if per_fn_inlines > 0 {
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
+                let _ = run_call_slot_opt(m, mut caller, mut stats)
                 let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
                 }
                 let _ = run_cfg_cleanup(mut caller, mut stats)
                 let _ = run_dce(m, mut caller, mut stats)
+                if did_specialize && !caller.slots.is_empty() {
+                    let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                }
                 // Always refresh `fn_cost[fi]` immediately so later callers in the same round
                 // see updated `eff_ops` & `alloca_bytes` (prevents exponential blowup!).
                 let updated_cost = opt_compute_func_cost(m, caller)
@@ -6204,6 +6251,7 @@ priv fn run_sccp(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                     f.arg0[idx] = cidx
                     f.arg1[idx] = INVALID_ID
                     f.aux[idx] = INVALID_ID
+                    f.flags[idx] = f.flags[idx] & 0x07ff
                     stats.insts_folded += 1
                     changed = true
                 }
@@ -6567,8 +6615,8 @@ priv struct MemEntry {
 /// that are provably shallow-read-only and non-escaping (never written through `p`, never captured,
 /// and only passed to direct `Op.Call` parameters whose `sig_desc_masks[sid]` has bit `k` set).
 /// Loading a data pointer OUT of `*p` and writing through that loaded pointer is ALLOWED.
-pub fn opt_analyze_func_desc_ro_nocap(f: Func, sig_desc_masks: [u64]) -> u64 {
-    if f.linkage == Linkage.WeakOdr || f.linkage == Linkage.LinkonceOdr || f.linkage == Linkage.Appending {
+pub fn opt_analyze_func_desc_ro_nocap(f: Func, sig_desc_masks: [u64], is_closed_world: bool) -> u64 {
+    if !linkage_has_exact_def(f.linkage, is_closed_world, true) {
         return 0
     }
     let n = f.ops.len()
@@ -6771,7 +6819,7 @@ pub fn opt_analyze_func_desc_ro_nocap(f: Func, sig_desc_masks: [u64]) -> u64 {
 /// Compute conservative bottom-up shallow-descriptor `desc_ro_nocap_mask` summaries across all
 /// functions in `m` (pessimistic 0 start for defined bodies; preserves cross-shard ThinLTO masks
 /// and `readonly`+`nocapture` parameter attributes on external declarations).
-priv fn compute_module_desc_summaries(mut m: Module) {
+priv fn compute_module_desc_summaries(mut m: Module, is_closed_world: bool) {
     let nsigs = m.sigs.len()
     let nf = m.funcs.len()
     if nsigs == 0 {
@@ -6815,12 +6863,12 @@ priv fn compute_module_desc_summaries(mut m: Module) {
                 continue
             }
             let si = sid.to_u64()
-            let new_m = opt_analyze_func_desc_ro_nocap(m.funcs[fi], masks.view_of())
+            let new_m = opt_analyze_func_desc_ro_nocap(m.funcs[fi], masks.view_of(), is_closed_world)
             if new_m != masks[si] {
                 masks[si] = new_m
                 changed = true
             }
-            let new_nc = opt_analyze_func_nocapture(m.funcs[fi], nc_masks.view_of()) | new_m
+            let new_nc = opt_analyze_func_nocapture(m.funcs[fi], nc_masks.view_of(), is_closed_world) | new_m
             if new_nc != nc_masks[si] {
                 nc_masks[si] = new_nc
                 changed = true
@@ -6841,8 +6889,8 @@ priv fn compute_module_desc_summaries(mut m: Module) {
 /// that are provably non-capturing (reads and writes through `*p` are ALLOWED, as long as the
 /// address `p` itself is never stored as a value, returned, `PtrToInt`'d, compared to a non-null ptr,
 /// or passed to an indirect/tail/unknown/capturing call).
-pub fn opt_analyze_func_nocapture(f: Func, sig_nocap_masks: [u64]) -> u64 {
-    if f.linkage == Linkage.WeakOdr || f.linkage == Linkage.LinkonceOdr || f.linkage == Linkage.Appending || f.linkage == Linkage.AvailableExternally {
+pub fn opt_analyze_func_nocapture(f: Func, sig_nocap_masks: [u64], is_closed_world: bool) -> u64 {
+    if !linkage_has_exact_def(f.linkage, is_closed_world, true) {
         return 0
     }
     let n = f.ops.len()
@@ -8071,6 +8119,7 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                 f.arg0[idx] = ci
                 f.arg1[idx] = INVALID_ID
                 f.aux[idx] = INVALID_ID
+                f.flags[idx] = f.flags[idx] & 0x07ff
                 stats.insts_folded += 1
                 changed = true
             } else if hit != INVALID_ID {
@@ -8358,7 +8407,7 @@ priv fn run_cold_dead_slot_cleanup(m: Module, mut f: Func, mut stats: OptStats) 
                                             let g = m.globals[gi]
                                             // Guaranteed non-faulting: defined non-TLS global OR Blood cross-shard
                                             // hidden constant global (`external hidden constant [N x i8]`), in-bounds.
-                                            let g_valid = !g.is_tls && (!g.is_extern || (g.is_const && g.linkage == Linkage.Hidden))
+                                            let g_valid = !g.is_tls && !linkage_is_interposable(g.linkage) && (!g.is_extern || (g.is_const && g.linkage == Linkage.Hidden))
                                             if g_valid && soff >= 0 && c_len <= g.size && soff.to_u64() <= g.size - c_len {
                                                 src_ok = true
                                             }
@@ -11165,6 +11214,9 @@ priv fn run_cfg_cleanup_impl(mut f: Func, allow_if_convert: bool, mut stats: Opt
             break
         }
     }
+    if any_changed && f.has_loops {
+        func_recompute_has_loops(mut f)
+    }
     any_changed
 }
 
@@ -11279,9 +11331,9 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
     let cfg = build_cfg(f)
     let loops = discover_natural_loops(f, cfg)
     if loops.is_empty() {
-        f.has_loops = false
+        // Recompute exact 3-color DFS reachability so irreducible cycles keep `has_loops = true`!
+        func_recompute_has_loops(mut f)
         for bi in 0..f.blocks.len() {
-            f.blocks[bi].is_loop_hdr = false
             f.blocks[bi].loop_depth = 0
         }
         return false
@@ -20078,6 +20130,7 @@ pub fn opt_clone_func(f: Func) -> Func {
     Func {
         name: f.name.clone()
         linkage: f.linkage
+        is_hidden: f.is_hidden
         sig_id: f.sig_id
         is_cold: f.is_cold
         has_loops: f.has_loops
@@ -20163,12 +20216,13 @@ pub fn opt_analyze_func_byte_demands(
     sret_size: u32,
     desc_ro_nocap_mask: u64,
     callee_sig_demands: [Vec<ParamByteDemand>],
+    is_closed_world: bool,
 ) -> Vec<ParamByteDemand> {
     let out: Vec<ParamByteDemand> = Vec.with_capacity(8)
     for _ in 0..8 {
         out.push(param_byte_demand_invalid())
     }
-    if f.linkage == Linkage.WeakOdr || f.linkage == Linkage.LinkonceOdr || f.linkage == Linkage.Appending || f.linkage == Linkage.AvailableExternally {
+    if !linkage_has_exact_def(f.linkage, is_closed_world, true) {
         return out
     }
     let n = f.ops.len()
@@ -20358,6 +20412,7 @@ pub fn opt_synthesize_projected_producer(
     let f = opt_clone_func(src_f)
     f.name = clone_name.clone()
     f.linkage = linkage
+    f.is_hidden = linkage == Linkage.Hidden
     f.cc_contract = CC_STANDARD
 
     let orig_n = f.ops.len()
@@ -20553,6 +20608,7 @@ pub fn opt_synthesize_projected_consumer(
     let f = opt_clone_func(src_f)
     f.name = clone_name.clone()
     f.linkage = linkage
+    f.is_hidden = linkage == Linkage.Hidden
     f.cc_contract = CC_STANDARD
 
     let orig_n = f.ops.len()
@@ -21294,7 +21350,7 @@ pub fn opt_run_agg_proj_module(mut m: Module, mut stats: OptStats) -> bool {
     let name_to_fi: Map<str, u32> = Map.new()
     for fi in 0..nf {
         let f = m.funcs[fi]
-        if f.linkage == Linkage.Internal || f.linkage == Linkage.Hidden || f.linkage == Linkage.Global {
+        if !linkage_is_interposable(f.linkage) && f.linkage != Linkage.AvailableExternally {
             name_to_fi.insert(mach_mangle_name(f.name), fi.to_u32())
         }
     }
@@ -21320,7 +21376,7 @@ pub fn opt_run_agg_proj_module(mut m: Module, mut stats: OptStats) -> bool {
             }
             let f = m.funcs[fi.to_u64()]
             let fsig = m.sigs[si]
-            sig_demands[si] = opt_analyze_func_byte_demands(f, fsig.sret_size, fsig.desc_ro_nocap_mask, sig_demands.view_of())
+            sig_demands[si] = opt_analyze_func_byte_demands(f, fsig.sret_size, fsig.desc_ro_nocap_mask, sig_demands.view_of(), false)
         }
     }
 
