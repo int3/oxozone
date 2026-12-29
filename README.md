@@ -44,6 +44,10 @@ blood build --emit ir -o /tmp/my-blood-ir
 
 # Run canonical 9-benchmark suite vs clang -O3
 python3 bench/bench.py --oxozone ./oxozone --include-selfhost --runs 3
+
+# Run differential fuzzer (C99 + LLVM-IR + 4-shard ThinLTO/direct-exe) & Z3 SMT translation validator
+python3 fuzz/diff_fuzz.py --oxozone ./oxozone --seeds 60 --jobs 8
+python3 fuzz/z3_tv.py --oxozone ./oxozone --seeds 80 --self-test
 ```
 
 ## Docs & Records
