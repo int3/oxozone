@@ -4,20 +4,31 @@ An ultra-fast `-O3`-class AArch64 optimizing compiler backend written in **Blood
 
 ## Headline Results (Apple Silicon `arm64-apple-darwin`)
 
-Measured via [`bench/bench.py`](bench/bench.py) on identical `.ll` inputs (median of 5 runs, 100% exact checksum / bit-for-bit `.o` verification):
+### 1. Compiled-Program Performance (Code Quality vs. `clang 21.1.3 -O3`)
+Measured via [`bench/bench.py`](bench/bench.py) on identical `.ll` inputs (median of 5 runs, 100% exact checksum / bit-for-bit `.o` verification; **`1.00×` = tie with `clang -O3`, lower is better**):
 
-| Benchmark | `clang -O3` Runtime | `oxozone -O3` Runtime | Runtime Ratio (`ozo/clang`) | Compile CPU Speedup | Check |
-|---|---:|---:|---:|---:|:---:|
-| `nbody` (`f64` physics) | `79.4 ms` | `59.0 ms` | **`0.74×`** *(faster)* | `3.20×` | PASS |
-| `crc32` (16 MB byte table) | `150.0 ms` | `150.1 ms` | **`1.00×`** *(parity)* | `2.76×` | PASS |
-| `matmul` (`256×256 f64`, NEON `FMLA.2D`) | `48.7 ms` | `49.2 ms` | **`1.01×`** *(parity)* | `2.72×` | PASS |
-| `qsort` (200k `i64` quicksort) | `40.9 ms` | `43.1 ms` | **`1.05×`** | `2.97×` | PASS |
-| `sha256` (8 MB software SHA-256) | `44.7 ms` | `48.0 ms` | **`1.07×`** | `2.93×` | PASS |
-| `blood_bench` (**33 real Blood shards**) | `98.0 ms` | `105.9 ms` | **`1.08×`** | **`11.49×` CPU** (`216 ms` vs `2,481 ms`) | PASS |
-| `sieve` (2M prime sieve, `_memset` + branchless) | `44.2 ms` | `49.0 ms` | **`1.11×`** | `2.37×` | PASS |
-| `json_scan` (8 MB JSON state machine) | `30.7 ms` | `36.2 ms` | **`1.18×`** | `3.36×` | PASS |
-| **Compute Geomean (8 benchmarks)** | — | — | **`1.040×`** *(within 4.0% of `-O3`)* | — | **8/8** |
-| **Self-Host (70–100 Blood shards, ~30 MB IR)** | `1.69 s` wall (`13.29 s` CPU) | **`0.46 s` wall** (100-shard ThinLTO + direct exe: **`8.4 ms` link**, 0 `ld`!) | **`1.27×`** (`1.19×` wall Stage 3 vs Stage 1) | **`8.4×–16.8×`** (`36.4 ms` vs `612 ms` `clang -flto=thin` on `blood_bench`) | **Stage 1 == 2 == 3 (`codesign --verify`)** |
+| Benchmark | `clang -O3` Runtime | `oxozone -O3` Runtime | Runtime Ratio (`ozo/clang`) | Check |
+|---|---:|---:|---:|:---:|
+| `nbody` (`f64` physics) | `79.6 ms` | `62.8 ms` | **`0.79×`** *(faster)* | PASS |
+| `matmul` (`256×256 f64`, NEON `FMLA.2D`) | `51.6 ms` | `50.8 ms` | **`0.98×`** *(faster)* | PASS |
+| `crc32` (16 MB byte table) | `151.0 ms` | `155.7 ms` | **`1.03×`** | PASS |
+| `qsort` (200k `i64` quicksort) | `40.9 ms` | `43.1 ms` | **`1.05×`** | PASS |
+| `blood_bench` (**33 real Blood shards**) | `99.5 ms` | `108.6 ms` | **`1.09×`** | PASS |
+| `sieve` (2M prime sieve, `_memset` + branchless) | `44.2 ms` | `49.0 ms` | **`1.11×`** | PASS |
+| `sha256` (8 MB software SHA-256) | `44.3 ms` | `50.1 ms` | **`1.13×`** | PASS |
+| `json_scan` (8 MB JSON state machine) | `30.7 ms` | `36.2 ms` | **`1.18×`** | PASS |
+| **Compute Geomean (8 benchmarks)** | — | — | **`1.040×`** *(within 4.0% of `-O3`)* | **8/8** |
+| `selfhost` *(Oxozone itself compiled by `ozo` vs `clang`)* | `56.6 ms` | `71.9 ms` | **`1.27×`** | PASS |
+| **All-9 Geomean (8 compute + `selfhost`)** | — | — | **`1.063×`** *(within 6.3% of `-O3`)* | **9/9** |
+
+### 2. Compile + Link Speed (vs. `clang 21.1.3 -O3` & `-flto=thin`, higher is better)
+
+| Workload & Mode | `clang` | `oxozone` | Speedup (`clang/ozo`) | Verification |
+|---|---:|---:|---:|:---:|
+| `blood_bench` (33 shards, per-shard `-c`) | `2,527 ms` CPU / `424 ms` wall | `238 ms` CPU / `181 ms` wall | **`10.6×` CPU** / `2.3×` wall | Exact checksum |
+| `blood_bench` (33 shards, `--batch --lto thin --direct-exe`) | `612.3 ms` wall (`-flto=thin`) | **`36.4 ms` wall** (`1.6 ms` link) | **`16.8×` wall** | `codesign --verify`, exact checksum |
+| Oxozone self-host (70 shards, per-shard `-c`) | `13.29 s` CPU / `1.69 s` wall | `1.58 s` CPU / `0.46 s` wall | **`8.4×` CPU** / `3.7×` wall | Bit-exact `.o` |
+| Oxozone self-host (100 shards, `--batch --lto thin --direct-exe`) | `~2.4 s` wall (`-O3`, no LTO) | **`455 ms` wall** Stage 1 / **`544 ms`** Stage 3 (`8.4 ms` link, 0 `ld`) | **`~5.3×` wall** *(w/ full ThinLTO)* | **Stage 1 == 2 == 3** (`codesign --verify`) |
 
 ## Architecture
 
