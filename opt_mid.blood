@@ -203,6 +203,7 @@ pub fn optimize_module_thin_lto(
     let stats = opt_stats_new()
     stats.funcs_total = m.funcs.len()
     if level == 0 {
+        strip_module_lto_call_flags(mut m)
         return (stats, 0)
     }
 
@@ -234,6 +235,7 @@ pub fn optimize_module_thin_lto(
             approved_edges,
         )
     } else {
+        strip_module_lto_call_flags(mut m)
         0
     }
 
@@ -4196,7 +4198,7 @@ priv fn opt_compute_func_cost_with_cold(m: Module, f: Func, cold_blks: [bool]) -
     let has_sret = f.sig_id != INVALID_ID && f.sig_id.to_u64() < nsigs && m.sigs[f.sig_id.to_u64()].sret_size > 0
     let is_pure_leaf = hot_ret_calls == 0 && cold_calls == 0 && !has_mem_write_or_trap
         && (f.effects & (EFF_WRITES_MEM | EFF_IO_SYNC | EFF_MAY_TRAP | EFF_MAY_DIVERGE)) == 0
-    let is_tiny_tls_accessor = eff_ops <= 12 && direct_calls_total == 0 && tls_lookups == 1
+    let is_tiny_tls_accessor = eff_ops <= 16 && direct_calls_total == 0 && tls_lookups >= 1
         && non_inline_mem == 0 && frem_ops == 0
     let is_tiny_wrapper = !f.is_cold && !f.has_loops && eff_ops <= 60 && direct_calls_total <= 2
 
@@ -4225,18 +4227,18 @@ priv fn opt_compute_func_cost(m: Module, f: Func) -> OptFuncCost {
 }
 
 /// Inspect a `Call`/`TailCall` at `call_idx` in `caller_f`: returns
-/// `(has_const_arg, has_const_branch_arg, has_local_slot_arg)`.
-priv fn opt_callsite_signals(caller_f: Func, call_idx: u64, callee_const_branch_mask: u64) -> (bool, bool, bool) {
-    let has_const = false
+/// `(const_arg_count, has_const_branch_arg, has_local_slot_arg)`.
+priv fn opt_callsite_signals(caller_f: Func, call_idx: u64, callee_const_branch_mask: u64) -> (u32, bool, bool) {
+    let const_cnt: u32 = 0
     let has_const_br = false
     let has_slot = false
     if call_idx >= caller_f.ops.len() {
-        return (false, false, false)
+        return (0, false, false)
     }
     let argc = caller_f.arg1[call_idx].to_u64()
     let ax = caller_f.aux[call_idx].to_u64()
     if ax + argc > caller_f.aux_pool.len() {
-        return (false, false, false)
+        return (0, false, false)
     }
     let nops = caller_f.ops.len()
     for k in 0..argc {
@@ -4246,7 +4248,7 @@ priv fn opt_callsite_signals(caller_f: Func, call_idx: u64, callee_const_branch_
         }
         let aop = caller_f.ops[aid]
         if aop == Op.Const || aop == Op.FConst {
-            has_const = true
+            const_cnt += 1
             if k < 64 && (callee_const_branch_mask & (1 << k)) != 0 {
                 has_const_br = true
             }
@@ -4259,7 +4261,7 @@ priv fn opt_callsite_signals(caller_f: Func, call_idx: u64, callee_const_branch_
             }
         }
     }
-    (has_const, has_const_br, has_slot)
+    (const_cnt, has_const_br, has_slot)
 }
 
 /// Effective growth cost charged against a caller's budget when inlining a callee.
@@ -4317,6 +4319,7 @@ priv fn opt_inline_score(
     has_local_slot_arg: bool,
     in_loop: bool,
     is_always: bool,
+    is_hint: bool,
 ) -> i64 {
     let sc: i64 = 0
     if has_const_branch_arg { sc += 40 }
@@ -4325,6 +4328,7 @@ priv fn opt_inline_score(
     if c_cost.hot_returning_calls == 0 { sc += 35 }
     if in_loop { sc += 25 }
     if is_always { sc += 20 }
+    if is_hint { sc += 25 }
     sc -= (c_cost.hot_returning_calls.to_i64()) * 20
     sc -= (c_cost.eff_ops.to_i64()) / 4
     sc
@@ -4345,6 +4349,25 @@ priv fn can_discard_body(l: Linkage) -> bool {
 /// Heuristic bonus tier for local / hidden / ODR / available_externally callees.
 priv fn is_inline_bonus_linkage(l: Linkage) -> bool {
     l == Linkage.Internal || l == Linkage.Hidden || l == Linkage.WeakOdr || l == Linkage.LinkonceOdr || l == Linkage.AvailableExternally
+}
+
+/// Read-only per-block natural loop depth computation (O(1) empty vec for non-looped functions).
+priv fn opt_compute_loop_depths(f: Func) -> Vec<u16> {
+    if !f.has_loops || f.blocks.is_empty() {
+        return []
+    }
+    let cfg = build_cfg(f)
+    let loops = discover_natural_loops(f, cfg)
+    let depths = Vec.filled<u16>(f.blocks.len(), 0)
+    for li in 0..loops.len() {
+        for k in 0..loops[li].blocks.len() {
+            let bi = loops[li].blocks[k].to_u64()
+            if bi < depths.len() {
+                depths[bi] += 1
+            }
+        }
+    }
+    depths
 }
 
 priv fn populate_loop_depths(mut f: Func) {
@@ -4388,6 +4411,50 @@ priv fn opt_move_inline_profitable(
     c_cost.hot_returning_calls == 0 && c_eff <= 250 && c_alloca <= 256
 }
 
+/// Strip transient per-callsite ThinLTO approval bits across all functions in `m`.
+priv fn strip_module_lto_call_flags(mut m: Module) {
+    for fi in 0..m.funcs.len() {
+        let n = m.funcs[fi].ops.len()
+        for ii in 0..n {
+            let op = m.funcs[fi].ops[ii]
+            if (op == Op.Call || op == Op.TailCall) && (m.funcs[fi].flags[ii] & INST_CALL_LTO_MASK) != 0 {
+                m.funcs[fi].flags[ii] = inst_call_with_lto_edge(m.funcs[fi].flags[ii], 0)
+            }
+        }
+    }
+}
+
+/// Unconditional Tier 0 `alwaysinline` gate (`exempt_growth = true`):
+/// ONLY genuinely small `alwaysinline` helpers (`<= 100` eff_ops), tightened to `<= 64`
+/// (unless pure 0-call drop/helper) in huge callers (`>= 6000`) or high-fanout callees (`> 16` sites).
+priv fn opt_is_tier0_uncond_always(c_cost: OptFuncCost, c_eff: u64, call_sites: u32, caller_is_huge: bool) -> bool {
+    if c_eff > 100 {
+        return false
+    }
+    if caller_is_huge || call_sites > 16 {
+        return c_eff <= 64 || c_cost.hot_returning_calls == 0
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct OptInlineCand {
+    call_id: u32
+    callee_fi: u32
+    prio: u8
+    score: i64
+    g_cost: u64
+    raw_ops: u64
+    alloca_bytes: u64
+    growth_cap: u64
+    is_spec: bool
+    is_move: bool
+    is_stamped_move: bool
+    is_single: bool
+    is_always: bool
+    exempt_growth: bool
+}
+
 priv fn inline_module(mut m: Module, mut stats: OptStats) {
     let nf = m.funcs.len()
     if nf <= 1 {
@@ -4407,15 +4474,48 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
         }
     }
 
+    // Compute exact intra-module recursive SCC membership (self + mutual recursion)
+    // so recursive callers get the same stack-growth guard (<= 256B single, <= 512B cumulative) as ThinLTO.
+    let cg_live = Vec.filled<bool>(nf, true)
+    let cg_adj: Vec<Vec<u32>> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let edges: Vec<u32> = []
+        let seen: Set<u32> = Set.new()
+        let f_ref = m.funcs[fi]
+        for idx in 0..f_ref.ops.len() {
+            let op = f_ref.ops[idx]
+            if op == Op.Call || op == Op.TailCall {
+                let sid = f_ref.arg0[idx].to_u64()
+                if sid < nsigs {
+                    let tgt = sig_to_fn[sid]
+                    if tgt != INVALID_ID && seen.insert(tgt) {
+                        edges.push(tgt)
+                    }
+                }
+            }
+        }
+        cg_adj.push(move edges)
+    }
+    let (_scc_id, _sccs, caller_is_rec) = lto_tarjan_scc(nf, cg_live.view_of(), cg_adj.view_of())
+
     // Record initial cleaned-up caller costs once for tiered caller-growth budgets & wrapper detection.
     let init_eff_ops = Vec.filled<u64>(nf, 0)
+    let init_raw_ops = Vec.filled<u64>(nf, 0)
+    let oversize_cap = Vec.filled<u64>(nf, 0)
+    let oversize_used = Vec.filled<u64>(nf, 0)
     let init_is_wrapper = Vec.filled<bool>(nf, false)
     let wrapper_specialized = Vec.filled<bool>(nf, false)
     let caller_growth = Vec.filled<u64>(nf, 0)
+    let rec_alloca_added = Vec.filled<u64>(nf, 0)
+    let loop_dirty = Vec.filled<bool>(nf, true)
     let fn_cost: Vec<OptFuncCost> = Vec.with_capacity(nf)
     for fi in 0..nf {
         let c = opt_compute_func_cost(m, m.funcs[fi])
+        let r_n = m.funcs[fi].ops.len()
         init_eff_ops[fi] = c.eff_ops.to_u64()
+        init_raw_ops[fi] = r_n
+        let eighth = r_n / 8
+        oversize_cap[fi] = if eighth < 4096 { eighth } else { 4096 }
         init_is_wrapper[fi] = c.is_tiny_wrapper
         fn_cost.push(c)
     }
@@ -4477,9 +4577,6 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
             fn_blocked[fi] = if blk_bad { 1 } else { 0 }
             fn_is_always[fi] = if own_always { 1 } else { 0 }
             fn_is_hint[fi] = if own_hint { 1 } else { 0 }
-            if round > 0 {
-                fn_cost[fi] = opt_compute_func_cost(m, f_ref)
-            }
         }
 
         let round_inlined = false
@@ -4490,235 +4587,333 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
             if wrappers_only && !init_is_wrapper[fi] {
                 continue
             }
-            if m.funcs[fi].is_cold || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
+            let init_eff = init_eff_ops[fi]
+            let caller_cold_tiny = m.funcs[fi].is_cold && init_eff <= 48
+            if (m.funcs[fi].is_cold && !caller_cold_tiny) || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
                 continue
             }
 
-            let init_eff = init_eff_ops[fi]
             let is_wrap = init_is_wrapper[fi]
             let caller_is_huge = init_eff >= 6000
             let caller_is_large = init_eff >= 2000 && init_eff < 6000
-            let max_cap = opt_caller_growth_cap(init_eff, is_wrap, wrapper_specialized[fi], true)
-            if !is_wrap && caller_growth[fi] >= max_cap {
-                continue
+
+            if m.funcs[fi].has_loops && loop_dirty[fi] {
+                let f_tmp = std.mem.replace(mut m.funcs[fi], func_new(""))
+                populate_loop_depths(mut f_tmp)
+                m.funcs[fi] = f_tmp
+                loop_dirty[fi] = false
             }
-
-            let computed_loops = false
-            let per_fn_inlines: u32 = 0
-            let max_inlines_round: u32 = 96
-            let did_specialize = false
             let cold_blks = opt_compute_cold_blocks(m, m.funcs[fi])
-            let cold_dirty = false
-            while per_fn_inlines < max_inlines_round {
-                if !computed_loops && m.funcs[fi].has_loops && !caller_is_huge {
-                    let f_tmp = std.mem.replace(mut m.funcs[fi], func_new(""))
-                    populate_loop_depths(mut f_tmp)
-                    m.funcs[fi] = f_tmp
-                    computed_loops = true
+            let cur_n = m.funcs[fi].ops.len()
+            let caller_rec = caller_is_rec[fi]
+            let cands: Vec<OptInlineCand> = []
+            for idx in 0..cur_n {
+                let op = m.funcs[fi].ops[idx]
+                if op != Op.Call && op != Op.TailCall {
+                    continue
                 }
-                if cold_dirty {
-                    cold_blks = opt_compute_cold_blocks(m, m.funcs[fi])
-                    cold_dirty = false
+                if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                    continue
+                }
+                let sid = m.funcs[fi].arg0[idx].to_u64()
+                if sid >= nsigs {
+                    continue
+                }
+                let cfi = sig_to_fn[sid]
+                if cfi == INVALID_ID || cfi.to_u64() == fi {
+                    continue
+                }
+                let csig = m.sigs[sid]
+                if csig.is_cold || csig.is_noinline || csig.is_vararg {
+                    continue
+                }
+                let cidx = cfi.to_u64()
+                if fn_blocked[cidx] != 0 {
+                    continue
                 }
 
-                let best_call: u32 = INVALID_ID
-                let best_callee: u32 = INVALID_ID
-                let best_prio: u8 = 0
-                let best_score: i64 = -1_000_000
-                let best_is_spec = false
-                let best_is_single = false
-                let best_is_always = false
-                let cur_n = m.funcs[fi].ops.len()
-                for idx in 0..cur_n {
-                    let op = m.funcs[fi].ops[idx]
-                    if op != Op.Call && op != Op.TailCall {
+                let c_cost = fn_cost[cidx]
+                let c_eff = c_cost.eff_ops.to_u64()
+                let callee_raw = m.funcs[cidx].ops.len()
+                let is_oversize_tiny_leaf = c_eff <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                if cur_n + callee_raw > 24000 {
+                    if !(is_oversize_tiny_leaf && oversize_used[fi] + callee_raw <= oversize_cap[fi]) {
                         continue
                     }
-                    if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                }
+                if caller_rec {
+                    let cab = c_cost.alloca_bytes
+                    if cab > 256 || rec_alloca_added[fi] + cab > 512 {
                         continue
                     }
-                    let sid = m.funcs[fi].arg0[idx].to_u64()
-                    if sid >= nsigs {
-                        continue
-                    }
-                    let cfi = sig_to_fn[sid]
-                    if cfi == INVALID_ID || cfi.to_u64() == fi {
-                        continue
-                    }
-                    let csig = m.sigs[sid]
-                    if csig.is_cold || csig.is_noinline || csig.is_vararg {
-                        continue
-                    }
-                    let cidx = cfi.to_u64()
-                    if fn_blocked[cidx] != 0 {
-                        continue
-                    }
-                    // Absolute raw-op ceiling: prevents exponential blowup on deep call chains.
-                    if cur_n + m.funcs[cidx].ops.len() > 24000 {
-                        continue
-                    }
+                }
 
-                    let c_cost = fn_cost[cidx]
-                    let c_eff = c_cost.eff_ops.to_u64()
-                    let blk_i = m.funcs[fi].inst_block[idx].to_u64()
-                    let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
-                    // G3a: NEVER inline any call inside a cold block unless callee is <= 6 pure 0-call leaf!
-                    if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) {
-                        continue
+                let blk_i = m.funcs[fi].inst_block[idx].to_u64()
+                let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
+                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
+                if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && is_always && c_eff <= 512) {
+                    continue
+                }
+
+                let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
+                let clink = m.funcs[cidx].linkage
+                let is_non_interp = is_inline_bonus_linkage(clink)
+                let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
+                let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
+                let has_const_arg = const_arg_cnt >= 1
+
+                let is_const2_spec = is_wrap && init_eff <= 48 && const_arg_cnt >= 2
+                    && (is_always || is_hint || call_sites[cidx] == 1 || c_eff <= 512)
+                    && c_eff <= 1200 && distinct_callers[cidx] <= 6
+                let is_spec = is_const2_spec || (is_wrap && (is_always || is_hint || clink == Linkage.AvailableExternally)
+                    && c_eff <= 1200 && distinct_callers[cidx] <= 4
+                    && (has_const_arg || has_slot_arg || call_sites[cidx] == 1))
+                if wrappers_only && !is_spec {
+                    continue
+                }
+
+                let g_cost = opt_inline_growth_cost(c_cost, is_always)
+                let is_tier0_always = is_always && opt_is_tier0_uncond_always(c_cost, c_eff, call_sites[cidx], caller_is_huge)
+                let is_cold_tiny_always = caller_cold_tiny && is_always && c_eff <= 512
+                // For AvailableExternally in single-shard `--lto off`, local `call_sites <= 4` does not imply
+                // globally low fanout (e.g. `skip_scalar_fast` / `Bytes.push_bytes`), so restrict low-fanout
+                // medium/large alwaysinline to non-AE bodies while keeping medium loop alwaysinline gated.
+                let is_low_fanout_always = is_always && clink != Linkage.AvailableExternally && c_eff <= 540 && call_sites[cidx] <= 4 && !caller_is_huge
+                let is_med_loop_always = is_always && c_eff > 100 && c_eff <= 260 && in_loop && call_sites[cidx] <= 8
+                    && (!caller_is_huge || c_cost.has_sret)
+                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_eff <= 160)
+                let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_eff <= 24 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
+                    || (c_cost.is_tiny_tls_accessor && c_cost.alloca_bytes == 0)
+                let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
+                let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
+                let leaf_or_always = is_zero_or_tls || is_always || is_hint || (in_loop && c_cost.non_tail_hot_calls == 0)
+                let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
+                let large_loop_cap: u64 = if caller_is_large {
+                    let p15 = (init_eff * 15) / 100
+                    if p15 > growth_cap { p15 } else { growth_cap }
+                } else {
+                    growth_cap
+                }
+                let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
+                    && !(c_eff > 65 && init_eff <= 32 && call_sites[fi] >= 3 && !wrapper_specialized[fi])
+                    && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
+
+                let elig = false
+                let prio: u8 = 0
+                let cand_cap = growth_cap
+                let exempt_g = false
+                let chosen_single = false
+                if caller_cold_tiny {
+                    if is_cold_tiny_always {
+                        elig = true
+                        prio = 5
+                        exempt_g = true
                     }
-
-                    let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
-                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
-                    let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
-                    let clink = m.funcs[cidx].linkage
-                    let is_non_interp = is_inline_bonus_linkage(clink)
-                    let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
-                    let (has_const_arg, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
-
-                    // G3c: Bounded specialization tier for tiny wrappers (constant args, local enum/struct SlotAddr, or single caller).
-                    let is_spec = is_wrap && (is_always || is_hint || clink == Linkage.AvailableExternally)
-                        && c_eff <= 1200 && distinct_callers[cidx] <= 4
-                        && (has_const_arg || has_slot_arg || call_sites[cidx] == 1)
-                    if wrappers_only && !is_spec {
-                        continue
-                    }
-
-                    let g_cost = opt_inline_growth_cost(c_cost, is_always)
-                    let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
-                    let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
-                    let leaf_or_always = is_zero_or_tls || is_always || (in_loop && c_cost.non_tail_hot_calls == 0)
-                    let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
-                    let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
-                        && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
-
-                    let elig = false
-                    let prio: u8 = 0
-                    if is_spec {
-                        if caller_growth[fi] + g_cost <= growth_cap {
-                            elig = true
-                            prio = 5
-                        }
-                    } else if caller_is_huge {
-                        // Huge caller (>= 6000 ops): 0-call leaves (<= 24 ops) & tiny alwaysinline fast-path wrappers (<= 16 ops) ONLY!
-                        if ((c_cost.hot_returning_calls == 0 && c_eff <= 24) || is_tiny_always_fast) && caller_growth[fi] + g_cost <= growth_cap {
-                            elig = true
-                            prio = 3
-                        }
+                } else if is_spec {
+                    elig = true
+                    prio = 5
+                } else if is_tier0_always {
+                    elig = true
+                    prio = 3
+                    exempt_g = true
+                } else if is_tier1_leaf {
+                    elig = true
+                    prio = 3
+                    exempt_g = true
+                } else if is_low_fanout_always {
+                    elig = true
+                    prio = 3
+                    cand_cap = if caller_is_large && in_loop { large_loop_cap } else { growth_cap }
+                } else if is_med_loop_always {
+                    elig = true
+                    prio = 3
+                    if c_cost.has_sret && (caller_is_large || caller_is_huge) {
+                        let p25 = (init_eff * 25) / 100
+                        let sret_cap: u64 = if p25 > 1200 { p25 } else { 1200 }
+                        cand_cap = if sret_cap > large_loop_cap { sret_cap } else { large_loop_cap }
                     } else if caller_is_large {
-                        // Large caller (2000..5999 ops): <= 8% net growth, forbid introducing hot returning calls!
-                        let lim: u64 = if is_always { 140 } else if in_loop { 80 } else { 55 }
-                        if (c_cost.hot_returning_calls == 0 || is_tiny_always_fast || c_cost.is_tiny_tls_accessor) && c_eff <= lim && caller_growth[fi] + g_cost <= growth_cap {
-                            elig = true
-                            prio = if c_eff <= 24 { 3 } else if is_always { 2 } else { 1 }
+                        cand_cap = large_loop_cap
+                    }
+                } else if is_always && c_eff > 100 {
+                    // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
+                    elig = false
+                } else if caller_is_huge {
+                    elig = false
+                } else if caller_is_large {
+                    let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && c_eff <= 65
+                    let ok_tiny_hint = is_hint && c_eff <= 24 && c_cost.hot_returning_calls <= 1
+                    let ok_loop_hint = in_loop && is_hint && c_eff <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                    let ok_zero_small = c_cost.hot_returning_calls == 0 && c_eff <= (if in_loop { 80 } else { 55 })
+                    if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small {
+                        elig = true
+                        prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint { 2 } else { 1 }
+                        cand_cap = if ok_loop_leaf {
+                            let p25 = (init_eff * 25) / 100
+                            if p25 > large_loop_cap { p25 } else { large_loop_cap }
+                        } else {
+                            large_loop_cap
                         }
-                    } else if is_single_internal {
-                        let single_cap: u64 = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
-                        if caller_growth[fi] + g_cost <= single_cap {
-                            elig = true
-                            prio = 4
+                    }
+                } else if is_single_internal {
+                    cand_cap = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
+                    elig = true
+                    prio = 4
+                    chosen_single = true
+                } else if is_hint && (
+                    ((in_loop || call_sites[cidx] == 1) && c_eff <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
+                    || (c_eff <= 120 && c_cost.hot_returning_calls <= 2)
+                ) {
+                    elig = true
+                    prio = 2
+                } else {
+                    let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
+                        && c_eff <= (if in_loop { 110 } else { 65 })
+                    if ok_tail_fast {
+                        elig = true
+                        prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
+                    } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || c_eff > 35) && init_eff > 80 && m.funcs[fi].has_loops {
+                        elig = false
+                    } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && c_eff <= 35) {
+                        let lim: u64 = if in_loop {
+                            if c_cost.hot_returning_calls == 0 { 115 } else if c_cost.hot_returning_calls == 1 { 65 } else { 35 }
+                        } else if is_non_interp && c_cost.hot_returning_calls == 0 {
+                            65
+                        } else if c_cost.hot_returning_calls == 0 {
+                            55
+                        } else if c_cost.hot_returning_calls == 1 {
+                            40
+                        } else {
+                            35
                         }
-                    } else if (c_cost.hot_returning_calls == 0 && c_eff <= 24) || c_cost.is_tiny_tls_accessor || is_tiny_always_fast {
-                        if caller_growth[fi] + g_cost <= growth_cap {
-                            elig = true
-                            prio = 3
-                        }
-                    } else if is_always && (
-                        (c_eff <= 160 && c_cost.hot_returning_calls == 0)
-                        || (c_eff <= 260 && c_cost.hot_returning_calls == 0 && distinct_callers[cidx] <= 4 && (c_cost.has_sret || in_loop))
-                        || (c_eff <= 60 && c_cost.hot_returning_calls <= 2)
-                        || (c_eff <= 140 && c_cost.non_tail_hot_calls <= 1 && c_cost.hot_returning_calls <= 2)
-                        || (wrapper_specialized[fi] && c_eff <= 240 && c_cost.hot_returning_calls <= 2)
-                    ) {
-                        if caller_growth[fi] + g_cost <= growth_cap {
-                            elig = true
-                            prio = 2
-                        }
-                    } else {
-                        // Fast-path / slow-tail helpers (0 non-tail hot calls, <= 3 tail exits, e.g. std.json.skip_ws, LocalFields.read):
-                        let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
-                            && c_eff <= (if in_loop { 110 } else { 65 })
-                        // Never inline >= 2 non-tail hot returning calls into a looped non-wrapper caller (except tiny <= 35 op wrappers)!
-                        if ok_tail_fast && caller_growth[fi] + g_cost <= growth_cap {
+                        if c_eff <= lim {
                             elig = true
                             prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
-                        } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || c_eff > 35) && init_eff > 80 && m.funcs[fi].has_loops {
-                            elig = false
-                        } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && c_eff <= 35) {
-                            let lim: u64 = if in_loop {
-                                if c_cost.hot_returning_calls == 0 { 115 } else if c_cost.hot_returning_calls == 1 { 65 } else { 35 }
-                            } else if is_non_interp && c_cost.hot_returning_calls == 0 {
-                                65
-                            } else if c_cost.hot_returning_calls == 0 {
-                                55
-                            } else if c_cost.hot_returning_calls == 1 {
-                                40
-                            } else {
-                                35
-                            }
-                            if c_eff <= lim && caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
-                            }
                         }
                     }
-                    if !elig {
-                        continue
-                    }
-
-                    let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always)
-                    if best_call != INVALID_ID && (prio < best_prio || (prio == best_prio && score <= best_score)) {
-                        continue
-                    }
-                    let argc = m.funcs[fi].arg1[idx]
-                    let pcnt = func_param_count(m.funcs[cidx])
-                    if pcnt > argc {
-                        continue
-                    }
-                    let max_er = call_max_extract_idx(m.funcs[fi], idx.to_u32())
-                    if !callee_is_inline_safe(m.funcs[cidx], sig_to_fn, cfi, argc, m.funcs[fi].tys[idx], max_er) {
-                        continue
-                    }
-                    best_call = idx.to_u32()
-                    best_callee = cfi
-                    best_prio = prio
-                    best_score = score
-                    best_is_spec = is_spec
-                    best_is_single = is_single_internal && !is_spec
-                    best_is_always = is_always
                 }
-
-                if best_call == INVALID_ID {
-                    break
+                if !elig {
+                    continue
                 }
-                let bc = best_callee.to_u64()
-                let bc_always = best_is_always
-                let bc_multi_blk = m.funcs[bc].blocks.len() > 1
-                let added = opt_inline_growth_cost(fn_cost[bc], bc_always)
-                let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
-                let ok = inline_call_site(mut caller, best_call, m.funcs[bc])
-                if ok {
-                    caller_growth[fi] += added
-                    if bc_multi_blk {
-                        cold_dirty = true
+                if !exempt_g && caller_growth[fi] + g_cost > cand_cap {
+                    continue
+                }
+                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always, is_hint)
+                cands.push(OptInlineCand {
+                    call_id: idx.to_u32(),
+                    callee_fi: cfi,
+                    prio: prio,
+                    score: score,
+                    g_cost: g_cost,
+                    raw_ops: callee_raw,
+                    alloca_bytes: c_cost.alloca_bytes,
+                    growth_cap: cand_cap,
+                    is_spec: is_spec,
+                    is_move: false,
+                    is_stamped_move: false,
+                    is_single: chosen_single,
+                    is_always: is_always,
+                    exempt_growth: exempt_g,
+                })
+            }
+
+            let per_fn_inlines: u32 = 0
+            let did_specialize = false
+            if !cands.is_empty() {
+                if cands.len() > 1 {
+                    cands.sort_by { a, b =>
+                        if a.prio > b.prio {
+                            .Less
+                        } else if a.prio < b.prio {
+                            .Greater
+                        } else if a.score > b.score {
+                            .Less
+                        } else if a.score < b.score {
+                            .Greater
+                        } else if a.call_id < b.call_id {
+                            .Less
+                        } else if a.call_id > b.call_id {
+                            .Greater
+                        } else {
+                            .Equal
+                        }
                     }
-                    if best_is_spec {
-                        wrapper_specialized[fi] = true
+                }
+                let batch: Vec<OptInlineCand> = []
+                let est_raw = cur_n
+                for ci in 0..cands.len() {
+                    if batch.len() >= 128 {
+                        break
+                    }
+                    let c = cands[ci]
+                    let cidx = c.callee_fi.to_u64()
+                    if c.is_single && single_done[cidx] != 0 {
+                        continue
+                    }
+                    let c_cost = fn_cost[cidx]
+                    let is_ov_leaf = c_cost.eff_ops <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                    if est_raw + c.raw_ops > 24000 {
+                        if !(is_ov_leaf && oversize_used[fi] + c.raw_ops <= oversize_cap[fi]) {
+                            continue
+                        }
+                    }
+                    if caller_rec && (c.alloca_bytes > 256 || rec_alloca_added[fi] + c.alloca_bytes > 512) {
+                        continue
+                    }
+                    if !c.exempt_growth && caller_growth[fi] + c.g_cost > c.growth_cap {
+                        continue
+                    }
+                    let idx_u = c.call_id.to_u64()
+                    let argc = m.funcs[fi].arg1[idx_u]
+                    if func_param_count(m.funcs[cidx]) > argc {
+                        continue
+                    }
+                    let max_er = call_max_extract_idx(m.funcs[fi], c.call_id)
+                    if !callee_is_inline_safe(m.funcs[cidx], sig_to_fn, c.callee_fi, argc, m.funcs[fi].tys[idx_u], max_er) {
+                        continue
+                    }
+                    if est_raw + c.raw_ops > 24000 {
+                        oversize_used[fi] += c.raw_ops
+                    }
+                    est_raw += c.raw_ops
+                    rec_alloca_added[fi] += c.alloca_bytes
+                    if !c.exempt_growth {
+                        caller_growth[fi] += c.g_cost
+                    }
+                    if c.is_single {
+                        single_done[cidx] = 1
+                    }
+                    if c.is_spec || caller_cold_tiny {
+                        if c.is_spec {
+                            wrapper_specialized[fi] = true
+                        }
                         did_specialize = true
                     }
-                    if best_is_single {
-                        single_done[bc] = 1
+                    batch.push(c)
+                    if c.is_spec {
+                        break
                     }
-                    stats.calls_inlined += 1
-                    round_inlined = true
-                    per_fn_inlines += 1
-                } else {
-                    m.funcs[fi] = caller
-                    break
                 }
-                m.funcs[fi] = caller
-                if best_is_spec {
-                    // Immediately fold specialized constants before inlining nested helpers!
-                    break
+                if !batch.is_empty() {
+                    if batch.len() > 1 {
+                        batch.sort_by { a, b =>
+                            if a.call_id < b.call_id { .Less } else if a.call_id > b.call_id { .Greater } else { .Equal }
+                        }
+                    }
+                    let b_calls: Vec<u32> = Vec.with_capacity(batch.len())
+                    let b_callees: Vec<u32> = Vec.with_capacity(batch.len())
+                    for bi in 0..batch.len() {
+                        b_calls.push(batch[bi].call_id)
+                        b_callees.push(batch[bi].callee_fi)
+                    }
+                    let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
+                    let done_n = inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    m.funcs[fi] = caller
+                    if done_n > 0 {
+                        per_fn_inlines = done_n
+                        stats.calls_inlined += done_n.to_u64()
+                        round_inlined = true
+                    }
                 }
             }
 
@@ -4742,6 +4937,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     caller_growth[fi] = if post_eff > init_eff { post_eff - init_eff } else { 0 }
                 }
                 fn_cost[fi] = updated_cost
+                loop_dirty[fi] = true
                 m.funcs[fi] = caller
             }
         }
@@ -4762,6 +4958,7 @@ priv fn inline_module_with_hints(
 ) -> u64 {
     let nf = m.funcs.len()
     if nf <= 1 {
+        strip_module_lto_call_flags(mut m)
         return 0
     }
 
@@ -4780,21 +4977,56 @@ priv fn inline_module_with_hints(
 
     // Record initial cleaned-up caller costs once for tiered caller-growth budgets & wrapper detection.
     let init_eff_ops = Vec.filled<u64>(nf, 0)
+    let init_raw_ops = Vec.filled<u64>(nf, 0)
+    let oversize_cap = Vec.filled<u64>(nf, 0)
+    let oversize_used = Vec.filled<u64>(nf, 0)
     let init_is_wrapper = Vec.filled<bool>(nf, false)
     let wrapper_specialized = Vec.filled<bool>(nf, false)
     let caller_growth = Vec.filled<u64>(nf, 0)
     let rec_alloca_added = Vec.filled<u64>(nf, 0)
     let fn_cost: Vec<OptFuncCost> = Vec.with_capacity(nf)
+    let cold_blks_cache: Vec<Vec<bool>> = Vec.with_capacity(nf)
+    let loop_dirty = Vec.filled<bool>(nf, true)
+    let fn_quiescent = Vec.filled<bool>(nf, false)
     for fi in 0..nf {
-        let c = opt_compute_func_cost(m, m.funcs[fi])
+        let cb = opt_compute_cold_blocks(m, m.funcs[fi])
+        let c = opt_compute_func_cost_with_cold(m, m.funcs[fi], cb.view_of())
+        let r_n = m.funcs[fi].ops.len()
         init_eff_ops[fi] = c.eff_ops.to_u64()
+        init_raw_ops[fi] = r_n
+        let eighth = r_n / 8
+        oversize_cap[fi] = if eighth < 4096 { eighth } else { 4096 }
         init_is_wrapper[fi] = c.is_tiny_wrapper
         fn_cost.push(c)
+        cold_blks_cache.push(move cb)
     }
 
     let fn_is_always = Vec.filled<u8>(nf, 0)
     let fn_is_hint = Vec.filled<u8>(nf, 0)
     let fn_blocked = Vec.filled<u8>(nf, 0)
+    for fi in 0..nf {
+        let f_ref = m.funcs[fi]
+        let clink = f_ref.linkage
+        let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || !can_inline_body(clink)
+        let own_always = false
+        let own_hint = false
+        let osid = f_ref.sig_id.to_u64()
+        if osid < nsigs {
+            let osig = m.sigs[osid]
+            if osig.is_cold || osig.is_noinline || osig.is_vararg {
+                blk_bad = true
+            }
+            if osig.is_alwaysinline {
+                own_always = true
+            }
+            if osig.is_inlinehint {
+                own_hint = true
+            }
+        }
+        fn_blocked[fi] = if blk_bad { 1 } else { 0 }
+        fn_is_always[fi] = if own_always { 1 } else { 0 }
+        fn_is_hint[fi] = if own_hint { 1 } else { 0 }
+    }
     let move_done = Vec.filled<u8>(nf, 0)
     let cross_inlines: u64 = 0
 
@@ -4820,63 +5052,46 @@ priv fn inline_module_with_hints(
     }
 
     // Round 0 processes tiny wrappers FIRST so they specialize templates before callers see them!
+    let call_sites = Vec.filled<u32>(nf, 0)
+    let distinct_callers = Vec.filled<u32>(nf, 0)
+    let sites_dirty = true
+    let prev_callee_changed = true
     for round in 0..5u32 {
         let wrappers_only = round == 0
-        let call_sites = Vec.filled<u32>(nf, 0)
-        let distinct_callers = Vec.filled<u32>(nf, 0)
         let single_done = Vec.filled<u8>(nf, 0)
-        for sfi in 0..nf {
-            if m.funcs[sfi].linkage == Linkage.AvailableExternally {
-                continue
+        if sites_dirty {
+            for sfi in 0..nf {
+                call_sites[sfi] = 0
+                distinct_callers[sfi] = 0
             }
-            let sf = m.funcs[sfi]
-            let sn = sf.ops.len()
-            let seen_c: Set<u32> = Set.new()
-            for sidx in 0..sn {
-                let sop = sf.ops[sidx]
-                if sop == Op.Call || sop == Op.TailCall {
-                    let ssid = sf.arg0[sidx].to_u64()
-                    if ssid < nsigs {
-                        let scfi = sig_to_fn[ssid]
-                        if scfi != INVALID_ID {
-                            call_sites[scfi.to_u64()] += 1
-                            if seen_c.insert(scfi) {
-                                distinct_callers[scfi.to_u64()] += 1
+            for sfi in 0..nf {
+                if m.funcs[sfi].linkage == Linkage.AvailableExternally {
+                    continue
+                }
+                let sf = m.funcs[sfi]
+                let sn = sf.ops.len()
+                let seen_c: Set<u32> = Set.new()
+                for sidx in 0..sn {
+                    let sop = sf.ops[sidx]
+                    if sop == Op.Call || sop == Op.TailCall {
+                        let ssid = sf.arg0[sidx].to_u64()
+                        if ssid < nsigs {
+                            let scfi = sig_to_fn[ssid]
+                            if scfi != INVALID_ID {
+                                call_sites[scfi.to_u64()] += 1
+                                if seen_c.insert(scfi) {
+                                    distinct_callers[scfi.to_u64()] += 1
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-
-        for fi in 0..nf {
-            let f_ref = m.funcs[fi]
-            let clink = f_ref.linkage
-            let blk_bad = f_ref.is_cold || f_ref.blocks.is_empty() || !can_inline_body(clink)
-            let own_always = false
-            let own_hint = false
-            let osid = f_ref.sig_id.to_u64()
-            if osid < nsigs {
-                let osig = m.sigs[osid]
-                if osig.is_cold || osig.is_noinline || osig.is_vararg {
-                    blk_bad = true
-                }
-                if osig.is_alwaysinline {
-                    own_always = true
-                }
-                if osig.is_inlinehint {
-                    own_hint = true
-                }
-            }
-            fn_blocked[fi] = if blk_bad { 1 } else { 0 }
-            fn_is_always[fi] = if own_always { 1 } else { 0 }
-            fn_is_hint[fi] = if own_hint { 1 } else { 0 }
-            if round > 0 {
-                fn_cost[fi] = opt_compute_func_cost(m, f_ref)
-            }
+            sites_dirty = false
         }
 
         let round_inlined = false
+        let this_round_callee_changed = false
         for fi in 0..nf {
             if m.funcs[fi].linkage == Linkage.AvailableExternally {
                 continue
@@ -4884,209 +5099,249 @@ priv fn inline_module_with_hints(
             if wrappers_only && !init_is_wrapper[fi] {
                 continue
             }
-            if m.funcs[fi].is_cold || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
+            if !wrappers_only && fn_quiescent[fi] && !prev_callee_changed {
+                continue
+            }
+            let init_eff = init_eff_ops[fi]
+            let caller_cold_tiny = m.funcs[fi].is_cold && init_eff <= 48
+            if (m.funcs[fi].is_cold && !caller_cold_tiny) || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
                 continue
             }
 
-            let init_eff = init_eff_ops[fi]
             let is_wrap = init_is_wrapper[fi]
             let caller_is_huge = init_eff >= 6000
             let caller_is_large = init_eff >= 2000 && init_eff < 6000
 
-            let computed_loops = false
-            let per_fn_inlines: u32 = 0
-            let max_inlines_round: u32 = 96
-            let did_specialize = false
-            let cold_blks = opt_compute_cold_blocks(m, m.funcs[fi])
-            let cold_dirty = false
-            while per_fn_inlines < max_inlines_round {
-                if !computed_loops && m.funcs[fi].has_loops && !caller_is_huge {
-                    let f_tmp = std.mem.replace(mut m.funcs[fi], func_new(""))
-                    populate_loop_depths(mut f_tmp)
-                    m.funcs[fi] = f_tmp
-                    computed_loops = true
+            if m.funcs[fi].has_loops && loop_dirty[fi] {
+                let f_tmp = std.mem.replace(mut m.funcs[fi], func_new(""))
+                populate_loop_depths(mut f_tmp)
+                m.funcs[fi] = f_tmp
+                loop_dirty[fi] = false
+            }
+            let cold_blks = cold_blks_cache[fi]
+            let cur_n = m.funcs[fi].ops.len()
+            let caller_rec = fi < caller_is_recursive.len() && caller_is_recursive[fi] != 0
+            let cands: Vec<OptInlineCand> = []
+            for idx in 0..cur_n {
+                let op = m.funcs[fi].ops[idx]
+                if op != Op.Call && op != Op.TailCall {
+                    continue
                 }
-                if cold_dirty {
-                    cold_blks = opt_compute_cold_blocks(m, m.funcs[fi])
-                    cold_dirty = false
+                if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                    continue
+                }
+                let sid = m.funcs[fi].arg0[idx].to_u64()
+                if sid >= nsigs {
+                    continue
+                }
+                let cfi = sig_to_fn[sid]
+                if cfi == INVALID_ID || cfi.to_u64() == fi {
+                    continue
+                }
+                let csig = m.sigs[sid]
+                if csig.is_cold || csig.is_noinline || csig.is_vararg {
+                    continue
+                }
+                let cidx = cfi.to_u64()
+                if fn_blocked[cidx] != 0 {
+                    continue
                 }
 
-                let best_call: u32 = INVALID_ID
-                let best_callee: u32 = INVALID_ID
-                let best_prio: u8 = 0
-                let best_score: i64 = -1_000_000
-                let best_is_spec = false
-                let best_is_move = false
-                let best_is_single = false
-                let best_is_always = false
-                let cur_n = m.funcs[fi].ops.len()
-                for idx in 0..cur_n {
-                    let op = m.funcs[fi].ops[idx]
-                    if op != Op.Call && op != Op.TailCall {
+                let c_cost = fn_cost[cidx]
+                let c_eff = c_cost.eff_ops.to_u64()
+                let callee_raw = m.funcs[cidx].ops.len()
+                let is_oversize_tiny_leaf = c_eff <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                if cur_n + callee_raw > 24000 {
+                    if !(is_oversize_tiny_leaf && oversize_used[fi] + callee_raw <= oversize_cap[fi]) {
                         continue
                     }
-                    if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                }
+                if caller_rec {
+                    let cab = c_cost.alloca_bytes
+                    if cab > 256 || rec_alloca_added[fi] + cab > 512 {
                         continue
                     }
-                    let sid = m.funcs[fi].arg0[idx].to_u64()
-                    if sid >= nsigs {
-                        continue
+                }
+
+                let blk_i = m.funcs[fi].inst_block[idx].to_u64()
+                let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
+                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
+                let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
+                let clink = m.funcs[cidx].linkage
+                let is_non_interp = is_inline_bonus_linkage(clink)
+                let is_imported = cidx < imported_flags.len() && imported_flags[cidx] != 0
+                let is_no_clone = cidx < no_clone_flags.len() && no_clone_flags[cidx] != 0
+                let site_ek = inst_call_lto_edge(m.funcs[fi].flags[idx])
+                let edge_key = (fi << 32) | cidx
+                let trans_ek = local_approved.lookup(edge_key) ?? 0
+                let edge_kind: u8 = if site_ek != 0 { site_ek } else { trans_ek }
+
+                if site_ek == 0 && site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && is_always && c_eff <= 512) {
+                    continue
+                }
+
+                let is_planned_move = edge_kind == LTO_EDGE_MOVE
+                    && cidx < move_inline_flags.len() && move_inline_flags[cidx] != 0 && move_done[cidx] == 0
+                let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
+                let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
+                let has_const_arg = const_arg_cnt >= 1
+
+                let is_spec_edge = edge_kind == LTO_EDGE_SPECIALIZE
+                let is_const2_spec = !is_imported && is_wrap && init_eff <= 48 && const_arg_cnt >= 2
+                    && (is_always || is_hint || call_sites[cidx] == 1 || c_eff <= 512)
+                    && c_eff <= 1200 && distinct_callers[cidx] <= 6
+                let is_local_spec = is_const2_spec || (!is_imported && is_wrap && (is_always || is_hint)
+                    && c_eff <= 1200 && distinct_callers[cidx] <= 4
+                    && (has_const_arg || has_slot_arg || call_sites[cidx] == 1))
+                let is_spec = is_spec_edge || is_local_spec
+
+                if wrappers_only && !(is_spec || (is_wrap && is_planned_move)) {
+                    continue
+                }
+
+                let g_cost = opt_inline_growth_cost(c_cost, is_always)
+                let is_tier0_always = is_always && opt_is_tier0_uncond_always(c_cost, c_eff, call_sites[cidx], caller_is_huge)
+                let is_cold_tiny_always = caller_cold_tiny && is_always && c_eff <= 512
+                let is_low_fanout_always = is_always && !is_no_clone && c_eff <= 540 && call_sites[cidx] <= 4 && !caller_is_huge
+                let is_med_loop_always = is_always && !is_no_clone && c_eff > 100 && c_eff <= 260 && in_loop && call_sites[cidx] <= 16
+                    && (!caller_is_huge || c_cost.has_sret)
+                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_eff <= 160)
+                let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_eff <= 24 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
+                    || (c_cost.is_tiny_tls_accessor && c_cost.alloca_bytes == 0)
+                let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
+                let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
+                let leaf_or_always = is_zero_or_tls || is_always || is_hint || (in_loop && c_cost.non_tail_hot_calls == 0)
+                let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
+                let large_loop_cap: u64 = if caller_is_large {
+                    let p15 = (init_eff * 15) / 100
+                    if p15 > growth_cap { p15 } else { growth_cap }
+                } else {
+                    growth_cap
+                }
+                let elig = false
+                let prio: u8 = 0
+                let cand_cap = growth_cap
+                let exempt_g = false
+                let chosen_move = false
+                let chosen_stamped_move = false
+                let chosen_single = false
+
+                if is_spec_edge {
+                    elig = true
+                    prio = 5
+                    exempt_g = true
+                } else if site_ek == LTO_EDGE_MOVE {
+                    elig = true
+                    exempt_g = true
+                    if cidx < move_inline_flags.len() && move_inline_flags[cidx] != 0 && move_done[cidx] == 0 {
+                        prio = 4
+                        chosen_move = true
+                        chosen_stamped_move = true
+                    } else {
+                        // L2 fallback: if MOVE-stamped site hits `move_done`, treat cleanly as CLONE while body is present!
+                        prio = 3
                     }
-                    let cfi = sig_to_fn[sid]
-                    if cfi == INVALID_ID || cfi.to_u64() == fi {
-                        continue
+                } else if site_ek == LTO_EDGE_CLONE {
+                    elig = true
+                    exempt_g = true
+                    prio = if is_tier0_always || is_tier1_leaf || is_tiny_always_fast {
+                        3
+                    } else if is_hint || has_const_br_arg || c_cost.has_sret || has_slot_arg {
+                        2
+                    } else {
+                        1
                     }
-                    let csig = m.sigs[sid]
-                    if csig.is_cold || csig.is_noinline || csig.is_vararg {
-                        continue
-                    }
-                    let cidx = cfi.to_u64()
-                    if fn_blocked[cidx] != 0 {
-                        continue
-                    }
-                    // Absolute raw-op ceiling: prevents exponential blowup on deep call chains.
-                    if cur_n + m.funcs[cidx].ops.len() > 24000 {
-                        continue
-                    }
-                    // Cumulative stack-growth guard for recursive callers (macOS 512 KB worker stacks):
-                    let c_cost = fn_cost[cidx]
-                    let c_eff = c_cost.eff_ops.to_u64()
-                    let caller_rec = fi < caller_is_recursive.len() && caller_is_recursive[fi] != 0
-                    if caller_rec {
-                        let cab = c_cost.alloca_bytes
-                        if cab > 256 || rec_alloca_added[fi] + cab > 512 {
-                            continue
+                } else if is_local_spec {
+                    elig = true
+                    prio = 5
+                } else if is_planned_move {
+                    elig = true
+                    prio = 4
+                    exempt_g = true
+                    chosen_move = true
+                } else if is_imported {
+                    let trivial_leaf = (c_eff <= 16 && c_cost.is_pure_leaf && c_cost.alloca_bytes == 0)
+                        || (is_always && c_eff <= 48 && c_cost.hot_returning_calls <= 1 && c_cost.alloca_bytes == 0)
+                    if (trans_ek == LTO_EDGE_CLONE && !is_no_clone) || (!caller_cold_tiny && trivial_leaf && !is_no_clone) {
+                        elig = true
+                        exempt_g = true
+                        prio = if is_tier0_always || is_tier1_leaf || is_tiny_always_fast {
+                            3
+                        } else if is_hint || has_const_br_arg || c_cost.has_sret || has_slot_arg {
+                            2
+                        } else {
+                            1
                         }
                     }
-
-                    let blk_i = m.funcs[fi].inst_block[idx].to_u64()
-                    let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
-                    // G3a: NEVER inline any call inside a cold block unless callee is <= 6 pure 0-call leaf!
-                    if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) {
-                        continue
-                    }
-
-                    let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
-                    let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
-                    let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
-                    let clink = m.funcs[cidx].linkage
-                    let is_non_interp = is_inline_bonus_linkage(clink)
-                    let is_imported = cidx < imported_flags.len() && imported_flags[cidx] != 0
-                    let is_no_clone = cidx < no_clone_flags.len() && no_clone_flags[cidx] != 0
-                    let edge_key = (fi << 32) | cidx
-                    let edge_kind = local_approved.lookup(edge_key) ?? 0
-                    let is_planned_move = edge_kind == LTO_EDGE_MOVE
-                        && cidx < move_inline_flags.len() && move_inline_flags[cidx] != 0 && move_done[cidx] == 0
-                    let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
-                    let (has_const_arg, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
-
-                    let is_spec_edge = edge_kind == LTO_EDGE_SPECIALIZE
-                    let is_local_spec = !is_imported && is_wrap && (is_always || is_hint)
-                        && c_eff <= 1200 && distinct_callers[cidx] <= 4
-                        && (has_const_arg || has_slot_arg || call_sites[cidx] == 1)
-                    let is_spec = is_spec_edge || is_local_spec
-
-                    if wrappers_only && !(is_spec || (is_wrap && is_planned_move)) {
-                        continue
-                    }
-
-                    let g_cost = opt_inline_growth_cost(c_cost, is_always)
-                    let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
-                    let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
-                    let leaf_or_always = is_zero_or_tls || is_always || (in_loop && c_cost.non_tail_hot_calls == 0)
-                    let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
-                    let elig = false
-                    let prio: u8 = 0
-                    let chosen_move = false
-                    let chosen_single = false
-
-                    if is_spec {
-                        if caller_growth[fi] + g_cost <= growth_cap {
+                } else {
+                    let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
+                        && !(c_eff > 65 && init_eff <= 32 && call_sites[fi] >= 3 && !wrapper_specialized[fi])
+                        && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
+                    if caller_cold_tiny {
+                        if is_cold_tiny_always {
                             elig = true
                             prio = 5
+                            exempt_g = true
                         }
-                    } else if is_planned_move {
-                        // Binding MoveInline decision already vetted by ThinLTO planner!
-                        let mv_cap: u64 = if is_wrap {
-                            1600
-                        } else if init_eff < 500 && growth_cap < 250 {
-                            250
-                        } else {
-                            growth_cap
-                        }
-                        if caller_growth[fi] + g_cost <= mv_cap {
-                            elig = true
-                            prio = 4
-                            chosen_move = true
-                        }
-                    } else if is_imported {
-                        // G3a BINDING CHECK: an imported cross-shard callee is ONLY eligible if
-                        // (caller, callee) is in `approved_edges`, OR if it is a trivial <= 16-op pure 0-call leaf!
-                        let trivial_leaf = c_eff <= 16 && c_cost.is_pure_leaf
-                        if (edge_kind == LTO_EDGE_CLONE && !is_no_clone) || (trivial_leaf && !is_no_clone) {
-                            if caller_is_huge {
-                                if ((c_cost.hot_returning_calls == 0 && c_eff <= 24) || is_tiny_always_fast) && caller_growth[fi] + g_cost <= growth_cap {
-                                    elig = true
-                                    prio = 3
-                                }
-                            } else if caller_is_large {
-                                if (c_cost.hot_returning_calls == 0 || is_tiny_always_fast || c_cost.is_tiny_tls_accessor) && caller_growth[fi] + g_cost <= growth_cap {
-                                    elig = true
-                                    prio = if c_eff <= 24 { 3 } else { 2 }
-                                }
-                            } else if caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = if (c_cost.hot_returning_calls == 0 && c_eff <= 24) || c_cost.is_tiny_tls_accessor || is_tiny_always_fast {
-                                    3
-                                } else if is_always || has_const_br_arg || c_cost.has_sret || has_slot_arg {
-                                    2
-                                } else {
-                                    1
-                                }
-                            }
-                        }
-                    } else {
-                        // Same-shard non-imported callee: apply G3b/G3c local rules!
-                        let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
-                            && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
-                        if caller_is_huge {
-                            if ((c_cost.hot_returning_calls == 0 && c_eff <= 24) || is_tiny_always_fast) && caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = 3
-                            }
+                    } else if is_tier0_always {
+                        elig = true
+                        prio = 3
+                        exempt_g = true
+                    } else if is_tier1_leaf {
+                        elig = true
+                        prio = 3
+                        exempt_g = true
+                    } else if is_low_fanout_always {
+                        elig = true
+                        prio = 3
+                        cand_cap = if caller_is_large && in_loop { large_loop_cap } else { growth_cap }
+                    } else if is_med_loop_always {
+                        elig = true
+                        prio = 3
+                        if c_cost.has_sret && (caller_is_large || caller_is_huge) {
+                            let p25 = (init_eff * 25) / 100
+                            let sret_cap: u64 = if p25 > 1200 { p25 } else { 1200 }
+                            cand_cap = if sret_cap > large_loop_cap { sret_cap } else { large_loop_cap }
                         } else if caller_is_large {
-                            let lim: u64 = if is_always { 140 } else if in_loop { 80 } else { 55 }
-                            if (c_cost.hot_returning_calls == 0 || is_tiny_always_fast || c_cost.is_tiny_tls_accessor) && c_eff <= lim && caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = if c_eff <= 24 { 3 } else if is_always { 2 } else { 1 }
+                            cand_cap = large_loop_cap
+                        }
+                    } else if is_always && c_eff > 100 {
+                        // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
+                        elig = false
+                    } else if caller_is_huge {
+                        elig = false
+                    } else if caller_is_large {
+                        let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && c_eff <= 65
+                        let ok_tiny_hint = is_hint && !is_no_clone && c_eff <= 24 && c_cost.hot_returning_calls <= 1
+                        let ok_loop_hint = in_loop && is_hint && !is_no_clone && c_eff <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                        let ok_zero_small = !is_no_clone && c_cost.hot_returning_calls == 0 && c_eff <= (if in_loop { 80 } else { 55 })
+                        if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small {
+                            elig = true
+                            prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint { 2 } else { 1 }
+                            cand_cap = if ok_loop_leaf {
+                                let p25 = (init_eff * 25) / 100
+                                if p25 > large_loop_cap { p25 } else { large_loop_cap }
+                            } else {
+                                large_loop_cap
                             }
-                        } else if is_single_internal {
-                            let single_cap: u64 = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
-                            if caller_growth[fi] + g_cost <= single_cap {
-                                elig = true
-                                prio = 4
-                                chosen_single = true
-                            }
-                        } else if (c_cost.hot_returning_calls == 0 && c_eff <= 24) || c_cost.is_tiny_tls_accessor || is_tiny_always_fast {
-                            if caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = 3
-                            }
-                        } else if is_always && (
-                            (c_eff <= 160 && c_cost.hot_returning_calls == 0)
-                            || (c_eff <= 260 && c_cost.hot_returning_calls == 0 && distinct_callers[cidx] <= 4 && (c_cost.has_sret || in_loop))
-                            || (c_eff <= 60 && c_cost.hot_returning_calls <= 2)
-                            || (c_eff <= 140 && c_cost.non_tail_hot_calls <= 1 && c_cost.hot_returning_calls <= 2)
-                            || (wrapper_specialized[fi] && c_eff <= 240 && c_cost.hot_returning_calls <= 2)
+                        }
+                    } else if is_single_internal {
+                        cand_cap = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
+                        elig = true
+                        prio = 4
+                        chosen_single = true
+                    } else if !is_no_clone {
+                        if is_hint && (
+                            ((in_loop || call_sites[cidx] == 1) && c_eff <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
+                            || (c_eff <= 120 && c_cost.hot_returning_calls <= 2)
                         ) {
-                            if caller_growth[fi] + g_cost <= growth_cap {
-                                elig = true
-                                prio = 2
-                            }
-                        } else if !is_no_clone {
+                            elig = true
+                            prio = 2
+                        } else {
                             let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
                                 && c_eff <= (if in_loop { 110 } else { 65 })
-                            if ok_tail_fast && caller_growth[fi] + g_cost <= growth_cap {
+                            if ok_tail_fast {
                                 elig = true
                                 prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                             } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || c_eff > 35) && init_eff > 80 && m.funcs[fi].has_loops {
@@ -5103,97 +5358,163 @@ priv fn inline_module_with_hints(
                                 } else {
                                     35
                                 }
-                                if c_eff <= lim && caller_growth[fi] + g_cost <= growth_cap {
+                                if c_eff <= lim {
                                     elig = true
                                     prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                                 }
                             }
                         }
                     }
-
-                    if !elig {
-                        continue
-                    }
-                    let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always)
-                    if best_call != INVALID_ID && (prio < best_prio || (prio == best_prio && score <= best_score)) {
-                        continue
-                    }
-                    let argc = m.funcs[fi].arg1[idx]
-                    let pcnt = func_param_count(m.funcs[cidx])
-                    if pcnt > argc {
-                        continue
-                    }
-                    let max_er = call_max_extract_idx(m.funcs[fi], idx.to_u32())
-                    if !callee_is_inline_safe(m.funcs[cidx], sig_to_fn, cfi, argc, m.funcs[fi].tys[idx], max_er) {
-                        continue
-                    }
-                    best_call = idx.to_u32()
-                    best_callee = cfi
-                    best_prio = prio
-                    best_score = score
-                    best_is_spec = is_spec
-                    best_is_move = chosen_move
-                    best_is_single = chosen_single
-                    best_is_always = is_always
                 }
-
-                if best_call == INVALID_ID {
-                    break
+                if !elig {
+                    continue
                 }
-                let bc = best_callee.to_u64()
-                let bc_always = best_is_always
-                let bc_multi_blk = m.funcs[bc].blocks.len() > 1
-                let added = opt_inline_growth_cost(fn_cost[bc], bc_always)
-                let added_ab = fn_cost[bc].alloca_bytes
-                let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
-                let ok = inline_call_site(mut caller, best_call, m.funcs[bc])
-                if ok {
-                    rec_alloca_added[fi] += added_ab
-                    caller_growth[fi] += added
-                    if bc_multi_blk {
-                        cold_dirty = true
+                if !exempt_g && caller_growth[fi] + g_cost > cand_cap {
+                    continue
+                }
+                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always, is_hint)
+                cands.push(OptInlineCand {
+                    call_id: idx.to_u32(),
+                    callee_fi: cfi,
+                    prio: prio,
+                    score: score,
+                    g_cost: g_cost,
+                    raw_ops: callee_raw,
+                    alloca_bytes: c_cost.alloca_bytes,
+                    growth_cap: cand_cap,
+                    is_spec: is_spec,
+                    is_move: chosen_move,
+                    is_stamped_move: chosen_stamped_move,
+                    is_single: chosen_single,
+                    is_always: is_always,
+                    exempt_growth: exempt_g,
+                })
+            }
+
+            let per_fn_inlines: u32 = 0
+            let did_specialize = false
+            if !cands.is_empty() {
+                if cands.len() > 1 {
+                    cands.sort_by { a, b =>
+                        if a.prio > b.prio {
+                            .Less
+                        } else if a.prio < b.prio {
+                            .Greater
+                        } else if a.score > b.score {
+                            .Less
+                        } else if a.score < b.score {
+                            .Greater
+                        } else if a.call_id < b.call_id {
+                            .Less
+                        } else if a.call_id > b.call_id {
+                            .Greater
+                        } else {
+                            .Equal
+                        }
                     }
-                    if best_is_spec {
-                        wrapper_specialized[fi] = true
+                }
+                let batch: Vec<OptInlineCand> = []
+                let est_raw = cur_n
+                for ci in 0..cands.len() {
+                    if batch.len() >= 128 {
+                        break
+                    }
+                    let c = cands[ci]
+                    let cidx = c.callee_fi.to_u64()
+                    if c.is_move && move_done[cidx] != 0 && !c.is_stamped_move {
+                        continue
+                    }
+                    if c.is_single && single_done[cidx] != 0 {
+                        continue
+                    }
+                    let c_cost = fn_cost[cidx]
+                    let is_ov_leaf = c_cost.eff_ops <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                    if est_raw + c.raw_ops > 24000 {
+                        if !(is_ov_leaf && oversize_used[fi] + c.raw_ops <= oversize_cap[fi]) {
+                            continue
+                        }
+                    }
+                    if caller_rec && (c.alloca_bytes > 256 || rec_alloca_added[fi] + c.alloca_bytes > 512) {
+                        continue
+                    }
+                    if !c.exempt_growth && caller_growth[fi] + c.g_cost > c.growth_cap {
+                        continue
+                    }
+                    let idx_u = c.call_id.to_u64()
+                    let argc = m.funcs[fi].arg1[idx_u]
+                    if func_param_count(m.funcs[cidx]) > argc {
+                        continue
+                    }
+                    let max_er = call_max_extract_idx(m.funcs[fi], c.call_id)
+                    if !callee_is_inline_safe(m.funcs[cidx], sig_to_fn, c.callee_fi, argc, m.funcs[fi].tys[idx_u], max_er) {
+                        continue
+                    }
+                    if est_raw + c.raw_ops > 24000 {
+                        oversize_used[fi] += c.raw_ops
+                    }
+                    est_raw += c.raw_ops
+                    rec_alloca_added[fi] += c.alloca_bytes
+                    if !c.exempt_growth {
+                        caller_growth[fi] += c.g_cost
+                    }
+                    if c.is_move {
+                        move_done[cidx] = 1
+                    }
+                    if c.is_single {
+                        single_done[cidx] = 1
+                    }
+                    if c.is_spec || caller_cold_tiny {
+                        if c.is_spec {
+                            wrapper_specialized[fi] = true
+                        }
                         did_specialize = true
                     }
-                    if best_is_move {
-                        move_done[bc] = 1
+                    batch.push(c)
+                    if c.is_spec {
+                        break
                     }
-                    if best_is_single {
-                        single_done[bc] = 1
+                }
+                if !batch.is_empty() {
+                    if batch.len() > 1 {
+                        batch.sort_by { a, b =>
+                            if a.call_id < b.call_id { .Less } else if a.call_id > b.call_id { .Greater } else { .Equal }
+                        }
                     }
-                    // Propagate callee's planner-approved imported edges into caller `fi` so top-down
-                    // same-shard inlining never orphans an approved imported callee (e.g. find_last32 -> match32_any)!
-                    // Never leak `LTO_EDGE_SPECIALIZE` approvals to non-wrapper callers!
-                    let bc_edges = caller_approved[bc].len()
-                    for ek_i in 0..bc_edges {
-                        let (imp_fi, imp_ek) = caller_approved[bc][ek_i]
-                        if imp_fi.to_u64() != fi {
-                            if imp_ek == LTO_EDGE_SPECIALIZE && !init_is_wrapper[fi] {
-                                continue
+                    let b_calls: Vec<u32> = Vec.with_capacity(batch.len())
+                    let b_callees: Vec<u32> = Vec.with_capacity(batch.len())
+                    for bi in 0..batch.len() {
+                        b_calls.push(batch[bi].call_id)
+                        b_callees.push(batch[bi].callee_fi)
+                    }
+                    let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
+                    let done_n = inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    m.funcs[fi] = caller
+                    if done_n > 0 {
+                        per_fn_inlines = done_n
+                        stats.calls_inlined += done_n.to_u64()
+                        round_inlined = true
+                        for bi in 0..batch.len() {
+                            let bc = batch[bi].callee_fi.to_u64()
+                            if bc < imported_flags.len() && imported_flags[bc] != 0 {
+                                cross_inlines += 1
                             }
-                            let nkey = (fi << 32) | imp_fi.to_u64()
-                            if !local_approved.contains(nkey) {
-                                let inherit_ek: u8 = if imp_ek == LTO_EDGE_MOVE { LTO_EDGE_CLONE } else { imp_ek }
-                                local_approved.insert(nkey, inherit_ek)
-                                caller_approved[fi].push((imp_fi, inherit_ek))
+                            let bc_edges = caller_approved[bc].len()
+                            for ek_i in 0..bc_edges {
+                                let (imp_fi, imp_ek) = caller_approved[bc][ek_i]
+                                if imp_fi.to_u64() != fi {
+                                    if imp_ek == LTO_EDGE_SPECIALIZE && !init_is_wrapper[fi] {
+                                        continue
+                                    }
+                                    let nkey = (fi << 32) | imp_fi.to_u64()
+                                    if !local_approved.contains(nkey) {
+                                        let inherit_ek: u8 = if imp_ek == LTO_EDGE_MOVE { LTO_EDGE_CLONE } else { imp_ek }
+                                        local_approved.insert(nkey, inherit_ek)
+                                        caller_approved[fi].push((imp_fi, inherit_ek))
+                                    }
+                                }
                             }
                         }
                     }
-                    stats.calls_inlined += 1
-                    if bc < imported_flags.len() && imported_flags[bc] != 0 {
-                        cross_inlines += 1
-                    }
-                    round_inlined = true
-                    per_fn_inlines += 1
-                } else {
-                    m.funcs[fi] = caller
-                    break
-                }
-                m.funcs[fi] = caller
-                if best_is_spec {
-                    break
                 }
             }
 
@@ -5209,21 +5530,34 @@ priv fn inline_module_with_hints(
                 if did_specialize && !caller.slots.is_empty() {
                     let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 }
-                // Always refresh `fn_cost[fi]` immediately so later callers in the same round
+                // Always refresh `fn_cost[fi]` & cached `cold_blks` immediately so later callers in the same round
                 // see updated `eff_ops` & `alloca_bytes` (prevents exponential blowup!).
-                let updated_cost = opt_compute_func_cost(m, caller)
+                let updated_cb = opt_compute_cold_blocks(m, caller)
+                let updated_cost = opt_compute_func_cost_with_cold(m, caller, updated_cb.view_of())
                 if did_specialize {
                     let post_eff = updated_cost.eff_ops.to_u64()
                     caller_growth[fi] = if post_eff > init_eff { post_eff - init_eff } else { 0 }
                 }
                 fn_cost[fi] = updated_cost
+                cold_blks_cache[fi] = move updated_cb
+                loop_dirty[fi] = true
+                fn_quiescent[fi] = false
+                if call_sites[fi] > 0 {
+                    this_round_callee_changed = true
+                }
+                sites_dirty = true
                 m.funcs[fi] = caller
+            } else if !wrappers_only {
+                fn_quiescent[fi] = true
             }
         }
+        prev_callee_changed = this_round_callee_changed
         if !round_inlined && !wrappers_only {
             break
         }
     }
+    // Strip transient per-callsite ThinLTO approval bits so downstream IR/codegen is completely clean.
+    strip_module_lto_call_flags(mut m)
     cross_inlines
 }
 
@@ -5281,14 +5615,620 @@ priv fn callee_is_inline_safe(callee: Func, sig_to_fn: Vec<u32>, callee_fi: u32,
     true
 }
 
+/// In-splicer fail-closed H1 safety invariant enforced directly inside `inline_call_site`
+/// and `inline_call_sites_batch` so no caller can ever bypass parameter-count,
+/// parameter-type, FrameAddr, or return-arity / ExtractResult-type checks.
+priv fn splicer_site_is_safe(
+    caller_tys: [Ty],
+    callee: Func,
+    call_args: [u32],
+    call_ty: Ty,
+    er_insts: [u32],
+    er_indices: [u32],
+    ret_slots_needed: u64,
+) -> bool {
+    if callee.blocks.is_empty() {
+        return false
+    }
+    let call_argc = call_args.len()
+    if func_param_count(callee).to_u64() > call_argc {
+        return false
+    }
+    for i in 0..callee.ops.len() {
+        let op = callee.ops[i]
+        if op == Op.Param {
+            let pidx = callee.arg0[i].to_u64()
+            if pidx >= call_argc {
+                return false
+            }
+            let arg_id = call_args[pidx].to_u64()
+            if arg_id >= caller_tys.len() || caller_tys[arg_id] != callee.tys[i] {
+                return false
+            }
+        } else if op == Op.Intr {
+            if arch_intr_from_u32(callee.arg0[i]) == ArchIntr.FrameAddr {
+                return false
+            }
+        } else if op == Op.Ret {
+            let a0 = callee.arg0[i]
+            let a1 = callee.arg1[i]
+            let r_arity: u64 = if a0 == INVALID_ID {
+                0
+            } else if a1 == INVALID_ID || a1 == 1 {
+                1
+            } else {
+                a1.to_u64()
+            }
+            if a1 != INVALID_ID && a1 > 1 && a0.to_u64() + r_arity > callee.aux_pool.len() {
+                return false
+            }
+            if ret_slots_needed > 0 {
+                if r_arity < ret_slots_needed {
+                    return false
+                }
+                if call_ty != Ty.Void {
+                    let first_v = if a1 == INVALID_ID || a1 == 1 { a0 } else { callee.aux_pool[a0.to_u64()] }
+                    if first_v.to_u64() >= callee.tys.len() || callee.tys[first_v.to_u64()] != call_ty {
+                        return false
+                    }
+                }
+                for k in 0..er_insts.len() {
+                    let rslot = er_indices[k].to_u64()
+                    let rv_id = if a1 == INVALID_ID || a1 == 1 { a0 } else { callee.aux_pool[a0.to_u64() + rslot] }
+                    let eri = er_insts[k].to_u64()
+                    if rv_id.to_u64() >= callee.tys.len() || eri >= caller_tys.len() || callee.tys[rv_id.to_u64()] != caller_tys[eri] {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Batch-splice multiple distinct callsites (`site_calls` sorted in ascending order) into `caller`
+/// with a SINGLE `extract_blk_insts` and a SINGLE `compact_func` pass (eliminates O(K * N) compaction!).
+priv fn inline_call_sites_batch(
+    mut caller: Func,
+    site_calls: [u32],
+    site_callees: [u32],
+    funcs: [Func],
+) -> u32 {
+    let k_sites = site_calls.len()
+    if k_sites == 0 {
+        return 0
+    }
+    if k_sites == 1 {
+        let ok = inline_call_site(mut caller, site_calls[0], funcs[site_callees[0].to_u64()])
+        return if ok { 1 } else { 0 }
+    }
+
+    let orig_n = caller.ops.len()
+    let blk_insts = extract_blk_insts(caller)
+    let val_fwd = Vec.filled<u32>(orig_n + 32, INVALID_ID)
+    let next_reg = func_max_region(caller)
+
+    // Pre-index all ExtractResult users of original calls ONCE in O(orig_n)!
+    let er_by_call: Map<u32, Vec<u32>> = Map.new()
+    for i in 0..orig_n {
+        if caller.ops[i] == Op.ExtractResult {
+            let prod = caller.arg0[i]
+            if er_by_call.lookup(prod) is .Some(v) {
+                let list = v
+                list.push(i.to_u32())
+                er_by_call.insert(prod, move list)
+            } else {
+                er_by_call.insert(prod, [i.to_u32()])
+            }
+        }
+    }
+
+    let done_cnt: u32 = 0
+    for si in 0..k_sites {
+        let call_id = site_calls[si]
+        let cid = call_id.to_u64()
+        if cid >= orig_n || (caller.ops[cid] != Op.Call && caller.ops[cid] != Op.TailCall) || (caller.flags[cid] & INST_DEAD) != 0 {
+            continue
+        }
+        let callee_idx = site_callees[si].to_u64()
+        if callee_idx >= funcs.len() {
+            continue
+        }
+        let callee = funcs[callee_idx]
+        let call_blk = caller.inst_block[cid]
+        let call_blk_u = call_blk.to_u64()
+        let call_ld = caller.blocks[call_blk_u].loop_depth
+        let call_ty = caller.tys[cid]
+        let call_argc = caller.arg1[cid].to_u64()
+        let call_ax = caller.aux[cid].to_u64()
+        if call_argc > 0 && call_ax + call_argc > caller.aux_pool.len() {
+            continue
+        }
+
+        let call_args: Vec<u32> = Vec.with_capacity<u32>(call_argc)
+        let vf_n = val_fwd.len()
+        for k in 0..call_argc {
+            let v = caller.aux_pool[call_ax + k]
+            let steps: u64 = 0
+            while v.to_u64() < vf_n && val_fwd[v.to_u64()] != INVALID_ID && steps < vf_n {
+                let nxt = val_fwd[v.to_u64()]
+                if nxt == v {
+                    break
+                }
+                v = nxt
+                steps += 1
+            }
+            call_args.push(v)
+        }
+
+        let max_er_idx: u32 = call_max_extract_idx(caller, call_id)
+        let er_insts: Vec<u32> = []
+        let er_indices: Vec<u32> = []
+        if er_by_call.lookup(call_id) is .Some(ers) {
+            for k in 0..ers.len() {
+                let eri = ers[k]
+                let ri = caller.arg1[eri.to_u64()]
+                er_insts.push(eri)
+                er_indices.push(ri)
+                if ri > max_er_idx {
+                    max_er_idx = ri
+                }
+            }
+        }
+        let ret_slots_needed: u64 = if call_ty == Ty.Void && er_insts.is_empty() { 0 } else { max_er_idx.to_u64() + 1 }
+        if !splicer_site_is_safe(
+            caller.tys.view_of(),
+            callee,
+            call_args.view_of(),
+            call_ty,
+            er_insts.view_of(),
+            er_indices.view_of(),
+            ret_slots_needed,
+        ) {
+            continue
+        }
+
+        // 1. Copy callee consts, vconsts, sym_names, and slots (giving fresh unique regions!)
+        let const_map = Vec.filled<u32>(callee.consts.len(), 0)
+        for i in 0..callee.consts.len() {
+            const_map[i] = func_add_const(mut caller, callee.consts[i])
+        }
+        let vconst_map = Vec.filled<u32>(callee.vconsts.len(), 0)
+        if !callee.vconsts.is_empty() {
+            let base_vc = caller.vconsts.len().to_u32()
+            for i in 0..callee.vconsts.len() {
+                vconst_map[i] = base_vc + i.to_u32()
+                caller.vconsts.push(callee.vconsts[i])
+            }
+        }
+        let sym_map = Vec.filled<u32>(callee.sym_names.len(), 0)
+        for i in 0..callee.sym_names.len() {
+            sym_map[i] = func_add_sym(mut caller, callee.sym_names[i])
+        }
+
+        let slot_map = Vec.filled<u32>(callee.slots.len(), 0)
+        let callee_slot_reg_old: Vec<u16> = []
+        let callee_slot_reg_new: Vec<u16> = []
+        for sli in 0..callee.slots.len() {
+            let sl = callee.slots[sli]
+            let new_r: u16 = if sl.region_id != REGION_GLOBAL && sl.region_id != REGION_RODATA && next_reg < 65534 {
+                next_reg += 1
+                callee_slot_reg_old.push(sl.region_id)
+                callee_slot_reg_new.push(next_reg)
+                next_reg
+            } else {
+                REGION_GLOBAL
+            }
+            slot_map[sli] = func_add_slot(mut caller, sl.size, sl.align, new_r)
+            caller.slots[slot_map[sli].to_u64()].escaped = sl.escaped
+        }
+
+        // 2. Split current `call_blk` -> `(call_blk, cont_blk)` and update `inst_block` for cont_list!
+        let cont_blk = blk_insts.len().to_u32()
+        let cont_list: Vec<u32> = []
+        let pre_list: Vec<u32> = []
+        let seen_call = false
+        for k in 0..blk_insts[call_blk_u].len() {
+            let id = blk_insts[call_blk_u][k]
+            if id == call_id {
+                seen_call = true
+                caller.flags[cid] = caller.flags[cid] | INST_DEAD
+            } else if !seen_call {
+                pre_list.push(id)
+            } else {
+                cont_list.push(id)
+                caller.inst_block[id.to_u64()] = cont_blk
+            }
+        }
+        blk_insts[call_blk_u] = pre_list
+        blk_insts.push(cont_list)
+        caller.blocks.push(Block {
+            inst_start: 0
+            inst_len: 0
+            succ0: INVALID_ID
+            succ1: INVALID_ID
+            loop_depth: call_ld
+            is_loop_hdr: false
+            is_cold: false
+        })
+
+        // Update Phi incoming blocks in original successors of `call_blk` (found from cont_blk's terminator!):
+        let cont_u = cont_blk.to_u64()
+        let cont_len = blk_insts[cont_u].len()
+        if cont_len > 0 {
+            let term = blk_insts[cont_u][cont_len - 1].to_u64()
+            let old_succs: Vec<u32> = []
+            match caller.ops[term] {
+                Op.Br => {
+                    old_succs.push(caller.arg0[term])
+                }
+                Op.CondBr => {
+                    old_succs.push(caller.arg1[term])
+                    let fblk = caller.aux[term]
+                    if fblk != caller.arg1[term] {
+                        old_succs.push(fblk)
+                    }
+                }
+                Op.Switch => {
+                    old_succs.push(caller.arg1[term])
+                    let sw_ax = caller.aux[term].to_u64()
+                    let ncases = caller.aux_pool[sw_ax].to_u64()
+                    for ci_k in 0..ncases {
+                        old_succs.push(caller.aux_pool[sw_ax + 1 + ci_k * 2 + 1])
+                    }
+                }
+                _ => {}
+            }
+            for sbi in 0..old_succs.len() {
+                let sb = old_succs[sbi].to_u64()
+                if sb < blk_insts.len() {
+                    let sb_list = blk_insts[sb]
+                    for k in 0..sb_list.len() {
+                        let pid = sb_list[k].to_u64()
+                        if caller.ops[pid] == Op.Phi {
+                            let np = caller.arg0[pid].to_u64()
+                            let pax = caller.aux[pid].to_u64()
+                            for j in 0..np {
+                                if caller.aux_pool[pax + j * 2] == call_blk {
+                                    caller.aux_pool[pax + j * 2] = cont_blk
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Allocate callee blocks
+        let callee_nb = callee.blocks.len()
+        let callee_blk_base = blk_insts.len().to_u32()
+        for _ in 0..callee_nb {
+            blk_insts.push([])
+            caller.blocks.push(Block {
+                inst_start: 0
+                inst_len: 0
+                succ0: INVALID_ID
+                succ1: INVALID_ID
+                loop_depth: call_ld
+                is_loop_hdr: false
+                is_cold: false
+            })
+        }
+
+        let br_entry = raw_emit(mut caller, call_blk, Op.Br, Ty.Void, callee_blk_base, INVALID_ID, INVALID_ID)
+        blk_insts[call_blk_u].push(br_entry)
+
+        // 3. Pass 1 over callee instructions
+        let cn = callee.ops.len()
+        let c_inst_map = Vec.filled<u32>(cn, INVALID_ID)
+        let ret_blks: Vec<u32> = []
+        let ret_vals: Vec<Vec<u32>> = []
+
+        for cbi in 0..callee_nb {
+            let dst_blk = callee_blk_base + cbi.to_u32()
+            let dst_bi = dst_blk.to_u64()
+            let cb = callee.blocks[cbi]
+            let start = cb.inst_start.to_u64()
+            let end = start + cb.inst_len.to_u64()
+            for cidx in start..end {
+                let op = callee.ops[cidx]
+                if op == Op.Param {
+                    c_inst_map[cidx] = call_args[callee.arg0[cidx].to_u64()]
+                    continue
+                }
+                if op == Op.Ret {
+                    ret_blks.push(dst_blk)
+                    let rv: Vec<u32> = []
+                    let a0 = callee.arg0[cidx]
+                    let a1 = callee.arg1[cidx]
+                    if a0 != INVALID_ID {
+                        if a1 == INVALID_ID || a1 == 1 {
+                            rv.push(a0)
+                        } else if a1 > 1 {
+                            for k in 0..a1.to_u64() {
+                                rv.push(callee.aux_pool[a0.to_u64() + k])
+                            }
+                        }
+                    }
+                    ret_vals.push(rv)
+                    let br = raw_emit(mut caller, dst_blk, Op.Br, Ty.Void, cont_blk, INVALID_ID, INVALID_ID)
+                    blk_insts[dst_bi].push(br)
+                    continue
+                }
+                let emit_op = if op == Op.TailCall { Op.Call } else { op }
+                let nid = raw_emit(mut caller, dst_blk, emit_op, callee.tys[cidx], callee.arg0[cidx], callee.arg1[cidx], callee.aux[cidx])
+                let cflg = callee.flags[cidx] & ((INST_TAIL | INST_MUSTTAIL) ^ 0xffff)
+                if emit_op == Op.Call || emit_op == Op.TailCall {
+                    let cek = inst_call_lto_edge(cflg)
+                    if cek == LTO_EDGE_SPECIALIZE {
+                        cflg = inst_call_with_lto_edge(cflg, 0)
+                    } else if cek == LTO_EDGE_MOVE {
+                        cflg = inst_call_with_lto_edge(cflg, LTO_EDGE_CLONE)
+                    }
+                }
+                caller.flags[nid.to_u64()] = cflg
+                let cr = callee.regions[cidx]
+                let nr: u16 = if cr == REGION_RODATA {
+                    REGION_RODATA
+                } else {
+                    let found: u16 = REGION_GLOBAL
+                    for ri in 0..callee_slot_reg_old.len() {
+                        if callee_slot_reg_old[ri] == cr {
+                            found = callee_slot_reg_new[ri]
+                            break
+                        }
+                    }
+                    found
+                }
+                caller.regions[nid.to_u64()] = nr
+                caller.scopes[nid.to_u64()] = alias_scope_empty()
+                caller.facts[nid.to_u64()] = callee.facts[cidx]
+                c_inst_map[cidx] = nid
+                blk_insts[dst_bi].push(nid)
+            }
+        }
+
+        // 4. Pass 2 over cloned callee instructions
+        for cidx in 0..cn {
+            let op = callee.ops[cidx]
+            if op == Op.Param || op == Op.Ret {
+                continue
+            }
+            let nid = c_inst_map[cidx].to_u64()
+            let oa0 = callee.arg0[cidx]
+            let oa1 = callee.arg1[cidx]
+            let oax = callee.aux[cidx]
+            match op {
+                Op.Const | Op.FConst => { caller.arg0[nid] = const_map[oa0.to_u64()] }
+                Op.VConst => { caller.arg0[nid] = vconst_map[oa0.to_u64()] }
+                Op.SlotAddr => { caller.arg0[nid] = slot_map[oa0.to_u64()] }
+                Op.GlobalAddr | Op.TlsAddr => { caller.arg0[nid] = sym_map[oa0.to_u64()] }
+                Op.Fence | Op.Unreachable => {}
+                Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load | Op.ExtractResult => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                }
+                Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.ICmp | Op.FCmp | Op.Store | Op.PtrAdd | Op.AtomicRmw | Op.VExtract => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = c_inst_map[oa1.to_u64()]
+                }
+                Op.Select => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = c_inst_map[oa1.to_u64()]
+                    caller.aux[nid] = c_inst_map[oax.to_u64()]
+                }
+                Op.CmpXchg => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = c_inst_map[oa1.to_u64()]
+                    let nax = caller.aux_pool.len().to_u32()
+                    caller.aux_pool.push(c_inst_map[callee.aux_pool[oax.to_u64()].to_u64()])
+                    caller.aux_pool.push(callee.aux_pool[oax.to_u64() + 1])
+                    caller.aux_pool.push(callee.aux_pool[oax.to_u64() + 2])
+                    caller.aux[nid] = nax
+                }
+                Op.VInsert => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = c_inst_map[oa1.to_u64()]
+                    let nax = caller.aux_pool.len().to_u32()
+                    caller.aux_pool.push(c_inst_map[callee.aux_pool[oax.to_u64()].to_u64()])
+                    caller.aux_pool.push(callee.aux_pool[oax.to_u64() + 1])
+                    caller.aux[nid] = nax
+                }
+                Op.VShuffle => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = c_inst_map[oa1.to_u64()]
+                    let nax = caller.aux_pool.len().to_u32()
+                    let mlen = callee.aux_pool[oax.to_u64()]
+                    caller.aux_pool.push(mlen)
+                    caller.aux_pool.push(callee.aux_pool[oax.to_u64() + 1])
+                    for k in 0..mlen.to_u64() {
+                        caller.aux_pool.push(callee.aux_pool[oax.to_u64() + 2 + k])
+                    }
+                    caller.aux[nid] = nax
+                }
+                Op.Intr | Op.Call | Op.TailCall => {
+                    if oa1 > 0 {
+                        let nax = caller.aux_pool.len().to_u32()
+                        for k in 0..oa1.to_u64() {
+                            caller.aux_pool.push(c_inst_map[callee.aux_pool[oax.to_u64() + k].to_u64()])
+                        }
+                        caller.aux[nid] = nax
+                    } else {
+                        caller.aux[nid] = INVALID_ID
+                    }
+                }
+                Op.IndirectCall => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    let nax = caller.aux_pool.len().to_u32()
+                    caller.aux_pool.push(callee.aux_pool[oax.to_u64()])
+                    for k in 0..oa1.to_u64() {
+                        caller.aux_pool.push(c_inst_map[callee.aux_pool[oax.to_u64() + 1 + k].to_u64()])
+                    }
+                    caller.aux[nid] = nax
+                }
+                Op.Phi => {
+                    let nax = caller.aux_pool.len().to_u32()
+                    for k in 0..oa0.to_u64() {
+                        let pb = callee.aux_pool[oax.to_u64() + k * 2] + callee_blk_base
+                        let pv = c_inst_map[callee.aux_pool[oax.to_u64() + k * 2 + 1].to_u64()]
+                        caller.aux_pool.push(pb)
+                        caller.aux_pool.push(pv)
+                    }
+                    caller.aux[nid] = if oa0 > 0 { nax } else { INVALID_ID }
+                }
+                Op.Br => { caller.arg0[nid] = oa0 + callee_blk_base }
+                Op.CondBr => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = oa1 + callee_blk_base
+                    caller.aux[nid] = oax + callee_blk_base
+                }
+                Op.Switch => {
+                    caller.arg0[nid] = c_inst_map[oa0.to_u64()]
+                    caller.arg1[nid] = oa1 + callee_blk_base
+                    let nax = caller.aux_pool.len().to_u32()
+                    let ncases = callee.aux_pool[oax.to_u64()]
+                    caller.aux_pool.push(ncases)
+                    for k in 0..ncases.to_u64() {
+                        let cidx_m = const_map[callee.aux_pool[oax.to_u64() + 1 + k * 2].to_u64()]
+                        let tgt = callee.aux_pool[oax.to_u64() + 1 + k * 2 + 1] + callee_blk_base
+                        caller.aux_pool.push(cidx_m)
+                        caller.aux_pool.push(tgt)
+                    }
+                    caller.aux[nid] = nax
+                }
+                Op.Param | Op.Ret => { assert false }
+            }
+        }
+
+        // 5. Wire return value(s) in cont_blk
+        while val_fwd.len() < caller.ops.len() + ret_slots_needed + 4 {
+            val_fwd.push(INVALID_ID)
+        }
+        let cont_prefix: Vec<u32> = []
+        if ret_slots_needed > 0 {
+            if ret_blks.is_empty() {
+                let c0 = func_add_const(mut caller, 0)
+                if call_ty != Ty.Void {
+                    let zop = if call_ty == Ty.F32 || call_ty == Ty.F64 { Op.FConst } else { Op.Const }
+                    let z0 = raw_emit(mut caller, cont_blk, zop, call_ty, c0, INVALID_ID, INVALID_ID)
+                    while val_fwd.len() <= z0.to_u64() { val_fwd.push(INVALID_ID) }
+                    cont_prefix.push(z0)
+                    val_fwd[cid] = z0
+                }
+                for k in 0..er_insts.len() {
+                    let eri = er_insts[k].to_u64()
+                    let ety = caller.tys[eri]
+                    let zop = if ety == Ty.F32 || ety == Ty.F64 { Op.FConst } else { Op.Const }
+                    let ze = raw_emit(mut caller, cont_blk, zop, ety, c0, INVALID_ID, INVALID_ID)
+                    while val_fwd.len() <= ze.to_u64() { val_fwd.push(INVALID_ID) }
+                    cont_prefix.push(ze)
+                    val_fwd[eri] = ze
+                    caller.flags[eri] = caller.flags[eri] | INST_DEAD
+                }
+            } else if ret_blks.len() == 1 {
+                let rv = ret_vals[0]
+                if call_ty != Ty.Void && !rv.is_empty() {
+                    val_fwd[cid] = c_inst_map[rv[0].to_u64()]
+                }
+                for k in 0..er_insts.len() {
+                    let eri = er_insts[k].to_u64()
+                    let rslot = er_indices[k].to_u64()
+                    if rslot < rv.len() {
+                        val_fwd[eri] = c_inst_map[rv[rslot].to_u64()]
+                        caller.flags[eri] = caller.flags[eri] | INST_DEAD
+                    }
+                }
+            } else {
+                let merged_vals: Vec<u32> = Vec.filled<u32>(ret_slots_needed, INVALID_ID)
+                for rs in 0..ret_slots_needed {
+                    let rty = if rs == 0 {
+                        call_ty
+                    } else {
+                        let v0 = ret_vals[0][rs].to_u64()
+                        callee.tys[v0]
+                    }
+                    let ax = caller.aux_pool.len().to_u32()
+                    for ri in 0..ret_blks.len() {
+                        caller.aux_pool.push(ret_blks[ri])
+                        caller.aux_pool.push(c_inst_map[ret_vals[ri][rs].to_u64()])
+                    }
+                    let pid = raw_emit(mut caller, cont_blk, Op.Phi, rty, ret_blks.len().to_u32(), INVALID_ID, ax)
+                    while val_fwd.len() <= pid.to_u64() { val_fwd.push(INVALID_ID) }
+                    cont_prefix.push(pid)
+                    merged_vals[rs] = pid
+                }
+                if call_ty != Ty.Void {
+                    val_fwd[cid] = merged_vals[0]
+                }
+                for k in 0..er_insts.len() {
+                    let eri = er_insts[k].to_u64()
+                    let rslot = er_indices[k].to_u64()
+                    if rslot < ret_slots_needed {
+                        val_fwd[eri] = merged_vals[rslot]
+                        caller.flags[eri] = caller.flags[eri] | INST_DEAD
+                    }
+                }
+            }
+        }
+        if !cont_prefix.is_empty() {
+            let old_cont = blk_insts[cont_u].clone()
+            let merged_cont: Vec<u32> = Vec.with_capacity<u32>(cont_prefix.len() + old_cont.len())
+            for k in 0..cont_prefix.len() {
+                merged_cont.push(cont_prefix[k])
+            }
+            for k in 0..old_cont.len() {
+                merged_cont.push(old_cont[k])
+            }
+            blk_insts[cont_u] = merged_cont
+        }
+        if callee.has_loops {
+            caller.has_loops = true
+        }
+        done_cnt += 1
+    }
+
+    if done_cnt == 0 {
+        return 0
+    }
+
+    while val_fwd.len() < caller.ops.len() {
+        val_fwd.push(INVALID_ID)
+    }
+    // Path-compress `val_fwd` before compaction so every forwarding chain is guaranteed single-hop.
+    let vf_len = val_fwd.len()
+    for vi in 0..vf_len {
+        if val_fwd[vi] != INVALID_ID {
+            let root = val_fwd[vi]
+            let steps: u64 = 0
+            while root.to_u64() < vf_len && val_fwd[root.to_u64()] != INVALID_ID && steps < vf_len {
+                let nxt = val_fwd[root.to_u64()]
+                if nxt == root {
+                    break
+                }
+                root = nxt
+                steps += 1
+            }
+            val_fwd[vi] = root
+        }
+    }
+    let blk_keep = Vec.filled<u8>(blk_insts.len(), 1)
+    compact_func(mut caller, blk_insts, blk_keep, mut val_fwd)
+    done_cnt
+}
+
 /// Splice `callee` into `caller` at `call_id`.
 priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
     let cid = call_id.to_u64()
+    if cid >= caller.ops.len() || (caller.ops[cid] != Op.Call && caller.ops[cid] != Op.TailCall) || (caller.flags[cid] & INST_DEAD) != 0 {
+        return false
+    }
     let call_blk = caller.inst_block[cid]
     let call_blk_u = call_blk.to_u64()
     let call_ty = caller.tys[cid]
     let call_argc = caller.arg1[cid].to_u64()
     let call_ax = caller.aux[cid].to_u64()
+    if call_argc > 0 && call_ax + call_argc > caller.aux_pool.len() {
+        return false
+    }
 
     let call_args: Vec<u32> = Vec.with_capacity<u32>(call_argc)
     for k in 0..call_argc {
@@ -5296,7 +6236,7 @@ priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
     }
 
     // Find any ExtractResult users of `call_id` and max result index needed
-    let max_er_idx: u32 = 0
+    let max_er_idx: u32 = call_max_extract_idx(caller, call_id)
     let er_insts: Vec<u32> = []
     let er_indices: Vec<u32> = []
     for i in 0..caller.ops.len() {
@@ -5310,6 +6250,17 @@ priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
         }
     }
     let ret_slots_needed: u64 = if call_ty == Ty.Void && er_insts.is_empty() { 0 } else { max_er_idx.to_u64() + 1 }
+    if !splicer_site_is_safe(
+        caller.tys.view_of(),
+        callee,
+        call_args.view_of(),
+        call_ty,
+        er_insts.view_of(),
+        er_indices.view_of(),
+        ret_slots_needed,
+    ) {
+        return false
+    }
 
     // 1. Copy callee consts, vconsts, sym_names, and slots (giving fresh unique regions!)
     let const_map = Vec.filled<u32>(callee.consts.len(), 0)
@@ -5443,6 +6394,14 @@ priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
             let emit_op = if op == Op.TailCall { Op.Call } else { op }
             let nid = raw_emit(mut caller, dst_blk, emit_op, callee.tys[cidx], callee.arg0[cidx], callee.arg1[cidx], callee.aux[cidx])
             let cflg = callee.flags[cidx] & ((INST_TAIL | INST_MUSTTAIL) ^ 0xffff)
+            if emit_op == Op.Call || emit_op == Op.TailCall {
+                let cek = inst_call_lto_edge(cflg)
+                if cek == LTO_EDGE_SPECIALIZE {
+                    cflg = inst_call_with_lto_edge(cflg, 0)
+                } else if cek == LTO_EDGE_MOVE {
+                    cflg = inst_call_with_lto_edge(cflg, LTO_EDGE_CLONE)
+                }
+            }
             caller.flags[nid.to_u64()] = cflg
             // Remap region conservatively: only callee slot regions stay disjoint; RODATA stays RODATA
             let cr = callee.regions[cidx]

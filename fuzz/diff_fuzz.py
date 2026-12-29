@@ -1991,6 +1991,40 @@ def gen_thinlto_shards(seed: int) -> Dict[str, str]:
     i1_k1 = rng.randint(3, 97) | 1
     i1_k2 = rng.randint(11, 999)
 
+    # Wave J1-2 systematic adversarial patterns (C1, H2, M1, mixed ODR linkages):
+    # C1: strictly distinct per-shard sentinels for colliding `internal @priv_g` & `internal @priv_helper`
+    c1_priv_g = [rng.randint(1000, 99999) + i * 200000 for i in range(4)]
+    c1_salt = [rng.randint(11, 999) + i * 1009 for i in range(4)]
+    c1_p_bias = rng.randint(13, 997)
+    c1_odr_k = rng.randint(17, 999)
+    odr_link_pool = ["hidden", "weak_odr hidden"]
+    c1_p_link = rng.choice(odr_link_pool)
+    c1_r_link = rng.choice(odr_link_pool)
+    c1_odr_link = rng.choice(["weak_odr hidden", "linkonce_odr hidden"])
+    c1_r_attr = rng.choice(["alwaysinline", ""])
+    m1_odr_link = rng.choice(["weak_odr hidden", "linkonce_odr hidden"])
+
+    # H2: non-hint 2-constant-arg specialization template C calling single-use helper K (28..48 ops)
+    h2_mode = rng.choice([0, 1])
+    h2_bias_w = rng.randint(5, 500)
+    h2_bias_d = rng.randint(5, 500)
+    h2_k_steps = rng.randint(28, 48)
+    h2_k_lines = ["entry:", "  %pg = load i64, ptr @priv_g, align 8", "  %init = xor i64 %x, %pg"]
+    h2_prev = "%init"
+    for hi in range(h2_k_steps):
+        h2_cur = f"%hk{hi}"
+        hk_c = rng.randint(1, 31)
+        hk_op = rng.choice(["add", "xor", "sub"])
+        h2_k_lines.append(f"  {h2_cur} = {hk_op} i64 {h2_prev}, {hk_c}")
+        h2_prev = h2_cur
+    h2_k_lines.append(f"  ret i64 {h2_prev}")
+    h2_k_body = "\n".join(h2_k_lines)
+
+    # M1: chained pass-through batch inline (same-block + non-RPO out-of-order blocks)
+    m1_a_link = rng.choice(odr_link_pool)
+    m1_b_link = rng.choice(odr_link_pool)
+    m1_salt = rng.randint(7, 999)
+
     # Shared header for all shards
     hdr = f"""target datalayout = "{DATA_LAYOUT}"
 target triple = "{TARGET_TRIPLE}"
@@ -2047,6 +2081,11 @@ declare hidden fastcc void @i2_selfref_cap_prod(ptr sret([8 x i64]) align 8, i64
 declare hidden void @i2_mutate_cap_glob()
 declare hidden fastcc void @i2_moved_callee_prod(ptr sret([8 x i64]) align 8, i64)
 declare hidden i64 @i2_second_caller_s3(i64)
+declare hidden i64 @c1_p_leaf(i64)
+declare hidden i64 @c1_r_top(i64)
+declare hidden i64 @h2_tmpl_c(i64, i64, i64)
+declare hidden i64 @m1_id_a(i64)
+declare hidden i64 @m1_id_b(i64)
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
 declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
@@ -2164,9 +2203,67 @@ join:
 @g_arr_s0 = hidden constant [4 x i64] [i64 101, i64 202, i64 303, i64 404], align 8
 @g_ptr_off = internal constant ptr getelementptr inbounds ([4 x i64], ptr @g_arr_s0, i64 0, i64 2), align 8
 @.priv_k = private unnamed_addr constant i64 {priv_k[0]}, align 8
+@priv_g = internal constant i64 {c1_priv_g[0]}, align 8
 @int_var = internal global i64 {int_init[0]}, align 8
 @fn_table = internal constant [3 x ptr] [ptr @shard1_entry, ptr @shard2_entry, ptr @shard3_entry], align 8
 @.fmt = private unnamed_addr constant [{tlto_fmt_len} x i8] {tlto_fmt_lit}, align 1
+
+; Wave J1-2 Class C1: shard 0's own colliding internal @priv_helper + ODR leaf calling @c1_p_leaf
+define internal i64 @priv_helper(i64 %x) {{
+entry:
+  %g = load i64, ptr @priv_g, align 8
+  %a = add i64 %x, %g
+  %b = xor i64 %a, {c1_salt[0]}
+  ret i64 %b
+}}
+
+define {c1_odr_link} i64 @c1_odr_leaf(i64 %x) alwaysinline {{
+entry:
+  %p = call i64 @c1_p_leaf(i64 %x)
+  %r = xor i64 %p, {c1_odr_k}
+  ret i64 %r
+}}
+
+; Wave J1-2 Class H2: tiny specialization wrapper calling non-hint 2-const-arg template @h2_tmpl_c
+define hidden i64 @h2_wrap_w(i64 %x) noinline {{
+entry:
+  %r = call i64 @h2_tmpl_c(i64 %x, i64 {h2_mode}, i64 {h2_bias_w})
+  ret i64 %r
+}}
+
+; Wave J1-2 Class M1: same-shard pass-through + ODR pass-through + same-block & non-RPO out-of-order chained batch inline!
+define internal i64 @m1_id_local(i64 %x) alwaysinline {{
+entry:
+  ret i64 %x
+}}
+
+define {m1_odr_link} i64 @m1_id_odr(i64 %x) alwaysinline {{
+entry:
+  ret i64 %x
+}}
+
+define hidden i64 @m1_chained_caller(i64 %x, i64 %y) noinline {{
+entry:
+  ; Same-block 4-hop pass-through chain (cross-shard + ODR + local)
+  %s0 = call i64 @m1_id_a(i64 %x)
+  %s1 = call i64 @m1_id_b(i64 %s0)
+  %s2 = call i64 @m1_id_odr(i64 %s1)
+  %s3 = call i64 @m1_id_local(i64 %s2)
+  br label %late_def
+early_use:
+  ; Non-RPO out-of-order: %c1/%d1 have LOWER InstIds than %c2/%d2 yet consume them!
+  %c1 = call i64 @m1_id_a(i64 %c2)
+  %c0 = call i64 @m1_id_local(i64 %c1)
+  %d1 = call i64 @m1_id_b(i64 %d2)
+  %m0 = xor i64 %c0, %s3
+  %m1 = add i64 %m0, %d1
+  %out = xor i64 %m1, {m1_salt}
+  ret i64 %out
+late_def:
+  %c2 = call i64 @m1_id_b(i64 %y)
+  %d2 = call i64 @m1_id_a(i64 %x)
+  br label %early_use
+}}
 
 ; Colliding internal helper (same name in all 4 shards!)
 define internal i64 @colliding_helper(i64 %x) noinline {{
@@ -2294,6 +2391,23 @@ entry:
   %i1_m1 = xor i64 %i2_r55, %i2_rAA
   %i1_mix = xor i64 %i1_m0, %i1_m1
 
+  ; Wave J1-2 systematic checks: C1 (3-hop colliding private chain + ODR), H2 (spec template + single-use K), M1 (chained pass-through)
+  %c1_top = call i64 @c1_r_top(i64 %s)
+  %c1_odr = call i64 @c1_odr_leaf(i64 %s)
+  %c1_loc = call i64 @priv_helper(i64 %s)
+  %c1_g0 = load i64, ptr @priv_g, align 8
+  %c1_t0 = xor i64 %c1_top, %c1_odr
+  %c1_t1 = add i64 %c1_t0, %c1_loc
+  %r_c1 = xor i64 %c1_t1, %c1_g0
+
+  %h2_w = call i64 @h2_wrap_w(i64 %s)
+  %h2_d = call i64 @h2_tmpl_c(i64 %s, i64 {1 - h2_mode}, i64 {h2_bias_d})
+  %r_h2 = xor i64 %h2_w, %h2_d
+
+  %r_m1 = call i64 @m1_chained_caller(i64 %s, i64 %r_c1)
+  %j12_t0 = xor i64 %r_c1, %r_h2
+  %j12_mix = add i64 %j12_t0, %r_m1
+
   ; Global ctors accumulator
   %ctors = load i64, ptr @g_ctor_acc, align 8
 
@@ -2307,7 +2421,8 @@ entry:
   %a6 = xor i64 %a5, %ident_val
   %a7 = xor i64 %a6, %r_tls
   %a8 = xor i64 %a7, %i1_mix
-  %tot = add i64 %a8, %same_i64
+  %a9 = xor i64 %a8, %j12_mix
+  %tot = add i64 %a9, %same_i64
 
   %pr = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r0, i64 %s1, i64 %s2, i64 %s3, i64 %same_i64, i64 %r_tls, i64 %tot)
   %rc64 = and i64 %tot, 127
@@ -2321,6 +2436,7 @@ entry:
 ; Shard 1 (seed {seed})
 @g_ctor_acc = external hidden global i64, align 8
 @.priv_k = private unnamed_addr constant i64 {priv_k[1]}, align 8
+@priv_g = internal constant i64 {c1_priv_g[1]}, align 8
 @int_var = internal global i64 {int_init[1]}, align 8
 @ident_cell = internal global i64 42, align 8
 
@@ -2338,7 +2454,44 @@ declare hidden i64 @scc2_q(i64, i64)
 declare hidden i64 @tiny_clone_a(i64)
 declare hidden i64 @i1_std_clobber(i64)
 declare hidden i64 @i2_sole_move_helper(i64)
+declare hidden i64 @c1_q_mid(i64)
+declare hidden i64 @h2_helper_k(i64)
 @i2_cap_glob = internal global ptr null, align 8
+
+; Wave J1-2 Class C1 (hop 3 in shard 1): colliding internal @priv_helper + @c1_r_top calling @c1_q_mid
+define internal i64 @priv_helper(i64 %x) {{
+entry:
+  %g = load i64, ptr @priv_g, align 8
+  %a = add i64 %x, %g
+  %b = xor i64 %a, {c1_salt[1]}
+  ret i64 %b
+}}
+
+define {c1_r_link} i64 @c1_r_top(i64 %x) {c1_r_attr} {{
+entry:
+  %q = call i64 @c1_q_mid(i64 %x)
+  %h = call i64 @priv_helper(i64 %x)
+  %g = load i64, ptr @priv_g, align 8
+  %t = add i64 %q, %h
+  %r = xor i64 %t, %g
+  ret i64 %r
+}}
+
+; Wave J1-2 Class H2: non-hint 2-const-arg specialization template calling single-use @h2_helper_k
+define hidden i64 @h2_tmpl_c(i64 %x, i64 %mode, i64 %bias) {{
+entry:
+  %k = call i64 @h2_helper_k(i64 %x)
+  %is1 = icmp eq i64 %mode, 1
+  br i1 %is1, label %t_arm, label %f_arm
+t_arm:
+  %r1 = add i64 %k, %bias
+  %o1 = xor i64 %r1, {c1_salt[1]}
+  ret i64 %o1
+f_arm:
+  %r2 = sub i64 %k, %bias
+  %o2 = add i64 %r2, {c1_salt[1]}
+  ret i64 %o2
+}}
 
 ; Bug #1/#2 fuzzer closure: stores interior pointer into aggregate AND captures sret to global!
 define hidden fastcc void @i2_selfref_cap_prod(ptr sret([8 x i64]) align 8 %out, i64 %x) noinline {{
@@ -2561,6 +2714,7 @@ entry:
 ; Shard 2 (seed {seed})
 @g_ctor_acc = external hidden global i64, align 8
 @.priv_k = private unnamed_addr constant i64 {priv_k[2]}, align 8
+@priv_g = internal constant i64 {c1_priv_g[2]}, align 8
 @int_var = internal global i64 {int_init[2]}, align 8
 
 ; Zero-filled TLS globals (align 1 interleaved with align 8 & align 16!)
@@ -2577,6 +2731,44 @@ declare hidden i64 @scc2_p(i64, i64)
 declare hidden i64 @tiny_clone_b(i64)
 declare hidden i64 @touch_tls_init(i64)
 declare hidden i64 @i1_std_clobber(i64)
+declare hidden i64 @c1_p_leaf(i64)
+
+; Wave J1-2 Class C1 (hop 2 in shard 2): colliding internal @priv_helper + @c1_q_mid calling @c1_p_leaf + ODR leaf
+define internal i64 @priv_helper(i64 %x) {{
+entry:
+  %g = load i64, ptr @priv_g, align 8
+  %a = add i64 %x, %g
+  %b = xor i64 %a, {c1_salt[2]}
+  ret i64 %b
+}}
+
+define hidden i64 @c1_q_mid(i64 %x) alwaysinline {{
+entry:
+  %p = call i64 @c1_p_leaf(i64 %x)
+  %h = call i64 @priv_helper(i64 %x)
+  %g = load i64, ptr @priv_g, align 8
+  %t = xor i64 %p, %h
+  %r = add i64 %t, %g
+  ret i64 %r
+}}
+
+define {c1_odr_link} i64 @c1_odr_leaf(i64 %x) alwaysinline {{
+entry:
+  %p = call i64 @c1_p_leaf(i64 %x)
+  %r = xor i64 %p, {c1_odr_k}
+  ret i64 %r
+}}
+
+; Wave J1-2 Class H2: single-use helper K (28..48 ops -> not a Phase 1.5b frozen leaf, §6a MoveInline trap!)
+define hidden i64 @h2_helper_k(i64 %x) {{
+{h2_k_body}
+}}
+
+; Wave J1-2 Class M1: cross-shard pass-through alwaysinline callee B
+define {m1_b_link} i64 @m1_id_b(i64 %x) alwaysinline {{
+entry:
+  ret i64 %x
+}}
 
 ; Wave I1 CC_PRESERVE_MOST candidate via all-cold callsites (not explicitly marked cold!)
 define hidden i64 @i1_cold_site_only(i64 %x) noinline {{
@@ -2740,8 +2932,36 @@ entry:
 ; Shard 3 (seed {seed})
 @g_ctor_acc = external hidden global i64, align 8
 @.priv_k = private unnamed_addr constant i64 {priv_k[3]}, align 8
+@priv_g = internal constant i64 {c1_priv_g[3]}, align 8
 @int_var = internal global i64 {int_init[3]}, align 8
 @.clone_k = private unnamed_addr constant i64 {rng.randint(100, 9999)}, align 8
+
+; Wave J1-2 Class C1 (hop 1 leaf in shard 3): colliding internal @priv_helper + alwaysinline @c1_p_leaf
+define internal i64 @priv_helper(i64 %x) {{
+entry:
+  %g = load i64, ptr @priv_g, align 8
+  %a = add i64 %x, %g
+  %b = xor i64 %a, {c1_salt[3]}
+  ret i64 %b
+}}
+
+define {c1_p_link} i64 @c1_p_leaf(i64 %x) alwaysinline {{
+entry:
+  %h = call i64 @priv_helper(i64 %x)
+  %r = add i64 %h, {c1_p_bias}
+  ret i64 %r
+}}
+
+; Wave J1-2 Class M1: cross-shard pass-through alwaysinline callee A + ODR pass-through copy
+define {m1_a_link} i64 @m1_id_a(i64 %x) alwaysinline {{
+entry:
+  ret i64 %x
+}}
+
+define {m1_odr_link} i64 @m1_id_odr(i64 %x) alwaysinline {{
+entry:
+  ret i64 %x
+}}
 
 @llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 65535, ptr @ctor_s3, ptr null }}]
 

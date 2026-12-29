@@ -7782,3 +7782,404 @@ exit:
         assert fmix.blocks[hdr_bi].is_loop_hdr
     }
 }
+
+test "Wave J1-2: Tier 0 alwaysinline (>2 calls + cold tiny wrapper) & recursive-SCC stack-growth guard" {
+    provide { std.sys.Host } {
+        let ll = """
+declare i64 @ext_work(i64)
+declare void @ext_sink(ptr)
+
+define hidden i64 @ai_4calls(i64 %x) alwaysinline {
+entry:
+  %a = call i64 @ext_work(i64 %x)
+  %b = call i64 @ext_work(i64 %a)
+  %c = call i64 @ext_work(i64 %b)
+  %d = call i64 @ext_work(i64 %c)
+  ret i64 %d
+}
+
+define hidden i64 @caller_hot(i64 %x) {
+entry:
+  %r = call i64 @ai_4calls(i64 %x)
+  ret i64 %r
+}
+
+define hidden i64 @ai_far(i64 %x) alwaysinline {
+entry:
+  %a = add i64 %x, 7
+  %b = call i64 @ext_work(i64 %a)
+  ret i64 %b
+}
+
+define hidden i64 @cold_tiny_wrap(i64 %x) cold {
+entry:
+  %r = call i64 @ai_far(i64 %x)
+  ret i64 %r
+}
+
+define hidden i64 @ai_big_stack(i64 %x) alwaysinline {
+entry:
+  %buf = alloca [40 x i64], align 8
+  call void @ext_sink(ptr %buf)
+  %v = load i64, ptr %buf, align 8
+  %r = add i64 %v, %x
+  ret i64 %r
+}
+
+define hidden i64 @rec_caller(i64 %n) {
+entry:
+  %z = icmp sle i64 %n, 0
+  br i1 %z, label %done, label %step
+step:
+  %a = call i64 @ai_big_stack(i64 %n)
+  %n1 = sub i64 %n, 1
+  %b = call i64 @rec_caller(i64 %n1)
+  %s = add i64 %a, %b
+  ret i64 %s
+done:
+  ret i64 0
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let nf = m.funcs.len()
+        let empty_flags = Vec.filled<u8>(nf, 0)
+        let rec_flags = Vec.filled<u8>(nf, 0)
+        let idx_hot: u64 = 0
+        let idx_cold: u64 = 0
+        let idx_rec: u64 = 0
+        for fi in 0..nf {
+            if m.funcs[fi].name == "caller_hot" { idx_hot = fi }
+            if m.funcs[fi].name == "cold_tiny_wrap" { idx_cold = fi }
+            if m.funcs[fi].name == "rec_caller" {
+                idx_rec = fi
+                rec_flags[fi] = 1
+            }
+        }
+        let approved: Map<u64, u8> = Map.new()
+        let (_st, _ci) = optimize_module_thin_lto(
+            mut m,
+            3,
+            empty_flags.view_of(),
+            empty_flags.view_of(),
+            empty_flags.view_of(),
+            empty_flags.view_of(),
+            rec_flags.view_of(),
+            approved,
+            true,
+        )
+
+        // (a) @ai_4calls (4 hot returning calls, alwaysinline) MUST inline into @caller_hot!
+        let hot_calls_ai: u64 = 0
+        let f_hot = m.funcs[idx_hot]
+        for ii in 0..f_hot.ops.len() {
+            if f_hot.ops[ii] == Op.Call || f_hot.ops[ii] == Op.TailCall {
+                let sid = f_hot.arg0[ii].to_u64()
+                if sid < m.sigs.len() && m.sigs[sid].name == "ai_4calls" {
+                    hot_calls_ai += 1
+                }
+            }
+        }
+        assert hot_calls_ai == 0
+
+        // (b) @ai_far (alwaysinline) MUST inline into @cold_tiny_wrap (cold && <= 48 eff_ops)!
+        let cold_calls_ai: u64 = 0
+        let f_cold = m.funcs[idx_cold]
+        for ii in 0..f_cold.ops.len() {
+            if f_cold.ops[ii] == Op.Call || f_cold.ops[ii] == Op.TailCall {
+                let sid = f_cold.arg0[ii].to_u64()
+                if sid < m.sigs.len() && m.sigs[sid].name == "ai_far" {
+                    cold_calls_ai += 1
+                }
+            }
+        }
+        assert cold_calls_ai == 0
+
+        // (c) @ai_big_stack (320B escaped alloca > 256B) MUST remain blocked in recursive @rec_caller!
+        let rec_calls_big: u64 = 0
+        let f_rec = m.funcs[idx_rec]
+        for ii in 0..f_rec.ops.len() {
+            if f_rec.ops[ii] == Op.Call || f_rec.ops[ii] == Op.TailCall {
+                let sid = f_rec.arg0[ii].to_u64()
+                if sid < m.sigs.len() && m.sigs[sid].name == "ai_big_stack" {
+                    rec_calls_big += 1
+                }
+            }
+        }
+        assert rec_calls_big == 1
+    }
+}
+
+/// Opus Audit M1 regression test:
+/// Two pass-through callees in a single `inline_call_sites_batch` call where site 1 (`call_id < site 2`)
+/// takes site 2's result as its argument (non-RPO block order: entry -> b2 -> b1).
+/// Path-compressing `val_fwd` before `compact_func` guarantees single-hop forwarding and valid IR!
+test "opt_mid_m1_batch_inline_chained_passthrough_val_fwd" {
+    let m = module_new()
+    let id_sig = sig_new("id_fn")
+    id_sig.param_tys.push(Ty.I64)
+    id_sig.ret_tys.push(Ty.I64)
+    id_sig.is_alwaysinline = true
+    let sid_id = m.sigs.len().to_u32()
+    m.sigs.push(id_sig)
+
+    // Callee: id_fn(%x) -> ret %x
+    let callee = func_new("id_fn")
+    callee.sig_id = sid_id
+    let cb0 = func_add_block(mut callee)
+    let cp0 = func_emit(mut callee, cb0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let _cret = func_emit(mut callee, cb0, Op.Ret, Ty.Void, cp0, INVALID_ID)
+    let callee_fi = m.funcs.len().to_u32()
+    m.funcs.push(move callee)
+
+    // Caller with non-RPO block order:
+    //   b0: %p = param 0; br b2
+    //   b1: %c1 = call id_fn(%c2); ret %c1   (lower call_id!)
+    //   b2: %c2 = call id_fn(%p); br b1      (higher call_id, dominates b1!)
+    let caller = func_new("caller_non_rpo")
+    let b0 = func_add_block(mut caller)
+    let p0 = func_emit(mut caller, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let _br0 = func_emit(mut caller, b0, Op.Br, Ty.Void, 2, INVALID_ID)
+    caller.blocks[b0.to_u64()].succ0 = 2
+
+    let b1 = func_add_block(mut caller)
+    let ax1 = caller.aux_pool.len().to_u32()
+    caller.aux_pool.push(0)
+    let c1 = func_emit_aux(mut caller, b1, Op.Call, Ty.I64, sid_id, 1, ax1)
+    let _r1 = func_emit(mut caller, b1, Op.Ret, Ty.Void, c1, INVALID_ID)
+
+    let b2 = func_add_block(mut caller)
+    let ax2 = caller.aux_pool.len().to_u32()
+    caller.aux_pool.push(p0)
+    let c2 = func_emit_aux(mut caller, b2, Op.Call, Ty.I64, sid_id, 1, ax2)
+    let _br2 = func_emit(mut caller, b2, Op.Br, Ty.Void, b1, INVALID_ID)
+    caller.blocks[b2.to_u64()].succ0 = b1
+    caller.aux_pool[ax1.to_u64()] = c2
+    assert c1 < c2
+    assert func_verify_detail(caller).is_empty()
+
+    let sites: Vec<u32> = [c1, c2]
+    let callees: Vec<u32> = [callee_fi, callee_fi]
+    let done = inline_call_sites_batch(mut caller, sites.view_of(), callees.view_of(), m.funcs.view_of())
+    assert done == 2
+    assert func_verify_detail(caller).is_empty()
+    // After batch inlining both pass-through calls, the returned value must resolve cleanly to Param 0!
+    let ret_val_is_param = for ii in 0..caller.ops.len() {
+        if caller.ops[ii] == Op.Ret {
+            let rv = caller.arg0[ii].to_u64()
+            break rv < caller.ops.len() && caller.ops[rv] == Op.Param && caller.arg0[rv] == 0
+        }
+    } else {
+        false
+    }
+    assert ret_val_is_param
+}
+
+/// Opus Audit M2 + M3 regression tests:
+/// (a) `func_verify_detail` rejects `INST_MUSTTAIL | INST_CALL_LTO_MASK`;
+/// (b) `inline_module_with_hints` strips `INST_CALL_LTO_MASK` even on `nf <= 1` early return;
+/// (c) `compile_module_to_compiled_unit_checked` fails closed if a leaked LTO flag reaches codegen;
+/// (d) `inline_module` (`--lto off`) blocks >256B alloca `alwaysinline` in recursive callers (M3).
+test "opt_mid_m2_m3_lto_flag_hygiene_and_rec_stack_guard" {
+    // (a)-(c): Single-function module with a stamped callsite flag
+    let ll1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare i64 @ext_fn(i64)
+
+define i64 @solo(i64 %x) {
+entry:
+  %r = call i64 @ext_fn(i64 %x)
+  ret i64 %r
+}
+"""
+    let m1 = parse_llvm_ir(ll1) catch { ParseError { .. } => { assert false; module_new() } }
+    let call_idx: u64 = 0
+    for ii in 0..m1.funcs[0].ops.len() {
+        if m1.funcs[0].ops[ii] == Op.Call || m1.funcs[0].ops[ii] == Op.TailCall {
+            call_idx = ii
+            break
+        }
+    }
+    // (a) INST_MUSTTAIL | INST_CALL_LTO_MASK rejected by verifier!
+    let saved_flg = m1.funcs[0].flags[call_idx]
+    m1.funcs[0].flags[call_idx] = inst_call_with_lto_edge(saved_flg | INST_MUSTTAIL, LTO_EDGE_CLONE)
+    assert !func_verify_detail(m1.funcs[0]).is_empty()
+
+    // (c) Leaked LTO flag rejected by codegen!
+    m1.funcs[0].flags[call_idx] = inst_call_with_lto_edge(saved_flg, LTO_EDGE_CLONE)
+    let cg_res = compile_module_to_compiled_unit_checked(m1, 0, "m2.ll", compile_opts_default())
+    assert cg_res is .Err(_)
+
+    // (b) inline_module_with_hints strips LTO flag even on nf <= 1 early return!
+    let empty_u8: Vec<u8> = [0]
+    let empty_map: Map<u64, u8> = Map.new()
+    let st1 = opt_stats_new()
+    let _ = inline_module_with_hints(
+        mut m1,
+        mut st1,
+        empty_u8.view_of(),
+        empty_u8.view_of(),
+        empty_u8.view_of(),
+        empty_u8.view_of(),
+        empty_map,
+    )
+    assert inst_call_lto_edge(m1.funcs[0].flags[call_idx]) == 0
+    let cg_ok = compile_module_to_compiled_unit_checked(m1, 0, "m2.ll", compile_opts_default())
+    assert cg_ok is .Ok(_)
+
+    // (d) M3: inline_module (--lto off) enforces <= 256B alloca guard in recursive callers!
+    let ll2 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare void @ext_sink(ptr)
+
+define hidden i64 @ai_big_stack(i64 %x) alwaysinline {
+entry:
+  %buf = alloca [40 x i64], align 8
+  call void @ext_sink(ptr %buf)
+  %v = load i64, ptr %buf, align 8
+  %r = add i64 %v, %x
+  ret i64 %r
+}
+
+define hidden i64 @rec_off(i64 %n) {
+entry:
+  %z = icmp sle i64 %n, 0
+  br i1 %z, label %done, label %step
+step:
+  %a = call i64 @ai_big_stack(i64 %n)
+  %n1 = sub i64 %n, 1
+  %b = call i64 @rec_off(i64 %n1)
+  %s = add i64 %a, %b
+  ret i64 %s
+done:
+  ret i64 0
+}
+"""
+    let m2 = parse_llvm_ir(ll2) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut m2, 3)
+    let rec_calls: u64 = 0
+    for fi in 0..m2.funcs.len() {
+        if m2.funcs[fi].name == "rec_off" {
+            let rf = m2.funcs[fi]
+            for ii in 0..rf.ops.len() {
+                if rf.ops[ii] == Op.Call || rf.ops[ii] == Op.TailCall {
+                    let sid = rf.arg0[ii].to_u64()
+                    if sid < m2.sigs.len() && m2.sigs[sid].name == "ai_big_stack" {
+                        rec_calls += 1
+                    }
+                }
+            }
+        }
+    }
+    assert rec_calls == 1
+}
+
+/// Systematic H1 closure test: `inline_call_sites_batch` (both single-site and multi-site paths)
+/// MUST enforce `func_param_count`, `call_max_extract_idx` / return arity, return/param type,
+/// and `FrameAddr` checks directly inside the splicer — failing closed without corrupting `caller`!
+test "opt_mid_h1_in_splicer_safety_fail_closed" {
+    let m = module_new()
+
+    // Callee 0: expects 2 params (i64, i64) -> i64
+    let sig_2p = sig_new("need2")
+    sig_2p.param_tys.push(Ty.I64)
+    sig_2p.param_tys.push(Ty.I64)
+    sig_2p.ret_tys.push(Ty.I64)
+    let sid_2p = m.sigs.len().to_u32()
+    m.sigs.push(sig_2p)
+
+    let f_2p = func_new("need2")
+    f_2p.sig_id = sid_2p
+    let b_2p = func_add_block(mut f_2p)
+    let p0_2p = func_emit(mut f_2p, b_2p, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p1_2p = func_emit(mut f_2p, b_2p, Op.Param, Ty.I64, 1, INVALID_ID)
+    let s_2p = func_emit(mut f_2p, b_2p, Op.Add, Ty.I64, p0_2p, p1_2p)
+    let _ = func_emit(mut f_2p, b_2p, Op.Ret, Ty.Void, s_2p, INVALID_ID)
+    let fi_2p = m.funcs.len().to_u32()
+    m.funcs.push(move f_2p)
+
+    // Callee 1: returns only 1 value (i64)
+    let sig_1r = sig_new("ret1")
+    sig_1r.param_tys.push(Ty.I64)
+    sig_1r.ret_tys.push(Ty.I64)
+    let sid_1r = m.sigs.len().to_u32()
+    m.sigs.push(sig_1r)
+
+    let f_1r = func_new("ret1")
+    f_1r.sig_id = sid_1r
+    let b_1r = func_add_block(mut f_1r)
+    let p0_1r = func_emit(mut f_1r, b_1r, Op.Param, Ty.I64, 0, INVALID_ID)
+    let _ = func_emit(mut f_1r, b_1r, Op.Ret, Ty.Void, p0_1r, INVALID_ID)
+    let fi_1r = m.funcs.len().to_u32()
+    m.funcs.push(move f_1r)
+
+    // Callee 2: safe 1-arg -> i64 identity
+    let sig_ok = sig_new("ok1")
+    sig_ok.param_tys.push(Ty.I64)
+    sig_ok.ret_tys.push(Ty.I64)
+    let sid_ok = m.sigs.len().to_u32()
+    m.sigs.push(sig_ok)
+
+    let f_ok = func_new("ok1")
+    f_ok.sig_id = sid_ok
+    let b_ok = func_add_block(mut f_ok)
+    let p0_ok = func_emit(mut f_ok, b_ok, Op.Param, Ty.I64, 0, INVALID_ID)
+    let c7 = func_emit(mut f_ok, b_ok, Op.Const, Ty.I64, func_add_const(mut f_ok, 7), INVALID_ID)
+    let a_ok = func_emit(mut f_ok, b_ok, Op.Add, Ty.I64, p0_ok, c7)
+    let _ = func_emit(mut f_ok, b_ok, Op.Ret, Ty.Void, a_ok, INVALID_ID)
+    let fi_ok = m.funcs.len().to_u32()
+    m.funcs.push(move f_ok)
+
+    // Callee 3: returns wrong type (i32 instead of i64)
+    let f_badty = func_new("badty")
+    f_badty.sig_id = sid_ok
+    let b_bt = func_add_block(mut f_badty)
+    let c32 = func_emit(mut f_badty, b_bt, Op.Const, Ty.I32, func_add_const(mut f_badty, 3), INVALID_ID)
+    let _ = func_emit(mut f_badty, b_bt, Op.Ret, Ty.Void, c32, INVALID_ID)
+    let fi_badty = m.funcs.len().to_u32()
+    m.funcs.push(move f_badty)
+
+    // Caller with 3 callsites:
+    //   c_under: calls with 1 arg (unsafe for fi_2p which needs 2 params!)
+    //   c_multi: calls with ExtractResult idx=1 (unsafe for fi_1r which only returns 1 value!)
+    //   c_good:  calls with 1 arg -> i64 (safe for fi_ok, unsafe for fi_badty!)
+    let caller = func_new("h1_caller")
+    let cb = func_add_block(mut caller)
+    let cp = func_emit(mut caller, cb, Op.Param, Ty.I64, 0, INVALID_ID)
+    let ax_u = caller.aux_pool.len().to_u32()
+    caller.aux_pool.push(cp)
+    let c_under = func_emit_aux(mut caller, cb, Op.Call, Ty.I64, sid_ok, 1, ax_u)
+    let ax_m = caller.aux_pool.len().to_u32()
+    caller.aux_pool.push(c_under)
+    let c_multi = func_emit_aux(mut caller, cb, Op.Call, Ty.I64, sid_1r, 1, ax_m)
+    let er1 = func_emit(mut caller, cb, Op.ExtractResult, Ty.I64, c_multi, 1)
+    let ax_g = caller.aux_pool.len().to_u32()
+    caller.aux_pool.push(er1)
+    let c_good = func_emit_aux(mut caller, cb, Op.Call, Ty.I64, sid_ok, 1, ax_g)
+    let _ = func_emit(mut caller, cb, Op.Ret, Ty.Void, c_good, INVALID_ID)
+    assert func_verify_detail(caller).is_empty()
+
+    // (a) Single-site path (`k_sites == 1`): under-arg callee MUST fail closed (done == 0)
+    let s_one_u: Vec<u32> = [c_under]
+    let c_one_u: Vec<u32> = [fi_2p]
+    assert inline_call_sites_batch(mut caller, s_one_u.view_of(), c_one_u.view_of(), m.funcs.view_of()) == 0
+    assert func_verify_detail(caller).is_empty()
+
+    // (b) Single-site path (`k_sites == 1`): insufficient ret arity for ExtractResult MUST fail closed
+    let s_one_m: Vec<u32> = [c_multi]
+    let c_one_m: Vec<u32> = [fi_1r]
+    assert inline_call_sites_batch(mut caller, s_one_m.view_of(), c_one_m.view_of(), m.funcs.view_of()) == 0
+    assert func_verify_detail(caller).is_empty()
+
+    // (c) Multi-site path (`k_sites > 1`): ALL unsafe sites fail closed (done == 0)
+    let s_bad_all: Vec<u32> = [c_under, c_multi, c_good]
+    let c_bad_all: Vec<u32> = [fi_2p, fi_1r, fi_badty]
+    assert inline_call_sites_batch(mut caller, s_bad_all.view_of(), c_bad_all.view_of(), m.funcs.view_of()) == 0
+    assert func_verify_detail(caller).is_empty()
+
+    // (d) Mixed batch (`k_sites == 3`): 2 unsafe sites skipped, 1 safe site (`c_good` -> `fi_ok`) spliced!
+    let c_mixed: Vec<u32> = [fi_2p, fi_1r, fi_ok]
+    assert inline_call_sites_batch(mut caller, s_bad_all.view_of(), c_mixed.view_of(), m.funcs.view_of()) == 1
+    assert func_verify_detail(caller).is_empty()
+}
