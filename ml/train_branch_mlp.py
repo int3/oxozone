@@ -7,7 +7,7 @@ Run via:
 Architecture:
     - 28 pure structural Q10 IR features (ZERO function names, symbol hashes, or app IDs)
     - 2-Layer MLP: 28 -> 32 (ReLU) -> 16 (ReLU) -> 1 (Sigmoid), quantized to i16 Q10 (Q=1024)
-    - Exact pure-integer Q10 forward pass matching `ml_policy.blood` to 0 LSB error
+    - Exact pure-integer Q10 forward pass matching `src/ml_policy.blood` to 0 LSB error
     - Strict 6-Fold Leave-One-App-Out Cross-Validation (LOAO-CV) across:
       bsqlite, bgrep, bjq, bawk2, oxozone, compress
 """
@@ -35,7 +35,7 @@ MACRO_IR_DIR = BENCH_CACHE / "macro_ir"
 MACRO_CORPUS_DIR = BENCH_CACHE / "macro_corpus"
 BLOOD_REPO_DIR = BENCH_CACHE / "repos" / "blood"
 BLOOD_BENCH_MANIFEST = BENCH_CACHE / "ir" / "blood_bench" / "MANIFEST.txt"
-ML_POLICY_BLOOD = REPO_ROOT / "ml_policy.blood"
+ML_POLICY_BLOOD = REPO_ROOT / "src" / "ml_policy.blood"
 DATASET_CACHE = ML_DIR / "dataset_cache.npz"
 REPORT_PATH = ML_DIR / "loao_cv_report.txt"
 REF_VECTORS_PATH = ML_DIR / "reference_vectors.json"
@@ -627,7 +627,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=8, help="Parallel compilation workers")
     ap.add_argument("--reharvest", action="store_true", help="Force re-harvesting dynamic branch profiles")
     ap.add_argument("--epochs", type=int, default=320, help="Adam training epochs")
-    ap.add_argument("--emit-weights-json", default="", help="Emit a previously saved weights JSON into ml_policy.blood and exit")
+    ap.add_argument("--emit-weights-json", default="", help="Emit a previously saved weights JSON into src/ml_policy.blood and exit")
     args = ap.parse_args()
 
     if args.emit_weights_json:

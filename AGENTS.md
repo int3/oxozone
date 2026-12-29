@@ -6,39 +6,46 @@ Read [notes/handoff-wave-j.md](notes/handoff-wave-j.md), [notes/README.md](notes
 
 ## North Star & Scope
 
-- **Runtime North Star:** **`<= 1.00×` compiled-program runtime geomean vs. `clang -O3`** across the 6-app real-world Blood macro suite (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 785 `.ll` shards, 100% exact stdout/checksum parity) while staying **vastly faster to compile & link** (`~8×–12×` faster than `clang -O3` / `clang -flto=thin`) and preserving 3-stage bit-exact self-hosting.
+- **Runtime North Star:** **`<= 1.00×` compiled-program runtime geomean vs. `clang -O3`** across the 6-app real-world Blood macro suite (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 `.ll` shards, 100% exact stdout/checksum parity) while staying **vastly faster to compile & link** (`~7×–12×` faster than `clang -O3` / `clang -flto=thin`) and preserving 3-stage bit-exact self-hosting.
 - **No premature stops:** During an autonomous `/goal` run, treat **`<= 1.00×`** (not an intermediate wave count or `1.05×`) as the exit condition — keep looping profile → advisor review → wave → Opus audit → verify → benchmark until `<= 1.00×` is achieved or a verified, data-backed structural floor is reached.
 - **Vertical-integration principle:** Do NOT spend time on lower-level recovery hacks that belong in a higher-level IR (like Blood `BIR`). Lean into genuinely backend, whole-program closed-world LTO/ABI/projection, register allocation, AArch64 codegen, and deterministic ML-guided optimization levers (pure-integer Q10 MLPs or GPU-trained policies whose inference stays bit-exact and dependency-free).
-- **Machine-specific baselines:** Always re-run `clang` baselines and CPU profiles on the current host before planning waves (e.g., Apple M4 16 GB Mac mini vs. laptop will differ in memory pressure, core count, and microarch).
+- **Machine-specific baselines & untouched holdouts:** Always re-run `clang` baselines and CPU profiles on the current host before planning waves (e.g., Apple M4 16 GB Mac mini vs. laptop will differ in memory pressure, core count, and microarch). Periodically validate generalization on **untouched holdout Blood apps** not used during tuning.
 
 ## Repo Layout
 
 ```text
 oxozone/
-├── ir.blood              # Flat SoA OxoIR data model, fail-closed verifier, exact IR dump
-├── llvm_parse.blood      # Zero-alloc LLVM IR parser & legalizer (i128, V256/V512->NxV128)
-├── opt_mid.blood         # Vector SROA/mem2reg, copy forwarding, Click-Cooper, KnownBits, loops
-├── lto_thin.blood        # Zero-bitcode ThinLTO: binding edges, contracts, agg projection, plan gate
-├── ml_policy.blood       # Deterministic pure-integer Q10 neural policies ("Zero-Profile PGO")
-├── codegen_a64.blood     # TPDE-style 2-sweep AArch64 backend, loop-region splitting, verify_alloc
-├── aarch64_enc.blood     # Pure Armv8.2/LSE/NEON/SHA-256 AArch64 instruction encoder
-├── compiled_unit.blood   # Frozen pre-BIR CompiledUnit atoms & relocations
-├── macho.blood           # Relocatable ARM64 Mach-O .o emitter
-├── macho_exe.blood       # Zero-ld closed-world ARM64 MH_EXECUTE linker + ad-hoc codesign
-├── batch.blood           # In-process parallel fork batch driver
-├── main.blood            # `oxo` CLI driver (`-c`, `--batch`, `--lto thin`, `--direct-exe`, `--verify-alloc`, `--stress-regs`, `--ml-branch`)
-├── *_tests.blood         # Unit, FileCheck-style codegen, interpreter, and clang-diff suites
-├── ml/                   # Branch profiler runtime, 6-fold LOAO-CV trainer, weights & CV report
-├── bench/                # bench.py (compute+selfhost) & macro_bench.py (6 Blood apps, 785 shards)
-├── fuzz/                 # diff_fuzz.py (5-mode dual-poisoned) & z3_tv.py (scalar/V128/bounds/loop SMT)
-├── notes/                # Chronological rung index (notes/README.md), rung reports, Wave J handoff
-├── runs/                 # Append-only index.jsonl & macro_index.jsonl ledgers
-└── docs/                 # spec.md & linking-lto-spec.md
+├── package.blood             # Blood 0.0.26 package manifest (`src: "src"`, entry `oxozone.main`)
+├── src/
+│   ├── ir.blood              # Flat SoA OxoIR data model, fail-closed verifier, exact IR dump
+│   ├── llvm_parse.blood      # Zero-alloc LLVM IR parser & legalizer (i128, V256/V512->NxV128)
+│   ├── opt_mid.blood         # Vector SROA/mem2reg, copy forwarding, Click-Cooper, KnownBits, loops
+│   ├── lto_thin.blood        # Zero-bitcode ThinLTO: binding edges, contracts, agg projection, plan gate
+│   ├── ml_policy.blood       # Deterministic pure-integer Q10 neural policies ("Zero-Profile PGO")
+│   ├── codegen_a64.blood     # TPDE-style 2-sweep AArch64 backend, loop-region splitting, verify_alloc
+│   ├── aarch64_enc.blood     # Pure Armv8.2/LSE/NEON/SHA-256 AArch64 instruction encoder
+│   ├── compiled_unit.blood   # Frozen pre-BIR CompiledUnit atoms & relocations
+│   ├── macho.blood           # Relocatable ARM64 Mach-O .o emitter
+│   ├── macho_exe.blood       # Zero-ld closed-world ARM64 MH_EXECUTE linker + ad-hoc codesign
+│   ├── batch.blood           # In-process parallel fork batch driver
+│   ├── main.blood            # `oxo` CLI driver (`-c`, `--batch`, `--lto thin`, `--direct-exe`, `--verify-alloc`, `--stress-regs`, `--ml-branch`)
+│   └── *_tests.blood         # Unit, FileCheck-style codegen, interpreter, and clang-diff suites
+├── ml/                       # Branch profiler runtime, 6-fold LOAO-CV trainer, weights & CV report
+├── bench/                    # bench.py, macro_bench.py (6 apps, 824 shards), render_charts.py
+├── fuzz/                     # diff_fuzz.py (5-mode dual-poisoned) & z3_tv.py (scalar/V128/bounds/loop SMT)
+├── notes/                    # Chronological rung index (notes/README.md), rung reports, Wave J handoff
+├── runs/                     # Append-only index.jsonl & macro_index.jsonl ledgers
+└── docs/                     # spec.md, linking-lto-spec.md, assets/ (logo.png & benchmark PNGs)
 ```
+
+## Records & Reports
+
+- **Internal engineering logs & ledgers:** [notes/README.md](notes/README.md), [notes/handoff-wave-j.md](notes/handoff-wave-j.md), [notes/rung3-report.md](notes/rung3-report.md)–[notes/rung6-report.md](notes/rung6-report.md), [ml/loao_cv_report.txt](ml/loao_cv_report.txt), [runs/index.jsonl](runs/index.jsonl), and [runs/macro_index.jsonl](runs/macro_index.jsonl). Regenerate README charts from the ledgers with `uv run --with matplotlib python3 bench/render_charts.py`.
 
 ## Workflow & Gates
 
 - Read `~/.blood/toolchains/v0.0.26/share/skill/SKILL.md` before writing `.blood` code; ensure `~/.blood/bin` is on `PATH`.
+- **Compute lock discipline:** Run builds/tests/fuzzing under `~/.local/bin/with-compute-lock --shared -- ...` and timing benchmarks under `~/.local/bin/with-compute-lock --exclusive -- ...` (never hold locks across LLM/network calls).
 - **Build binary:** `blood build --release -o /tmp/oxo`
 - **Inner loop:** `blood test`
 - **Finish gate:** `blood check && blood test --release --engine native`
@@ -50,8 +57,8 @@ oxozone/
 
 ## Verification & Optimization Discipline
 
-- **Close every escaped bug class mechanically:** Whenever a bug escapes our harnesses (caught by Opus, self-hosting, or real Blood apps), do not stop at a point unit test — extend `func_verify_detail`, `verify_alloc`, `verify_cc_contract_machine_code`, `fuzz/diff_fuzz.py` (with dual `0x55`/`0xAA` poisoning), and/or `fuzz/z3_tv.py` so the entire bug class is caught automatically going forward.
-- **Lock in codegen wins:** Whenever a missed optimization is closed, add a lightweight `FileCheck`-style codegen/IR regression test (`*_tests.blood`) asserting the expected instruction pattern / spill count / frame size so it cannot silently regress.
+- **Close every escaped bug class mechanically:** Whenever a bug escapes our harnesses (caught by Opus, self-hosting, or real Blood apps), do not stop at a point unit test — systematically extend `func_verify_detail`, `verify_alloc`, `verify_cc_contract_machine_code`, `fuzz/diff_fuzz.py` (with dual `0x55`/`0xAA` poisoning), and/or `fuzz/z3_tv.py` so the entire bug class is caught automatically going forward.
+- **Lock in codegen wins:** Whenever a missed optimization is closed, add a lightweight `FileCheck`-style codegen/IR regression test (`src/*_tests.blood`) asserting the expected instruction pattern / spill count / frame size so it cannot silently regress.
 - **Identical `.ll` inputs & exact parity first:** Always compare against `clang -O3` / `clang -flto=thin` on identical `.ll` inputs, verify 100% checksum/stdout parity before timing, and keep **Compiled-Program Runtime Quality** visually separated from **Compile+Link Speed**.
 - **Disassemble before optimizing:** Never guess why runtime lags `-O3`. Profile with `/usr/bin/sample` and inspect `llvm-objdump -d` side-by-side against `clang -O3` (via a subagent), recording root causes and ablations in `notes/` and `runs/`.
 
