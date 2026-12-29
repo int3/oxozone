@@ -1690,6 +1690,165 @@ entry:
   ret i64 %m9
 }}
 
+; ---- Section 7: High-pressure (30+ live scalars) nested loops + cyclic Phi swap + multi-exit switch ----
+@ir_h3_gtbl = internal global [8 x i64] [i64 13, i64 29, i64 47, i64 71, i64 97, i64 131, i64 167, i64 199], align 8
+
+define i64 @test_high_pressure_regalloc_loops(i64 %seed) noinline {{
+entry:
+  %n_outer = add i64 0, {rng.randint(4, 7)}
+  %n_inner = add i64 0, {rng.randint(5, 9)}
+  %gptr = getelementptr inbounds [8 x i64], ptr @ir_h3_gtbl, i64 0, i64 0
+  %k0 = xor i64 %seed, {s64_hex_or_dec(u64_rand(rng))}
+  %k1 = add i64 %k0, {s64_hex_or_dec(u64_rand(rng))}
+  %k2 = xor i64 %k1, {s64_hex_or_dec(u64_rand(rng))}
+  %k3 = add i64 %k2, {s64_hex_or_dec(u64_rand(rng))}
+  %k4 = xor i64 %k3, %k0
+  %k5 = add i64 %k4, %k1
+  %k6 = xor i64 %k5, %k2
+  %k7 = add i64 %k6, %k3
+  %k8 = xor i64 %k7, %k4
+  %k9 = add i64 %k8, %k5
+  %k10 = xor i64 %k9, %k6
+  %k11 = add i64 %k10, %k7
+  %k12 = xor i64 %k11, %k8
+  %k13 = add i64 %k12, %k9
+  %k14 = xor i64 %k13, %k10
+  %k15 = add i64 %k14, %k11
+  %k16 = xor i64 %k15, %k12
+  %k17 = add i64 %k16, %k13
+  %k18 = xor i64 %k17, %k14
+  %k19 = add i64 %k18, %k15
+  %k20 = xor i64 %k19, %k16
+  %k21 = add i64 %k20, %k17
+  %k22 = xor i64 %k21, %k18
+  %k23 = add i64 %k22, %k19
+  %k24 = xor i64 %k23, %k20
+  %k25 = add i64 %k24, %k21
+  %k26 = xor i64 %k25, %k22
+  %k27 = add i64 %k26, %k23
+  %k28 = xor i64 %k27, %k24
+  %k29 = add i64 %k28, %k25
+  br label %outer_hdr
+
+outer_hdr:
+  %oi = phi i64 [ 0, %entry ], [ %oi_nxt, %outer_latch ]
+  %oa = phi i64 [ %k0, %entry ], [ %ob, %outer_latch ]
+  %ob = phi i64 [ %k1, %entry ], [ %oc, %outer_latch ]
+  %oc = phi i64 [ %k2, %entry ], [ %oa_nxt, %outer_latch ]
+  %oacc = phi i64 [ %seed, %entry ], [ %oacc_nxt, %outer_latch ]
+  %odone = icmp sge i64 %oi, %n_outer
+  br i1 %odone, label %exit_normal, label %inner_hdr
+
+inner_hdr:
+  %ii = phi i64 [ 0, %outer_hdr ], [ %ii_nxt, %inner_latch ]
+  %ia = phi i64 [ %oa, %outer_hdr ], [ %ib, %inner_latch ]
+  %ib = phi i64 [ %ob, %outer_hdr ], [ %ic, %inner_latch ]
+  %ic = phi i64 [ %oc, %outer_hdr ], [ %id, %inner_latch ]
+  %id = phi i64 [ %oacc, %outer_hdr ], [ %ia_nxt, %inner_latch ]
+  %idone = icmp sge i64 %ii, %n_inner
+  br i1 %idone, label %outer_latch, label %inner_body
+
+inner_body:
+  %gidx = and i64 %ia, 7
+  %gp = getelementptr inbounds i64, ptr %gptr, i64 %gidx
+  %gv = load i64, ptr %gp, align 8
+  %mul_k = mul i64 %gv, -7046029254386353081
+  %mix0 = xor i64 %mul_k, %ib
+  %mix1 = add i64 %mix0, %ic
+  %sw_raw = add i64 %ii, %oi
+  %sw_tag = and i64 %sw_raw, 7
+  switch i64 %sw_tag, label %sw_def [
+    i64 0, label %sw0
+    i64 1, label %sw1
+    i64 2, label %sw2
+    i64 3, label %sw3
+    i64 4, label %sw4
+    i64 5, label %sw5
+    i64 6, label %sw6
+  ]
+
+sw0:
+  %v0 = add i64 %mix1, %id
+  br label %inner_latch
+sw1:
+  %v1 = xor i64 %mix1, %k0
+  br label %inner_latch
+sw2:
+  %v2 = sub i64 %mix1, %k1
+  br label %inner_latch
+sw3:
+  %v3 = add i64 %mix1, %k2
+  br label %inner_latch
+sw4:
+  %v4 = xor i64 %mix1, %k3
+  br label %inner_latch
+sw5:
+  %v5 = mul i64 %mix1, 3
+  br label %inner_latch
+sw6:
+  %early_chk = and i64 %mix1, 31
+  %go_early = icmp eq i64 %early_chk, {rng.randint(0, 31)}
+  br i1 %go_early, label %exit_early, label %inner_latch
+sw_def:
+  %vd = xor i64 %mix1, %ia
+  br label %inner_latch
+
+inner_latch:
+  %ia_nxt = phi i64 [ %v0, %sw0 ], [ %v1, %sw1 ], [ %v2, %sw2 ], [ %v3, %sw3 ], [ %v4, %sw4 ], [ %v5, %sw5 ], [ %mix1, %sw6 ], [ %vd, %sw_def ]
+  %ii_nxt = add i64 %ii, 1
+  br label %inner_hdr
+
+outer_latch:
+  %oa_nxt = xor i64 %ia, %ib
+  %oacc_nxt = add i64 %ic, %id
+  %oi_nxt = add i64 %oi, 1
+  br label %outer_hdr
+
+exit_early:
+  %e0 = add i64 %mix1, %k10
+  %e1 = xor i64 %e0, %k15
+  %e2 = add i64 %e1, %k20
+  %e3 = xor i64 %e2, %k25
+  %e4 = add i64 %e3, %k29
+  ret i64 %e4
+
+exit_normal:
+  %z0 = add i64 %oacc, %oa
+  %z1 = xor i64 %z0, %ob
+  %z2 = add i64 %z1, %oc
+  %z3 = xor i64 %z2, %k0
+  %z4 = add i64 %z3, %k1
+  %z5 = xor i64 %z4, %k2
+  %z6 = add i64 %z5, %k3
+  %z7 = xor i64 %z6, %k4
+  %z8 = add i64 %z7, %k5
+  %z9 = xor i64 %z8, %k6
+  %z10 = add i64 %z9, %k7
+  %z11 = xor i64 %z10, %k8
+  %z12 = add i64 %z11, %k9
+  %z13 = xor i64 %z12, %k10
+  %z14 = add i64 %z13, %k11
+  %z15 = xor i64 %z14, %k12
+  %z16 = add i64 %z15, %k13
+  %z17 = xor i64 %z16, %k14
+  %z18 = add i64 %z17, %k15
+  %z19 = xor i64 %z18, %k16
+  %z20 = add i64 %z19, %k17
+  %z21 = xor i64 %z20, %k18
+  %z22 = add i64 %z21, %k19
+  %z23 = xor i64 %z22, %k20
+  %z24 = add i64 %z23, %k21
+  %z25 = xor i64 %z24, %k22
+  %z26 = add i64 %z25, %k23
+  %z27 = xor i64 %z26, %k24
+  %z28 = add i64 %z27, %k25
+  %z29 = xor i64 %z28, %k26
+  %z30 = add i64 %z29, %k27
+  %z31 = xor i64 %z30, %k28
+  %z32 = add i64 %z31, %k29
+  ret i64 %z32
+}}
+
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
@@ -1706,7 +1865,10 @@ entry:
   %r5a_raw = call i64 @test_ooo_blocks(i64 %r4a)
   call void @poison_stack(i8 85)
   %r6a = call i64 @test_rel_bounds_and_desc(i64 %r5a_raw)
-  %r5a = xor i64 %r5a_raw, %r6a
+  call void @poison_stack(i8 85)
+  %r7a = call i64 @test_high_pressure_regalloc_loops(i64 %r6a)
+  %r5a_t = xor i64 %r5a_raw, %r6a
+  %r5a = xor i64 %r5a_t, %r7a
 
   ; Pass B: 0xAA stack poisoning before every test function
   call void @poison_stack(i8 -86)
@@ -1721,7 +1883,10 @@ entry:
   %r5b_raw = call i64 @test_ooo_blocks(i64 %r4b)
   call void @poison_stack(i8 -86)
   %r6b = call i64 @test_rel_bounds_and_desc(i64 %r5b_raw)
-  %r5b = xor i64 %r5b_raw, %r6b
+  call void @poison_stack(i8 -86)
+  %r7b = call i64 @test_high_pressure_regalloc_loops(i64 %r6b)
+  %r5b_t = xor i64 %r5b_raw, %r6b
+  %r5b = xor i64 %r5b_t, %r7b
 
   %d1 = xor i64 %r1a, %r1b
   %d2 = xor i64 %r2a, %r2b
@@ -2583,20 +2748,30 @@ def run_c_seed(
         if not r_ora_c.ok:
             return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora_c))
 
-        # Step 3: Candidate A (oxozone -O3 -c + oxozone direct ld)
+        # Step 3: Candidate A (oxozone -O3 --verify-alloc -c + oxozone direct ld)
         cand_a_o = os.path.join(td, "cand_a.o")
         cand_a_exe = os.path.join(td, "cand_a_exe")
-        r_a_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_a_o], timeout)
+        r_a_c = run_cmd([oxozone, "-O3", "--verify-alloc", "-c", ll_path, "-o", cand_a_o], timeout)
         if not r_a_c.ok:
-            return fail("oxozone_compile_obj", _format_cmd_err("oxozone -O3 -c", r_a_c))
+            return fail("oxozone_compile_obj", _format_cmd_err("oxozone -O3 --verify-alloc -c", r_a_c))
         r_a_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_a_o, "-o", cand_a_exe], timeout)
         if not r_a_l.ok:
             return fail("oxozone_direct_ld", _format_cmd_err("oxozone direct ld", r_a_l))
 
-        # Step 4: Candidate B (oxozone --batch --lto off --direct-exe + codesign)
+        # Step 3b: Candidate S6 (oxozone -O3 --verify-alloc --stress-regs 6 -c + direct ld)
+        cand_s6_o = os.path.join(td, "cand_s6.o")
+        cand_s6_exe = os.path.join(td, "cand_s6_exe")
+        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", "6", "-c", ll_path, "-o", cand_s6_o], timeout)
+        if not r_s6_c.ok:
+            return fail("oxozone_compile_s6", _format_cmd_err("oxozone -O3 --verify-alloc --stress-regs 6 -c", r_s6_c))
+        r_s6_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_s6_o, "-o", cand_s6_exe], timeout)
+        if not r_s6_l.ok:
+            return fail("oxozone_direct_ld_s6", _format_cmd_err("oxozone direct ld (stress-regs 6)", r_s6_l))
+
+        # Step 4: Candidate B (oxozone --batch --verify-alloc --lto off --direct-exe + codesign)
         cand_b_exe = os.path.join(td, "cand_b_exe")
         r_b_c = run_cmd([
-            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time",
             ll_path, "-o", cand_b_exe,
         ], timeout)
         if not r_b_c.ok:
@@ -2608,7 +2783,7 @@ def run_c_seed(
         if not r_cs.ok:
             return fail("codesign_direct_exe", _format_cmd_err("codesign --verify --strict", r_cs))
 
-        # Step 5: Execute all 3 and assert exact stdout + exit code parity
+        # Step 5: Execute all 4 and assert exact stdout + exit code parity
         e_ora = run_exe(oracle_exe, timeout)
         if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout:
             return fail("oracle_exec_or_poison", _format_cmd_err("oracle exec", e_ora))
@@ -2618,6 +2793,12 @@ def run_c_seed(
             return fail("poison_mismatch_obj_ld", _format_diff("oxozone -O3 -c + ld (0x55 vs 0xAA stack poison)", e_ora, e_a))
         if e_a.timed_out or e_a.returncode != e_ora.returncode or e_a.stdout != e_ora.stdout:
             return fail("parity_obj_ld", _format_diff("oxozone -O3 -c + ld", e_ora, e_a))
+
+        e_s6 = run_exe(cand_s6_exe, timeout)
+        if "POISON_MISMATCH" in e_s6.stdout:
+            return fail("poison_mismatch_s6", _format_diff("oxozone --stress-regs 6 (0x55 vs 0xAA stack poison)", e_ora, e_s6))
+        if e_s6.timed_out or e_s6.returncode != e_ora.returncode or e_s6.stdout != e_ora.stdout:
+            return fail("parity_s6", _format_diff("oxozone --verify-alloc --stress-regs 6", e_ora, e_s6))
 
         e_b = run_exe(cand_b_exe, timeout)
         if "POISON_MISMATCH" in e_b.stdout:
@@ -2663,20 +2844,30 @@ def run_ir_seed(
         if not r_ora.ok:
             return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
 
-        # Candidate A: oxozone -O3 -c + oxozone direct ld
+        # Candidate A: oxozone -O3 --verify-alloc -c + oxozone direct ld
         cand_a_o = os.path.join(td, "cand_a.o")
         cand_a_exe = os.path.join(td, "cand_a_exe")
-        r_a_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_a_o], timeout)
+        r_a_c = run_cmd([oxozone, "-O3", "--verify-alloc", "-c", ll_path, "-o", cand_a_o], timeout)
         if not r_a_c.ok:
-            return fail("oxozone_compile_obj", _format_cmd_err("oxozone -O3 -c", r_a_c))
+            return fail("oxozone_compile_obj", _format_cmd_err("oxozone -O3 --verify-alloc -c", r_a_c))
         r_a_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_a_o, "-o", cand_a_exe], timeout)
         if not r_a_l.ok:
             return fail("oxozone_direct_ld", _format_cmd_err("oxozone direct ld", r_a_l))
 
-        # Candidate B: oxozone --batch -O3 --lto off --direct-exe + codesign
+        # Candidate S6: oxozone -O3 --verify-alloc --stress-regs 6 -c + oxozone direct ld
+        cand_s6_o = os.path.join(td, "cand_s6.o")
+        cand_s6_exe = os.path.join(td, "cand_s6_exe")
+        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", "6", "-c", ll_path, "-o", cand_s6_o], timeout)
+        if not r_s6_c.ok:
+            return fail("oxozone_compile_s6", _format_cmd_err("oxozone -O3 --verify-alloc --stress-regs 6 -c", r_s6_c))
+        r_s6_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_s6_o, "-o", cand_s6_exe], timeout)
+        if not r_s6_l.ok:
+            return fail("oxozone_direct_ld_s6", _format_cmd_err("oxozone direct ld (stress-regs 6)", r_s6_l))
+
+        # Candidate B: oxozone --batch -O3 --verify-alloc --lto off --direct-exe + codesign
         cand_b_exe = os.path.join(td, "cand_b_exe")
         r_b_c = run_cmd([
-            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time",
             ll_path, "-o", cand_b_exe,
         ], timeout)
         if not r_b_c.ok:
@@ -2697,6 +2888,12 @@ def run_ir_seed(
             return fail("poison_mismatch_obj_ld", _format_diff("oxozone -O3 -c + ld (0x55 vs 0xAA stack poison)", e_ora, e_a))
         if e_a.timed_out or e_a.returncode != e_ora.returncode or e_a.stdout != e_ora.stdout:
             return fail("parity_obj_ld", _format_diff("oxozone -O3 -c + ld", e_ora, e_a))
+
+        e_s6 = run_exe(cand_s6_exe, timeout)
+        if "POISON_MISMATCH" in e_s6.stdout:
+            return fail("poison_mismatch_s6", _format_diff("oxozone --stress-regs 6 (0x55 vs 0xAA stack poison)", e_ora, e_s6))
+        if e_s6.timed_out or e_s6.returncode != e_ora.returncode or e_s6.stdout != e_ora.stdout:
+            return fail("parity_s6", _format_diff("oxozone --verify-alloc --stress-regs 6", e_ora, e_s6))
 
         e_b = run_exe(cand_b_exe, timeout)
         if "POISON_MISMATCH" in e_b.stdout:
@@ -2747,10 +2944,10 @@ def run_thinlto_seed(
         if not r_ora.ok:
             return fail("oracle_compile", _format_cmd_err("clang -O3 multi-shard", r_ora))
 
-        # Candidate A: oxozone --batch -O3 --lto off --direct-exe
+        # Candidate A: oxozone --batch -O3 --verify-alloc --lto off --direct-exe
         cand_a_exe = os.path.join(td, "cand_a_exe")
         r_a = run_cmd(
-            [oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time"]
+            [oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time"]
             + shard_paths
             + ["-o", cand_a_exe],
             timeout,
@@ -2764,13 +2961,13 @@ def run_thinlto_seed(
         if not r_cs_a.ok:
             return fail("codesign_lto_off", _format_cmd_err("codesign --verify --strict (lto off)", r_cs_a))
 
-        # Candidate B: oxozone --batch -O3 --lto thin --direct-exe --jobs 4 (+ --atom-gc on odd seeds)
+        # Candidate B: oxozone --batch -O3 --verify-alloc --lto thin --direct-exe --jobs 4 (+ --atom-gc on odd seeds)
         j4_dir = os.path.join(td, "j4")
         os.makedirs(j4_dir, exist_ok=True)
         cand_b_exe = os.path.join(j4_dir, "thin_prog")
         extra_thin_flags = ["--atom-gc"] if (seed % 2 == 1) else []
         r_b = run_cmd(
-            [oxozone, "--batch", "-O3", "--lto", "thin", "--direct-exe", "--jobs", "4", "--time"]
+            [oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "thin", "--direct-exe", "--jobs", "4", "--time"]
             + extra_thin_flags
             + shard_paths
             + ["-o", cand_b_exe],
@@ -4871,30 +5068,30 @@ def run_vector_seed(
         if not r_ora.ok:
             return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
 
-        # Candidate O0: oxozone -O0 -c + oxozone direct ld
+        # Candidate O0: oxozone -O0 --verify-alloc -c + oxozone direct ld
         cand_o0_o = os.path.join(td, "cand_o0.o")
         cand_o0_exe = os.path.join(td, "cand_o0_exe")
-        r_o0_c = run_cmd([oxozone, "-O0", "-c", ll_path, "-o", cand_o0_o], timeout)
+        r_o0_c = run_cmd([oxozone, "-O0", "--verify-alloc", "-c", ll_path, "-o", cand_o0_o], timeout)
         if not r_o0_c.ok:
-            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 -c", r_o0_c))
+            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 --verify-alloc -c", r_o0_c))
         r_o0_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o0_o, "-o", cand_o0_exe], timeout)
         if not r_o0_l.ok:
             return fail("oxozone_O0_ld", _format_cmd_err("oxozone direct ld (-O0)", r_o0_l))
 
-        # Candidate O3: oxozone -O3 -c + oxozone direct ld
+        # Candidate O3: oxozone -O3 --verify-alloc -c + oxozone direct ld
         cand_o3_o = os.path.join(td, "cand_o3.o")
         cand_o3_exe = os.path.join(td, "cand_o3_exe")
-        r_o3_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_o3_o], timeout)
+        r_o3_c = run_cmd([oxozone, "-O3", "--verify-alloc", "-c", ll_path, "-o", cand_o3_o], timeout)
         if not r_o3_c.ok:
-            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 -c", r_o3_c))
+            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 --verify-alloc -c", r_o3_c))
         r_o3_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o3_o, "-o", cand_o3_exe], timeout)
         if not r_o3_l.ok:
             return fail("oxozone_O3_ld", _format_cmd_err("oxozone direct ld (-O3)", r_o3_l))
 
-        # Candidate Direct-Exe: oxozone --batch -O3 --lto off --direct-exe + codesign
+        # Candidate Direct-Exe: oxozone --batch -O3 --verify-alloc --lto off --direct-exe + codesign
         cand_de_exe = os.path.join(td, "cand_de_exe")
         r_de = run_cmd([
-            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time",
             ll_path, "-o", cand_de_exe,
         ], timeout)
         if not r_de.ok:
@@ -4959,30 +5156,30 @@ def run_memframe_seed(
         if not r_ora.ok:
             return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
 
-        # Candidate O0: oxozone -O0 -c + oxozone direct ld
+        # Candidate O0: oxozone -O0 --verify-alloc -c + oxozone direct ld
         cand_o0_o = os.path.join(td, "cand_o0.o")
         cand_o0_exe = os.path.join(td, "cand_o0_exe")
-        r_o0_c = run_cmd([oxozone, "-O0", "-c", ll_path, "-o", cand_o0_o], timeout)
+        r_o0_c = run_cmd([oxozone, "-O0", "--verify-alloc", "-c", ll_path, "-o", cand_o0_o], timeout)
         if not r_o0_c.ok:
-            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 -c", r_o0_c))
+            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 --verify-alloc -c", r_o0_c))
         r_o0_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o0_o, "-o", cand_o0_exe], timeout)
         if not r_o0_l.ok:
             return fail("oxozone_O0_ld", _format_cmd_err("oxozone direct ld (-O0)", r_o0_l))
 
-        # Candidate O3: oxozone -O3 -c + oxozone direct ld
+        # Candidate O3: oxozone -O3 --verify-alloc -c + oxozone direct ld
         cand_o3_o = os.path.join(td, "cand_o3.o")
         cand_o3_exe = os.path.join(td, "cand_o3_exe")
-        r_o3_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_o3_o], timeout)
+        r_o3_c = run_cmd([oxozone, "-O3", "--verify-alloc", "-c", ll_path, "-o", cand_o3_o], timeout)
         if not r_o3_c.ok:
-            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 -c", r_o3_c))
+            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 --verify-alloc -c", r_o3_c))
         r_o3_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o3_o, "-o", cand_o3_exe], timeout)
         if not r_o3_l.ok:
             return fail("oxozone_O3_ld", _format_cmd_err("oxozone direct ld (-O3)", r_o3_l))
 
-        # Candidate Direct-Exe: oxozone --batch -O3 --lto off --direct-exe + codesign
+        # Candidate Direct-Exe: oxozone --batch -O3 --verify-alloc --lto off --direct-exe + codesign
         cand_de_exe = os.path.join(td, "cand_de_exe")
         r_de = run_cmd([
-            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time",
             ll_path, "-o", cand_de_exe,
         ], timeout)
         if not r_de.ok:

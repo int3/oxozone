@@ -23,12 +23,12 @@ priv fn assert_diff_exec(prefix: str, ll_src: str, c_driver: str) needs { std.sy
     std.sys.write_text(ll_path, ll_src)?
     std.sys.write_text(c_path, c_driver)?
 
-    // 1. Compile with Oxozone
+    // 1. Compile with Oxozone (always running symbolic post-regalloc `verify_alloc`!)
     let m = parse_llvm_ir(ll_src)?
     for fi in 0..m.funcs.len() {
         assert func_verify(m.funcs[fi])
     }
-    let obj_bytes = compile_module_to_macho(m)
+    let obj_bytes = compile_module_to_macho_with_opts(m, CompileOpts { verify_alloc: true, stress_regs: 0 })
     std.sys.Fs.write(ozo_obj, obj_bytes)?
 
     // 2. Compile reference with clang -O3
@@ -1327,8 +1327,9 @@ test "codegen_a64_long_cond_br_mode_emits_inverted_b_plus_b26" {
     let _r2 = func_emit(mut f, b2, Op.Ret, Ty.Void, c2, 1)
     let empty: Set<str> = Set.new()
     let alloc = allocate_func(m, f, empty)
-    let short_res = emit_func_body(m, f, alloc, empty, empty, false)
-    let long_res = emit_func_body(m, f, alloc, empty, empty, true)
+    assert verify_alloc(m, f, alloc) is .Ok(())
+    let short_res = emit_func_body(m, f, mut alloc, empty, empty, false)
+    let long_res = emit_func_body(m, f, mut alloc, empty, empty, true)
     assert short_res is .Some(_)
     assert long_res is .Some(_)
     // Long mode expands 1-inst CBZ into 2-inst CBNZ +8 + B target (+4 bytes)!
@@ -4313,9 +4314,10 @@ test "codegen_a64_tbz_and_bcond_relaxation_modes" {
         let _r2 = func_emit(mut f, b2, Op.Ret, Ty.Void, c2, 1)
         assert func_verify(f)
         let alloc = allocate_func(m, f, empty)
+        assert verify_alloc(m, f, alloc) is .Ok(())
 
-        let r_fast = emit_func_body_relaxed(m, f, alloc, empty, empty, false, false)
-        let r_short = emit_func_body_relaxed(m, f, alloc, empty, empty, true, false)
+        let r_fast = emit_func_body_relaxed(m, f, mut alloc, empty, empty, false, false)
+        let r_short = emit_func_body_relaxed(m, f, mut alloc, empty, empty, true, false)
         let fast_bytes: Vec<u8> = match r_fast {
             EmitBodyResult.Ok(b, _) => b
             _ => { assert false; [] }
@@ -4355,16 +4357,17 @@ test "codegen_a64_tbz_and_bcond_relaxation_modes" {
         let _r2 = func_emit(mut f, b2, Op.Ret, Ty.Void, c2, 1)
         assert func_verify(f)
         let alloc = allocate_func(m, f, empty)
+        assert verify_alloc(m, f, alloc) is .Ok(())
 
-        let b_fast: Vec<u8> = match emit_func_body_relaxed(m, f, alloc, empty, empty, false, false) {
+        let b_fast: Vec<u8> = match emit_func_body_relaxed(m, f, mut alloc, empty, empty, false, false) {
             EmitBodyResult.Ok(b, _) => b
             _ => { assert false; [] }
         }
-        let b_short: Vec<u8> = match emit_func_body_relaxed(m, f, alloc, empty, empty, true, false) {
+        let b_short: Vec<u8> = match emit_func_body_relaxed(m, f, mut alloc, empty, empty, true, false) {
             EmitBodyResult.Ok(b, _) => b
             _ => { assert false; [] }
         }
-        let b_cond: Vec<u8> = match emit_func_body_relaxed(m, f, alloc, empty, empty, true, true) {
+        let b_cond: Vec<u8> = match emit_func_body_relaxed(m, f, mut alloc, empty, empty, true, true) {
             EmitBodyResult.Ok(b, _) => b
             _ => { assert false; [] }
         }
@@ -4417,11 +4420,12 @@ test "codegen_a64_tbz_overflow_over_36kib_auto_relax_and_native_exec" {
         // 1. Verify unrelaxed fast path detects exact TBZ ±32 KiB overflow instead of silently truncating!
         let empty: Set<str> = Set.new()
         let alloc = allocate_func(m, f, empty)
-        let r_unrelaxed = emit_func_body_relaxed(m, f, alloc, empty, empty, false, false)
+        assert verify_alloc(m, f, alloc) is .Ok(())
+        let r_unrelaxed = emit_func_body_relaxed(m, f, mut alloc, empty, empty, false, false)
         assert r_unrelaxed is EmitBodyResult.ShortBranchOverflow
 
         // 2. Verify relax_short_branches=true (with relax_cond_branches=false) succeeds with > 36 KiB code!
-        let relaxed_bytes: Vec<u8> = match emit_func_body_relaxed(m, f, alloc, empty, empty, true, false) {
+        let relaxed_bytes: Vec<u8> = match emit_func_body_relaxed(m, f, mut alloc, empty, empty, true, false) {
             EmitBodyResult.Ok(b, _) => b
             _ => { assert false; [] }
         }
@@ -7472,6 +7476,568 @@ int main(void) {
     assert_diff_exec_opt("ozo-wave-h2-o3", ll, c_main, 3)?
     }
 }
+
+/// Helper: compile `ll_src` with Oxozone under explicit `CompileOpts` and `opt_level`,
+/// link with `c_driver`, compare bit-exact against `clang -O3`.
+priv fn assert_diff_exec_opts(prefix: str, ll_src: str, c_driver: str, opt_level: u8, copts: CompileOpts) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, ParseError } {
+    let dir = std.r#test.TempDir.with_prefix(prefix)?
+    defer std.r#test.TempDir.close_quiet(move dir)
+
+    let ll_path = dir.join("mod.ll")?
+    let c_path = dir.join("driver.c")?
+    let ozo_obj = dir.join("ozo.o")?
+    let cl_obj = dir.join("clang.o")?
+    let ozo_bin = dir.join("ozo_bin")?
+    let cl_bin = dir.join("clang_bin")?
+
+    std.sys.write_text(ll_path, ll_src)?
+    std.sys.write_text(c_path, c_driver)?
+
+    let m = parse_llvm_ir(ll_src)?
+    if opt_level > 0 {
+        optimize_module(mut m, opt_level)
+    }
+    for fi in 0..m.funcs.len() {
+        assert func_verify(m.funcs[fi])
+    }
+    let obj_bytes = compile_module_to_macho_with_opts(m, copts)
+    std.sys.Fs.write(ozo_obj, obj_bytes)?
+
+    let cc_ref = std.sys.command("clang")
+    cc_ref.args.push("-c")
+    cc_ref.args.push("-O3")
+    cc_ref.args.push("-Wno-override-module")
+    cc_ref.args.push("--target=arm64-apple-macosx15.0")
+    cc_ref.args.push(ll_path)
+    cc_ref.args.push("-o")
+    cc_ref.args.push(cl_obj.clone())
+    let cc_out = std.sys.Process.run_status(cc_ref)?
+    assert cc_out.status is .Code(0)
+
+    let link_ozo = std.sys.command("clang")
+    link_ozo.args.push("--target=arm64-apple-macosx15.0")
+    link_ozo.args.push(c_path.clone())
+    link_ozo.args.push(ozo_obj)
+    link_ozo.args.push("-lm")
+    link_ozo.args.push("-lpthread")
+    link_ozo.args.push("-o")
+    link_ozo.args.push(ozo_bin.clone())
+    let lo_out = std.sys.Process.run_status(link_ozo)?
+    assert lo_out.stderr == ""
+    assert lo_out.status is .Code(0)
+
+    let link_cl = std.sys.command("clang")
+    link_cl.args.push("--target=arm64-apple-macosx15.0")
+    link_cl.args.push(c_path)
+    link_cl.args.push(cl_obj)
+    link_cl.args.push("-lm")
+    link_cl.args.push("-lpthread")
+    link_cl.args.push("-o")
+    link_cl.args.push(cl_bin.clone())
+    let lc_out = std.sys.Process.run_status(link_cl)?
+    assert lc_out.status is .Code(0)
+
+    let run_ozo = std.sys.Process.run_status(std.sys.command(ozo_bin))?
+    let run_cl = std.sys.Process.run_status(std.sys.command(cl_bin))?
+    assert run_cl.status is .Code(0)
+    assert run_ozo.status == run_cl.status
+    assert run_ozo.stdout == run_cl.stdout
+    assert !run_ozo.stdout.is_empty()
+}
+
+/// Count AArch64 `MOVK` instructions in machine code bytes (bits [30:23] == 0b111_00101 -> (w & 0x7F80_0000) == 0x7280_0000).
+priv fn count_movk_insns(code: [u8]) -> u64 {
+    let cnt: u64 = 0
+    let off: u64 = 0
+    while off + 4 <= code.len() {
+        let w = code[off].to_u32() | (code[off + 1].to_u32() << 8) | (code[off + 2].to_u32() << 16) | (code[off + 3].to_u32() << 24)
+        if (w & 0x7F80_0000) == 0x7280_0000 {
+            cnt += 1
+        }
+        off += 4
+    }
+    cnt
+}
+
+/// Count `LDR X16/X17, [SP, #uimm]` instructions in machine code bytes.
+priv fn count_scratch_sp_loads(code: [u8]) -> u64 {
+    let cnt: u64 = 0
+    let off: u64 = 0
+    while off + 4 <= code.len() {
+        let w = code[off].to_u32() | (code[off + 1].to_u32() << 8) | (code[off + 2].to_u32() << 16) | (code[off + 3].to_u32() << 24)
+        // LDR Xt, [SP, #imm]: (w & 0xFFC0_03E0) == 0xF940_03E0 and rt in {16, 17}
+        if (w & 0xFFC0_03E0) == 0xF940_03E0 {
+            let rt = (w & 31).to_u8()
+            if rt == 16 || rt == 17 {
+                cnt += 1
+            }
+        }
+        off += 4
+    }
+    cnt
+}
+
+@target(os: "macos")
+test "wave_h3_cost_remat_globaladdr_scratch_cache_region_split" {
+    provide { std.sys.Host } {
+        let ll = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@h3_tbl_local = internal global [8 x i64] [i64 11, i64 22, i64 33, i64 44, i64 55, i64 66, i64 77, i64 88], align 8
+@h3_tbl_ext = external global [8 x i64], align 8
+
+; 1. 4-instruction 64-bit multiplier (0x9e3779b185ebca87 = -7046029288634856825)
+;    in a high-pressure loop -> materialized OUTSIDE the loop (0 MOVK inside loop body!).
+define i64 @h3_zstd_mul_loop(ptr %arr, i64 %n, i64 %c0, i64 %c1, i64 %c2, i64 %c3, i64 %c4, i64 %c5) noinline {
+entry:
+  %cold0 = add i64 %c0, 101
+  %cold1 = add i64 %c1, 202
+  %cold2 = add i64 %c2, 303
+  %cold3 = add i64 %c3, 404
+  %cold4 = add i64 %c4, 505
+  %cold5 = add i64 %c5, 606
+  %cold6 = xor i64 %cold0, %cold1
+  %cold7 = xor i64 %cold2, %cold3
+  %cold8 = xor i64 %cold4, %cold5
+  %cold9 = add i64 %cold6, %cold7
+  %cold10 = add i64 %cold8, %cold9
+  %cold11 = xor i64 %cold10, %c0
+  %cold12 = add i64 %cold11, %c1
+  %cold13 = xor i64 %cold12, %c2
+  %cold14 = add i64 %cold13, %c3
+  %cold15 = xor i64 %cold14, %c4
+  %cold16 = add i64 %cold15, %c5
+  %cold17 = xor i64 %cold16, %cold0
+  %cold18 = add i64 %cold17, %cold1
+  %cold19 = xor i64 %cold18, %cold2
+  %cond0 = icmp sgt i64 %n, 0
+  br i1 %cond0, label %loop, label %exit
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %loop ]
+  %acc = phi i64 [ 1, %entry ], [ %acc_next, %loop ]
+  %p = getelementptr inbounds i64, ptr %arr, i64 %i
+  %v = load i64, ptr %p, align 8
+  %h1 = mul i64 %v, -7046029288634856825
+  %s1 = lshr i64 %h1, 27
+  %h2 = mul i64 %s1, -7046029288634856825
+  %acc_next = xor i64 %acc, %h2
+  %i_next = add i64 %i, 1
+  %more = icmp slt i64 %i_next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  %res_loop = phi i64 [ 1, %entry ], [ %acc_next, %loop ]
+  %s0 = add i64 %res_loop, %cold0
+  %s1x = xor i64 %s0, %cold1
+  %s2 = add i64 %s1x, %cold2
+  %s3 = xor i64 %s2, %cold3
+  %s4 = add i64 %s3, %cold4
+  %s5 = xor i64 %s4, %cold5
+  %s6 = add i64 %s5, %cold6
+  %s7 = xor i64 %s6, %cold7
+  %s8 = add i64 %s7, %cold8
+  %s9 = xor i64 %s8, %cold9
+  %s10 = add i64 %s9, %cold10
+  %s11 = xor i64 %s10, %cold11
+  %s12 = add i64 %s11, %cold12
+  %s13 = xor i64 %s12, %cold13
+  %s14 = add i64 %s13, %cold14
+  %s15 = xor i64 %s14, %cold15
+  %s16 = add i64 %s15, %cold16
+  %s17 = xor i64 %s16, %cold17
+  %s18 = add i64 %s17, %cold18
+  %s19 = xor i64 %s18, %cold19
+  ret i64 %s19
+}
+
+; 2. Non-TLS GlobalAddr under high register pressure -> rematerialized without spill slot!
+define i64 @h3_globaladdr_remat(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %idx) noinline {
+entry:
+  %g1 = getelementptr inbounds [8 x i64], ptr @h3_tbl_local, i64 0, i64 0
+  %g2 = getelementptr inbounds [8 x i64], ptr @h3_tbl_ext, i64 0, i64 0
+  %k0 = add i64 %a, %b
+  %k1 = xor i64 %c, %d
+  %k2 = add i64 %e, %f
+  %k3 = xor i64 %k0, %k1
+  %k4 = add i64 %k2, %k3
+  %k5 = xor i64 %k4, %a
+  %k6 = add i64 %k5, %b
+  %k7 = xor i64 %k6, %c
+  %p1 = getelementptr inbounds i64, ptr %g1, i64 %idx
+  %p2 = getelementptr inbounds i64, ptr %g2, i64 %idx
+  %v1 = load i64, ptr %p1, align 8
+  %v2 = load i64, ptr %p2, align 8
+  %r0 = add i64 %v1, %v2
+  %r1 = xor i64 %r0, %k0
+  %r2 = add i64 %r1, %k1
+  %r3 = xor i64 %r2, %k2
+  %r4 = add i64 %r3, %k3
+  %r5 = xor i64 %r4, %k4
+  %r6 = add i64 %r5, %k5
+  %r7 = xor i64 %r6, %k6
+  %r8 = add i64 %r7, %k7
+  ret i64 %r8
+}
+
+; 3. 5 consecutive reads of a spilled pointer under --stress-regs 6 -> 1 [sp] reload instead of 5!
+define i64 @h3_scratch_cache_5loads(ptr %p, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) noinline {
+entry:
+  %t0 = add i64 %a, 11
+  %t1 = xor i64 %b, 22
+  %t2 = add i64 %c, 33
+  %t3 = xor i64 %d, 44
+  %t4 = add i64 %e, 55
+  %t5 = xor i64 %f, 66
+  %t6 = add i64 %t0, %t1
+  %t7 = xor i64 %t2, %t3
+  ; Use t0..t7 heavily first so %p is lower-weight and spills under --stress-regs 6,
+  ; then read 5 consecutive fields through %p!
+  %u0 = add i64 %t0, %t2
+  %u1 = xor i64 %t1, %t3
+  %u2 = add i64 %t4, %t6
+  %u3 = xor i64 %t5, %t7
+  %p0 = getelementptr inbounds i64, ptr %p, i64 0
+  %p1 = getelementptr inbounds i64, ptr %p, i64 1
+  %p2 = getelementptr inbounds i64, ptr %p, i64 2
+  %p3 = getelementptr inbounds i64, ptr %p, i64 3
+  %p4 = getelementptr inbounds i64, ptr %p, i64 4
+  %l0 = load i64, ptr %p0, align 8
+  %l1 = load i64, ptr %p1, align 8
+  %l2 = load i64, ptr %p2, align 8
+  %l3 = load i64, ptr %p3, align 8
+  %l4 = load i64, ptr %p4, align 8
+  %s0 = add i64 %l0, %l1
+  %s1 = add i64 %s0, %l2
+  %s2 = add i64 %s1, %l3
+  %s3 = add i64 %s2, %l4
+  %r0 = xor i64 %s3, %u0
+  %r1 = add i64 %r0, %u1
+  %r2 = xor i64 %r1, %u2
+  %r3 = add i64 %r2, %u3
+  %r4 = add i64 %r3, %t0
+  %r5 = xor i64 %r4, %t1
+  %r6 = add i64 %r5, %t2
+  %r7 = xor i64 %r6, %t3
+  %r8 = add i64 %r7, %t4
+  %r9 = xor i64 %r8, %t5
+  %r10 = add i64 %r9, %t6
+  %r11 = xor i64 %r10, %t7
+  ret i64 %r11
+}
+
+; 4. High-pressure synthetic loop with cold live-through values + cyclic Phi swap across loop entry/exit!
+;    `pre_loop` uses `c0..c5` heavily so they win global GPRs under `--stress-regs 6` and are live-through
+;    `loop` into `exit`; H3c evacuates cold live-through values at `loop`'s boundary and promotes `loop`'s hot values!
+define i64 @h3_region_split_cyclic_phi(ptr %buf, i64 %n, i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5) noinline {
+entry:
+  %c0 = add i64 %a0, 17
+  %c1 = xor i64 %a1, 29
+  %c2 = add i64 %a2, 43
+  %c3 = xor i64 %a3, 59
+  %c4 = add i64 %a4, 71
+  %c5 = xor i64 %a5, 83
+  br label %pre_loop
+pre_loop:
+  %pi = phi i64 [ 0, %entry ], [ %pi_nxt, %pre_loop ]
+  %pacc = phi i64 [ 0, %entry ], [ %pacc_nxt, %pre_loop ]
+  %t0 = add i64 %pacc, %c0
+  %t1 = xor i64 %t0, %c1
+  %t2 = add i64 %t1, %c2
+  %t3 = xor i64 %t2, %c3
+  %t4 = add i64 %t3, %c4
+  %t5 = xor i64 %t4, %c5
+  %t6 = add i64 %t5, %c0
+  %t7 = xor i64 %t6, %c1
+  %t8 = add i64 %t7, %c2
+  %t9 = xor i64 %t8, %c3
+  %t10 = add i64 %t9, %c4
+  %pacc_nxt = xor i64 %t10, %c5
+  %pi_nxt = add i64 %pi, 1
+  %pcont = icmp slt i64 %pi_nxt, 4
+  br i1 %pcont, label %pre_loop, label %after_pre
+after_pre:
+  %enter = icmp sgt i64 %n, 0
+  br i1 %enter, label %loop, label %exit
+loop:
+  %i = phi i64 [ 0, %after_pre ], [ %i_nxt, %loop ]
+  %p0 = phi i64 [ %a0, %after_pre ], [ %p1, %loop ]
+  %p1 = phi i64 [ %a1, %after_pre ], [ %p2, %loop ]
+  %p2 = phi i64 [ %a2, %after_pre ], [ %p0_nxt, %loop ]
+  %acc = phi i64 [ %pacc_nxt, %after_pre ], [ %acc_nxt, %loop ]
+  %ep = getelementptr inbounds i64, ptr %buf, i64 %i
+  %v = load i64, ptr %ep, align 8
+  %m0 = xor i64 %p0, %v
+  %m1 = add i64 %m0, %p1
+  %p0_nxt = xor i64 %m1, %p2
+  %acc_nxt = add i64 %acc, %p0_nxt
+  %i_nxt = add i64 %i, 1
+  %cont = icmp slt i64 %i_nxt, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %out_acc = phi i64 [ %pacc_nxt, %after_pre ], [ %acc_nxt, %loop ]
+  %out_p0 = phi i64 [ %a0, %after_pre ], [ %p1, %loop ]
+  %out_p1 = phi i64 [ %a1, %after_pre ], [ %p2, %loop ]
+  %out_p2 = phi i64 [ %a2, %after_pre ], [ %p0_nxt, %loop ]
+  %x0 = add i64 %out_acc, %out_p0
+  %x1 = xor i64 %x0, %out_p1
+  %x2 = add i64 %x1, %out_p2
+  %x3 = xor i64 %x2, %c0
+  %x4 = add i64 %x3, %c1
+  %x5 = xor i64 %x4, %c2
+  %x6 = add i64 %x5, %c3
+  %x7 = add i64 %x6, %c4
+  %x8 = xor i64 %x7, %c5
+  ret i64 %x8
+}
+
+; 5. Switch jump table (7 cases) + multi-exit loop with asymmetric liveness!
+define i64 @h3_switch_multi_exit_loop(ptr %ops, i64 %n, i64 %s0, i64 %s1, i64 %s2, i64 %s3) noinline {
+entry:
+  %k0 = add i64 %s0, 1001
+  %k1 = xor i64 %s1, 2002
+  %k2 = add i64 %s2, 3003
+  %k3 = xor i64 %s3, 4004
+  %k4 = add i64 %k0, %k1
+  %k5 = xor i64 %k2, %k3
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i_nxt, %latch ]
+  %a = phi i64 [ %s0, %entry ], [ %a_nxt, %latch ]
+  %b = phi i64 [ %s1, %entry ], [ %b_nxt, %latch ]
+  %done = icmp sge i64 %i, %n
+  br i1 %done, label %exit_done, label %dispatch
+dispatch:
+  %op_p = getelementptr inbounds i64, ptr %ops, i64 %i
+  %code = load i64, ptr %op_p, align 8
+  switch i64 %code, label %case_def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+    i64 3, label %c3
+    i64 4, label %c4
+    i64 5, label %c5
+    i64 6, label %exit_early_a
+    i64 7, label %exit_early_b
+  ]
+c0:
+  %a0v = add i64 %a, 7
+  br label %latch
+c1:
+  %a1v = xor i64 %a, %b
+  br label %latch
+c2:
+  %a2v = sub i64 %b, %a
+  br label %latch
+c3:
+  %a3v = add i64 %a, %s2
+  br label %latch
+c4:
+  %a4v = xor i64 %b, %s3
+  br label %latch
+c5:
+  %a5v = mul i64 %a, 3
+  br label %latch
+case_def:
+  %adv = add i64 %a, %b
+  br label %latch
+latch:
+  %a_nxt = phi i64 [ %a0v, %c0 ], [ %a1v, %c1 ], [ %a2v, %c2 ], [ %a3v, %c3 ], [ %a4v, %c4 ], [ %a5v, %c5 ], [ %adv, %case_def ]
+  %b_nxt = phi i64 [ %b, %c0 ], [ %a, %c1 ], [ %a2v, %c2 ], [ %b, %c3 ], [ %a4v, %c4 ], [ %a, %c5 ], [ %b, %case_def ]
+  %i_nxt = add i64 %i, 1
+  br label %hdr
+exit_early_a:
+  ; Only uses k0, k2, k4, a (asymmetric liveness!)
+  %ea0 = add i64 %a, %k0
+  %ea1 = xor i64 %ea0, %k2
+  %ea2 = add i64 %ea1, %k4
+  ret i64 %ea2
+exit_early_b:
+  ; Only uses k1, k3, k5, b (asymmetric liveness!)
+  %eb0 = add i64 %b, %k1
+  %eb1 = xor i64 %eb0, %k3
+  %eb2 = add i64 %eb1, %k5
+  ret i64 %eb2
+exit_done:
+  %ed0 = add i64 %a, %b
+  %ed1 = xor i64 %ed0, %k0
+  %ed2 = add i64 %ed1, %k1
+  %ed3 = xor i64 %ed2, %k2
+  %ed4 = add i64 %ed3, %k3
+  %ed5 = xor i64 %ed4, %k4
+  %ed6 = add i64 %ed5, %k5
+  ret i64 %ed6
+}
+"""
+        // Parse & run O0 (no mid-end erasing our carefully crafted high-pressure shapes!) and O3
+        let m = parse_llvm_ir(ll)?
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms = Set.new<str>()
+
+        // Check #1: h3_zstd_mul_loop (funcs[0]) at -O3 — 0x9e3779b185ebca87 materialized ONCE outside loop (total MOVK == 3, 0 in loop)!
+        {
+            let m_o3 = parse_llvm_ir(ll)?
+            optimize_module(mut m_o3, 3)
+            let local_syms_o3 = collect_module_local_syms(m_o3)
+            let f0 = m_o3.funcs[0]
+            let alloc0 = allocate_func_with_opts(m_o3, f0, local_syms_o3, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 0 })
+            assert verify_alloc(m_o3, f0, alloc0) is .Ok(())
+            // Confirm the 4-insn 64-bit constant got a physical GPR (NOT LOC_REMAT inside loop!)
+            let zstd_const_in_reg = false
+            for idx in 0..f0.ops.len() {
+                if f0.ops[idx] == Op.Const && f0.consts[f0.arg0[idx].to_u64()] == 0x9e37_79b1_85eb_ca87 {
+                    assert alloc0.locs[idx].kind == LOC_REG
+                    zstd_const_in_reg = true
+                }
+            }
+            assert zstd_const_in_reg
+            let (code0, _): (Vec<u8>, Vec<PendingReloc>) = match compile_func_checked(m_o3, f0, local_syms_o3, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 0 }) {
+                .Ok(p) => p
+                .Err(msg) => { assert msg == ""; ([], []) }
+            }
+            // Exactly 3 MOVKs total (1 MOVZ + 3 MOVKs outside loop, 0 MOVKs inside loop body!)
+            assert count_movk_insns(code0.view_of()) == 3
+        }
+
+        // Check #2: h3_globaladdr_remat (funcs[1]) — under --stress-regs 6, GlobalAddr is NEVER spilled to stack!
+        {
+            let f1 = m.funcs[1]
+            let alloc1 = allocate_func_with_opts(m, f1, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 6 })
+            assert verify_alloc(m, f1, alloc1) is .Ok(())
+            for idx in 0..f1.ops.len() {
+                if f1.ops[idx] == Op.GlobalAddr {
+                    assert alloc1.locs[idx].kind != LOC_SPILL
+                }
+            }
+        }
+
+        // Check #3: h3_scratch_cache_5loads (funcs[2]) — under --stress-regs 6, 5 consecutive loads from spilled %p
+        // reuse SCRATCH0 via ScratchCache (1 reload of %p instead of 5!)
+        {
+            let f2 = m.funcs[2]
+            let alloc2 = allocate_func_with_opts(m, f2, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 6 })
+            assert verify_alloc(m, f2, alloc2) is .Ok(())
+            let (code2, _): (Vec<u8>, Vec<PendingReloc>) = match compile_func_checked(m, f2, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 6 }) {
+                .Ok(p) => p
+                .Err(msg) => { assert msg == ""; ([], []) }
+            }
+            // Check specifically that if %p (param #0) spilled, total LDR X16/X17, [SP, #p_off] == 1 (not 5!)
+            let p_loc = alloc2.locs[0]
+            if p_loc.kind == LOC_SPILL {
+                let p_off = p_loc.sp_off.to_u32()
+                let imm12 = (p_off >> 3) & 0xFFF
+                let p_reloads: u64 = 0
+                let off: u64 = 0
+                while off + 4 <= code2.len() {
+                    let w = code2[off].to_u32() | (code2[off + 1].to_u32() << 8) | (code2[off + 2].to_u32() << 16) | (code2[off + 3].to_u32() << 24)
+                    if (w & 0xFFC0_03E0) == 0xF940_03E0 {
+                        let rt = (w & 31).to_u8()
+                        let w_imm = (w >> 10) & 0xFFF
+                        if (rt == 16 || rt == 17) && w_imm == imm12 {
+                            p_reloads += 1
+                        }
+                    }
+                    off += 4
+                }
+                assert p_reloads == 1
+            } else {
+                // Even if kept in reg, total scratch SP loads should stay low and code must verify cleanly
+                assert count_scratch_sp_loads(code2.view_of()) <= 16
+            }
+        }
+
+        // Check #4: h3_region_split_cyclic_phi (funcs[3]) — under --stress-regs 6, H3c creates a loop region
+        // promoting hot values inside the loop body, and verify_alloc PASSES!
+        {
+            let f3 = m.funcs[3]
+            let alloc3 = allocate_func_with_opts(m, f3, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 6 })
+            assert verify_alloc(m, f3, alloc3) is .Ok(())
+            assert !alloc3.blk_region.is_empty()
+            // Every promoted value in region 1 has LOC_REG inside the loop block!
+            let promoted_in_reg: u64 = 0
+            for k in 0..alloc3.region_ovr_loc.len() {
+                if alloc3.region_ovr_loc[k].kind == LOC_REG {
+                    promoted_in_reg += 1
+                }
+            }
+            assert promoted_in_reg > 0
+        }
+
+        // Check #5: h3_switch_multi_exit_loop (funcs[4]) — verify_alloc PASS under both default and --stress-regs 6!
+        {
+            let f4 = m.funcs[4]
+            let alloc4_def = allocate_func_with_opts(m, f4, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 0 })
+            assert verify_alloc(m, f4, alloc4_def) is .Ok(())
+            let alloc4_s6 = allocate_func_with_opts(m, f4, local_syms, empty_syms, CompileOpts { verify_alloc: true, stress_regs: 6 })
+            assert verify_alloc(m, f4, alloc4_s6) is .Ok(())
+        }
+
+        // Differential execution parity against clang -O3 under BOTH default regs AND --stress-regs 6 (at both -O0 and -O3)!
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+
+int64_t h3_tbl_ext[8] = { 101, 202, 303, 404, 505, 606, 707, 808 };
+
+extern int64_t h3_zstd_mul_loop(const int64_t *arr, int64_t n, int64_t c0, int64_t c1, int64_t c2, int64_t c3, int64_t c4, int64_t c5);
+extern int64_t h3_globaladdr_remat(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t idx);
+extern int64_t h3_scratch_cache_5loads(const int64_t *p, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f);
+extern int64_t h3_region_split_cyclic_phi(const int64_t *buf, int64_t n, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+extern int64_t h3_switch_multi_exit_loop(const int64_t *ops, int64_t n, int64_t s0, int64_t s1, int64_t s2, int64_t s3);
+
+int main(void) {
+    int64_t arr[16];
+    for (int i = 0; i < 16; i++) arr[i] = (int64_t)(i * 131 + 17);
+    int64_t ops_done[12] = { 0, 1, 2, 3, 4, 5, 9, 1, 2, 0, 3, 4 };
+    int64_t ops_ea[8]    = { 0, 1, 2, 6, 3, 4, 5, 0 };
+    int64_t ops_eb[8]    = { 1, 2, 3, 4, 7, 0, 1, 2 };
+
+    uint64_t r1 = (uint64_t)h3_zstd_mul_loop(arr, 16, 1, 2, 3, 4, 5, 6);
+    uint64_t r1z = (uint64_t)h3_zstd_mul_loop(arr, 0, 1, 2, 3, 4, 5, 6);
+    uint64_t r2 = (uint64_t)h3_globaladdr_remat(10, 20, 30, 40, 50, 60, 5);
+    uint64_t r3 = (uint64_t)h3_scratch_cache_5loads(arr, 3, 5, 7, 11, 13, 17);
+    uint64_t r4 = (uint64_t)h3_region_split_cyclic_phi(arr, 16, 7, 13, 19, 23, 29, 31);
+    uint64_t r4z = (uint64_t)h3_region_split_cyclic_phi(arr, 0, 7, 13, 19, 23, 29, 31);
+    uint64_t r5a = (uint64_t)h3_switch_multi_exit_loop(ops_done, 12, 5, 9, 11, 13);
+    uint64_t r5b = (uint64_t)h3_switch_multi_exit_loop(ops_ea, 8, 5, 9, 11, 13);
+    uint64_t r5c = (uint64_t)h3_switch_multi_exit_loop(ops_eb, 8, 5, 9, 11, 13);
+    printf("%016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\\n",
+        (unsigned long long)r1, (unsigned long long)r1z, (unsigned long long)r2,
+        (unsigned long long)r3, (unsigned long long)r4, (unsigned long long)r4z,
+        (unsigned long long)r5a, (unsigned long long)r5b, (unsigned long long)r5c);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("ozo-h3-o0-def", ll, c_driver, 0, CompileOpts { verify_alloc: true, stress_regs: 0 })?
+        assert_diff_exec_opts("ozo-h3-o0-s6", ll, c_driver, 0, CompileOpts { verify_alloc: true, stress_regs: 6 })?
+        assert_diff_exec_opts("ozo-h3-o3-def", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 0 })?
+        assert_diff_exec_opts("ozo-h3-o3-s6", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 6 })?
+    }
+}
+
+test "wave_h3_stress_regs_pool_4_to_26" {
+    // Every stress-regs cap N in 4..=26 must select exactly N legal allocatable GPRs (X0..X15, X19..X28),
+    // NEVER including X16 (SCRATCH0), X17 (SCRATCH1), X18 (platform), FP (X29), LR (X30), or SP (31)!
+    let legal_mask: u32 = 0x1FF8_FFFFu32
+    for n in 4u8..=26u8 {
+        let (caller, split, callee, mask) = build_gpr_pool(n)
+        assert (mask & (~legal_mask)) == 0
+        assert popcount_u32(mask) == n.to_u64()
+        assert caller.len() == split.len()
+        assert caller.len() + callee.len() == n.to_u64()
+        for ci in 0..caller.len() {
+            assert caller[ci] <= 15
+        }
+        for ki in 0..callee.len() {
+            assert callee[ki] >= 19 && callee[ki] <= 28
+        }
+    }
+    // Default (0) returns all 26 legal GPRs
+    let (c0, s0, k0, m0) = build_gpr_pool(0)
+    assert m0 == legal_mask
+    assert popcount_u32(m0) == 26
+    assert c0.len() == 16 && s0.len() == 16 && k0.len() == 10
+}
+
+
 
 
 
