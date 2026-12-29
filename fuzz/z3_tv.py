@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Lightweight Alive2-Style Z3 SMT-LIB2 Translation Validator for OzoIR.
+Lightweight Alive2-Style Z3 SMT-LIB2 Translation Validator for OxoIR.
 
-Invokes `oxozone --dump-opt-ir [-ON] <input.ll>` to extract OzoIR BEFORE and
+Invokes `oxo --dump-opt-ir [-ON] <input.ll>` to extract OxoIR BEFORE and
 AFTER middle-end optimization, encodes acyclic (DAG) SSA functions into exact
 QF_ABV SMT-LIB2 (bitvectors + little-endian byte arrays), and queries Z3 to
 prove semantic equivalence for ALL 2^(64k) inputs or produce a concrete
@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 
 # ============================================================================
-# 1. OzoIR Data Structures & Exact `func_dump` Parser
+# 1. OxoIR Data Structures & Exact `func_dump` Parser
 # ============================================================================
 
 TY_BITS: Dict[str, int] = {
@@ -410,8 +410,8 @@ def run_dump_opt_ir(oxozone: str, ll_path: str, opt_level: int = 3) -> Tuple[Dic
     if proc.returncode != 0:
         raise RuntimeError(f"oxozone --dump-opt-ir failed (rc={proc.returncode}): {proc.stderr.strip()}")
     out = proc.stdout
-    m_before = "=== OZOIR BEFORE ===\n"
-    m_after = "=== OZOIR AFTER ===\n"
+    m_before = "=== OXOIR BEFORE ===\n"
+    m_after = "=== OXOIR AFTER ===\n"
     if m_before not in out or m_after not in out:
         raise RuntimeError(f"Missing BEFORE/AFTER markers in oxozone output:\n{out[:500]}")
     before_txt = out.split(m_before, 1)[1].split(m_after, 1)[0]
@@ -1973,7 +1973,7 @@ def encode_func_smt(
         mem_loc_out[bid] = cur_loc
         mem_ext_out[bid] = cur_ext
 
-    # Enforce OzoIR non-zero alias region disjointness when unpartitioned
+    # Enforce OxoIR non-zero alias region disjointness when unpartitioned
     if is_before and not partitioned_ext and len(ext_reg_accesses) >= 2:
         for i in range(len(ext_reg_accesses)):
             r1, a1, s1, reg1, st1 = ext_reg_accesses[i]
@@ -3257,9 +3257,9 @@ def save_repro(repro_dir: str, name: str, ll_src: str, res: TvResult, before: Fu
         f.write(res.smt2)
     with open(info_path, "w") as f:
         f.write(f"Function: {name}\nStatus: {res.status}\nDetail: {res.detail}\n\n")
-        f.write("=== OZOIR BEFORE ===\n")
+        f.write("=== OXOIR BEFORE ===\n")
         f.write(before.raw_text + "\n\n")
-        f.write("=== OZOIR AFTER ===\n")
+        f.write("=== OXOIR AFTER ===\n")
         f.write(after.raw_text + "\n\n")
         f.write("=== Z3 MODEL ===\n")
         f.write(res.model + "\n")
@@ -3269,7 +3269,7 @@ def save_repro(repro_dir: str, name: str, ll_src: str, res: TvResult, before: Fu
 def inline_simple_calls_for_tv(func: FuncIR, mod_funcs: Dict[str, FuncIR], depth: int = 0) -> FuncIR:
     """
     Expand direct calls to single-block, slot-free intra-module helpers (e.g. `noinline`
-    descriptor-reading / descriptor-writing helpers) into exact flat OzoIR loads/stores
+    descriptor-reading / descriptor-writing helpers) into exact flat OxoIR loads/stores
     so Z3 can formally verify inter-procedural descriptor forwarding & catch hidden writes!
     """
     if depth >= 2:
@@ -4747,8 +4747,8 @@ bb0:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Alive2-style Z3 SMT Translation Validator for OzoIR")
-    ap.add_argument("--oxozone", default="/tmp/oxozone_z3", help="Path to oxozone binary with --dump-opt-ir")
+    ap = argparse.ArgumentParser(description="Alive2-style Z3 SMT Translation Validator for OxoIR")
+    ap.add_argument("--oxo", "--oxozone", dest="oxo", default="/tmp/oxo", help="Path to oxo binary with --dump-opt-ir (default: /tmp/oxo)")
     ap.add_argument("--z3", default="/opt/homebrew/bin/z3", help="Path to z3 binary")
     ap.add_argument("--opt-level", type=int, default=3, help="Optimization level (0..3)")
     ap.add_argument("--seeds", type=int, default=80, help="Number of randomized scalar DAG functions to generate and verify")
@@ -4758,7 +4758,7 @@ def main() -> int:
     ap.add_argument("--repro-dir", default="/Users/jezng/src/oxozone/fuzz/z3_repro", help="Directory for counterexample repros")
     ap.add_argument("--ll", nargs="*", default=[], help="Additional .ll files to validate")
     ap.add_argument("--corpus-only", action="store_true", help="Run only the built-in corpora")
-    ap.add_argument("--self-test", action="store_true", help="Run negative mutation self-tests (and corpora/seeds if --oxozone exists)")
+    ap.add_argument("--self-test", action="store_true", help="Run negative mutation self-tests (and corpora/seeds if --oxo exists)")
     ap.add_argument("--self-test-only", action="store_true", help="Run only negative mutation self-tests and exit")
     ap.add_argument("--verbose", action="store_true", help="Print every function result")
     args = ap.parse_args()
@@ -4769,7 +4769,7 @@ def main() -> int:
         caught, total = run_self_tests(args.z3, args.timeout, unroll_k=args.unroll_k)
         self_test_summary = f"{caught}/{total} ({100.0 * caught / total:.1f}%)"
         self_test_failed = (caught != total)
-        if args.self_test_only or not os.path.exists(args.oxozone):
+        if args.self_test_only or not os.path.exists(args.oxo):
             return 1 if self_test_failed else 0
 
     cat_results: Dict[str, List[TvResult]] = {
@@ -4783,7 +4783,7 @@ def main() -> int:
     }
     t_start = time.perf_counter()
 
-    with tempfile.TemporaryDirectory(prefix="ozo_z3_tv_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="oxo_z3_tv_") as tmpdir:
         def run_dict_corpus(cat: str, label: str, corpus: Dict[str, str]) -> None:
             print(f"=== Running {label} ({len(corpus)} functions) at -O{args.opt_level} ===", flush=True)
             for name, body in corpus.items():
@@ -4793,7 +4793,7 @@ def main() -> int:
                     f.write(ll_src)
                 try:
                     res_list = validate_ll_file(
-                        ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
+                        ll_path, args.oxo, args.opt_level, args.z3, args.timeout,
                         args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
                     )
                     cat_results[cat].extend(res_list)
@@ -4818,7 +4818,7 @@ def main() -> int:
                     f.write(ll_src)
                 try:
                     res_list = validate_ll_file(
-                        ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
+                        ll_path, args.oxo, args.opt_level, args.z3, args.timeout,
                         args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
                     )
                     cat_results["random_scalar_dags"].extend(res_list)
@@ -4837,7 +4837,7 @@ def main() -> int:
                     f.write(ll_src)
                 try:
                     res_list = validate_ll_file(
-                        ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
+                        ll_path, args.oxo, args.opt_level, args.z3, args.timeout,
                         args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
                     )
                     cat_results["random_vector_dags"].extend(res_list)
@@ -4850,7 +4850,7 @@ def main() -> int:
             print(f"=== Validating external file: {extra_ll} ===", flush=True)
             try:
                 res_list = validate_ll_file(
-                    extra_ll, args.oxozone, args.opt_level, args.z3, args.timeout,
+                    extra_ll, args.oxo, args.opt_level, args.z3, args.timeout,
                     args.repro_dir, verbose=args.verbose, unroll_k=args.unroll_k,
                 )
                 cat_results["external_ll"].extend(res_list)
@@ -4874,7 +4874,7 @@ def main() -> int:
         counts[r.status] = counts.get(r.status, 0) + 1
 
     total_sec = time.perf_counter() - t_start
-    print("\n=== Z3 OzoIR Translation Validation Summary ===", flush=True)
+    print("\n=== Z3 OxoIR Translation Validation Summary ===", flush=True)
     print(f"Total functions checked: {len(all_results)} in {total_sec:.2f}s", flush=True)
     for cat, rlist in cat_results.items():
         if not rlist:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Canonical compile-time & runtime benchmark harness for Oxozone vs clang -O3.
 
-Compiles identical LLVM IR (.ll) inputs with both `clang -O3` and `oxozone -O3`
+Compiles identical LLVM IR (.ll) inputs with both `clang -O3` and `oxo -O3`
 on arm64-apple-darwin, verifies 100% exact checksum / bit-for-bit parity, and
 reports runtime ratios, compile speedups, and geometric means.
 """
@@ -59,19 +59,19 @@ class BenchResult:
     ok: bool = False
     check_msg: str = "FAIL"
     clang_run_ms: float = 0.0
-    ozo_run_ms: float = 0.0
+    oxo_run_ms: float = 0.0
     runtime_ratio: float = 0.0
     clang_compile_ms: float = 0.0
-    ozo_compile_ms: float = 0.0
+    oxo_compile_ms: float = 0.0
     compile_speedup: float = 0.0
     clang_compile_wall_ms: float | None = None
-    ozo_compile_wall_ms: float | None = None
+    oxo_compile_wall_ms: float | None = None
     shard_count: int = 1
     clang_checksum: str = ""
-    ozo_checksum: str = ""
+    oxo_checksum: str = ""
     error_detail: str = ""
     clang_run_samples_ms: list[float] = field(default_factory=list)
-    ozo_run_samples_ms: list[float] = field(default_factory=list)
+    oxo_run_samples_ms: list[float] = field(default_factory=list)
 
 
 def geomean(values: list[float]) -> float:
@@ -329,9 +329,9 @@ def run_c_benchmark(
     work_dir = BUILD_CACHE_DIR / name
     work_dir.mkdir(parents=True, exist_ok=True)
     clang_obj = work_dir / f"{name}_clang.o"
-    ozo_obj = work_dir / f"{name}_ozo.o"
+    oxo_obj = work_dir / f"{name}_oxo.o"
     clang_exe = work_dir / f"{name}_clang"
-    ozo_exe = work_dir / f"{name}_ozo"
+    oxo_exe = work_dir / f"{name}_oxo"
 
     ok, clang_c_ms, err = time_single_compile(
         [clang_bin] + C_CLANG_OPT_FLAGS + ["-c", str(ll_path), "-o", str(clang_obj)],
@@ -343,16 +343,16 @@ def run_c_benchmark(
         return result
     result.clang_compile_ms = clang_c_ms
 
-    ok, ozo_c_ms, err = time_single_compile(
-        [oxozone_bin, "-O3", "-c", str(ll_path), "-o", str(ozo_obj)],
+    ok, oxo_c_ms, err = time_single_compile(
+        [oxozone_bin, "-O3", "-c", str(ll_path), "-o", str(oxo_obj)],
         compile_runs,
     )
     if not ok:
-        result.check_msg = "FAIL (ozo compile)"
+        result.check_msg = "FAIL (oxo compile)"
         result.error_detail = f"oxozone compile failed: {err}"
         return result
-    result.ozo_compile_ms = ozo_c_ms
-    result.compile_speedup = clang_c_ms / ozo_c_ms if ozo_c_ms > 0 else 0.0
+    result.oxo_compile_ms = oxo_c_ms
+    result.compile_speedup = clang_c_ms / oxo_c_ms if oxo_c_ms > 0 else 0.0
 
     ok, err = link_executable(clang_bin, [clang_obj], clang_exe)
     if not ok:
@@ -360,9 +360,9 @@ def run_c_benchmark(
         result.error_detail = err
         return result
 
-    ok, err = link_executable(clang_bin, [ozo_obj], ozo_exe)
+    ok, err = link_executable(clang_bin, [oxo_obj], oxo_exe)
     if not ok:
-        result.check_msg = "FAIL (ozo link)"
+        result.check_msg = "FAIL (oxo link)"
         result.error_detail = err
         return result
 
@@ -375,14 +375,14 @@ def run_c_benchmark(
     result.clang_run_samples_ms = c_samples
     result.clang_checksum = c_cs
 
-    ok, o_run_ms, o_samples, o_cs, err = time_executable_checksum(ozo_exe, runs)
+    ok, o_run_ms, o_samples, o_cs, err = time_executable_checksum(oxo_exe, runs)
     if not ok:
-        result.check_msg = "FAIL (ozo run)"
+        result.check_msg = "FAIL (oxo run)"
         result.error_detail = err
         return result
-    result.ozo_run_ms = o_run_ms
-    result.ozo_run_samples_ms = o_samples
-    result.ozo_checksum = o_cs
+    result.oxo_run_ms = o_run_ms
+    result.oxo_run_samples_ms = o_samples
+    result.oxo_checksum = o_cs
     result.runtime_ratio = o_run_ms / c_run_ms if c_run_ms > 0 else 0.0
 
     if c_cs != o_cs:
@@ -417,7 +417,7 @@ def run_blood_benchmark(
     work_dir = BUILD_CACHE_DIR / "blood_bench"
     work_dir.mkdir(parents=True, exist_ok=True)
     clang_exe = work_dir / "blood_bench_clang"
-    ozo_exe = work_dir / "blood_bench_ozo"
+    oxo_exe = work_dir / "blood_bench_oxo"
 
     ok, clang_objs, c_cpu_ms, c_wall_ms, err = compile_shards_parallel(
         shards,
@@ -432,18 +432,18 @@ def run_blood_benchmark(
     result.clang_compile_ms = c_cpu_ms
     result.clang_compile_wall_ms = c_wall_ms
 
-    ok, ozo_objs, o_cpu_ms, o_wall_ms, err = compile_shards_parallel(
+    ok, oxo_objs, o_cpu_ms, o_wall_ms, err = compile_shards_parallel(
         shards,
-        work_dir / "obj_ozo",
+        work_dir / "obj_oxo",
         lambda s, o: [oxozone_bin, "-O3", "-c", str(s), "-o", str(o)],
         jobs,
     )
     if not ok:
-        result.check_msg = "FAIL (ozo compile)"
+        result.check_msg = "FAIL (oxo compile)"
         result.error_detail = err
         return result
-    result.ozo_compile_ms = o_cpu_ms
-    result.ozo_compile_wall_ms = o_wall_ms
+    result.oxo_compile_ms = o_cpu_ms
+    result.oxo_compile_wall_ms = o_wall_ms
     result.compile_speedup = c_cpu_ms / o_cpu_ms if o_cpu_ms > 0 else 0.0
 
     ok, err = link_executable(clang_bin, clang_objs, clang_exe, link_target)
@@ -452,9 +452,9 @@ def run_blood_benchmark(
         result.error_detail = err
         return result
 
-    ok, err = link_executable(clang_bin, ozo_objs, ozo_exe, link_target)
+    ok, err = link_executable(clang_bin, oxo_objs, oxo_exe, link_target)
     if not ok:
-        result.check_msg = "FAIL (ozo link)"
+        result.check_msg = "FAIL (oxo link)"
         result.error_detail = err
         return result
 
@@ -467,14 +467,14 @@ def run_blood_benchmark(
     result.clang_run_samples_ms = c_samples
     result.clang_checksum = c_cs
 
-    ok, o_run_ms, o_samples, o_cs, err = time_executable_checksum(ozo_exe, runs)
+    ok, o_run_ms, o_samples, o_cs, err = time_executable_checksum(oxo_exe, runs)
     if not ok:
-        result.check_msg = "FAIL (ozo run)"
+        result.check_msg = "FAIL (oxo run)"
         result.error_detail = err
         return result
-    result.ozo_run_ms = o_run_ms
-    result.ozo_run_samples_ms = o_samples
-    result.ozo_checksum = o_cs
+    result.oxo_run_ms = o_run_ms
+    result.oxo_run_samples_ms = o_samples
+    result.oxo_checksum = o_cs
     result.runtime_ratio = o_run_ms / c_run_ms if c_run_ms > 0 else 0.0
 
     if c_cs != o_cs:
@@ -513,7 +513,7 @@ def run_selfhost_benchmark(
     work_dir = BUILD_CACHE_DIR / "selfhost"
     work_dir.mkdir(parents=True, exist_ok=True)
     clang_exe = work_dir / "oxozone-by-clang"
-    ozo_exe = work_dir / "oxozone-stage1"
+    oxo_exe = work_dir / "oxozone-stage1"
 
     ok, clang_objs, c_cpu_ms, c_wall_ms, err = compile_shards_parallel(
         shards,
@@ -528,18 +528,18 @@ def run_selfhost_benchmark(
     result.clang_compile_ms = c_cpu_ms
     result.clang_compile_wall_ms = c_wall_ms
 
-    ok, ozo_objs, o_cpu_ms, o_wall_ms, err = compile_shards_parallel(
+    ok, oxo_objs, o_cpu_ms, o_wall_ms, err = compile_shards_parallel(
         shards,
-        work_dir / "obj_ozo",
+        work_dir / "obj_oxo",
         lambda s, o: [oxozone_bin, "-O3", "-c", str(s), "-o", str(o)],
         jobs,
     )
     if not ok:
-        result.check_msg = "FAIL (ozo compile)"
+        result.check_msg = "FAIL (oxo compile)"
         result.error_detail = err
         return result
-    result.ozo_compile_ms = o_cpu_ms
-    result.ozo_compile_wall_ms = o_wall_ms
+    result.oxo_compile_ms = o_cpu_ms
+    result.oxo_compile_wall_ms = o_wall_ms
     result.compile_speedup = c_cpu_ms / o_cpu_ms if o_cpu_ms > 0 else 0.0
 
     ok, err = link_executable(clang_bin, clang_objs, clang_exe, link_target)
@@ -548,9 +548,9 @@ def run_selfhost_benchmark(
         result.error_detail = err
         return result
 
-    ok, err = link_executable(clang_bin, ozo_objs, ozo_exe, link_target)
+    ok, err = link_executable(clang_bin, oxo_objs, oxo_exe, link_target)
     if not ok:
-        result.check_msg = "FAIL (ozo link)"
+        result.check_msg = "FAIL (oxo link)"
         result.error_detail = err
         return result
 
@@ -586,15 +586,15 @@ def run_selfhost_benchmark(
     result.clang_checksum = c_hash
 
     ok, o_run_ms, o_samples, o_hash, err = _time_compiler_on_shard(
-        ozo_exe, work_dir / "shard50_by_stage1.o"
+        oxo_exe, work_dir / "shard50_by_stage1.o"
     )
     if not ok:
         result.check_msg = "FAIL (stage1 bin)"
         result.error_detail = err
         return result
-    result.ozo_run_ms = o_run_ms
-    result.ozo_run_samples_ms = o_samples
-    result.ozo_checksum = o_hash
+    result.oxo_run_ms = o_run_ms
+    result.oxo_run_samples_ms = o_samples
+    result.oxo_checksum = o_hash
     result.runtime_ratio = o_run_ms / c_run_ms if c_run_ms > 0 else 0.0
 
     if c_hash != o_hash:
@@ -623,8 +623,8 @@ def fmt_ratio(v: float) -> str:
 def print_report(results: list[BenchResult]) -> None:
     print()
     print(
-        "| Benchmark | clang -O3 (ms) | oxozone -O3 (ms) | Runtime Ratio (ozo/clang) "
-        "| clang Compile (ms) | ozo Compile (ms) | Compile Speedup | Check |"
+        "| Benchmark | clang -O3 (ms) | oxo -O3 (ms) | Runtime Ratio (oxo/clang) "
+        "| clang Compile (ms) | oxo Compile (ms) | Compile Speedup | Check |"
     )
     print("|---|---:|---:|---:|---:|---:|---:|:---:|")
 
@@ -635,9 +635,9 @@ def print_report(results: list[BenchResult]) -> None:
         elif r.kind == "selfhost":
             label = f"{r.name} ({r.shard_count} shards)"
         print(
-            f"| {label} | {fmt_ms(r.clang_run_ms)} | {fmt_ms(r.ozo_run_ms)} "
+            f"| {label} | {fmt_ms(r.clang_run_ms)} | {fmt_ms(r.oxo_run_ms)} "
             f"| {fmt_ratio(r.runtime_ratio)} | {fmt_ms(r.clang_compile_ms)} "
-            f"| {fmt_ms(r.ozo_compile_ms)} | {fmt_ratio(r.compile_speedup)} | {r.check_msg} |"
+            f"| {fmt_ms(r.oxo_compile_ms)} | {fmt_ratio(r.compile_speedup)} | {r.check_msg} |"
         )
 
     compute = [r for r in results if r.kind in ("c", "blood") and r.ok]
@@ -648,40 +648,40 @@ def print_report(results: list[BenchResult]) -> None:
         rt_gm = geomean([r.runtime_ratio for r in compute])
         cp_gm = geomean([r.compile_speedup for r in compute])
         print(
-            f"**Geomean Runtime Ratio (compute, {len(compute)} benchmarks):** `{rt_gm:.3f}x` (ozo/clang)  "
+            f"**Geomean Runtime Ratio (compute, {len(compute)} benchmarks):** `{rt_gm:.3f}x` (oxo/clang)  "
         )
         print(
-            f"**Geomean Compile Speedup (compute, {len(compute)} benchmarks):** `{cp_gm:.2f}x` (clang/ozo)"
+            f"**Geomean Compile Speedup (compute, {len(compute)} benchmarks):** `{cp_gm:.2f}x` (clang/oxo)"
         )
 
     if any(r.kind == "selfhost" for r in results) and all_ok:
         rt_gm_all = geomean([r.runtime_ratio for r in all_ok])
         cp_gm_all = geomean([r.compile_speedup for r in all_ok])
         print(
-            f"**Geomean Runtime Ratio (all incl. selfhost, {len(all_ok)} benchmarks):** `{rt_gm_all:.3f}x` (ozo/clang)  "
+            f"**Geomean Runtime Ratio (all incl. selfhost, {len(all_ok)} benchmarks):** `{rt_gm_all:.3f}x` (oxo/clang)  "
         )
         print(
-            f"**Geomean Compile Speedup (all incl. selfhost, {len(all_ok)} benchmarks):** `{cp_gm_all:.2f}x` (clang/ozo)"
+            f"**Geomean Compile Speedup (all incl. selfhost, {len(all_ok)} benchmarks):** `{cp_gm_all:.2f}x` (clang/oxo)"
         )
 
     # Multi-shard wall vs CPU details
-    multi = [r for r in results if r.clang_compile_wall_ms is not None and r.ozo_compile_wall_ms is not None]
+    multi = [r for r in results if r.clang_compile_wall_ms is not None and r.oxo_compile_wall_ms is not None]
     if multi:
         print()
         print("Multi-shard compile notes (table shows total child CPU ms across all shards):")
         for r in multi:
             c_w = r.clang_compile_wall_ms or 0.0
-            o_w = r.ozo_compile_wall_ms or 0.0
+            o_w = r.oxo_compile_wall_ms or 0.0
             w_sp = c_w / o_w if o_w > 0 else 0.0
             extra = (
-                f", 0048-shard_50.ll bit-exact sha256={r.ozo_checksum}"
+                f", 0048-shard_50.ll bit-exact sha256={r.oxo_checksum}"
                 if r.kind == "selfhost" and r.ok
                 else ""
             )
             print(
                 f"- `{r.name}` ({r.shard_count} shards): "
                 f"wall {c_w:.1f} ms vs {o_w:.1f} ms ({w_sp:.2f}x) | "
-                f"CPU {r.clang_compile_ms:.1f} ms vs {r.ozo_compile_ms:.1f} ms ({r.compile_speedup:.2f}x)"
+                f"CPU {r.clang_compile_ms:.1f} ms vs {r.oxo_compile_ms:.1f} ms ({r.compile_speedup:.2f}x)"
                 f"{extra}"
             )
 
@@ -711,20 +711,20 @@ def record_results(
             "ok": r.ok,
             "check": r.check_msg,
             "clang_run_ms": round(r.clang_run_ms, 3),
-            "ozo_run_ms": round(r.ozo_run_ms, 3),
+            "oxo_run_ms": round(r.oxo_run_ms, 3),
             "runtime_ratio": round(r.runtime_ratio, 4),
             "clang_compile_ms": round(r.clang_compile_ms, 3),
-            "ozo_compile_ms": round(r.ozo_compile_ms, 3),
+            "oxo_compile_ms": round(r.oxo_compile_ms, 3),
             "compile_speedup": round(r.compile_speedup, 3),
-            "checksum": r.ozo_checksum if r.ok else f"clang={r.clang_checksum}|ozo={r.ozo_checksum}",
+            "checksum": r.oxo_checksum if r.ok else f"clang={r.clang_checksum}|oxo={r.oxo_checksum}",
         }
-        if r.clang_compile_wall_ms is not None and r.ozo_compile_wall_ms is not None:
+        if r.clang_compile_wall_ms is not None and r.oxo_compile_wall_ms is not None:
             entry["shard_count"] = r.shard_count
             entry["clang_compile_wall_ms"] = round(r.clang_compile_wall_ms, 3)
-            entry["ozo_compile_wall_ms"] = round(r.ozo_compile_wall_ms, 3)
+            entry["oxo_compile_wall_ms"] = round(r.oxo_compile_wall_ms, 3)
             entry["compile_wall_speedup"] = round(
-                r.clang_compile_wall_ms / r.ozo_compile_wall_ms
-                if r.ozo_compile_wall_ms > 0
+                r.clang_compile_wall_ms / r.oxo_compile_wall_ms
+                if r.oxo_compile_wall_ms > 0
                 else 0.0,
                 3,
             )
@@ -766,9 +766,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="Canonical compile-time & runtime benchmark harness for Oxozone vs clang -O3."
     )
     p.add_argument(
+        "--oxo",
         "--oxozone",
-        default="/tmp/oxozone",
-        help="Path to oxozone compiler binary (default: /tmp/oxozone)",
+        dest="oxo",
+        default="/tmp/oxo",
+        help="Path to oxo compiler binary (default: /tmp/oxo)",
     )
     p.add_argument(
         "--clang",
@@ -829,9 +831,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
 
-    oxozone_bin = args.oxozone
+    oxozone_bin = args.oxo
     if not Path(oxozone_bin).is_file():
-        print(f"error: oxozone binary not found: {oxozone_bin}", file=sys.stderr)
+        print(f"error: oxo binary not found: {oxozone_bin}", file=sys.stderr)
         return 2
     clang_bin = shutil.which(args.clang) or args.clang
     if not shutil.which(clang_bin) and not Path(clang_bin).is_file():

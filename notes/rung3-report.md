@@ -61,5 +61,5 @@ Every major wave underwent an independent Opus audit (`claude -p --model opus --
 
 1. **Closing `selfhost` (`1.77× → ~1.2×`):** Live-range splitting around rare/cold returning calls (`Vec.grow`) and shrink-wrapping callee-saved saves out of early-exit fast paths; trimming Rule B non-loop inline growth (`75 → 55` insts) to recover the `12×` compile CPU speedup.
 2. **Direct `BIR` Adapter:** Plug Oxozone directly into Blood's binary `compiler/bir/` wire format (skipping textual `.ll` emission + parsing altogether for an additional ~2× build speedup!).
-3. **x86-64 Linux ELF Backend:** Add `x64_enc.blood` + `codegen_x64.blood` + `elf.blood` sharing the exact same `OzoIR` and `opt_mid.blood`.
-4. **Z3 Translation Validation Harness:** Automatically check `opt_mid.blood` rewrites against `OzoIR`'s total semantics in CI.
+3. **x86-64 Linux ELF Backend:** Add `x64_enc.blood` + `codegen_x64.blood` + `elf.blood` sharing the exact same `OxoIR` and `opt_mid.blood`.
+4. **Z3 Translation Validation Harness:** Automatically check `opt_mid.blood` rewrites against `OxoIR`'s total semantics in CI.

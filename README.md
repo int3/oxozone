@@ -12,9 +12,9 @@ Traditional optimizing toolchains like LLVM pay an enormous wall-clock tax for g
 
 At the same time, compiler theory draws a sharp boundary between **abstractions you can collapse** and **information-flow constraints you cannot**:
 - Global optimizations (LICM, liveness and register allocation, dead-store elimination, loop fixpoints) depend on future tokens, backward dataflow, or cyclic equations — so pure zero-IR streaming cannot reach `-O3`, and strict single-pass compilation cannot merge opposing forward/backward phases.
-- **Oxozone's bet** is to collapse everything *except* those hard dependencies — and exploit vertical integration from parse to signed executable: **one flat Structure-of-Arrays SSA IR (`OzoIR`)**, **zero MachineIR**, **~5 fused macro-stages**, **in-memory zero-bitcode ThinLTO**, **whole-program calling-convention & aggregate-representation synthesis**, and an **in-process closed-world executable linker** that emits signed ARM64 binaries straight from compiled atoms.
+- **Oxozone's bet** is to collapse everything *except* those hard dependencies — and exploit vertical integration from parse to signed executable: **one flat Structure-of-Arrays SSA IR (`OxoIR`)**, **zero MachineIR**, **~5 fused macro-stages**, **in-memory zero-bitcode ThinLTO**, **whole-program calling-convention & aggregate-representation synthesis**, and an **in-process closed-world executable linker** that emits signed ARM64 binaries straight from compiled atoms.
 
-Its first north star is acting as a drop-in LLVM replacement for [Blood's](https://github.com/anomalyco/blood) emitted LLVM IR subset (clean, EH-free, ~51 opcodes, hoisted `entry_alloca`, pre-proved `memory(...)`/`noalias`/`!range`/`cold` attributes) while keeping a frozen 5-interface pre-`BIR` seam (`OzoModule → ResolvedProgram → OptimizationPlan → CompiledUnit → LinkPlan`) for direct non-LLVM frontends.
+Its first north star is acting as a drop-in LLVM replacement for [Blood's](https://github.com/anomalyco/blood) emitted LLVM IR subset (clean, EH-free, ~51 opcodes, hoisted `entry_alloca`, pre-proved `memory(...)`/`noalias`/`!range`/`cold` attributes) while keeping a frozen 5-interface pre-`BIR` seam (`OxoModule → ResolvedProgram → OptimizationPlan → CompiledUnit → LinkPlan`) for direct non-LLVM frontends.
 
 ---
 
@@ -24,7 +24,7 @@ Its first north star is acting as a drop-in LLVM replacement for [Blood's](https
 
 #### 1A. Compiled-Program Runtime Quality (median of 5 runs after 1 warmup; `1.00×` = tie, lower is better)
 
-| App (Shards) | `clang -O3` | `clang -flto=thin` | `oxozone --lto off` (vs O3) | `oxozone --lto thin` (vs O3 / vs thin) | Parity |
+| App (Shards) | `clang -O3` | `clang -flto=thin` | `oxo --lto off` (vs O3) | `oxo --lto thin` (vs O3 / vs thin) | Parity |
 |---|---:|---:|---:|---:|:---:|
 | `bgrep` (160) — literal + regex search | `23.7 ms` | `23.1 ms` | `25.1 ms` (`1.06×`) | **`25.3 ms`** (**`1.07×`** / `1.10×`; `regex 1.06×`) | EXACT |
 | `bjq` (150) — JSON / NDJSON processor | `35.9 ms` | `35.2 ms` | `40.3 ms` (`1.12×`) | **`41.0 ms`** (**`1.14×`** / `1.16×`; `array 1.12×`) | EXACT |
@@ -38,7 +38,7 @@ _Down from `2.62×` vs `clang -O3` (`2.67×` vs `clang -flto=thin`) at the Rung 
 
 #### 1B. Compile + Link Wall Time (8 workers, `--batch --direct-exe`, zero `ld`; higher speedup is better)
 
-| App (Shards) | `clang -O3` + `ld` | `clang -flto=thin` + `ld` | `oxozone --lto off` | `oxozone --lto thin` | Speedup (vs O3 / vs thin) |
+| App (Shards) | `clang -O3` + `ld` | `clang -flto=thin` + `ld` | `oxo --lto off` | `oxo --lto thin` | Speedup (vs O3 / vs thin) |
 |---|---:|---:|---:|---:|---:|
 | `bsqlite` (210) | `10,101.7 ms` | `13,548.6 ms` | `1,058.9 ms` (`9.54×`) | `1,208.9 ms` | **`8.36×`** / **`11.21×`** |
 | `bgrep` (160) | `7,531.8 ms` | `10,263.4 ms` | `640.5 ms` (`11.76×`) | `776.5 ms` | **`9.70×`** / **`13.22×`** |
@@ -54,7 +54,7 @@ _Down from `2.62×` vs `clang -O3` (`2.67×` vs `clang -flto=thin`) at the Rung 
 
 #### 2A. Compiled-Program Runtime Quality (median of 5 runs on identical `.ll` inputs; `1.00×` = tie, lower is better)
 
-| Benchmark | `clang -O3` Runtime | `oxozone -O3` Runtime | Runtime Ratio (`ozo/clang`) | Check |
+| Benchmark | `clang -O3` Runtime | `oxo -O3` Runtime | Runtime Ratio (`oxo/clang`) | Check |
 |---|---:|---:|---:|:---:|
 | `nbody` (`f64` physics) | `81.0 ms` | `63.5 ms` | **`0.78×`** *(faster)* | PASS |
 | `matmul` (`256×256 f64`, NEON `FMLA.2D`) | `51.7 ms` | `50.9 ms` | **`0.99×`** *(faster)* | PASS |
@@ -65,12 +65,12 @@ _Down from `2.62×` vs `clang -O3` (`2.67×` vs `clang -flto=thin`) at the Rung 
 | `sieve` (2M prime sieve, `_memset` + branchless) | `39.9 ms` | `47.3 ms` | **`1.18×`** | PASS |
 | `json_scan` (8 MB JSON state machine) | `31.9 ms` | `38.3 ms` | **`1.20×`** | PASS |
 | **Compute Geomean (8 benchmarks)** | — | — | **`1.050×`** *(within 5.0% of `-O3`)* | **8/8** |
-| `selfhost` *(Oxozone itself compiled by `ozo` vs `clang`)* | `55.2 ms` | `68.8 ms` | **`1.25×`** | PASS |
+| `selfhost` *(Oxozone itself compiled by `oxo` vs `clang`)* | `55.2 ms` | `68.8 ms` | **`1.25×`** | PASS |
 | **All-9 Geomean (8 compute + `selfhost`)** | — | — | **`1.070×`** *(within 7.0% of `-O3`)* | **9/9** |
 
 #### 2B. Per-Shard & Batch Self-Host Compile Speed (higher is better)
 
-| Workload & Mode | `clang` | `oxozone` | Speedup (`clang/ozo`) | Verification |
+| Workload & Mode | `clang` | `oxo` | Speedup (`clang/oxo`) | Verification |
 |---|---:|---:|---:|:---:|
 | `blood_bench` (33 shards, per-shard `-c`) | `2,570 ms` CPU / `436 ms` wall | `205 ms` CPU / `205 ms` wall | **`12.5×` CPU** / `2.1×` wall | Exact checksum |
 | `blood_bench` (33 shards, `--batch --lto thin --direct-exe`) | `612.3 ms` wall (`-flto=thin`) | **`36.4 ms` wall** (`1.6 ms` link) | **`16.8×` wall** | `codesign --verify`, exact checksum |
@@ -81,7 +81,7 @@ _Down from `2.62×` vs `clang -O3` (`2.67×` vs `clang -flto=thin`) at the Rung 
 
 ## Ideas Implemented & Architecture
 
-Oxozone is structured around **one flat SoA SSA IR (`OzoIR`)**, a frozen 5-stage pipeline, and **zero intermediate object files**:
+Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a frozen 5-stage pipeline, and **zero intermediate object files**:
 
 1. **Flat Structure-of-Arrays SSA IR & Zero-Alloc Parser (`ir.blood`, `llvm_parse.blood`)**
    - Every instruction, type, operand, and block lives in dense parallel arrays indexed by `u32` (cache-friendly, zero per-node heap allocations).
@@ -95,13 +95,13 @@ Oxozone is structured around **one flat SoA SSA IR (`OzoIR`)**, a frozen 5-stage
    - **O(1)-gated loop pass:** Skipped completely on loop-free functions; runs `memset` idiom recognition, guarded loop rotation, field LICM / loop-carried store-to-load forwarding, runtime-guarded `2×f64` NEON `FMLA.2D` vectorization, and 4× counted-loop unrolling.
 
 3. **Zero-Bitcode ThinLTO, Whole-Program ABI/Aggregate Synthesis, & Direct Mach-O Linker (`lto_thin.blood`, `compiled_unit.blood`, `macho_exe.blood`, `batch.blood`)**
-   - **Binding Zero-Bitcode ThinLTO:** Parallel `fork` workers parse shards into in-memory `OzoIR`, extract live-`alloca_bytes` machine-cost summaries, plan binding `(caller, callee)` edges (`CloneInline`, `MoveInline`, bounded tiny-wrapper `Specialization`), and validate plans with a fail-closed Pre-Phase-2 Plan Gate.
+   - **Binding Zero-Bitcode ThinLTO:** Parallel `fork` workers parse shards into in-memory `OxoIR`, extract live-`alloca_bytes` machine-cost summaries, plan binding `(caller, callee)` edges (`CloneInline`, `MoveInline`, bounded tiny-wrapper `Specialization`), and validate plans with a fail-closed Pre-Phase-2 Plan Gate.
    - **Consumer-Driven Aggregate Specialization:** Propagates per-parameter byte-demand summaries backward across shards and synthesizes private register-returning producer/consumer clones without inlining (e.g., `bsqlite::win_row_view` `208B → 16B` zero-frame `(X0, X1)`).
    - **Contract-First Closed-World Calling Conventions:** Assigns pre-codegen `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` contracts preserving `X9..X15` + full 128-bit `Q16..Q27` across **6,407 functions** while keeping all 785 shards 100% parallel and deterministic.
    - **Zero-`ld` Direct `MH_EXECUTE` Linker:** Post-codegen Atom GC, parallel reloc patching, macOS TLV synthesis, `LC_DYLD_CHAINED_FIXUPS`, `__init_offsets`, and ARMv8 hardware-SHA256 ad-hoc `LC_CODE_SIGNATURE` (`~1.6–17 ms` link, zero `.o`, zero `ld`, zero `codesign`).
 
 4. **TPDE-Style 2-Sweep AArch64 Backend & Deterministic Q10 Neural Policy (`codegen_a64.blood`, `aarch64_enc.blood`, `ml_policy.blood`)**
-   - **Zero MachineIR:** Directly lowers `OzoIR` to AArch64 machine code in 2 sweeps.
+   - **Zero MachineIR:** Directly lowers `OxoIR` to AArch64 machine code in 2 sweeps.
    - **Wimmer-Mössenböck lifetime-hole linear scan + loop-boundary region splitting:** Exact non-trap `crosses_call`, contract-aware Wave E cold-call splitting (`STP`/`LDP` & `Q`-regs), cost-aware `Const`/`GlobalAddr`/`SlotAddr`/`PtrAdd`/`VConst` remat, fail-closed `ScratchCache` reload reuse, and dominance-validated innermost-loop region splitting via sparse overrides + unified parallel-move `collect_edge_moves`.
    - **Deterministic Q10 Neural Branch-Hotness Policy (`ml_policy.blood`):** A `2.9 KB` pure-integer Q10 fixed-point `28 → 32 → 16 → 1` MLP trained offline on **1.27B real dynamic branch executions** across all 6 apps (beating Wu-Larus on **6/6 completely unseen apps** by +11.0pp accuracy / -20% Brier in 6-fold Leave-One-App-Out CV), guiding cold-block sinking, fallthrough layout, Wave E cold-call weighting, and ThinLTO callsite scoring with 100% bit-exact determinism.
    - **Target-specific AArch64 fusion:** Positive SP-relative spill slots, `UBFM` (`UBFX`), masked variable-shift fusion, `adds; b.hs` overflow-branch fusion, `CCMP`, `CINC`/`BIC`/`TST`/`EXTR`/`BSL`/`UXTL`/`XTN`/`MOVI`/`UZP`/`LDP Q`, dense O(1) jump tables, and multi-value sibling tail calls.
@@ -160,19 +160,19 @@ Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) (`macos-arm64`) an
 ```sh
 # Test & build release compiler
 blood check && blood test --release --engine native
-blood build --release -o ./oxozone
+blood build --release -o /tmp/oxo
 
 # Drop-in compile & directly link any Blood project's emitted IR shards (zero ld / zero codesign)
 blood build --emit ir -o /tmp/my-blood-ir
-./oxozone --batch --lto thin --direct-exe --manifest /tmp/my-blood-ir/MANIFEST.txt -o /tmp/my-app --time
+/tmp/oxo --batch --lto thin --direct-exe --manifest /tmp/my-blood-ir/MANIFEST.txt -o /tmp/my-app --time
 
 # Run canonical compute/selfhost suite & 6-app real-world macro suite
-python3 bench/bench.py --oxozone ./oxozone --include-selfhost --runs 5
-python3 bench/macro_bench.py --oxozone ./oxozone --runs 5
+python3 bench/bench.py --oxo /tmp/oxo --include-selfhost --runs 5
+python3 bench/macro_bench.py --oxo /tmp/oxo --runs 5
 
 # Run 5-mode differential fuzzer (w/ corpus coverage & --verify-alloc) & Z3 SMT translation validator
-python3 fuzz/diff_fuzz.py --oxozone ./oxozone --modes all --seeds 40 --jobs 8 --check-corpus
-python3 fuzz/z3_tv.py --oxozone ./oxozone --seeds 80 --vec-seeds 25 --self-test
+python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes all --seeds 40 --jobs 8 --check-corpus
+python3 fuzz/z3_tv.py --oxo /tmp/oxo --seeds 80 --vec-seeds 25 --self-test
 
 # Re-train & evaluate the 6-fold LOAO-CV Q10 branch-hotness MLP
 uv run --with numpy python3 ml/train_branch_mlp.py

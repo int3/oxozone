@@ -1,30 +1,30 @@
 // Offline branch-profile runtime for Oxozone Wave I3 training data harvest.
 // Zero malloc on hot path; open-addressed table (1 << 20 slots = 24 MB BSS);
 // atomic-safe for multi-threaded workloads (e.g. bgrep/oxozone).
-// Dumps `id taken not_taken\n` to getenv("OZO_PROF_OUT") at process exit.
+// Dumps `id taken not_taken\n` to getenv("OXO_PROF_OUT") at process exit.
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-#define OZO_PROF_CAP (1u << 20)
-#define OZO_PROF_MASK (OZO_PROF_CAP - 1u)
+#define OXO_PROF_CAP (1u << 20)
+#define OXO_PROF_MASK (OXO_PROF_CAP - 1u)
 
 typedef struct {
     uint64_t id;
     uint64_t taken;
     uint64_t not_taken;
-} OzoProfEntry;
+} OxoProfEntry;
 
-static OzoProfEntry g_prof_table[OZO_PROF_CAP];
+static OxoProfEntry g_prof_table[OXO_PROF_CAP];
 
-void __ozo_prof_hit(uint64_t id, uint64_t taken) {
+void __oxo_prof_hit(uint64_t id, uint64_t taken) {
     if (id == 0) id = 1;
     uint64_t h = id;
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
     h ^= h >> 33;
-    uint32_t idx = (uint32_t)(h & OZO_PROF_MASK);
+    uint32_t idx = (uint32_t)(h & OXO_PROF_MASK);
 
     for (uint32_t probe = 0; probe < 128; probe++) {
         uint64_t cur = __atomic_load_n(&g_prof_table[idx].id, __ATOMIC_RELAXED);
@@ -50,17 +50,17 @@ void __ozo_prof_hit(uint64_t id, uint64_t taken) {
                 return;
             }
         }
-        idx = (idx + 1u) & OZO_PROF_MASK;
+        idx = (idx + 1u) & OXO_PROF_MASK;
     }
 }
 
 __attribute__((destructor))
-static void __ozo_prof_dump(void) {
-    const char *path = getenv("OZO_PROF_OUT");
+static void __oxo_prof_dump(void) {
+    const char *path = getenv("OXO_PROF_OUT");
     if (!path || !path[0]) return;
     FILE *fp = fopen(path, "a");
     if (!fp) return;
-    for (uint32_t i = 0; i < OZO_PROF_CAP; i++) {
+    for (uint32_t i = 0; i < OXO_PROF_CAP; i++) {
         uint64_t id = __atomic_load_n(&g_prof_table[i].id, __ATOMIC_RELAXED);
         if (id != 0) {
             uint64_t t = __atomic_load_n(&g_prof_table[i].taken, __ATOMIC_RELAXED);

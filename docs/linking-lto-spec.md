@@ -7,7 +7,7 @@
 
 ## 1. Ground-Truth Measurements (77-Shard Wave E Self-Host)
 
-Before choosing an architecture, we measured the actual link and cross-shard call costs on the 77-shard Wave E build (`30 MB` textual `.ll`, `~15–25 MB` in-memory SoA `OzoIR`, `1.9 MB` `__text`, `99` external undefined symbols, single dylib `/usr/lib/libSystem.B.dylib`):
+Before choosing an architecture, we measured the actual link and cross-shard call costs on the 77-shard Wave E build (`30 MB` textual `.ll`, `~15–25 MB` in-memory SoA `OxoIR`, `1.9 MB` `__text`, `99` external undefined symbols, single dylib `/usr/lib/libSystem.B.dylib`):
 
 | Operation | Wall (`real`) | User CPU | Sys | Notes |
 |---|---:|---:|---:|---|
@@ -23,7 +23,7 @@ And across the 77 shards (`2,966` defined functions):
 
 ### Key Architectural Takeaways
 1. **Direct `ld` already links in `20 ms`.** Dropping the `clang` driver wrapper and emitting **1 merged `MH_OBJECT` → direct `ld`** captures ~90% of the link-time win immediately with zero `LC_DYLD_CHAINED_FIXUPS` / ad-hoc signing / SDK / native-C-interop risk, and serves as the permanent golden oracle and C-interop fallback.
-2. **The #1 runtime & build-time opportunity is In-Process Batch + Zero-Bitcode ThinLTO.** Keeping the whole program's `OzoIR` (~15–25 MB) in memory eliminates 77 process spawns, unlocks whole-program dead-function GC, and tears down the 86% cross-shard call wall.
+2. **The #1 runtime & build-time opportunity is In-Process Batch + Zero-Bitcode ThinLTO.** Keeping the whole program's `OxoIR` (~15–25 MB) in memory eliminates 77 process spawns, unlocks whole-program dead-function GC, and tears down the 86% cross-shard call wall.
 3. **Direct `MH_EXECUTE` (skipping `ld` completely) and `MAP_JIT` plug into the exact same atom-based `CompiledUnit` + `LinkPlan` seam**, so we build them cleanly on top without blocking `BIR`.
 
 ---
@@ -36,7 +36,7 @@ Everything between frontends (`.ll` today, `BIR` tomorrow), the optimizer/backen
 LLVM IR shards / BIR modules
         │
         ▼  [Phase 1: Parallel Ingest — worker-local interners, zero shared locks]
-   OzoModule[]               (immutable semantic IR, local SymRefs only)
+   OxoModule[]               (immutable semantic IR, local SymRefs only)
         │
         ▼  [Global Coordination: Single-threaded, deterministic]
   ResolvedProgram            (canonical SymIds, LinkEnvironment, SCCs, GlobalSummary)
@@ -55,11 +55,11 @@ MH_OBJECT   MH_EXECUTE   MAP_JIT
 (+ direct ld) (pure-Blood) (future)
 ```
 
-### 2.1 `OzoModule` (Frontend-Owned Semantic Input)
+### 2.1 `OxoModule` (Frontend-Owned Semantic Input)
 - Frontends emit **semantic facts**, never LLVM linkage strings (`llvm_parse.blood` maps LLVM linkage/visibility onto `Binding`; `BIR` emits `Binding` directly):
   - `SymDecl`: `stable_id: u128` (content/path hash, never process-local dense ID), `kind` (`Func | Data | Tlv | Import`), `binding` (`Local | Strong | OdrMergeable | Weak | Interposable | AvailableExternally`), `ffi_visible: bool`, `addr_significant: bool`, `cc`, `sig_hash`, `attrs` (`noinline`, `cold`, `noreturn`, `returns_twice`, `may_suspend`, `readonly`, `nofree`, `nosync`), `section_kind`, `size`, `align`.
-  - `FrozenFunc`: Self-contained `OzoFunc` referencing other entities only via module-local `SymRef`s and containing no shard-interned types or mutable optimizer scratch state, so Phase 2 cloning is a pure copy + `module_remap` table lookup.
-  - `OzoGlobal`: `symbol`, `storage_class` (`RoBytes | RoPtrs | Writable | ZeroFill | TlvInit | TlvZero | Blame`), `align`, `size`, `init_bytes`, semantic `GlobalRef[]` (supporting function/global refs, TLS backing refs, `Difference32`, and addends — `BIR` never manufactures LLVM constant expressions).
+  - `FrozenFunc`: Self-contained `OxoFunc` referencing other entities only via module-local `SymRef`s and containing no shard-interned types or mutable optimizer scratch state, so Phase 2 cloning is a pure copy + `module_remap` table lookup.
+  - `OxoGlobal`: `symbol`, `storage_class` (`RoBytes | RoPtrs | Writable | ZeroFill | TlvInit | TlvZero | Blame`), `align`, `size`, `init_bytes`, semantic `GlobalRef[]` (supporting function/global refs, TLS backing refs, `Difference32`, and addends — `BIR` never manufactures LLVM constant expressions).
   - `LocalSummary`: Precomputed during parallel ingest (`inst_count`, `alloca_bytes`, direct callsites with `(callee, is_cold_site, is_tail)`, non-call symbol refs, `may_suspend`).
   - `init_fns`: Ordered module constructors.
 
@@ -167,4 +167,4 @@ Key invariants:
 | **F2: Single Merged `MH_OBJECT` (`LinkPlan` Sink A)** | Merge `CompiledUnit` atoms into 1 `MH_OBJECT` + direct `ld`. **Pre-`BIR` seam is now frozen** (`BIR` integration can start anytime from here!). | Merged `.o` + direct `ld` passes full 77-shard 3-stage self-host & all 9 benchmarks. |
 | **F3: Zero-Bitcode ThinLTO** | Ablate independently with `ld` as oracle: (1) whole-program GC + ODR dedup, (2) leaf pre-opt + cross-shard tiny-helper `CloneInline`, (3) conservative `EffectMask`/`ReturnInfo` summaries, (4) `OptimizationPlan` single-use `MoveInline` (`<= 400` insts). | Measure selfhost & `blood_bench` vs both `clang -O3` AND `clang -flto=thin`; verify compile time stays ≥5× faster. |
 | **F4: Direct `MH_EXECUTE` (Sink B, Small Images)** | Closed-world `arm64-apple-darwin` executable writer (headers, `libSystem` stubs/GOT, `DYLD_CHAINED_PTR_64_OFFSET`, TLV descriptors, `__init_offsets`, ad-hoc SHA-256 `LC_CODE_SIGNATURE`, `LC_FUNCTION_STARTS`, atomic temp+rename). | Differential checks vs Sink A (`otool -l`, `dyld_info -fixups`, `codesign --verify --strict`), ASLR launch, multi-thread TLS test, 3-stage self-host. |
-| **BIR + F5** | Plug Blood's binary `BIR` adapter directly into `OzoModule` (skipping `.ll` emit + parse entirely!); add function-level native cache & capacity-bounded branch islands only when needed. | End-to-end `blood build` using Oxozone natively. |
+| **BIR + F5** | Plug Blood's binary `BIR` adapter directly into `OxoModule` (skipping `.ll` emit + parse entirely!); add function-level native cache & capacity-bounded branch islands only when needed. | End-to-end `blood build` using Oxozone natively. |

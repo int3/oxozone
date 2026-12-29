@@ -20,15 +20,15 @@
 | `compress` (46) | `1.45×` | `1.38×` | `1.35×` | `1.32×` | `1.34×` | **`1.36×`** | **1.07× faster** |
 | `oxozone` (101) | `1.44×` | `1.47×` | `1.41×` | `1.37×` | `1.44×` | **`1.43×`** | — |
 | `bsqlite` (210) | `1.81×` | `1.61×` | `1.64×` | `1.52×` | `1.56×` | **`1.52×`** | **1.19× faster** |
-| **6-App Geomean (`ozo --lto thin` vs `clang -O3`)** | **`2.616×`** | **`1.475×`** | **`1.337×`** | **`1.295×`** | **`1.298×`** | **`1.228×`** | **2.13× faster** |
-| **6-App Geomean (`ozo --lto off` vs `clang -O3`)** | `2.615×` | `1.480×` | `1.333×` | `1.317×` | `1.305×` | **`1.252×`** | **2.09× faster** |
-| **6-App Geomean (`ozo --lto thin` vs `clang -flto=thin`)** | `2.668×` | `1.500×` | `1.352×` | `1.324×` | `1.370×` | **`1.221×`** | **2.19× faster** |
+| **6-App Geomean (`oxo --lto thin` vs `clang -O3`)** | **`2.616×`** | **`1.475×`** | **`1.337×`** | **`1.295×`** | **`1.298×`** | **`1.228×`** | **2.13× faster** |
+| **6-App Geomean (`oxo --lto off` vs `clang -O3`)** | `2.615×` | `1.480×` | `1.333×` | `1.317×` | `1.305×` | **`1.252×`** | **2.09× faster** |
+| **6-App Geomean (`oxo --lto thin` vs `clang -flto=thin`)** | `2.668×` | `1.500×` | `1.352×` | `1.324×` | `1.370×` | **`1.221×`** | **2.19× faster** |
 
-_Repeatability note: Both `5r A` (`rung5-wave-g3-final`) and `5r B` (`rung5-final`) ran the identical final Wave G3 binary (`fe8b62e`) for 5 iterations; short CLI workloads (`bjq` 20–25 ms, `bgrep` 8–20 ms) exhibit ±5–8% macOS scheduling variance, giving a clean repeatability band of **`1.23×–1.30×` vs `clang -O3`**. In both runs, `ozo --lto thin` beats `ozo --lto off` (`1.23×` vs `1.25×` and `1.30×` vs `1.31×`) and passes **6/6 EXACT** stdout/checksum parity._
+_Repeatability note: Both `5r A` (`rung5-wave-g3-final`) and `5r B` (`rung5-final`) ran the identical final Wave G3 binary (`fe8b62e`) for 5 iterations; short CLI workloads (`bjq` 20–25 ms, `bgrep` 8–20 ms) exhibit ±5–8% macOS scheduling variance, giving a clean repeatability band of **`1.23×–1.30×` vs `clang -O3`**. In both runs, `oxo --lto thin` beats `oxo --lto off` (`1.23×` vs `1.25×` and `1.30×` vs `1.31×`) and passes **6/6 EXACT** stdout/checksum parity._
 
 ### Table 1B: Compile + Link Wall Time (8 workers; higher speedup is better)
 
-| App | Shards | `clang -O3` (ms) | `clang -flto=thin` (ms) | `ozo --lto off` (ms, speedup) | `ozo --lto thin` (ms, vs O3 / vs thin) |
+| App | Shards | `clang -O3` (ms) | `clang -flto=thin` (ms) | `oxo --lto off` (ms, speedup) | `oxo --lto thin` (ms, vs O3 / vs thin) |
 |---|---:|---:|---:|---:|---:|
 | `bsqlite` | 210 | `10,101.7` | `13,548.6` | `978.3` (**`10.33×`**) | `1,010.3` (**`10.00×`** / **`13.41×`**) |
 | `bgrep` | 160 | `7,531.8` | `10,263.4` | `592.3` (**`12.72×`**) | `606.2` (**`12.42×`** / **`16.93×`**) |
@@ -69,7 +69,7 @@ Guided by `/usr/bin/sample` profiles + side-by-side `llvm-objdump -d` against `c
    - Short-circuit boolean-diamond jump threading + clang-verified `CCMP` (`emit_ccmp_reg`/`imm`) lowering for 2-compare `And`/`Or` chains.
    - Multi-value AArch64 sibling tail calls (`B sym` + frameless leaf unlock when all calls are sibling tail calls, `INST_NOTAIL`, fail-closed slot+`FrameAddr` escape analysis).
    - **Disassembly win:** `bsqlite::LocalFields.read` **`119 → 96` insns**, `3 → 0` `sp_mem`, `2 → 0` `bl`, `1 → 0` traps, frameless leaf ending in `b read_miss`; `zstd::find_sequences_nodict_17` **`1,304 → 1,088` insns**, `30 → 16` bounds traps.
-5. **Wave G3 (`fe8b62e`) — Binding ThinLTO Edge Plans, Machine-Cost Guards & Wrapper Specialization (`ozo_thin` beats `ozo_off` across 6 apps):**
+5. **Wave G3 (`fe8b62e`) — Binding ThinLTO Edge Plans, Machine-Cost Guards & Wrapper Specialization (`oxo_thin` beats `oxo_off` across 6 apps):**
    - Replaced blind caller-local ThinLTO heuristics with binding `(caller, callee)` edge plans (`LTO_EDGE_CLONE`/`MOVE`/`SPECIALIZE`), cold-block callsite suppression, `Sig.is_inlinehint`, live-`alloca_bytes` `OptFuncCost`, tiered caller-growth caps + `MoveInline` spill-pressure guards (preventing `bsqlite::fill_range_buf2` bloat), immediate per-caller `fn_cost` refresh + `24,000` raw-op ceiling, and a bounded tiny-wrapper specialization tier (`brotli::decode_fast_utf8/ctx/uni` + `brotli::decode_dist_bp` fully inlined & atom-GC'd, `deflate::decode_fast_10..12`, `bawk2::vm_rw`).
 
 ---

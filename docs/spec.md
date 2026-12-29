@@ -7,10 +7,10 @@
 ## 1. Design Principles & Non-Goals
 
 ### Core Principles
-1. **Minimize IR layers to one.** External formats (LLVM IR, Blood `BIR`, future frontends) lower directly into a single flat, hardware-flavored SSA IR (`OzoIR`). There is no separate `SelectionDAG` or `MachineIR`; instruction selection, register allocation, and machine encoding run directly from `OzoIR` into a byte `CodeBuffer`.
+1. **Minimize IR layers to one.** External formats (LLVM IR, Blood `BIR`, future frontends) lower directly into a single flat, hardware-flavored SSA IR (`OxoIR`). There is no separate `SelectionDAG` or `MachineIR`; instruction selection, register allocation, and machine encoding run directly from `OxoIR` into a byte `CodeBuffer`.
 2. **Cache locality over pointer polymorphism.** Every IR entity (`InstId`, `BlockId`, `ValueId`, `RegionId`) is a dense `u32` index into bump-allocated flat arrays (Structure-of-Arrays). No heap-allocated per-instruction objects, no `SmallVec<Inst*, 2>` pointer chasing, no virtual dispatch.
-3. **Total semantics in the IR.** `OzoIR` has **no `undef` and no `poison`**. Wrapping arithmetic, trapping arithmetic, and value assumptions (`assume`) are explicit, distinct operations. This keeps SMT translation validation clean and directly supports zero-UB frontends. *(Trade-off: dropping `poison` forfeits some automatic `nsw`-based transforms like `i32 → i64` induction-variable widening unless recovered via explicit `assume` or proven loop-bound ranges.)*
-4. **Consume frontend proofs; never rediscover them.** When a frontend (like Blood) already proved `noalias`, `memory(...)`, `!range`, `!nonnull`, `willreturn`, or `cold`, capture those facts as first-class fields on `OzoIR` ops and functions.
+3. **Total semantics in the IR.** `OxoIR` has **no `undef` and no `poison`**. Wrapping arithmetic, trapping arithmetic, and value assumptions (`assume`) are explicit, distinct operations. This keeps SMT translation validation clean and directly supports zero-UB frontends. *(Trade-off: dropping `poison` forfeits some automatic `nsw`-based transforms like `i32 → i64` induction-variable widening unless recovered via explicit `assume` or proven loop-bound ranges.)*
+4. **Consume frontend proofs; never rediscover them.** When a frontend (like Blood) already proved `noalias`, `memory(...)`, `!range`, `!nonnull`, `willreturn`, or `cold`, capture those facts as first-class fields on `OxoIR` ops and functions.
 5. **Library-first, re-entrant, zero global state.** Every compile takes an explicit `CompileCtx` + scratch arena and returns an in-memory `CodeBuffer` + relocation table. ELF/Mach-O emission is a thin sink wrapper; an in-process hot-patching JIT is another thin sink wrapper.
 
 ### Explicit Non-Goals (v0)
@@ -26,7 +26,7 @@
 Input Module (.ll shard / BIR / API calls)
   │
   ▼  [Stage 0: Adapter Ingest]   (parallel per function)
-OzoModule { funcs: [OzoFunc], globals: [OzoGlobal], sigs: [OzoSig] }
+OxoModule { funcs: [OxoFunc], globals: [OxoGlobal], sigs: [OxoSig] }
   │
   ▼  [Stage 1: Module Pass]      (optional for multi-fn shards: dead fn drop + selective inline)
   │
@@ -57,7 +57,7 @@ OzoModule { funcs: [OzoFunc], globals: [OzoGlobal], sigs: [OzoSig] }
 
 ---
 
-## 3. `OzoIR` Data Model
+## 3. `OxoIR` Data Model
 
 All IDs are dense 32-bit indices (`u32::MAX` = `INVALID`). A `Function` owns contiguous slices inside a per-thread bump arena that is reset immediately after Stage 4 emits bytes into `CodeBuffer`.
 
@@ -72,7 +72,7 @@ All IDs are dense 32-bit indices (`u32::MAX` = `INVALID`). A `Function` owns con
 | `F32`, `F64` | 4, 8 B | FPR/SIMD | IEEE-754 scalar floats |
 | `V128`, `V256` | 16, 32 B | SIMD | Typed lane interpretation encoded in opcode/aux (`v16i8`, `v4i32`, `v4f32`, `v2f64`, etc.) |
 
-*Aggregates (`struct`/`enum`/`array`) do not exist as SSA values in `OzoIR`.* The adapter flattens small aggregates (≤ 2–4 registers, e.g. slices and Blood result enums) into multi-value SSA tuples/registers and lowers larger aggregates to entry-frame `SlotId`s with explicit loads/stores.
+*Aggregates (`struct`/`enum`/`array`) do not exist as SSA values in `OxoIR`.* The adapter flattens small aggregates (≤ 2–4 registers, e.g. slices and Blood result enums) into multi-value SSA tuples/registers and lowers larger aggregates to entry-frame `SlotId`s with explicit loads/stores.
 
 ### 3.2 Memory Regions, Pairwise Alias Scopes & Effects (First-Class, Day-1)
 
@@ -111,7 +111,7 @@ EffectMask (u32):
 ### 3.3 Core Function & Instruction Layout (SoA)
 
 ```text
-struct OzoFunc {
+struct OxoFunc {
     id:           FuncId,
     sig:          SigId,
     flags:        FuncFlags,         // COLD | MINSIZE | HAS_LOOPS | REDUCIBLE | FASTCC | EXPORTED
@@ -156,25 +156,25 @@ struct OzoFunc {
 
 ---
 
-## 4. Adapter #1: Blood LLVM-IR Subset → `OzoIR`
+## 4. Adapter #1: Blood LLVM-IR Subset → `OxoIR`
 
 Based on our direct audit of `anomalyco/blood/compiler/llvm/`:
 
-| Blood LLVM IR Construct | `OzoIR` Lowering | Notes |
+| Blood LLVM IR Construct | `OxoIR` Lowering | Notes |
 |---|---|---|
-| `define hidden fastcc ...` | `OzoFunc` with `FASTCC` | Internal multi-reg register-rich calling convention; C ABI only on non-`fastcc` calls |
+| `define hidden fastcc ...` | `OxoFunc` with `FASTCC` | Internal multi-reg register-rich calling convention; C ABI only on non-`fastcc` calls |
 | `cold` / `cold noinline` / `cold minsize` | `FuncFlags::COLD` | Routes function straight to Stage 4 baseline path (skips `-O3` middle-end!) |
 | `align 64` / `!llvm.loop` | `FuncFlags::HAS_LOOPS` + `BlockFlags::LOOP_HDR` | Enables Stage 3 gated loop/vector pass |
-| `entry_alloca:` allocas | `OzoFunc.slots` (each gets unique `RegionId`) | Non-escaping scalar slots promoted immediately to SSA via Braun et al. (2013) |
-| `declare ... memory(...) noalias nocapture willreturn` | `OzoSig.effects` + parameter `RegionId`s | Zero interprocedural rediscovery needed |
+| `entry_alloca:` allocas | `OxoFunc.slots` (each gets unique `RegionId`) | Non-escaping scalar slots promoted immediately to SSA via Braun et al. (2013) |
+| `declare ... memory(...) noalias nocapture willreturn` | `OxoSig.effects` + parameter `RegionId`s | Zero interprocedural rediscovery needed |
 | `!alias.scope` / `!noalias` | `AliasScope` (`scope_mask` / `noalias_mask`) on `Load`/`Store` | Preserves pairwise Blood borrow/buffer proofs accurately |
 | `!range`, `!nonnull`, `!align`, `!dereferenceable` | `ValueFact` entries + `Assume` ops | Feeds range folding and bounds-check elimination |
 | `add nsw` / `nuw` / `getelementptr inbounds` | Wrapping `Add` + optional `Assume(no_overflow)` (or drop `nsw` for total semantics) | Never introduces `poison`; `GEP` lowers to `PtrAdd(base, const_or_scaled_off)` |
 | `extractvalue` / `insertvalue` | Flattened scalar SSA values (≤ 4 words) or entry `StackSlot` | Eliminates aggregate SSA before middle-end |
 | `sret` / `byval` | Explicit hidden pointer param / stack copy in C ABI boundary | Handled cleanly in ABI descriptor (`CallAbi`) |
-| `freeze` | No-op (identity) | Because `OzoIR` has no `undef`/`poison`! |
+| `freeze` | No-op (identity) | Because `OxoIR` has no `undef`/`poison`! |
 | `@llvm.uadd.with.overflow.*` | `UAddOvf` multi-value op | Directly maps to hardware carry flag |
-| `@llvm.memcpy` / `memset` / `trap` / `ctlz` / `cttz` / `ctpop` / `bswap` / `fshl` / `fshr` / `fma` | First-class `OzoIR` opcodes | 1:1 mapping |
+| `@llvm.memcpy` / `memset` / `trap` / `ctlz` / `cttz` / `ctpop` / `bswap` / `fshl` / `fshr` / `fma` | First-class `OxoIR` opcodes | 1:1 mapping |
 | `@llvm.lifetime.start` / `end` | Optional slot liveness hint (safe to ignore in v0) | Can share stack slot space later |
 | `!DI*` / `@llvm.dbg.*` | Ignored in v0 (side-table line map in v1) | Zero impact on optimizer |
 
@@ -195,7 +195,7 @@ Based on our direct audit of `anomalyco/blood/compiler/llvm/`:
 ### Stage 2: Fused Middle-End Super-Pass (Click & Cooper Worklist)
 *Skipped entirely for `cold` functions and `-O0`!*
 
-Instead of running 25–60 separate passes (`simplify` → `dce` → `gvn` → `sccp` → `cfg` → repeat), run **one sparse monotonic worklist fixpoint** over the L1-resident `OzoFunc` arrays:
+Instead of running 25–60 separate passes (`simplify` → `dce` → `gvn` → `sccp` → `cfg` → repeat), run **one sparse monotonic worklist fixpoint** over the L1-resident `OxoFunc` arrays:
 1. **SCCP (Sparse Conditional Constant Propagation):** Track CFG edge reachability + lattice values (`Top → Const(c) → Range[lo, hi] / KnownBits → Bottom`).
 2. **GVN / CSE (Scoped Hash Table in RPO):** Deduplicate pure expressions and redundant loads sharing the same `(base, offset, region_version)` (MemorySSA-lite: track a simple `region_epoch` per `RegionId`!).
 3. **Algebraic Peephole Simplification:** Canonicalize commutative ops, strength-reduce power-of-2 mul/div/rem, fold `Select`/`Phi` of identical values, eliminate redundant `TrapIf` proved false by `ValueFact`/`Assume`.
@@ -218,12 +218,12 @@ Instead of running 25–60 separate passes (`simplify` → `dce` → `gvn` → `
    - Compute per-value register hints (tied 2-address operands on x86-64, call-argument / return register preferences, callee-saved preference for values live across calls).
 2. **Pass 4b — Single Forward Fused Isel + Regalloc + Machine Encoding (1 RPO sweep):**
    - Walk blocks in RPO, maintaining an active physical-register map + free-list + spill-slot allocator.
-   - At each `OzoIR` instruction:
+   - At each `OxoIR` instruction:
      - **Fuse addressing modes / compare+branch / load-op** via a tiny lookahead on single-use operands (`use_count == 1`).
      - Allocate output register (evicting furthest-next-use value if full; honoring call clobbers).
      - Emit raw **AArch64** or **x86-64** machine bytes directly into `CodeBuffer` via hand-written inline encoders (no TableGen, no external assembler!).
      - Record branch fixups (patched locally at end of function) and external `Call(FuncId)` / `GlobalAddr` entries in `relocs`.
-3. **Immediate Arena Reset:** Free the function's `OzoIR` arena before moving to the next function.
+3. **Immediate Arena Reset:** Free the function's `OxoIR` arena before moving to the next function.
 
 ---
 
@@ -248,7 +248,7 @@ Never trust a fast optimizing compiler by inspection alone:
 
 1. **IR Verifier (always-on in debug/test):** Validates SSA dominance, types, CFG symmetry, `use_count` exactness, and `RegionId` invariants after every macro-stage.
 2. **Differential Execution Fuzzing (Rung 0+):** Compile random & real programs (C inputs generated with `clang -emit-llvm -O0 -Xclang -disable-O0-optnone`, plus Blood `.ll` shards) through both `opt -O3 | llc -O3` and `oxozone`, comparing exact return values + memory hashes.
-3. **SMT Translation Validation (Rung 1+):** Because `OzoIR` has total semantics and ~65 opcodes, encode Stage 2 & Stage 3 function transforms into Z3 (Alive2-style) to prove `Before(inputs) == After(inputs)` on small/medium functions automatically in CI.
+3. **SMT Translation Validation (Rung 1+):** Because `OxoIR` has total semantics and ~65 opcodes, encode Stage 2 & Stage 3 function transforms into Z3 (Alive2-style) to prove `Before(inputs) == After(inputs)` on small/medium functions automatically in CI.
 4. **Hard Performance Targets:**
    - **Compile time:** ≥ 20× faster than `opt -O3 | llc -O3` (and competitive with `tpde` / `FTLC`) on identical `.ll` inputs, measured single-core and multi-core.
    - **Runtime speed:** Within 5–8% geomean of `opt -O3 | llc -O3` on compute/systems benchmarks (CoreMark, zlib/deflate, JSON parser, Blood compiler benchmarks).
@@ -258,7 +258,7 @@ Never trust a fast optimizing compiler by inspection alone:
 ## 8. Concrete Implementation Milestones
 
 - **Rung 0 (Weeks 1–2): Skeleton + Baseline End-to-End**
-  - `OzoIR` SoA data structures + text printer/verifier.
+  - `OxoIR` SoA data structures + text printer/verifier.
   - Minimal `.ll` parser for scalar int/float, `br`/`condbr`/`switch`/`phi`, `alloca`/`load`/`store`/`gep`, `call`/`ret`.
   - Stage 4 baseline emitter (first target ISA) → Mach-O / ELF `.o` writer.
   - Differential test runner executing compiled `.o` functions vs. `opt -O0 | llc -O0` and `opt -O3 | llc -O3`.

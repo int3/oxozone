@@ -2,7 +2,7 @@
 """Wave I3: Real 6-App Dynamic Branch-Profile Harvester & Strict 6-Fold LOAO-CV MLP Trainer.
 
 Run via:
-    uv run --with numpy python3 ml/train_branch_mlp.py [--reharvest] [--oxozone /tmp/oxozone]
+    uv run --with numpy python3 ml/train_branch_mlp.py [--reharvest] [--oxo /tmp/oxo]
 
 Architecture:
     - 28 pure structural Q10 IR features (ZERO function names, symbol hashes, or app IDs)
@@ -100,7 +100,7 @@ def harvest_app(app: str, oxozone_bin: str, prof_obj: Path, jobs: int) -> dict[s
     print(f"[harvest] {app}: instrumenting & compiling...", flush=True)
     t0 = time.perf_counter()
 
-    with tempfile.TemporaryDirectory(prefix=f"ozo_prof_{app}_") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"oxo_prof_{app}_") as tmp:
         tmp_p = Path(tmp)
         meta_dir = tmp_p / "meta"
         exe_path = tmp_p / f"{app}_inst"
@@ -127,7 +127,7 @@ def harvest_app(app: str, oxozone_bin: str, prof_obj: Path, jobs: int) -> dict[s
         print(f"[harvest] {app}: built in {t_build:.2f}s; running corpus workload...", flush=True)
 
         base_env = os.environ.copy()
-        base_env["OZO_PROF_OUT"] = str(prof_path)
+        base_env["OXO_PROF_OUT"] = str(prof_path)
 
         t_run0 = time.perf_counter()
         if app == "bsqlite":
@@ -522,12 +522,12 @@ def evaluate_predictions(
         hc10_prec, hc10_cov, hc10_cnt = float("nan"), 0.0, 0
 
     # (b) @ Oxozone sinking threshold 64/1024 (~6.25%) / 960/1024 (~93.75%)
-    pred_cold_ozo = (p <= 64.0 / 1024.0) | (p >= 960.0 / 1024.0)
-    if np.any(pred_cold_ozo):
+    pred_cold_oxo = (p <= 64.0 / 1024.0) | (p >= 960.0 / 1024.0)
+    if np.any(pred_cold_oxo):
         actual_cold_edge_rate = np.where(p <= 64.0 / 1024.0, y, 1.0 - y)
-        hco_prec = float((actual_cold_edge_rate[pred_cold_ozo] < 0.15).mean())
-        hco_cov = float(pred_cold_ozo.mean())
-        hco_cnt = int(pred_cold_ozo.sum())
+        hco_prec = float((actual_cold_edge_rate[pred_cold_oxo] < 0.15).mean())
+        hco_cov = float(pred_cold_oxo.mean())
+        hco_cnt = int(pred_cold_oxo.sum())
     else:
         hco_prec, hco_cov, hco_cnt = float("nan"), 0.0, 0
 
@@ -623,7 +623,7 @@ def load_weights_json(path: Path) -> dict[str, Any]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Wave I3 Branch-Hotness Harvester & 6-Fold LOAO-CV Trainer")
-    ap.add_argument("--oxozone", default="/tmp/oxozone", help="Path to oxozone compiler binary")
+    ap.add_argument("--oxo", "--oxozone", dest="oxo", default="/tmp/oxo", help="Path to oxo compiler binary (default: /tmp/oxo)")
     ap.add_argument("--jobs", type=int, default=8, help="Parallel compilation workers")
     ap.add_argument("--reharvest", action="store_true", help="Force re-harvesting dynamic branch profiles")
     ap.add_argument("--epochs", type=int, default=320, help="Adam training epochs")
@@ -635,7 +635,7 @@ def main() -> int:
         emit_weights_to_blood(w)
         return 0
 
-    data = harvest_all(args.oxozone, args.jobs, args.reharvest)
+    data = harvest_all(args.oxo, args.jobs, args.reharvest)
 
     lines: list[str] = []
     def log(s: str = "") -> None:
@@ -675,7 +675,7 @@ def main() -> int:
     weights_no_bsqlite: dict[str, Any] | None = None
 
     log("## 2. Strict 6-Fold LOAO-CV — ALL Executed Branches (Held-Out Unseen App, Q10 Integer MLP vs Wu-Larus)")
-    log("| Held-Out App | N | WL LogLoss | MLP LogLoss | WL Brier | MLP Brier | WL Acc (Unw/LogW) | MLP Acc (Unw/LogW) | HC<=10% Prec (Cov) | Ozo<=6.2% Prec (Cov) |")
+    log("| Held-Out App | N | WL LogLoss | MLP LogLoss | WL Brier | MLP Brier | WL Acc (Unw/LogW) | MLP Acc (Unw/LogW) | HC<=10% Prec (Cov) | Oxo<=6.2% Prec (Cov) |")
     log("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     nc_rows: list[str] = []
@@ -742,7 +742,7 @@ def main() -> int:
     )
     log()
     log("## 3. Strict 6-Fold LOAO-CV — Non-Static-Cold Branches Only (`c == 0`, Active ML Decision Surface)")
-    log("| Held-Out App | N | WL LogLoss | MLP LogLoss | WL Brier | MLP Brier | WL Acc (Unw/LogW) | MLP Acc (Unw/LogW) | HC<=10% Prec (Cov) | Ozo<=6.2% Prec (Cov) |")
+    log("| Held-Out App | N | WL LogLoss | MLP LogLoss | WL Brier | MLP Brier | WL Acc (Unw/LogW) | MLP Acc (Unw/LogW) | HC<=10% Prec (Cov) | Oxo<=6.2% Prec (Cov) |")
     log("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in nc_rows:
         log(r)

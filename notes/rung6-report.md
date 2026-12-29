@@ -11,7 +11,7 @@
 
 ## 1. Wave-by-Wave Progression (6 Real-World Blood Apps, 785 Shards)
 
-### Table 1A: Compiled-Program Runtime Quality (`ozo --lto thin` vs. `clang -O3` / `clang -flto=thin`; lower is better, `1.00×` = tie)
+### Table 1A: Compiled-Program Runtime Quality (`oxo --lto thin` vs. `clang -O3` / `clang -flto=thin`; lower is better, `1.00×` = tie)
 
 | App (Shards) | Rung 5 End (`fe8b62e`, 5r A) | Wave H1 (`e751175`) | Wave H2 (`f79587e`) | Wave H3 (`6bb5e75`) | Wave I1 (`a0b9dc0`) | Wave I2 (`7dc6b08`) | **Rung 6 Final (`8915443`, 5r)** |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -21,14 +21,14 @@
 | `oxozone` (101) | `1.44×` (`164.4 ms`) | `1.29×` (`149.5 ms`) | `1.33×` (`148.1 ms`) | `1.33×` (`147.8 ms`) | `1.32×` (`141.5 ms`) | `1.33×` (`141.6 ms`) | **`1.31×`** (`145.0 ms`; **-12% ms**) |
 | `compress` (46) | `1.34×` (`30.0 ms`) | `1.41×` (`30.8 ms`) | `1.29×` (`28.3 ms`) | `1.29×` (`28.2 ms`) | `1.33×` (`28.4 ms`) | `1.33×` (`27.5 ms`) | **`1.34×`** (`28.6 ms`; `zstd.dec 1.10×`) |
 | `bsqlite` (210) | `1.56×` (`62.5 ms`) | `1.43×` (`59.9 ms`) | `1.45×` (`59.6 ms`) | `1.41×` (`57.8 ms`) | `1.43×` (`56.7 ms`) | `1.44×` (`57.1 ms`) | **`1.40×`** (`58.1 ms`; `win_count 1.38×`) |
-| **6-App Geomean (vs O3)** | `1.30×` | `1.26×` | `1.27×` | `1.30×`* | **`1.24×`** | **`1.24×`** | **`1.25×`** (`ozo_off 1.25×`) |
+| **6-App Geomean (vs O3)** | `1.30×` | `1.26×` | `1.27×` | `1.30×`* | **`1.24×`** | **`1.24×`** | **`1.25×`** (`oxo_off 1.25×`) |
 | **6-App Geomean (vs thin)** | `1.37×` | `1.28×` | `1.29×` | `1.34×`* | **`1.28×`** | **`1.28×`** | **`1.28×`** *(down from `1.37×`)* |
 
 _*Note: In Wave H3, `bgrep_literal` showed a first-exec AMFI spike (`12.2 ms`); a 7-run warm re-measure confirmed `6.75 ms` vs `9.90 ms` (`0.68×` faster than `clang -O3`). On canonical `bench/bench.py` (`8915443`, 5 runs), `selfhost` improved from `1.30× →` **`1.25×`**, with compute geomean `1.050×` and all-9 geomean `1.070×`._
 
 ### Table 1B: Compile + Link Wall Time (8 workers, 785 shards; higher speedup is better)
 
-| App | Shards | `clang -O3` + `ld` | `clang -flto=thin` + `ld` | `ozo --lto off` (speedup) | `ozo --lto thin` (vs O3 / vs thin) |
+| App | Shards | `clang -O3` + `ld` | `clang -flto=thin` + `ld` | `oxo --lto off` (speedup) | `oxo --lto thin` (vs O3 / vs thin) |
 |---|---:|---:|---:|---:|---:|
 | `bsqlite` | 210 | `10,101.7 ms` | `13,548.6 ms` | `1,058.9 ms` (`9.54×`) | `1,208.9 ms` (**`8.36×`** / **`11.21×`**) |
 | `bgrep` | 160 | `7,531.8 ms` | `10,263.4 ms` | `640.5 ms` (`11.76×`) | `776.5 ms` (**`9.70×`** / **`13.22×`**) |

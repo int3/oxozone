@@ -33,8 +33,8 @@ poisoning (`0x55` vs `0xAA`) to mechanically catch uninitialized stack reads:
                        (tested at BOTH -O0 and -O3 with 0x55 vs 0xAA 72KB stack poisoning)
 
 Usage:
-  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --modes all --seeds 40 --jobs 8
-  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --modes vector,memframe --seeds 40 --jobs 8
+  python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes all --seeds 40 --jobs 8
+  python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes vector,memframe --seeds 40 --jobs 8
   python3 fuzz/diff_fuzz.py --check-corpus
 """
 
@@ -3003,7 +3003,7 @@ def run_c_seed(
     keep_temp: bool,
 ) -> SeedOutcome:
     t0 = time.monotonic()
-    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-c-{seed}-")
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-c-{seed}-")
     c_src = gen_c_program(seed)
     c_path = os.path.join(td, f"seed_{seed}.c")
     ll_path = os.path.join(td, f"seed_{seed}.ll")
@@ -3110,7 +3110,7 @@ def run_ir_seed(
     keep_temp: bool,
 ) -> SeedOutcome:
     t0 = time.monotonic()
-    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-ir-{seed}-")
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-ir-{seed}-")
     ir_src = gen_ir_program(seed)
     ll_path = os.path.join(td, f"seed_{seed}.ll")
     Path(ll_path).write_text(ir_src, encoding="utf-8")
@@ -3206,7 +3206,7 @@ def run_thinlto_seed(
     determinism_every: int,
 ) -> SeedOutcome:
     t0 = time.monotonic()
-    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-thinlto-{seed}-")
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-thinlto-{seed}-")
     shards = gen_thinlto_shards(seed)
     shard_paths: List[str] = []
     for fname in sorted(shards.keys()):
@@ -5352,7 +5352,7 @@ def run_vector_seed(
     keep_temp: bool,
 ) -> SeedOutcome:
     t0 = time.monotonic()
-    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-vector-{seed}-")
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-vector-{seed}-")
     ir_src = gen_vector_program(seed)
     ll_path = os.path.join(td, f"seed_{seed}.ll")
     Path(ll_path).write_text(ir_src, encoding="utf-8")
@@ -5440,7 +5440,7 @@ def run_memframe_seed(
     keep_temp: bool,
 ) -> SeedOutcome:
     t0 = time.monotonic()
-    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-memframe-{seed}-")
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-memframe-{seed}-")
     ir_src = gen_memframe_program(seed)
     ll_path = os.path.join(td, f"seed_{seed}.ll")
     Path(ll_path).write_text(ir_src, encoding="utf-8")
@@ -5554,7 +5554,7 @@ def parse_modes(raw: str) -> List[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Oxozone Differential Fuzzer")
-    parser.add_argument("--oxozone", default="/tmp/oxozone", help="Path to oxozone binary")
+    parser.add_argument("--oxo", "--oxozone", dest="oxo", default="/tmp/oxo", help="Path to oxo binary (default: /tmp/oxo)")
     parser.add_argument("--clang", default=shutil.which("clang") or "clang", help="Path to clang")
     parser.add_argument(
         "--modes", default=None,
@@ -5602,8 +5602,8 @@ def main() -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
-    if not os.path.isfile(args.oxozone) or not os.access(args.oxozone, os.X_OK):
-        print(f"error: oxozone binary not found or not executable: {args.oxozone}", file=sys.stderr)
+    if not os.path.isfile(args.oxo) or not os.access(args.oxo, os.X_OK):
+        print(f"error: oxo binary not found or not executable: {args.oxo}", file=sys.stderr)
         return 2
 
     seed_list = [args.seed] if args.seed is not None else list(range(args.seeds))
@@ -5612,28 +5612,28 @@ def main() -> int:
     tasks: List[Tuple[str, int]] = [(s, sd) for s in suites for sd in seed_list]
     total = len(tasks)
     print(
-        f"Oxozone Differential Fuzzer: oxozone={args.oxozone} modes={','.join(suites)} "
+        f"Oxozone Differential Fuzzer: oxo={args.oxo} modes={','.join(suites)} "
         f"seeds={len(seed_list)}/mode total={total} jobs={args.jobs}"
     )
 
     def _run_one(item: Tuple[str, int]) -> SeedOutcome:
         suite, sd = item
         if suite == "c99":
-            res = run_c_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+            res = run_c_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
             res.suite = "c99"
             return res
         elif suite == "ir":
-            return run_ir_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+            return run_ir_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
         elif suite == "lto":
             res = run_thinlto_seed(
-                sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp, args.determinism_every
+                sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp, args.determinism_every
             )
             res.suite = "lto"
             return res
         elif suite == "vector":
-            return run_vector_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+            return run_vector_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
         else:
-            return run_memframe_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+            return run_memframe_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
 
     t_start = time.monotonic()
     outcomes: List[SeedOutcome] = []
