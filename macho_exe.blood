@@ -1,0 +1,2724 @@
+/// Self-contained closed-world `arm64-apple-darwin` Mach-O `MH_EXECUTE` linker (Sink B, Phase F4).
+///
+/// Links atom-granular `CompiledUnit`s directly into a runnable, ad-hoc SHA-256 code-signed
+/// macOS 15+ arm64 PIE executable with zero `/usr/bin/ld` or `codesign` subprocesses.
+/// Returns `DirectLinkResult.Fallback(reason)` whenever an input falls outside the closed-world
+/// eligibility contract so callers transparently fall back to Sink A (merged `.o` + direct `ld`).
+namespace oxozone
+
+// ============================================================================
+// Three Explicit Page Constants (NEVER share a single PAGE_SIZE!)
+// ============================================================================
+
+/// AArch64 architectural `ADRP` page size (4 KiB).
+pub const MEXE_ADRP_PAGE: u64 = 4096
+/// Darwin arm64 VM segment alignment and `LC_DYLD_CHAINED_FIXUPS` page size (16 KiB).
+pub const MEXE_VM_PAGE: u64 = 16384
+/// Ad-hoc `LC_CODE_SIGNATURE` CodeDirectory hash block size (4 KiB).
+pub const MEXE_CODESIG_PAGE: u64 = 4096
+
+priv const MEXE_TEXT_BASE: u64 = 0x0000_0001_0000_0000
+priv const MEXE_BRANCH26_MAX_SPAN: u64 = 134_217_724 // 128 MiB - 4
+
+// Mach-O header constants
+priv const MEXE_MH_MAGIC_64: u32 = 0xfeed_facf
+priv const MEXE_CPU_TYPE_ARM64: u32 = 0x0100_000c
+priv const MEXE_CPU_SUBTYPE_ARM64_ALL: u32 = 0
+priv const MEXE_MH_EXECUTE: u32 = 2
+priv const MEXE_MH_FLAGS_BASE: u32 = 0x0020_0085 // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+priv const MEXE_MH_HAS_TLV_DESCRIPTORS: u32 = 0x0080_0000
+
+// Load command constants
+priv const MEXE_LC_SYMTAB: u32 = 0x0000_0002
+priv const MEXE_LC_DYSYMTAB: u32 = 0x0000_000b
+priv const MEXE_LC_LOAD_DYLIB: u32 = 0x0000_000c
+priv const MEXE_LC_LOAD_DYLINKER: u32 = 0x0000_000e
+priv const MEXE_LC_SEGMENT_64: u32 = 0x0000_0019
+priv const MEXE_LC_UUID: u32 = 0x0000_001b
+priv const MEXE_LC_CODE_SIGNATURE: u32 = 0x0000_001d
+priv const MEXE_LC_FUNCTION_STARTS: u32 = 0x0000_0026
+priv const MEXE_LC_MAIN: u32 = 0x8000_0028
+priv const MEXE_LC_SOURCE_VERSION: u32 = 0x0000_002a
+priv const MEXE_LC_BUILD_VERSION: u32 = 0x0000_0032
+priv const MEXE_LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033
+priv const MEXE_LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034
+
+// Segment flags & VM protections
+priv const MEXE_VM_PROT_NONE: u32 = 0
+priv const MEXE_VM_PROT_R: u32 = 1
+priv const MEXE_VM_PROT_RW: u32 = 3
+priv const MEXE_VM_PROT_RX: u32 = 5
+priv const MEXE_SG_READ_ONLY: u32 = 0x0000_0010
+
+// Section flags
+priv const MEXE_S_REGULAR: u32 = 0x0000_0000
+priv const MEXE_S_ZEROFILL: u32 = 0x0000_0001
+priv const MEXE_S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x0000_0006
+priv const MEXE_S_SYMBOL_STUBS: u32 = 0x0000_0008
+priv const MEXE_S_THREAD_LOCAL_REGULAR: u32 = 0x0000_0011
+priv const MEXE_S_THREAD_LOCAL_ZEROFILL: u32 = 0x0000_0012
+priv const MEXE_S_THREAD_LOCAL_VARIABLES: u32 = 0x0000_0013
+priv const MEXE_S_INIT_FUNC_OFFSETS: u32 = 0x0000_0016
+priv const MEXE_S_ATTR_TEXT: u32 = 0x8000_0400 // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+priv const MEXE_S_ATTR_STUBS: u32 = 0x8000_0408 // S_SYMBOL_STUBS | S_ATTR_TEXT
+
+// Symbol table constants
+priv const MEXE_N_EXT: u8 = 0x01
+priv const MEXE_N_SECT: u8 = 0x0e
+priv const MEXE_N_PEXT: u8 = 0x10
+priv const MEXE_N_DESC_REF_DYN: u16 = 0x0010
+priv const MEXE_N_DESC_WEAK_DEF: u16 = 0x0080
+priv const MEXE_N_DESC_LIB1: u16 = 0x0100 // two-level ordinal 1 = libSystem.B.dylib
+priv const MEXE_INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000
+
+// Chained fixups constants (<mach-o/fixup-chains.h>)
+priv const MEXE_DYLD_CHAINED_PTR_64_OFFSET: u16 = 6
+priv const MEXE_DYLD_CHAINED_PTR_START_NONE: u16 = 0xffff
+priv const MEXE_DYLD_CHAINED_IMPORT: u32 = 1
+
+// Code signature constants (<Security/CSCommon.h> / XNU cs_blobs.h)
+priv const MEXE_CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0
+priv const MEXE_CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02
+priv const MEXE_CS_CD_VERSION: u32 = 0x0002_0400
+priv const MEXE_CS_CD_FLAGS: u32 = 0x0002_0002 // CS_ADHOC | CS_LINKER_SIGNED
+priv const MEXE_CS_HASH_SHA256: u8 = 2
+priv const MEXE_CS_HASH_SIZE: u8 = 32
+priv const MEXE_CS_PAGE_SHIFT: u8 = 12 // 2^12 = 4096 = MEXE_CODESIG_PAGE
+priv const MEXE_CS_EXECSEG_MAIN_BINARY: u64 = 1
+priv const MEXE_CS_CD_HEADER_SIZE: u64 = 88
+
+// Output section slots (indices 0..12)
+priv const MEXE_SEC_TEXT: u64 = 0
+priv const MEXE_SEC_STUBS: u64 = 1
+priv const MEXE_SEC_INIT_OFFSETS: u64 = 2
+priv const MEXE_SEC_TEXT_CONST: u64 = 3
+priv const MEXE_SEC_BLAME: u64 = 4
+priv const MEXE_SEC_GOT: u64 = 5
+priv const MEXE_SEC_DC_CONST: u64 = 6
+priv const MEXE_SEC_DATA: u64 = 7
+priv const MEXE_SEC_TLV_VARS: u64 = 8
+priv const MEXE_SEC_TLV_DATA: u64 = 9
+priv const MEXE_SEC_TLV_BSS: u64 = 10
+priv const MEXE_SEC_BSS: u64 = 11
+priv const MEXE_SEC_COUNT: u64 = 12
+
+// ============================================================================
+// Public API Types
+// ============================================================================
+
+/// Link statistics returned on a successful direct `MH_EXECUTE` link.
+@derive(Copy, Eq)
+pub struct DirectExeStats {
+    pub file_bytes: u64
+    pub text_bytes: u64
+    pub atom_count: u32
+    pub stub_count: u32
+    pub fixup_count: u32
+    pub tlv_count: u32
+}
+
+/// Result of direct `MH_EXECUTE` linking:
+/// - `.Ok(stats)`: executable emitted successfully.
+/// - `.Fallback(reason)`: input is outside the closed-world contract; caller should fall back to Sink A (`ld`).
+/// - `.Err(msg)`: definite link error (e.g. duplicate strong symbol, missing `_main`, I/O error).
+pub enum DirectLinkResult {
+    Ok(DirectExeStats)
+    Fallback(str)
+    Err(str)
+}
+
+// ============================================================================
+// Internal Data Structures
+// ============================================================================
+
+priv struct MexeGlobalSym {
+    mangled: str
+    kind: SymKind
+    binding: SymBinding
+    vis: SymVis
+    is_local: bool
+    has_def: bool
+    is_builtin_mh: bool
+    win_rank: u8
+    win_unit: u32
+    win_sym: u32
+    win_ga: u32
+    win_atom_off: u32
+}
+
+@derive(Copy, Eq)
+priv struct MexeSecLayout {
+    present: bool
+    seg_idx: u32
+    mach_sec_num: u8
+    align_p2: u32
+    size: u64
+    vmaddr: u64
+    file_off: u64
+    reserved1: u32
+    reserved2: u32
+}
+
+@derive(Copy, Eq)
+priv struct MexeSegLayout {
+    present: bool
+    seg_idx: u32
+    vmaddr: u64
+    vmsize: u64
+    fileoff: u64
+    filesize: u64
+    nsects: u32
+}
+
+@derive(Copy, Eq)
+priv struct MexeDynFixup {
+    seg_idx: u32
+    seg_off: u64
+    file_off: u64
+    is_bind: bool
+    ordinal: u32
+    addend: u8
+    target_rva: u64
+}
+
+priv struct MexeSymSortEntry {
+    name: str
+    gs_idx: u32
+    n_type: u8
+    n_sect: u8
+    n_desc: u16
+    n_value: u64
+    import_idx: u32
+}
+
+@derive(Copy, Eq)
+priv struct MexeInitEntry {
+    gs_idx: u32
+    addend: i64
+}
+
+// ============================================================================
+// Low-Level Utility Helpers
+// ============================================================================
+
+priv fn mexe_align_up(val: u64, align: u64) -> u64 {
+    if align <= 1 { return val }
+    let mask = align - 1
+    if (align & mask) == 0 {
+        return (val + mask) & (~mask)
+    }
+    let rem = val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+priv fn mexe_pad_zeros(mut out: Vec<u8>, target_len: u64) {
+    if target_len > out.len() {
+        out.resize_u8(target_len, 0)
+    }
+}
+
+priv fn mexe_push_fixed_16(mut out: Vec<u8>, s: str) {
+    let n = if s.len() < 16 { s.len() } else { 16 }
+    let i: u64 = 0
+    while i < n {
+        out.push(s.byte(i))
+        i += 1
+    }
+    while i < 16 {
+        out.push(0)
+        i += 1
+    }
+}
+
+priv fn mexe_push_uleb128(mut out: Vec<u8>, val: u64) {
+    let v = val
+    loop {
+        let b = (v & 0x7f).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push(b)
+            break
+        }
+        out.push(b | 0x80)
+    }
+}
+
+priv fn mexe_uleb128_len(val: u64) -> u64 {
+    let v = val
+    let n: u64 = 1
+    while v >= 0x80 {
+        v = v >> 7
+        n += 1
+    }
+    n
+}
+
+priv fn mexe_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn mexe_rd_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = mexe_rd_u32_le(buf, off).to_u64()
+    let hi = mexe_rd_u32_le(buf, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+@overflow(wrap)
+priv fn mexe_add_u64_i64(base: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        base + delta.to_u64()
+    } else {
+        base - (-delta).to_u64()
+    }
+}
+
+priv fn mexe_u32_sext_i64(v: u32) -> i64 {
+    if (v & 0x8000_0000) != 0 {
+        (v.to_u64() | 0xffff_ffff_0000_0000).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn mexe_def_rank(sym: CuSymDef) -> u8 {
+    if !sym.is_defined || sym.vis is .Undef || sym.kind is .Import {
+        return 0
+    }
+    match sym.binding {
+        .AvailableExternally => 0
+        .Weak | .Interposable => 1
+        .OdrMergeable => 2
+        .Strong | .Local => 3
+    }
+}
+
+priv fn mexe_is_unit_local(sym: CuSymDef) -> bool {
+    sym.is_defined && (sym.binding is .Local || sym.vis is .Local)
+}
+
+priv fn mexe_basename(path: str) -> str {
+    if path.is_empty() { return "a.out" }
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+    }
+    if found {
+        if last_slash + 1 < path.len() {
+            return path[(last_slash + 1)..path.len()].clone()
+        }
+        return "a.out"
+    }
+    path.clone()
+}
+
+/// Encode `"major.minor.patch"` (e.g. `"15.0.0"`) as Mach-O `LC_BUILD_VERSION` u32 `XXXX.YY.ZZ`.
+priv fn mexe_encode_macos_version(ver: str) -> u32 {
+    if ver.is_empty() { return 0x000f_0000 } // 15.0.0
+    let parts: [u32; 3] = [0, 0, 0]
+    let p_idx: u64 = 0
+    let cur: u32 = 0
+    let has_digit = false
+    for i in 0..ver.len() {
+        let b = ver.byte(i)
+        if b == '.' {
+            if !has_digit || p_idx >= 2 { return 0x000f_0000 }
+            parts[p_idx] = cur
+            p_idx += 1
+            cur = 0
+            has_digit = false
+        } else if b >= '0' && b <= '9' {
+            cur = cur * 10 + (b - '0').to_u32()
+            has_digit = true
+        } else {
+            return 0x000f_0000
+        }
+    }
+    if !has_digit { return 0x000f_0000 }
+    parts[p_idx] = cur
+    ((parts[0] & 0xffff) << 16) | ((parts[1] & 0xff) << 8) | (parts[2] & 0xff)
+}
+
+// ============================================================================
+// libSystem.B.tbd Eligibility Gate (Zero Subprocesses, Zero FFI)
+// ============================================================================
+
+priv fn mexe_find_libsystem_tbd() -> Option<str> needs { std.sys.Fs } {
+    let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libSystem.B.tbd"
+    if (std.sys.Fs.exists(clt) catch { std.sys.IoError { .. } => false }) {
+        return .Some(clt)
+    }
+    let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.B.tbd"
+    if (std.sys.Fs.exists(xcode) catch { std.sys.IoError { .. } => false }) {
+        return .Some(xcode)
+    }
+    .None
+}
+
+priv fn mexe_is_tbd_sep(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == '[' || b == ']'
+}
+
+priv fn mexe_scan_tbd_symbol_list(
+    tbd: str,
+    start: u64,
+    end: u64,
+    mut remaining: Set<str>,
+) {
+    let i = start
+    while i < end && !remaining.is_empty() {
+        let b = tbd.byte(i)
+        if mexe_is_tbd_sep(b) {
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            i += 1
+            let tstart = i
+            while i < end && tbd.byte(i) != '\'' {
+                i += 1
+            }
+            if i > tstart {
+                let s = tbd[tstart..i]
+                if remaining.contains(s) {
+                    let _ = remaining.remove(s)
+                }
+            }
+            if i < end { i += 1 }
+        } else {
+            let tstart = i
+            while i < end && !mexe_is_tbd_sep(tbd.byte(i)) {
+                i += 1
+            }
+            if i > tstart {
+                let s = tbd[tstart..i]
+                if remaining.contains(s) {
+                    let _ = remaining.remove(s)
+                }
+            }
+        }
+    }
+}
+
+/// Verify that every Mach-O external import name in `import_names` is exported for `arm64-macos`
+/// by `/usr/lib/libSystem.B.dylib` via the SDK's `libSystem.B.tbd`.
+/// Uses zero-allocation `view str` slicing over the `.tbd` text and stops early once all imports match.
+/// Returns `.None` if all imports are valid, or `.Some(reason)` to trigger Sink A fallback.
+priv fn mexe_validate_libsystem_imports(import_names: [str]) -> Option<str> needs { std.sys.Fs } {
+    if import_names.is_empty() {
+        return .None
+    }
+    let .Some(tbd_path) = mexe_find_libsystem_tbd() else {
+        return .Some("macOS SDK libSystem.B.tbd not found")
+    }
+    let tbd = std.sys.Fs.read_text(tbd_path) catch {
+        std.sys.IoError { .. } => {
+            return .Some("failed to read macOS SDK libSystem.B.tbd")
+        }
+        std.Malformed { .. } => {
+            return .Some("invalid UTF-8 in macOS SDK libSystem.B.tbd")
+        }
+    }
+    let remaining: Set<str> = Set.new()
+    for i in 0..import_names.len() {
+        let _ = remaining.insert(import_names[i].clone())
+    }
+
+    let n = tbd.len()
+    let pos: u64 = 0
+    let in_exports = false
+    let arm64_active = false
+    let collecting_targets = false
+    let in_sym_list = false
+
+    while pos < n && !remaining.is_empty() {
+        let lstart = pos
+        while pos < n && tbd.byte(pos) != '\n' {
+            pos += 1
+        }
+        let lend = pos
+        if pos < n { pos += 1 }
+        if lend > lstart && tbd.byte(lend - 1) == '\r' {
+            lend -= 1
+        }
+
+        let tstart = lstart
+        while tstart < lend && (tbd.byte(tstart) == ' ' || tbd.byte(tstart) == '\t') {
+            tstart += 1
+        }
+        if tstart >= lend { continue }
+
+        let line = tbd[tstart..lend]
+        let is_top_level = tstart == lstart
+        if line.starts_with("---") {
+            in_exports = false
+            arm64_active = false
+            collecting_targets = false
+            in_sym_list = false
+            continue
+        }
+        if is_top_level {
+            if line.starts_with("exports:") || line.starts_with("reexports:") {
+                in_exports = true
+                arm64_active = false
+                collecting_targets = false
+                in_sym_list = false
+            } else {
+                in_exports = false
+                arm64_active = false
+                collecting_targets = false
+                in_sym_list = false
+            }
+            continue
+        }
+
+        if !in_exports { continue }
+
+        if line.starts_with("- targets:") {
+            in_sym_list = false
+            let rest = tbd[(tstart + 10)..lend]
+            arm64_active = rest.contains("arm64-macos")
+            collecting_targets = !rest.contains("]")
+            continue
+        }
+
+        if collecting_targets {
+            if !arm64_active && line.contains("arm64-macos") {
+                arm64_active = true
+            }
+            if line.contains("]") {
+                collecting_targets = false
+            }
+            continue
+        }
+
+        if line.starts_with("symbols:") {
+            let list_start = tstart + 8
+            if arm64_active {
+                mexe_scan_tbd_symbol_list(tbd, list_start, lend, mut remaining)
+            }
+            in_sym_list = !tbd[list_start..lend].contains("]")
+            continue
+        }
+
+        if line.starts_with("weak-symbols:") {
+            let list_start = tstart + 13
+            if arm64_active {
+                mexe_scan_tbd_symbol_list(tbd, list_start, lend, mut remaining)
+            }
+            in_sym_list = !tbd[list_start..lend].contains("]")
+            continue
+        }
+
+        if line.starts_with("objc-")
+            || line.starts_with("aliases:")
+            || line.starts_with("thread-local-")
+        {
+            in_sym_list = false
+            continue
+        }
+
+        if in_sym_list {
+            if arm64_active {
+                mexe_scan_tbd_symbol_list(tbd, tstart, lend, mut remaining)
+            }
+            if line.contains("]") {
+                in_sym_list = false
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        return .None
+    }
+
+    // Report the first unresolved import deterministically in input order.
+    for i in 0..import_names.len() {
+        if remaining.contains(import_names[i]) {
+            return .Some("non-libSystem external symbol: ${import_names[i]}")
+        }
+    }
+    .Some("unresolved non-libSystem external symbol")
+}
+
+// ============================================================================
+// Chained Fixups, Exports Trie, Function Starts & Code Signature Builders
+// ============================================================================
+
+priv fn mexe_build_exports_trie(main_rva: u64) -> Vec<u8> {
+    // Minimal 4-node Mach-O export trie exporting:
+    //   "__mh_execute_header" -> flags=0, rva=0
+    //   "_main"               -> flags=0, rva=main_rva
+    //
+    // Node 0 (root): terminal_size=0, children=1: edge "_" -> node 1
+    // Node 1:        terminal_size=0, children=2:
+    //                  edge "_mh_execute_header" -> node_mh
+    //                  edge "main"               -> node_main
+    // Node 2 (mh):   terminal_size=2, [0x00, 0x00], children=0
+    // Node 3 (main): terminal_size=1+uleb(main_rva), [0x00, uleb(main_rva)], children=0
+
+    // Root size is fixed: 1 (term=0) + 1 (child_cnt=1) + 2 ("_\0") + 1 (uleb(5)) = 5 bytes!
+    let node1_off: u64 = 5
+    // Node 2 starts right after Node 1. Node 1 size = 1 (term=0) + 1 (cnt=2)
+    //   + 19 ("_mh_execute_header\0") + uleb_len(node_mh_off)
+    //   + 5 ("main\0") + uleb_len(node_main_off)
+    // Base size without the two offset ULEBs = 26 bytes -> node_mh_off is around 33 (1-byte ULEB),
+    // node_main_off = node_mh_off + 4 (~37, 1-byte ULEB). Compute cleanly via 2-step convergence.
+    let mh_len: u64 = 4 // [2, 0, 0, 0]
+    let node_mh_off: u64 = node1_off + 26 + 2
+    let node_main_off: u64 = node_mh_off + mh_len
+    for _ in 0..4 {
+        let n1_sz = 26 + mexe_uleb128_len(node_mh_off) + mexe_uleb128_len(node_main_off)
+        node_mh_off = node1_off + n1_sz
+        node_main_off = node_mh_off + mh_len
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(64)
+    // Node 0 (root)
+    out.push(0) // terminal_size
+    out.push(1) // child_count
+    out.push('_')
+    out.push(0)
+    mexe_push_uleb128(mut out, node1_off)
+    assert out.len() == node1_off
+
+    // Node 1
+    out.push(0) // terminal_size
+    out.push(2) // child_count
+    out.push_bytes(std.bytes.of_str("_mh_execute_header").view_of())
+    out.push(0)
+    mexe_push_uleb128(mut out, node_mh_off)
+    out.push_bytes(std.bytes.of_str("main").view_of())
+    out.push(0)
+    mexe_push_uleb128(mut out, node_main_off)
+    assert out.len() == node_mh_off
+
+    // Node 2 (__mh_execute_header)
+    out.push(2) // terminal_size = 2 (flags=0, addr=0)
+    out.push(0)
+    out.push(0)
+    out.push(0) // child_count = 0
+    assert out.len() == node_main_off
+
+    // Node 3 (_main)
+    let term_sz = 1 + mexe_uleb128_len(main_rva)
+    mexe_push_uleb128(mut out, term_sz)
+    out.push(0) // EXPORT_SYMBOL_FLAGS_KIND_REGULAR
+    mexe_push_uleb128(mut out, main_rva)
+    out.push(0) // child_count = 0
+
+    let padded = mexe_align_up(out.len(), 8)
+    mexe_pad_zeros(mut out, padded)
+    out
+}
+
+priv fn mexe_build_function_starts(mut code_rvas: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(code_rvas.len() * 3 + 8)
+    if !code_rvas.is_empty() {
+        code_rvas.sort_u64()
+        let prev: u64 = 0
+        for i in 0..code_rvas.len() {
+            let cur = code_rvas[i]
+            if i == 0 {
+                mexe_push_uleb128(mut out, cur)
+                prev = cur
+            } else if cur > prev {
+                mexe_push_uleb128(mut out, cur - prev)
+                prev = cur
+            }
+        }
+    }
+    out.push(0) // terminator
+    let padded = mexe_align_up(out.len(), 8)
+    mexe_pad_zeros(mut out, padded)
+    out
+}
+
+priv fn mexe_build_chained_fixups_payload(
+    seg_count: u32,
+    seg_vm_offsets: [u64],
+    fixups: [MexeDynFixup],
+    import_names: [str],
+) -> Vec<u8> {
+    // 1. Build per-segment `dyld_chained_starts_in_segment` blobs for segments that have fixups.
+    let seg_blobs: Vec<Vec<u8>> = Vec.with_capacity(seg_count.to_u64())
+    for _ in 0..seg_count.to_u64() {
+        seg_blobs.push([])
+    }
+
+    let fi: u64 = 0
+    while fi < fixups.len() {
+        let sidx = fixups[fi].seg_idx
+        let seg_start_fi = fi
+        let max_page: u64 = 0
+        while fi < fixups.len() && fixups[fi].seg_idx == sidx {
+            let p = fixups[fi].seg_off / MEXE_VM_PAGE
+            if p > max_page { max_page = p }
+            fi += 1
+        }
+        let page_count = max_page + 1
+        let page_starts: Vec<u16> = Vec.filled(page_count, MEXE_DYLD_CHAINED_PTR_START_NONE)
+        let k = seg_start_fi
+        while k < fi {
+            let p = fixups[k].seg_off / MEXE_VM_PAGE
+            if page_starts[p] == MEXE_DYLD_CHAINED_PTR_START_NONE {
+                page_starts[p] = (fixups[k].seg_off % MEXE_VM_PAGE).to_u16()
+            }
+            k += 1
+        }
+        let raw_sz: u64 = 22 + page_count * 2
+        let padded_sz = mexe_align_up(raw_sz, 4)
+        let blob: Vec<u8> = Vec.with_capacity(padded_sz)
+        blob.push_u32_le(padded_sz.to_u32())
+        blob.push_u16_le(MEXE_VM_PAGE.to_u16()) // 0x4000
+        blob.push_u16_le(MEXE_DYLD_CHAINED_PTR_64_OFFSET) // 6
+        blob.push_u64_le(seg_vm_offsets[sidx.to_u64()])
+        blob.push_u32_le(0) // max_valid_pointer
+        blob.push_u16_le(page_count.to_u16())
+        for p in 0..page_count {
+            blob.push_u16_le(page_starts[p])
+        }
+        mexe_pad_zeros(mut blob, padded_sz)
+        seg_blobs[sidx.to_u64()] = move blob
+    }
+
+    // 2. Build `dyld_chained_starts_in_image`.
+    let starts_hdr_sz: u64 = 4 + seg_count.to_u64() * 4
+    let starts_cursor = mexe_align_up(starts_hdr_sz, 4)
+    let seg_info_offs: Vec<u32> = Vec.filled(seg_count.to_u64(), 0)
+    for s in 0..seg_count.to_u64() {
+        if !seg_blobs[s].is_empty() {
+            seg_info_offs[s] = starts_cursor.to_u32()
+            starts_cursor += seg_blobs[s].len()
+        }
+    }
+    let starts_buf: Vec<u8> = Vec.with_capacity(starts_cursor)
+    starts_buf.push_u32_le(seg_count)
+    for s in 0..seg_count.to_u64() {
+        starts_buf.push_u32_le(seg_info_offs[s])
+    }
+    for s in 0..seg_count.to_u64() {
+        if !seg_blobs[s].is_empty() {
+            mexe_pad_zeros(mut starts_buf, seg_info_offs[s].to_u64())
+            starts_buf.push_bytes(seg_blobs[s].view_of())
+        }
+    }
+
+    // 3. Build imports table (`dyld_chained_import`, 4 bytes each) & symbols string pool.
+    let sym_pool: Vec<u8> = Vec.with_capacity(import_names.len() * 24 + 8)
+    sym_pool.push(0) // leading NUL so valid offsets >= 1
+    let imp_words: Vec<u32> = Vec.with_capacity(import_names.len())
+    for i in 0..import_names.len() {
+        let name_off = sym_pool.len().to_u32()
+        sym_pool.push_bytes(std.bytes.of_str(import_names[i]).view_of())
+        sym_pool.push(0)
+        // lib_ordinal = 1 (bits 7:0), weak_import = 0 (bit 8), name_offset (bits 31:9)
+        let word: u32 = 1u32 | (name_off << 9)
+        imp_words.push(word)
+    }
+
+    // 4. Assemble complete `LC_DYLD_CHAINED_FIXUPS` payload (8-byte aligned).
+    let starts_offset: u32 = 32
+    let imports_offset: u32 = mexe_align_up(starts_offset.to_u64() + starts_buf.len(), 4).to_u32()
+    let symbols_offset: u32 = imports_offset + (imp_words.len().to_u32() * 4)
+    let total_padded = mexe_align_up(symbols_offset.to_u64() + sym_pool.len(), 8)
+
+    let out: Vec<u8> = Vec.with_capacity(total_padded)
+    out.push_u32_le(0) // fixups_version
+    out.push_u32_le(starts_offset)
+    out.push_u32_le(imports_offset)
+    out.push_u32_le(symbols_offset)
+    out.push_u32_le(imp_words.len().to_u32())
+    out.push_u32_le(MEXE_DYLD_CHAINED_IMPORT)
+    out.push_u32_le(0) // symbols_format (uncompressed)
+    mexe_pad_zeros(mut out, starts_offset.to_u64())
+    out.push_bytes(starts_buf.view_of())
+    mexe_pad_zeros(mut out, imports_offset.to_u64())
+    for i in 0..imp_words.len() {
+        out.push_u32_le(imp_words[i])
+    }
+    out.push_bytes(sym_pool.view_of())
+    mexe_pad_zeros(mut out, total_padded)
+    out
+}
+
+/// Patch all 64-bit `DYLD_CHAINED_PTR_64_OFFSET` bind/rebase chains into `out`.
+/// `fixups` MUST be sorted strictly ascending by `(seg_idx, seg_off)`.
+priv fn mexe_patch_chained_pointers(mut out: Vec<u8>, fixups: [MexeDynFixup]) {
+    let n = fixups.len()
+    for i in 0..n {
+        let cur = fixups[i]
+        let cur_page = cur.seg_off / MEXE_VM_PAGE
+        let next_stride: u64 = if i + 1 < n
+            && fixups[i + 1].seg_idx == cur.seg_idx
+            && (fixups[i + 1].seg_off / MEXE_VM_PAGE) == cur_page
+        {
+            let diff = fixups[i + 1].seg_off - cur.seg_off
+            assert (diff & 3) == 0
+            let stride = diff >> 2
+            assert stride > 0 && stride <= 4095
+            stride
+        } else {
+            0
+        }
+
+        let word: u64 = if cur.is_bind {
+            // bind=1 (bit 63), next (bits 62:51), reserved=0 (bits 50:32), addend (bits 31:24), ordinal (bits 23:0)
+            (1u64 << 63)
+                | (next_stride << 51)
+                | (cur.addend.to_u64() << 24)
+                | (cur.ordinal.to_u64() & 0x00ff_ffff)
+        } else {
+            // bind=0 (bit 63), next (bits 62:51), reserved=0 (bits 50:44), high8=0 (bits 43:36), target (bits 35:0)
+            (next_stride << 51)
+                | (cur.target_rva & 0x000f_ffff_ffff)
+        }
+        out.put_u64_le(cur.file_off, word)
+    }
+}
+
+/// Compute deterministic `LC_UUID` (written at `uuid_file_off`) AND append big-endian ad-hoc
+/// SHA-256 `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` v0x20400) covering
+/// `out[0..code_limit]` in a single pass over the file (no double SHA-256 of the whole image!).
+priv fn mexe_fill_uuid_and_append_code_signature(
+    mut out: Vec<u8>,
+    uuid_file_off: u64,
+    identifier: str,
+    code_limit: u64,
+    exec_seg_limit: u64,
+    codesig_datasize: u64,
+) {
+    assert out.len() == code_limit
+    let n_code_slots: u64 = (code_limit + MEXE_CODESIG_PAGE - 1) / MEXE_CODESIG_PAGE
+    let ident_len: u64 = identifier.len() + 1 // NUL-terminated
+    let hash_offset: u64 = MEXE_CS_CD_HEADER_SIZE + ident_len
+    let cd_len: u64 = hash_offset + n_code_slots * 32
+    let superblob_len: u64 = 20 + cd_len
+
+    // 1. Pre-hash code slots 1..n_code_slots (bytes [4096..code_limit)) ONCE.
+    //    `LC_UUID` lives in slot 0 (header page), so slots 1..N are already completely final!
+    let slot_digests: Vec<u8> = Vec.with_capacity(n_code_slots * 32)
+    slot_digests.resize_u8(n_code_slots * 32, 0)
+    for slot in 1..n_code_slots {
+        let start = slot * MEXE_CODESIG_PAGE
+        let raw_end = start + MEXE_CODESIG_PAGE
+        let end = if raw_end < code_limit { raw_end } else { code_limit }
+        let digest = std.crypto.sha256(out.view_of()[start..end])
+        let base = slot * 32
+        for b in 0..32u64 {
+            slot_digests[base + b] = digest[b]
+        }
+    }
+
+    // 2. Compute deterministic LC_UUID from slot 0 (with zero UUID) + all slot 1..N digests.
+    let slot0_end = if MEXE_CODESIG_PAGE < code_limit { MEXE_CODESIG_PAGE } else { code_limit }
+    let uuid_hasher = std.crypto.Sha256.new()
+    uuid_hasher.update(out.view_of()[0..slot0_end])
+    if n_code_slots > 1 {
+        uuid_hasher.update(slot_digests.view_of()[32..(n_code_slots * 32)])
+    }
+    let uuid_hash = uuid_hasher.finish()
+    for i in 0..16u64 {
+        let b = uuid_hash[i]
+        if i == 6 {
+            b = (b & 0x0f) | 0x50
+        } else if i == 8 {
+            b = (b & 0x3f) | 0x80
+        }
+        out[uuid_file_off + i] = b
+    }
+
+    // 3. Hash slot 0 NOW that `LC_UUID` is finalized in-place!
+    let d0 = std.crypto.sha256(out.view_of()[0..slot0_end])
+    for b in 0..32u64 {
+        slot_digests[b] = d0[b]
+    }
+
+    // 4. Emit CS_SuperBlob (20 bytes, big-endian) + CS_CodeDirectory v0x20400 (88 bytes, big-endian)
+    out.push_u32_be(MEXE_CSMAGIC_EMBEDDED_SIGNATURE)
+    out.push_u32_be(superblob_len.to_u32())
+    out.push_u32_be(1) // count = 1
+    out.push_u32_be(0) // CSSLOT_CODEDIRECTORY
+    out.push_u32_be(20) // offset of CodeDirectory within SuperBlob
+
+    out.push_u32_be(MEXE_CSMAGIC_CODEDIRECTORY) // +0
+    out.push_u32_be(cd_len.to_u32()) // +4
+    out.push_u32_be(MEXE_CS_CD_VERSION) // +8
+    out.push_u32_be(MEXE_CS_CD_FLAGS) // +12
+    out.push_u32_be(hash_offset.to_u32()) // +16
+    out.push_u32_be(MEXE_CS_CD_HEADER_SIZE.to_u32()) // +20 identOffset = 88
+    out.push_u32_be(0) // +24 nSpecialSlots
+    out.push_u32_be(n_code_slots.to_u32()) // +28 nCodeSlots
+    let limit32: u32 = if code_limit <= 0xffff_ffff { code_limit.to_u32() } else { 0 }
+    let limit64: u64 = if code_limit <= 0xffff_ffff { 0 } else { code_limit }
+    out.push_u32_be(limit32) // +32 codeLimit
+    out.push(MEXE_CS_HASH_SIZE) // +36 hashSize = 32
+    out.push(MEXE_CS_HASH_SHA256) // +37 hashType = 2
+    out.push(0) // +38 platform = 0
+    out.push(MEXE_CS_PAGE_SHIFT) // +39 pageSize = 12 (2^12 = 4096)
+    out.push_u32_be(0) // +40 spare2
+    out.push_u32_be(0) // +44 scatterOffset
+    out.push_u32_be(0) // +48 teamOffset
+    out.push_u32_be(0) // +52 spare3
+    out.push_u64_be(limit64) // +56 codeLimit64
+    out.push_u64_be(0) // +64 execSegBase
+    out.push_u64_be(exec_seg_limit) // +72 execSegLimit
+    out.push_u64_be(MEXE_CS_EXECSEG_MAIN_BINARY) // +80 execSegFlags
+
+    // Identifier (NUL-terminated) + all code slot SHA-256 digests
+    out.push_bytes(std.bytes.of_str(identifier).view_of())
+    out.push(0)
+    out.push_bytes(slot_digests.view_of())
+
+    mexe_pad_zeros(mut out, code_limit + codesig_datasize)
+}
+
+// ============================================================================
+// AArch64 Static Instruction Patchers
+// ============================================================================
+
+/// Patch `BL` / `B` 26-bit PC-relative offset at `file_off`.
+priv fn mexe_patch_branch26(
+    mut out: Vec<u8>,
+    file_off: u64,
+    inst_va: u64,
+    target_va: u64,
+) -> Option<str> {
+    let delta = target_va.to_i64() - inst_va.to_i64()
+    if (delta & 3) != 0 {
+        return .Some("branch26 target not 4-byte aligned")
+    }
+    if delta < -134_217_728 || delta > 134_217_724 {
+        return .Some("branch26 delta out of +-128 MiB range")
+    }
+    let inst = mexe_rd_u32_le(out.view_of(), file_off)
+    let imm26 = ((delta >> 2) & 0x03ff_ffff).to_u32()
+    out.put_u32_le(file_off, (inst & 0xfc00_0000) | imm26)
+    .None
+}
+
+/// Patch `ADRP` 21-bit 4 KiB-page-relative offset at `file_off` (using `MEXE_ADRP_PAGE = 4096`).
+priv fn mexe_patch_adrp(
+    mut out: Vec<u8>,
+    file_off: u64,
+    inst_va: u64,
+    target_va: u64,
+) -> Option<str> {
+    let target_page = (target_va / MEXE_ADRP_PAGE).to_i64()
+    let inst_page = (inst_va / MEXE_ADRP_PAGE).to_i64()
+    let page_delta = target_page - inst_page
+    if page_delta < -1_048_576 || page_delta > 1_048_575 {
+        return .Some("ADRP page delta out of +-4 GiB range")
+    }
+    let inst = mexe_rd_u32_le(out.view_of(), file_off)
+    if (inst & 0x9f00_0000) != 0x9000_0000 {
+        return .Some("expected ADRP instruction at Page21 fixup site")
+    }
+    let raw = (page_delta & 0x001f_ffff).to_u32()
+    let immlo = raw & 3
+    let immhi = (raw >> 2) & 0x0007_ffff
+    let patched = (inst & 0x9f00_001f) | (immlo << 29) | (immhi << 5)
+    out.put_u32_le(file_off, patched)
+    .None
+}
+
+/// Patch `ADD` or unsigned-offset `LDR`/`STR` 12-bit page offset at `file_off`.
+/// Inspects the actual instruction opcode so `PageOff12Add`, `PageOff12Ldst`, and `GotLoad12`
+/// all shift by the exact hardware access width (`0/1/2/3/4` for 1/2/4/8/16-byte loads/stores,
+/// `0` for `ADD`).
+priv fn mexe_patch_pageoff12(
+    mut out: Vec<u8>,
+    file_off: u64,
+    target_va: u64,
+    relax_tlv_ldr_to_add: bool,
+) -> Option<str> {
+    let page_off = (target_va & (MEXE_ADRP_PAGE - 1)).to_u32()
+    let inst = mexe_rd_u32_le(out.view_of(), file_off)
+
+    if relax_tlv_ldr_to_add && (inst & 0xffc0_0000) == 0xf940_0000 {
+        // Relax `LDR Xt, [Xn, #0]` -> `ADD Xt, Xn, #page_off` for locally defined TLV descriptors!
+        let rd_rn = inst & 0x03ff
+        let patched = 0x9100_0000 | (page_off << 10) | rd_rn
+        out.put_u32_le(file_off, patched)
+        return .None
+    }
+
+    // ADD / SUB immediate (bits 28:24 == 0b10001 -> `(inst & 0x1f00_0000) == 0x1100_0000`)
+    if (inst & 0x1f00_0000) == 0x1100_0000 {
+        let patched = (inst & 0xffc0_03ff) | (page_off << 10)
+        out.put_u32_le(file_off, patched)
+        return .None
+    }
+
+    // Unsigned-offset Load/Store (bits 29:27 == 0b111, bits 25:24 == 0b01 -> `(inst & 0x3b00_0000) == 0x3900_0000`)
+    if (inst & 0x3b00_0000) == 0x3900_0000 {
+        let size = (inst >> 30) & 3
+        let v_bit = (inst >> 26) & 1
+        let opc1 = (inst >> 23) & 1
+        let shift: u32 = if size == 0 && v_bit == 1 && opc1 == 1 { 4 } else { size }
+        let mask: u32 = (1u32 << shift) - 1
+        if (page_off & mask) != 0 {
+            return .Some("PageOff12 load/store target not aligned to access width")
+        }
+        let imm12 = page_off >> shift
+        let patched = (inst & 0xffc0_03ff) | (imm12 << 10)
+        out.put_u32_le(file_off, patched)
+        return .None
+    }
+
+    .Some("unsupported instruction opcode at PageOff12 fixup site")
+}
+
+// ============================================================================
+// Core Direct MH_EXECUTE Linker (Pure In-Memory)
+// ============================================================================
+
+/// Link `CompiledUnit`s directly into a runnable, ad-hoc signed `arm64-apple-darwin`
+/// `MH_EXECUTE` binary in memory, returning `(DirectLinkResult, bytes)`.
+pub fn link_compiled_units_to_macho_exe_bytes(
+    units: [CompiledUnit],
+    identifier: str,
+    deploy_ver: str,
+    run_atom_gc: bool,
+) -> (DirectLinkResult, Vec<u8>) needs { std.sys.Fs } {
+    let n_units = units.len()
+    let eff_ident = if identifier.is_empty() { "a.out" } else { identifier.clone() }
+    let minos_encoded = mexe_encode_macos_version(deploy_ver)
+
+    // ------------------------------------------------------------------------
+    // 1. Dense global atom IDs & deterministic symbol resolution
+    // ------------------------------------------------------------------------
+    let unit_atom_base: Vec<u32> = Vec.with_capacity(n_units)
+    let total_atoms_u64: u64 = 0
+    for u in 0..n_units {
+        unit_atom_base.push(total_atoms_u64.to_u32())
+        total_atoms_u64 += units[u].atoms.len()
+    }
+
+    let gsyms: Vec<MexeGlobalSym> = []
+    let nonlocal_map: Map<str, u32> = Map.new()
+    let sym_to_global: Vec<Vec<u32>> = Vec.with_capacity(n_units)
+
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        let u_map: Vec<u32> = Vec.with_capacity(cu.syms.len())
+        for s in 0..cu.syms.len() {
+            let sym = cu.syms[s]
+            let mangled = mach_mangle_name(sym.name)
+            if mexe_is_unit_local(sym) {
+                let ga = if sym.atom_idx != INVALID_ID { atom_base + sym.atom_idx } else { INVALID_ID }
+                let gidx = gsyms.len().to_u32()
+                gsyms.push(MexeGlobalSym {
+                    mangled: move mangled,
+                    kind: sym.kind,
+                    binding: sym.binding,
+                    vis: .Local,
+                    is_local: true,
+                    has_def: sym.atom_idx != INVALID_ID,
+                    is_builtin_mh: false,
+                    win_rank: 3,
+                    win_unit: u.to_u32(),
+                    win_sym: s.to_u32(),
+                    win_ga: ga,
+                    win_atom_off: sym.atom_off,
+                })
+                u_map.push(gidx)
+            } else {
+                let rank = mexe_def_rank(sym)
+                let ga = if rank > 0 && sym.atom_idx != INVALID_ID {
+                    atom_base + sym.atom_idx
+                } else {
+                    INVALID_ID
+                }
+                if nonlocal_map.lookup(mangled) is .Some(existing) {
+                    let ei = existing.to_u64()
+                    let incoming_strong = rank > 0 && (sym.binding is .Strong)
+                    let existing_strong = gsyms[ei].has_def && (gsyms[ei].binding is .Strong)
+                    if incoming_strong && existing_strong {
+                        return (
+                            DirectLinkResult.Err("duplicate strong symbol '${gsyms[ei].mangled}' defined in units ${gsyms[ei].win_unit} and ${u}"),
+                            [],
+                        )
+                    }
+                    if rank > gsyms[ei].win_rank {
+                        gsyms[ei].kind = sym.kind
+                        gsyms[ei].binding = sym.binding
+                        gsyms[ei].vis = sym.vis
+                        gsyms[ei].has_def = ga != INVALID_ID
+                        gsyms[ei].win_rank = rank
+                        gsyms[ei].win_unit = u.to_u32()
+                        gsyms[ei].win_sym = s.to_u32()
+                        gsyms[ei].win_ga = ga
+                        gsyms[ei].win_atom_off = sym.atom_off
+                    }
+                    u_map.push(existing)
+                } else {
+                    let gidx = gsyms.len().to_u32()
+                    let is_mh = (mangled == "__mh_execute_header" || mangled == "___dso_handle") && rank == 0
+                    nonlocal_map.insert(mangled.clone(), gidx)
+                    gsyms.push(MexeGlobalSym {
+                        mangled: move mangled,
+                        kind: sym.kind,
+                        binding: sym.binding,
+                        vis: if rank > 0 { sym.vis } else { .Undef },
+                        is_local: false,
+                        has_def: (rank > 0 && ga != INVALID_ID) || is_mh,
+                        is_builtin_mh: is_mh,
+                        win_rank: rank,
+                        win_unit: u.to_u32(),
+                        win_sym: s.to_u32(),
+                        win_ga: ga,
+                        win_atom_off: sym.atom_off,
+                    })
+                    u_map.push(gidx)
+                }
+            }
+        }
+        sym_to_global.push(move u_map)
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Identify discarded atoms (lost ODR / Weak / AvailableExternally)
+    // ------------------------------------------------------------------------
+    let atom_has_def_sym: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    let atom_has_win_sym: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for s in 0..cu.syms.len() {
+            let sym = cu.syms[s]
+            if sym.is_defined && sym.atom_idx != INVALID_ID {
+                let ga = (atom_base + sym.atom_idx).to_u64()
+                atom_has_def_sym[ga] = true
+                let gs = sym_to_global[u][s].to_u64()
+                if gsyms[gs].has_def
+                    && !gsyms[gs].is_builtin_mh
+                    && gsyms[gs].win_unit == u.to_u32()
+                    && gsyms[gs].win_sym == s.to_u32()
+                {
+                    atom_has_win_sym[ga] = true
+                }
+            }
+        }
+    }
+
+    let atom_discarded: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let owner = cu.atoms[a].owner_sym
+            if owner != INVALID_ID && owner.to_u64() < cu.syms.len() {
+                let osym = cu.syms[owner.to_u64()]
+                if osym.is_defined {
+                    let gs = sym_to_global[u][owner.to_u64()].to_u64()
+                    let owner_won = gsyms[gs].has_def
+                        && !gsyms[gs].is_builtin_mh
+                        && gsyms[gs].win_unit == u.to_u32()
+                        && gsyms[gs].win_sym == owner
+                    if !owner_won && !atom_has_win_sym[ga] {
+                        atom_discarded[ga] = true
+                    }
+                }
+            } else if atom_has_def_sym[ga] && !atom_has_win_sym[ga] {
+                atom_discarded[ga] = true
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Index per-atom fixups
+    // ------------------------------------------------------------------------
+    let atom_fix_indices: Vec<Vec<u32>> = Vec.with_capacity(total_atoms_u64)
+    for _ in 0..total_atoms_u64 {
+        atom_fix_indices.push([])
+    }
+    let ga_to_unit: Vec<u32> = Vec.with_capacity(total_atoms_u64)
+    let ga_to_local_atom: Vec<u32> = Vec.with_capacity(total_atoms_u64)
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            ga_to_unit.push(u.to_u32())
+            ga_to_local_atom.push(a.to_u32())
+        }
+        for fi in 0..cu.fixups.len() {
+            let ga = (atom_base + cu.fixups[fi].atom_idx).to_u64()
+            atom_fix_indices[ga].push(fi.to_u32())
+        }
+    }
+
+    // Locate entry symbol `_main`
+    let main_gs_opt: Option<u32> = nonlocal_map.lookup("_main")
+    let main_gs: u32 = match main_gs_opt {
+        .Some(idx) => {
+            if !gsyms[idx.to_u64()].has_def || gsyms[idx.to_u64()].win_ga == INVALID_ID {
+                return (DirectLinkResult.Err("undefined symbol: _main"), [])
+            }
+            idx
+        }
+        .None => {
+            return (DirectLinkResult.Err("undefined symbol: _main"), [])
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Optional Post-Codegen Atom GC (ClosedExecutable roots)
+    // ------------------------------------------------------------------------
+    let atom_alive: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    if !run_atom_gc {
+        for ga in 0..total_atoms_u64 {
+            atom_alive[ga] = !atom_discarded[ga]
+        }
+    } else {
+        let worklist: Vec<u32> = []
+        // Root `_main`
+        let main_ga = gsyms[main_gs.to_u64()].win_ga
+        if main_ga != INVALID_ID && !atom_discarded[main_ga.to_u64()] {
+            atom_alive[main_ga.to_u64()] = true
+            worklist.push(main_ga)
+        }
+        // Root `is_root`, `ModInit`, `init_syms`, `extra_roots`
+        for u in 0..n_units {
+            let cu = units[u]
+            let atom_base = unit_atom_base[u]
+            for a in 0..cu.atoms.len() {
+                let ga = atom_base + a.to_u32()
+                let gau = ga.to_u64()
+                if !atom_discarded[gau] && (cu.atoms[a].is_root || cu.atoms[a].kind is .ModInit) {
+                    if !atom_alive[gau] {
+                        atom_alive[gau] = true
+                        worklist.push(ga)
+                    }
+                }
+            }
+            for ii in 0..cu.init_syms.len() {
+                let gs = sym_to_global[u][cu.init_syms[ii].to_u64()].to_u64()
+                let tga = gsyms[gs].win_ga
+                if gsyms[gs].has_def && tga != INVALID_ID {
+                    let tgau = tga.to_u64()
+                    if !atom_discarded[tgau] && !atom_alive[tgau] {
+                        atom_alive[tgau] = true
+                        worklist.push(tga)
+                    }
+                }
+            }
+            for ri in 0..cu.extra_roots.len() {
+                let gs = sym_to_global[u][cu.extra_roots[ri].to_u64()].to_u64()
+                let tga = gsyms[gs].win_ga
+                if gsyms[gs].has_def && tga != INVALID_ID {
+                    let tgau = tga.to_u64()
+                    if !atom_discarded[tgau] && !atom_alive[tgau] {
+                        atom_alive[tgau] = true
+                        worklist.push(tga)
+                    }
+                }
+            }
+        }
+
+        // BFS transitive closure over emitted fixups
+        let head: u64 = 0
+        while head < worklist.len() {
+            let ga = worklist[head].to_u64()
+            head += 1
+            let u = ga_to_unit[ga].to_u64()
+            let cu = units[u]
+            let fixes = atom_fix_indices[ga]
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                if fix.target_sym != INVALID_ID && fix.target_sym.to_u64() < cu.syms.len() {
+                    let gs = sym_to_global[u][fix.target_sym.to_u64()].to_u64()
+                    let tga = gsyms[gs].win_ga
+                    if gsyms[gs].has_def && tga != INVALID_ID {
+                        let tgau = tga.to_u64()
+                        if !atom_discarded[tgau] && !atom_alive[tgau] {
+                            atom_alive[tgau] = true
+                            worklist.push(tga)
+                        }
+                    }
+                }
+                if fix.sub_target_sym != INVALID_ID && fix.sub_target_sym.to_u64() < cu.syms.len() {
+                    let gs = sym_to_global[u][fix.sub_target_sym.to_u64()].to_u64()
+                    let tga = gsyms[gs].win_ga
+                    if gsyms[gs].has_def && tga != INVALID_ID {
+                        let tgau = tga.to_u64()
+                        if !atom_discarded[tgau] && !atom_alive[tgau] {
+                            atom_alive[tgau] = true
+                            worklist.push(tga)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Collect surviving initializers, imports, stubs, GOT slots & check eligibility
+    // ------------------------------------------------------------------------
+    let init_entries: Vec<MexeInitEntry> = []
+    let seen_init_gs: Set<u32> = Set.new()
+
+    // Track per-global-symbol import / stub / GOT requirements
+    let gs_needs_import: Vec<bool> = Vec.filled(gsyms.len(), false)
+    let gs_needs_stub: Vec<bool> = Vec.filled(gsyms.len(), false)
+    let gs_needs_got: Vec<bool> = Vec.filled(gsyms.len(), false)
+
+    // Promote any `RoBytes`/`JumpTable` atom containing an `Abs64` fixup to `__DATA_CONST,__const`
+    let atom_out_sec: Vec<u64> = Vec.filled(total_atoms_u64, MEXE_SEC_COUNT)
+    let live_atom_count: u32 = 0
+    let tlv_var_count: u32 = 0
+
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            if !atom_alive[ga] { continue }
+            let atom = cu.atoms[a]
+            let fixes = atom_fix_indices[ga]
+
+            if atom.kind is .ModInit {
+                // Convert `ModInit` atom's `Abs64` fixups into `__TEXT,__init_offsets` entries.
+                let mkidx = cu_atom_kind_idx(atom.kind)
+                for k in 0..fixes.len() {
+                    let fix = cu.fixups[fixes[k].to_u64()]
+                    if !(fix.kind is .Abs64) {
+                        return (DirectLinkResult.Fallback("unsupported non-Abs64 fixup in ModInit atom"), [])
+                    }
+                    let inplace: u64 = if fix.offset.to_u64() + 8 <= atom.file_size.to_u64() {
+                        mexe_rd_u64_le(cu.buffers[mkidx].view_of(), atom.buf_off.to_u64() + fix.offset.to_u64())
+                    } else {
+                        0
+                    }
+                    if fix.addend != 0 || inplace != 0 {
+                        return (DirectLinkResult.Fallback("non-zero ModInit addend"), [])
+                    }
+                    let tgs = sym_to_global[u][fix.target_sym.to_u64()]
+                    if !gsyms[tgs.to_u64()].has_def || gsyms[tgs.to_u64()].is_builtin_mh {
+                        return (DirectLinkResult.Fallback("external symbol in ModInit: ${gsyms[tgs.to_u64()].mangled}"), [])
+                    }
+                    if seen_init_gs.insert(tgs) {
+                        init_entries.push(MexeInitEntry { gs_idx: tgs, addend: 0 })
+                    }
+                }
+                continue
+            }
+
+            if (atom.kind is .ZeroFill | .TlvZero) && !fixes.is_empty() {
+                return (DirectLinkResult.Fallback("fixup in zerofill section"), [])
+            }
+
+            live_atom_count += 1
+            let has_abs64 = false
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                let tgs = sym_to_global[u][fix.target_sym.to_u64()]
+                let t_def = gsyms[tgs.to_u64()].has_def
+
+                let is_tlv_template = (fix.kind is .TlvTemplateOff64)
+                    || ((atom.kind is .TlvVars) && fix.offset == 16 && (fix.kind is .Abs64))
+
+                if is_tlv_template {
+                    if !t_def || gsyms[tgs.to_u64()].is_builtin_mh {
+                        return (DirectLinkResult.Err("undefined TLV backing symbol: ${gsyms[tgs.to_u64()].mangled}"), [])
+                    }
+                    continue
+                }
+
+                match fix.kind {
+                    .Call26 | .Jump26 => {
+                        if !t_def {
+                            if fix.addend != 0 {
+                                return (DirectLinkResult.Fallback("non-zero addend on external branch to ${gsyms[tgs.to_u64()].mangled}"), [])
+                            }
+                            gs_needs_import[tgs.to_u64()] = true
+                            gs_needs_stub[tgs.to_u64()] = true
+                            gs_needs_got[tgs.to_u64()] = true
+                        }
+                    }
+                    .GotPage21 | .GotLoad12 => {
+                        if fix.addend != 0 {
+                            return (DirectLinkResult.Fallback("non-zero addend on GOT reference to ${gsyms[tgs.to_u64()].mangled}"), [])
+                        }
+                        if !t_def {
+                            gs_needs_import[tgs.to_u64()] = true
+                        }
+                        gs_needs_got[tgs.to_u64()] = true
+                    }
+                    .Page21 | .PageOff12Add | .PageOff12Ldst => {
+                        if !t_def {
+                            return (DirectLinkResult.Fallback("direct PC-relative reference to external symbol ${gsyms[tgs.to_u64()].mangled}"), [])
+                        }
+                    }
+                    .TlvPage21 | .TlvLoad12 => {
+                        if !t_def || gsyms[tgs.to_u64()].is_builtin_mh {
+                            return (DirectLinkResult.Fallback("external TLV symbol not supported: ${gsyms[tgs.to_u64()].mangled}"), [])
+                        }
+                    }
+                    .Abs64 => {
+                        has_abs64 = true
+                        if !t_def {
+                            gs_needs_import[tgs.to_u64()] = true
+                        }
+                    }
+                    .Delta32 => {
+                        if !t_def {
+                            return (DirectLinkResult.Fallback("external symbol in Delta32: ${gsyms[tgs.to_u64()].mangled}"), [])
+                        }
+                        let sgs = sym_to_global[u][fix.sub_target_sym.to_u64()]
+                        if !gsyms[sgs.to_u64()].has_def {
+                            return (DirectLinkResult.Fallback("external sub_target in Delta32: ${gsyms[sgs.to_u64()].mangled}"), [])
+                        }
+                    }
+                    .TlvTemplateOff64 => {}
+                }
+            }
+
+            let osec: u64 = match atom.kind {
+                .Code => MEXE_SEC_TEXT
+                .RoBytes | .JumpTable => if has_abs64 { MEXE_SEC_DC_CONST } else { MEXE_SEC_TEXT_CONST }
+                .RoPtrs => MEXE_SEC_DC_CONST
+                .WritableData => MEXE_SEC_DATA
+                .ZeroFill => MEXE_SEC_BSS
+                .TlvInit => MEXE_SEC_TLV_DATA
+                .TlvZero => MEXE_SEC_TLV_BSS
+                .TlvVars => {
+                    tlv_var_count += 1
+                    MEXE_SEC_TLV_VARS
+                }
+                .Blame => {
+                    if has_abs64 {
+                        return (DirectLinkResult.Fallback("dynamic Abs64 fixup inside __blood_blame"), [])
+                    }
+                    MEXE_SEC_BLAME
+                }
+                .ModInit => MEXE_SEC_COUNT
+            }
+            atom_out_sec[ga] = osec
+        }
+    }
+
+    // Collect `cu.init_syms` in deterministic unit order
+    for u in 0..n_units {
+        let cu = units[u]
+        for ii in 0..cu.init_syms.len() {
+            let gs = sym_to_global[u][cu.init_syms[ii].to_u64()]
+            if !gsyms[gs.to_u64()].has_def || gsyms[gs.to_u64()].is_builtin_mh {
+                return (DirectLinkResult.Fallback("external init_sym: ${gsyms[gs.to_u64()].mangled}"), [])
+            }
+            if seen_init_gs.insert(gs) {
+                init_entries.push(MexeInitEntry { gs_idx: gs, addend: 0 })
+            }
+        }
+    }
+
+    // Collect sorted external imports (sorted deterministically by mangled symbol name)
+    let import_gs_list: Vec<u32> = []
+    for gi in 0..gsyms.len() {
+        if gs_needs_import[gi] {
+            import_gs_list.push(gi.to_u32())
+        }
+    }
+    import_gs_list.sort_by { a, b =>
+        std.bytes.cmp(gsyms[a.to_u64()].mangled, gsyms[b.to_u64()].mangled)
+    }
+
+    let import_names: Vec<str> = Vec.with_capacity(import_gs_list.len())
+    let gs_to_import_ord: Vec<u32> = Vec.filled(gsyms.len(), INVALID_ID)
+    for i in 0..import_gs_list.len() {
+        let g = import_gs_list[i]
+        gs_to_import_ord[g.to_u64()] = i.to_u32()
+        import_names.push(gsyms[g.to_u64()].mangled.clone())
+    }
+
+    // Validate all external imports exist in `/usr/lib/libSystem.B.dylib`
+    if mexe_validate_libsystem_imports(import_names.view_of()) is .Some(reason) {
+        return (DirectLinkResult.Fallback(reason), [])
+    }
+
+    // Deterministic stub list (sorted by mangled name) and GOT slot list (stubs first, then non-stub GOTs)
+    let stub_gs_list: Vec<u32> = []
+    for i in 0..import_gs_list.len() {
+        let g = import_gs_list[i]
+        if gs_needs_stub[g.to_u64()] {
+            stub_gs_list.push(g)
+        }
+    }
+    let gs_to_stub_idx: Vec<u32> = Vec.filled(gsyms.len(), INVALID_ID)
+    for i in 0..stub_gs_list.len() {
+        gs_to_stub_idx[stub_gs_list[i].to_u64()] = i.to_u32()
+    }
+
+    let got_gs_list: Vec<u32> = Vec.with_capacity(stub_gs_list.len() + 16)
+    let gs_to_got_idx: Vec<u32> = Vec.filled(gsyms.len(), INVALID_ID)
+    for i in 0..stub_gs_list.len() {
+        let g = stub_gs_list[i]
+        gs_to_got_idx[g.to_u64()] = got_gs_list.len().to_u32()
+        got_gs_list.push(g)
+    }
+    // Non-stub external GOT imports (sorted order via import_gs_list)
+    for i in 0..import_gs_list.len() {
+        let g = import_gs_list[i]
+        if gs_needs_got[g.to_u64()] && gs_to_got_idx[g.to_u64()] == INVALID_ID {
+            gs_to_got_idx[g.to_u64()] = got_gs_list.len().to_u32()
+            got_gs_list.push(g)
+        }
+    }
+    // Local defined GOT slots (rare, e.g. hand-built GotPage21 to local symbol)
+    for gi in 0..gsyms.len() {
+        if gs_needs_got[gi] && gs_to_got_idx[gi] == INVALID_ID {
+            gs_to_got_idx[gi] = got_gs_list.len().to_u32()
+            got_gs_list.push(gi.to_u32())
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. Place atoms inside each output section (offsets relative to section start)
+    // ------------------------------------------------------------------------
+    let sec_layouts: Vec<MexeSecLayout> = Vec.with_capacity(MEXE_SEC_COUNT)
+    for _ in 0..MEXE_SEC_COUNT {
+        sec_layouts.push(MexeSecLayout {
+            present: false,
+            seg_idx: 0,
+            mach_sec_num: 0,
+            align_p2: 0,
+            size: 0,
+            vmaddr: 0,
+            file_off: 0,
+            reserved1: 0,
+            reserved2: 0,
+        })
+    }
+    sec_layouts[MEXE_SEC_TEXT].align_p2 = 2
+    sec_layouts[MEXE_SEC_STUBS].align_p2 = 2
+    sec_layouts[MEXE_SEC_INIT_OFFSETS].align_p2 = 2
+    sec_layouts[MEXE_SEC_GOT].align_p2 = 3
+    sec_layouts[MEXE_SEC_TLV_VARS].align_p2 = 3
+
+    let atom_sec_off: Vec<u64> = Vec.filled(total_atoms_u64, 0)
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let osec = atom_out_sec[ga]
+            if osec >= MEXE_SEC_COUNT { continue }
+            let atom = cu.atoms[a]
+            let ap2 = atom.align_p2
+            if ap2 > sec_layouts[osec].align_p2 {
+                sec_layouts[osec].align_p2 = ap2
+            }
+            let align: u64 = 1u64 << ap2.to_u64()
+            let off = mexe_align_up(sec_layouts[osec].size, align)
+            atom_sec_off[ga] = off
+            sec_layouts[osec].size = off + atom.mem_size
+            sec_layouts[osec].present = true
+        }
+    }
+
+    // Synthesized sections
+    sec_layouts[MEXE_SEC_TEXT].present = true // always present (`_main` lives here)
+    if !stub_gs_list.is_empty() {
+        sec_layouts[MEXE_SEC_STUBS].present = true
+        sec_layouts[MEXE_SEC_STUBS].size = stub_gs_list.len() * 12
+        sec_layouts[MEXE_SEC_STUBS].reserved1 = 0
+        sec_layouts[MEXE_SEC_STUBS].reserved2 = 12
+    }
+    if !init_entries.is_empty() {
+        sec_layouts[MEXE_SEC_INIT_OFFSETS].present = true
+        sec_layouts[MEXE_SEC_INIT_OFFSETS].size = init_entries.len() * 4
+    }
+    if !got_gs_list.is_empty() {
+        sec_layouts[MEXE_SEC_GOT].present = true
+        sec_layouts[MEXE_SEC_GOT].size = got_gs_list.len() * 8
+        sec_layouts[MEXE_SEC_GOT].reserved1 = stub_gs_list.len().to_u32()
+        sec_layouts[MEXE_SEC_GOT].reserved2 = 0
+    }
+
+    // Harmonize TLS template alignment when both `__thread_data` and `__thread_bss` are present
+    // so `tls_template_base` and `__thread_bss` both have `max(align_data, align_bss)` alignment.
+    if sec_layouts[MEXE_SEC_TLV_DATA].present && sec_layouts[MEXE_SEC_TLV_BSS].present {
+        let max_tlv_align = if sec_layouts[MEXE_SEC_TLV_DATA].align_p2 >= sec_layouts[MEXE_SEC_TLV_BSS].align_p2 {
+            sec_layouts[MEXE_SEC_TLV_DATA].align_p2
+        } else {
+            sec_layouts[MEXE_SEC_TLV_BSS].align_p2
+        }
+        sec_layouts[MEXE_SEC_TLV_DATA].align_p2 = max_tlv_align
+        sec_layouts[MEXE_SEC_TLV_BSS].align_p2 = max_tlv_align
+    }
+
+    // Count sections per segment & assign 1-based Mach-O section numbers and segment indices
+    let n_text_secs: u32 = 0
+    let n_dc_secs: u32 = 0
+    let n_data_secs: u32 = 0
+    for s in 0..5u64 {
+        if sec_layouts[s].present { n_text_secs += 1 }
+    }
+    for s in 5..7u64 {
+        if sec_layouts[s].present { n_dc_secs += 1 }
+    }
+    for s in 7..12u64 {
+        if sec_layouts[s].present { n_data_secs += 1 }
+    }
+
+    let has_dc = n_dc_secs > 0
+    let has_data = n_data_secs > 0
+
+    let seg_pagezero = MexeSegLayout { present: true, seg_idx: 0, vmaddr: 0, vmsize: MEXE_TEXT_BASE, fileoff: 0, filesize: 0, nsects: 0 }
+    let seg_text = MexeSegLayout { present: true, seg_idx: 1, vmaddr: MEXE_TEXT_BASE, vmsize: 0, fileoff: 0, filesize: 0, nsects: n_text_secs }
+    let next_seg_idx: u32 = 2
+    let seg_dc = MexeSegLayout { present: has_dc, seg_idx: if has_dc { next_seg_idx } else { 0 }, vmaddr: 0, vmsize: 0, fileoff: 0, filesize: 0, nsects: n_dc_secs }
+    if has_dc { next_seg_idx += 1 }
+    let seg_data = MexeSegLayout { present: has_data, seg_idx: if has_data { next_seg_idx } else { 0 }, vmaddr: 0, vmsize: 0, fileoff: 0, filesize: 0, nsects: n_data_secs }
+    if has_data { next_seg_idx += 1 }
+    let seg_linkedit = MexeSegLayout { present: true, seg_idx: next_seg_idx, vmaddr: 0, vmsize: 0, fileoff: 0, filesize: 0, nsects: 0 }
+    let total_seg_count: u32 = next_seg_idx + 1
+
+    let cur_sec_num: u8 = 1
+    for s in 0..MEXE_SEC_COUNT {
+        if sec_layouts[s].present {
+            sec_layouts[s].mach_sec_num = cur_sec_num
+            cur_sec_num += 1
+            if s < 5 {
+                sec_layouts[s].seg_idx = seg_text.seg_idx
+            } else if s < 7 {
+                sec_layouts[s].seg_idx = seg_dc.seg_idx
+            } else {
+                sec_layouts[s].seg_idx = seg_data.seg_idx
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. Compute load command sizes & assign final segment/section VAs & file offsets
+    // ------------------------------------------------------------------------
+    let lc_pagezero_sz: u32 = 72
+    let lc_text_sz: u32 = 72 + 80 * n_text_secs
+    let lc_dc_sz: u32 = if has_dc { 72 + 80 * n_dc_secs } else { 0 }
+    let lc_data_sz: u32 = if has_data { 72 + 80 * n_data_secs } else { 0 }
+    let lc_linkedit_sz: u32 = 72
+    let lc_chained_sz: u32 = 16
+    let lc_exports_sz: u32 = 16
+    let lc_symtab_sz: u32 = 24
+    let lc_dysymtab_sz: u32 = 80
+    let lc_dylinker_sz: u32 = 32
+    let lc_uuid_sz: u32 = 24
+    let lc_build_ver_sz: u32 = 24
+    let lc_source_ver_sz: u32 = 16
+    let lc_main_sz: u32 = 24
+    let lc_dylib_sz: u32 = 56
+    let lc_func_starts_sz: u32 = 16
+    let lc_codesig_sz: u32 = 16
+
+    let ncmds: u32 = 15 + (if has_dc { 1 } else { 0 }) + (if has_data { 1 } else { 0 })
+    let sizeofcmds: u32 = lc_pagezero_sz + lc_text_sz + lc_dc_sz + lc_data_sz + lc_linkedit_sz
+        + lc_chained_sz + lc_exports_sz + lc_symtab_sz + lc_dysymtab_sz
+        + lc_dylinker_sz + lc_uuid_sz + lc_build_ver_sz + lc_source_ver_sz
+        + lc_main_sz + lc_dylib_sz + lc_func_starts_sz + lc_codesig_sz
+
+    // Layout __TEXT sections (starting right after header + load commands, >= 16-byte aligned)
+    let text_cursor: u64 = mexe_align_up(32 + sizeofcmds.to_u64(), 16)
+    for s in 0..5u64 {
+        if !sec_layouts[s].present { continue }
+        let align: u64 = 1u64 << sec_layouts[s].align_p2.to_u64()
+        text_cursor = mexe_align_up(text_cursor, align)
+        sec_layouts[s].file_off = text_cursor
+        sec_layouts[s].vmaddr = MEXE_TEXT_BASE + text_cursor
+        text_cursor += sec_layouts[s].size
+    }
+
+    // Branch26 Range Gate: verify executable span (`__text` + `__stubs`) fits in +-128 MiB - 4!
+    let exec_min_va = sec_layouts[MEXE_SEC_TEXT].vmaddr
+    let exec_max_va = if sec_layouts[MEXE_SEC_STUBS].present {
+        sec_layouts[MEXE_SEC_STUBS].vmaddr + sec_layouts[MEXE_SEC_STUBS].size
+    } else {
+        sec_layouts[MEXE_SEC_TEXT].vmaddr + sec_layouts[MEXE_SEC_TEXT].size
+    }
+    if exec_max_va > exec_min_va && (exec_max_va - exec_min_va) > MEXE_BRANCH26_MAX_SPAN {
+        return (DirectLinkResult.Fallback("text exceeds 128 MiB fast-path range"), [])
+    }
+
+    seg_text.filesize = mexe_align_up(text_cursor, MEXE_VM_PAGE)
+    seg_text.vmsize = seg_text.filesize
+
+    let cur_vm: u64 = seg_text.vmaddr + seg_text.vmsize
+    let cur_file: u64 = seg_text.fileoff + seg_text.filesize
+
+    // Layout __DATA_CONST
+    if has_dc {
+        seg_dc.vmaddr = cur_vm
+        seg_dc.fileoff = cur_file
+        let dc_off: u64 = 0
+        for s in 5..7u64 {
+            if !sec_layouts[s].present { continue }
+            let align: u64 = 1u64 << sec_layouts[s].align_p2.to_u64()
+            dc_off = mexe_align_up(dc_off, align)
+            sec_layouts[s].vmaddr = seg_dc.vmaddr + dc_off
+            sec_layouts[s].file_off = seg_dc.fileoff + dc_off
+            dc_off += sec_layouts[s].size
+        }
+        seg_dc.filesize = mexe_align_up(dc_off, MEXE_VM_PAGE)
+        seg_dc.vmsize = seg_dc.filesize
+        cur_vm = seg_dc.vmaddr + seg_dc.vmsize
+        cur_file = seg_dc.fileoff + seg_dc.filesize
+    }
+
+    // Layout __DATA (file-backed first: __data, __thread_vars, __thread_data; then zerofill: __thread_bss, __bss)
+    if has_data {
+        seg_data.vmaddr = cur_vm
+        seg_data.fileoff = cur_file
+        let data_vm_off: u64 = 0
+        let data_file_used: u64 = 0
+        for s in 7..12u64 {
+            if !sec_layouts[s].present { continue }
+            let align: u64 = 1u64 << sec_layouts[s].align_p2.to_u64()
+            data_vm_off = mexe_align_up(data_vm_off, align)
+            sec_layouts[s].vmaddr = seg_data.vmaddr + data_vm_off
+            let is_zf = s == MEXE_SEC_TLV_BSS || s == MEXE_SEC_BSS
+            if is_zf {
+                sec_layouts[s].file_off = 0
+            } else {
+                sec_layouts[s].file_off = seg_data.fileoff + data_vm_off
+                data_file_used = data_vm_off + sec_layouts[s].size
+            }
+            data_vm_off += sec_layouts[s].size
+        }
+        seg_data.filesize = if data_file_used > 0 { mexe_align_up(data_file_used, MEXE_VM_PAGE) } else { 0 }
+        let vm_req = if data_vm_off > seg_data.filesize { data_vm_off } else { seg_data.filesize }
+        seg_data.vmsize = mexe_align_up(vm_req, MEXE_VM_PAGE)
+        cur_vm = seg_data.vmaddr + seg_data.vmsize
+        cur_file = seg_data.fileoff + seg_data.filesize
+    }
+
+    seg_linkedit.vmaddr = cur_vm
+    seg_linkedit.fileoff = cur_file
+
+    // TLS template base VA (first of __thread_data / __thread_bss)
+    let tls_template_base: u64 = if sec_layouts[MEXE_SEC_TLV_DATA].present {
+        sec_layouts[MEXE_SEC_TLV_DATA].vmaddr
+    } else if sec_layouts[MEXE_SEC_TLV_BSS].present {
+        sec_layouts[MEXE_SEC_TLV_BSS].vmaddr
+    } else {
+        0
+    }
+
+    // Precompute final VA, placement flag, and section number for every global symbol
+    let gsym_va: Vec<u64> = Vec.filled(gsyms.len(), 0)
+    let gsym_placed: Vec<bool> = Vec.filled(gsyms.len(), false)
+    let gsym_sec_num: Vec<u8> = Vec.filled(gsyms.len(), 0)
+    for gi in 0..gsyms.len() {
+        if gsyms[gi].is_builtin_mh {
+            gsym_va[gi] = MEXE_TEXT_BASE
+            gsym_placed[gi] = true
+            gsym_sec_num[gi] = sec_layouts[MEXE_SEC_TEXT].mach_sec_num
+        } else if gsyms[gi].has_def && gsyms[gi].win_ga != INVALID_ID {
+            let ga = gsyms[gi].win_ga.to_u64()
+            if atom_alive[ga] && atom_out_sec[ga] < MEXE_SEC_COUNT {
+                let osec = atom_out_sec[ga]
+                gsym_va[gi] = sec_layouts[osec].vmaddr + atom_sec_off[ga] + gsyms[gi].win_atom_off.to_u64()
+                gsym_placed[gi] = true
+                gsym_sec_num[gi] = sec_layouts[osec].mach_sec_num
+            }
+        }
+    }
+
+    if !gsym_placed[main_gs.to_u64()] {
+        return (DirectLinkResult.Err("entry symbol _main was not placed in executable image"), [])
+    }
+    let main_va = gsym_va[main_gs.to_u64()]
+    if main_va < MEXE_TEXT_BASE {
+        return (DirectLinkResult.Err("entry symbol _main was not placed in executable image"), [])
+    }
+    let main_rva = main_va - MEXE_TEXT_BASE
+
+    // Validate all `__init_offsets` fit in 32-bit RVA
+    let init_rvas: Vec<u32> = Vec.with_capacity(init_entries.len())
+    for i in 0..init_entries.len() {
+        let ie = init_entries[i]
+        let igs = ie.gs_idx.to_u64()
+        if !gsym_placed[igs] {
+            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[igs].mangled}"), [])
+        }
+        let tva = mexe_add_u64_i64(gsym_va[igs], ie.addend)
+        if tva < MEXE_TEXT_BASE || (tva - MEXE_TEXT_BASE) > 0xffff_ffff {
+            return (DirectLinkResult.Fallback("initializer target out of 32-bit __init_offsets range"), [])
+        }
+        init_rvas.push((tva - MEXE_TEXT_BASE).to_u32())
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. Collect all dynamic chained fixups (GOT slots + Abs64 data fixups)
+    // ------------------------------------------------------------------------
+    let dyn_fixups: Vec<MexeDynFixup> = []
+
+    // 8a. GOT slots (in __DATA_CONST,__got)
+    if sec_layouts[MEXE_SEC_GOT].present {
+        let got_sec = sec_layouts[MEXE_SEC_GOT]
+        for gi in 0..got_gs_list.len() {
+            let gs = got_gs_list[gi].to_u64()
+            let slot_va = got_sec.vmaddr + gi * 8
+            let slot_file = got_sec.file_off + gi * 8
+            let slot_seg_off = slot_va - seg_dc.vmaddr
+            if slot_seg_off / MEXE_VM_PAGE >= 65535 {
+                return (DirectLinkResult.Fallback("chained fixup page index exceeds u16 limit"), [])
+            }
+            if gsyms[gs].has_def {
+                if !gsym_placed[gs] {
+                    return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[gs].mangled}"), [])
+                }
+                let rva = gsym_va[gs] - MEXE_TEXT_BASE
+                if rva >= (1u64 << 36) {
+                    return (DirectLinkResult.Fallback("GOT rebase target exceeds 64 GiB chained pointer limit"), [])
+                }
+                dyn_fixups.push(MexeDynFixup {
+                    seg_idx: seg_dc.seg_idx,
+                    seg_off: slot_seg_off,
+                    file_off: slot_file,
+                    is_bind: false,
+                    ordinal: 0,
+                    addend: 0,
+                    target_rva: rva,
+                })
+            } else {
+                let ord = gs_to_import_ord[gs]
+                assert ord != INVALID_ID
+                dyn_fixups.push(MexeDynFixup {
+                    seg_idx: seg_dc.seg_idx,
+                    seg_off: slot_seg_off,
+                    file_off: slot_file,
+                    is_bind: true,
+                    ordinal: ord,
+                    addend: 0,
+                    target_rva: 0,
+                })
+            }
+        }
+    }
+
+    // 8b. Abs64 fixups in surviving atoms (`__DATA_CONST,__const`, `__DATA,__data`, `__DATA,__thread_vars` +0, `__DATA,__thread_data`)
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let osec = atom_out_sec[ga]
+            if osec >= MEXE_SEC_COUNT { continue }
+            let fixes = atom_fix_indices[ga]
+            if (osec == MEXE_SEC_BSS || osec == MEXE_SEC_TLV_BSS) && !fixes.is_empty() {
+                return (DirectLinkResult.Fallback("fixup in zerofill section"), [])
+            }
+            let atom = cu.atoms[a]
+            let kidx = cu_atom_kind_idx(atom.kind)
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                if !(fix.kind is .Abs64) { continue }
+                // Skip TLV backing offset at +16 in `TlvVars` (plain non-rebased template offset!)
+                if (atom.kind is .TlvVars) && fix.offset == 16 { continue }
+
+                let patch_va = sec_layouts[osec].vmaddr + atom_sec_off[ga] + fix.offset.to_u64()
+                let patch_file = sec_layouts[osec].file_off + atom_sec_off[ga] + fix.offset.to_u64()
+                let seg_idx = sec_layouts[osec].seg_idx
+                let seg_vm = if seg_idx == seg_dc.seg_idx && has_dc {
+                    seg_dc.vmaddr
+                } else if seg_idx == seg_data.seg_idx && has_data {
+                    seg_data.vmaddr
+                } else {
+                    return (DirectLinkResult.Fallback("dynamic Abs64 fixup in non-writable segment"), [])
+                }
+                let seg_off = patch_va - seg_vm
+                if (seg_off & 3) != 0 || (seg_off % MEXE_VM_PAGE) > (MEXE_VM_PAGE - 8) {
+                    return (DirectLinkResult.Fallback("unaligned or page-straddling chained fixup"), [])
+                }
+                if seg_off / MEXE_VM_PAGE >= 65535 {
+                    return (DirectLinkResult.Fallback("chained fixup page index exceeds u16 limit"), [])
+                }
+
+                // Read any pre-existing 64-bit addend in atom bytes
+                let pre_val: u64 = if fix.offset.to_u64() + 8 <= atom.file_size.to_u64() {
+                    mexe_rd_u64_le(cu.buffers[kidx].view_of(), atom.buf_off.to_u64() + fix.offset.to_u64())
+                } else {
+                    0
+                }
+                let eff_addend: i64 = pre_val.to_i64() + fix.addend
+
+                let tgs = sym_to_global[u][fix.target_sym.to_u64()].to_u64()
+                if gsyms[tgs].has_def {
+                    if !gsym_placed[tgs] {
+                        return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                    }
+                    let target_va = mexe_add_u64_i64(gsym_va[tgs], eff_addend)
+                    if target_va < MEXE_TEXT_BASE {
+                        return (DirectLinkResult.Fallback("rebase target below __TEXT base"), [])
+                    }
+                    let rva = target_va - MEXE_TEXT_BASE
+                    if rva >= (1u64 << 36) {
+                        return (DirectLinkResult.Fallback("rebase target exceeds 64 GiB chained pointer limit"), [])
+                    }
+                    dyn_fixups.push(MexeDynFixup {
+                        seg_idx: seg_idx,
+                        seg_off: seg_off,
+                        file_off: patch_file,
+                        is_bind: false,
+                        ordinal: 0,
+                        addend: 0,
+                        target_rva: rva,
+                    })
+                } else {
+                    if eff_addend < 0 || eff_addend > 255 {
+                        return (DirectLinkResult.Fallback("external chained bind addend out of [0, 255] range"), [])
+                    }
+                    let ord = gs_to_import_ord[tgs]
+                    assert ord != INVALID_ID
+                    dyn_fixups.push(MexeDynFixup {
+                        seg_idx: seg_idx,
+                        seg_off: seg_off,
+                        file_off: patch_file,
+                        is_bind: true,
+                        ordinal: ord,
+                        addend: eff_addend.to_u8(),
+                        target_rva: 0,
+                    })
+                }
+            }
+        }
+    }
+
+    // Sort dynamic fixups strictly by `(seg_idx, seg_off)` and reject duplicate sites.
+    dyn_fixups.sort_by { a, b =>
+        if a.seg_idx < b.seg_idx {
+            .Less
+        } else if a.seg_idx > b.seg_idx {
+            .Greater
+        } else if a.seg_off < b.seg_off {
+            .Less
+        } else if a.seg_off > b.seg_off {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 1..dyn_fixups.len() {
+        if dyn_fixups[i].seg_idx == dyn_fixups[i - 1].seg_idx
+            && dyn_fixups[i].seg_off < dyn_fixups[i - 1].seg_off + 8
+        {
+            return (DirectLinkResult.Fallback("overlapping dynamic fixups in chained pointer table"), [])
+        }
+    }
+    if import_names.len() >= 16_777_216 {
+        return (DirectLinkResult.Fallback("import count exceeds 24-bit chained bind ordinal limit"), [])
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. Build __LINKEDIT payloads (Chained Fixups, Exports Trie, Function Starts, Symtab/Dysymtab)
+    // ------------------------------------------------------------------------
+    let seg_vm_offsets: Vec<u64> = Vec.filled(total_seg_count.to_u64(), 0)
+    seg_vm_offsets[seg_pagezero.seg_idx.to_u64()] = 0
+    seg_vm_offsets[seg_text.seg_idx.to_u64()] = 0
+    if has_dc { seg_vm_offsets[seg_dc.seg_idx.to_u64()] = seg_dc.vmaddr - MEXE_TEXT_BASE }
+    if has_data { seg_vm_offsets[seg_data.seg_idx.to_u64()] = seg_data.vmaddr - MEXE_TEXT_BASE }
+    seg_vm_offsets[seg_linkedit.seg_idx.to_u64()] = seg_linkedit.vmaddr - MEXE_TEXT_BASE
+
+    let chained_bytes = mexe_build_chained_fixups_payload(
+        total_seg_count,
+        seg_vm_offsets.view_of(),
+        dyn_fixups.view_of(),
+        import_names.view_of(),
+    )
+    let exports_bytes = mexe_build_exports_trie(main_rva)
+
+    // Collect function start RVAs for all surviving `Code` atoms
+    let code_rvas: Vec<u64> = []
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            if atom_out_sec[ga] == MEXE_SEC_TEXT && cu.atoms[a].mem_size > 0 {
+                let va = sec_layouts[MEXE_SEC_TEXT].vmaddr + atom_sec_off[ga]
+                code_rvas.push(va - MEXE_TEXT_BASE)
+            }
+        }
+    }
+    let func_starts_bytes = mexe_build_function_starts(mut code_rvas)
+
+    // Partition symbols for LC_SYMTAB / LC_DYSYMTAB: [locals..., extdefs..., undefs...]
+    let sym_locals: Vec<MexeSymSortEntry> = []
+    let sym_extdefs: Vec<MexeSymSortEntry> = []
+    let sym_undefs: Vec<MexeSymSortEntry> = []
+
+    let has_mh_sym = false
+    for gi in 0..gsyms.len() {
+        let g = gsyms[gi]
+        if g.is_builtin_mh { continue }
+        if g.has_def && g.win_ga != INVALID_ID {
+            let ga = g.win_ga.to_u64()
+            if !atom_alive[ga] || atom_out_sec[ga] >= MEXE_SEC_COUNT { continue }
+            if g.mangled == "__mh_execute_header" { has_mh_sym = true }
+            let sec_num = gsym_sec_num[gi]
+            let va = gsym_va[gi]
+            if g.is_local || (g.vis is .Local) {
+                sym_locals.push(MexeSymSortEntry {
+                    name: g.mangled.clone(),
+                    gs_idx: gi.to_u32(),
+                    n_type: MEXE_N_SECT,
+                    n_sect: sec_num,
+                    n_desc: 0,
+                    n_value: va,
+                    import_idx: INVALID_ID,
+                })
+            } else if g.vis is .Hidden | .HiddenWeakDef {
+                sym_locals.push(MexeSymSortEntry {
+                    name: g.mangled.clone(),
+                    gs_idx: gi.to_u32(),
+                    n_type: MEXE_N_SECT | MEXE_N_PEXT,
+                    n_sect: sec_num,
+                    n_desc: if g.vis is .HiddenWeakDef { MEXE_N_DESC_WEAK_DEF } else { 0 },
+                    n_value: va,
+                    import_idx: INVALID_ID,
+                })
+            } else {
+                sym_extdefs.push(MexeSymSortEntry {
+                    name: g.mangled.clone(),
+                    gs_idx: gi.to_u32(),
+                    n_type: MEXE_N_SECT | MEXE_N_EXT,
+                    n_sect: sec_num,
+                    n_desc: if g.vis is .WeakDef { MEXE_N_DESC_WEAK_DEF } else { 0 },
+                    n_value: va,
+                    import_idx: INVALID_ID,
+                })
+            }
+        }
+    }
+    if !has_mh_sym {
+        sym_extdefs.push(MexeSymSortEntry {
+            name: "__mh_execute_header",
+            gs_idx: INVALID_ID,
+            n_type: MEXE_N_SECT | MEXE_N_EXT,
+            n_sect: sec_layouts[MEXE_SEC_TEXT].mach_sec_num,
+            n_desc: MEXE_N_DESC_REF_DYN,
+            n_value: MEXE_TEXT_BASE,
+            import_idx: INVALID_ID,
+        })
+    }
+    sym_extdefs.sort_by { a, b =>
+        let c = std.bytes.cmp(a.name, b.name)
+        if c is .Equal {
+            if a.gs_idx < b.gs_idx { .Less } else if a.gs_idx > b.gs_idx { .Greater } else { .Equal }
+        } else { c }
+    }
+    for i in 0..import_gs_list.len() {
+        let g = import_gs_list[i]
+        sym_undefs.push(MexeSymSortEntry {
+            name: gsyms[g.to_u64()].mangled.clone(),
+            gs_idx: g,
+            n_type: MEXE_N_EXT,
+            n_sect: 0,
+            n_desc: MEXE_N_DESC_LIB1,
+            n_value: 0,
+            import_idx: i.to_u32(),
+        })
+    }
+
+    let nlocals = sym_locals.len().to_u32()
+    let nextdefs = sym_extdefs.len().to_u32()
+    let nundefs = sym_undefs.len().to_u32()
+    let nsyms = nlocals + nextdefs + nundefs
+
+    let import_to_symtab: Vec<u32> = Vec.filled(import_gs_list.len(), 0)
+    for i in 0..sym_undefs.len() {
+        import_to_symtab[i] = nlocals + nextdefs + i.to_u32()
+    }
+
+    // Build indirect symbol table (`__stubs` entries followed by `__got` entries)
+    let indirect_syms: Vec<u32> = Vec.with_capacity(stub_gs_list.len() + got_gs_list.len())
+    for i in 0..stub_gs_list.len() {
+        let ord = gs_to_import_ord[stub_gs_list[i].to_u64()]
+        indirect_syms.push(import_to_symtab[ord.to_u64()])
+    }
+    for i in 0..got_gs_list.len() {
+        let gs = got_gs_list[i].to_u64()
+        if gsyms[gs].has_def {
+            indirect_syms.push(MEXE_INDIRECT_SYMBOL_LOCAL)
+        } else {
+            let ord = gs_to_import_ord[gs]
+            indirect_syms.push(import_to_symtab[ord.to_u64()])
+        }
+    }
+
+    // Build string table (leading NUL, 8-byte padded)
+    let strtab: Vec<u8> = Vec.with_capacity(nsyms.to_u64() * 24 + 16)
+    strtab.push(0)
+    let local_strx: Vec<u32> = Vec.with_capacity(sym_locals.len())
+    for i in 0..sym_locals.len() {
+        let off = strtab.len().to_u32()
+        strtab.push_bytes(std.bytes.of_str(sym_locals[i].name).view_of())
+        strtab.push(0)
+        local_strx.push(off)
+    }
+    let extdef_strx: Vec<u32> = Vec.with_capacity(sym_extdefs.len())
+    for i in 0..sym_extdefs.len() {
+        let off = strtab.len().to_u32()
+        strtab.push_bytes(std.bytes.of_str(sym_extdefs[i].name).view_of())
+        strtab.push(0)
+        extdef_strx.push(off)
+    }
+    let undef_strx: Vec<u32> = Vec.with_capacity(sym_undefs.len())
+    for i in 0..sym_undefs.len() {
+        let off = strtab.len().to_u32()
+        strtab.push_bytes(std.bytes.of_str(sym_undefs[i].name).view_of())
+        strtab.push(0)
+        undef_strx.push(off)
+    }
+    let padded_strtab = mexe_align_up(strtab.len(), 8)
+    mexe_pad_zeros(mut strtab, padded_strtab)
+
+    // Lay out __LINKEDIT offsets cleanly
+    let le_cursor = seg_linkedit.fileoff
+    let chained_off = le_cursor
+    le_cursor += chained_bytes.len()
+
+    let exports_off = le_cursor
+    le_cursor += exports_bytes.len()
+
+    let func_starts_off = le_cursor
+    le_cursor += func_starts_bytes.len()
+
+    le_cursor = mexe_align_up(le_cursor, 8)
+    let symtab_off = le_cursor
+    le_cursor += nsyms.to_u64() * 16
+
+    let indirect_off: u64 = if !indirect_syms.is_empty() { le_cursor } else { 0 }
+    if !indirect_syms.is_empty() {
+        le_cursor += indirect_syms.len() * 4
+        le_cursor = mexe_align_up(le_cursor, 8)
+    }
+
+    let strtab_off = le_cursor
+    le_cursor += strtab.len()
+
+    // LC_CODE_SIGNATURE MUST be 16-byte aligned and the very last payload in the file!
+    let codesig_off = mexe_align_up(le_cursor, 16)
+    let n_code_slots = (codesig_off + MEXE_CODESIG_PAGE - 1) / MEXE_CODESIG_PAGE
+    let cd_len = MEXE_CS_CD_HEADER_SIZE + (eff_ident.len() + 1) + n_code_slots * 32
+    let codesig_datasize = mexe_align_up(20 + cd_len, 16)
+    let total_file_size = codesig_off + codesig_datasize
+    if total_file_size > 0xffff_ffff {
+        return (DirectLinkResult.Fallback("output executable exceeds 4 GiB Mach-O 32-bit fileoff limit"), [])
+    }
+
+    seg_linkedit.filesize = total_file_size - seg_linkedit.fileoff
+    seg_linkedit.vmsize = mexe_align_up(seg_linkedit.filesize, MEXE_VM_PAGE)
+
+    // ------------------------------------------------------------------------
+    // 10. Serialize complete Mach-O image in one pre-allocated buffer
+    // ------------------------------------------------------------------------
+    let out: Vec<u8> = Vec.with_capacity(total_file_size)
+
+    // 10a. mach_header_64 (32 bytes)
+    let mh_flags = MEXE_MH_FLAGS_BASE | (if tlv_var_count > 0 { MEXE_MH_HAS_TLV_DESCRIPTORS } else { 0 })
+    out.push_u32_le(MEXE_MH_MAGIC_64)
+    out.push_u32_le(MEXE_CPU_TYPE_ARM64)
+    out.push_u32_le(MEXE_CPU_SUBTYPE_ARM64_ALL)
+    out.push_u32_le(MEXE_MH_EXECUTE)
+    out.push_u32_le(ncmds)
+    out.push_u32_le(sizeofcmds)
+    out.push_u32_le(mh_flags)
+    out.push_u32_le(0) // reserved
+
+    // 10b. LC_SEGMENT_64 __PAGEZERO
+    out.push_u32_le(MEXE_LC_SEGMENT_64)
+    out.push_u32_le(lc_pagezero_sz)
+    mexe_push_fixed_16(mut out, "__PAGEZERO")
+    out.push_u64_le(seg_pagezero.vmaddr)
+    out.push_u64_le(seg_pagezero.vmsize)
+    out.push_u64_le(seg_pagezero.fileoff)
+    out.push_u64_le(seg_pagezero.filesize)
+    out.push_u32_le(MEXE_VM_PROT_NONE)
+    out.push_u32_le(MEXE_VM_PROT_NONE)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+
+    // 10c. LC_SEGMENT_64 __TEXT
+    out.push_u32_le(MEXE_LC_SEGMENT_64)
+    out.push_u32_le(lc_text_sz)
+    mexe_push_fixed_16(mut out, "__TEXT")
+    out.push_u64_le(seg_text.vmaddr)
+    out.push_u64_le(seg_text.vmsize)
+    out.push_u64_le(seg_text.fileoff)
+    out.push_u64_le(seg_text.filesize)
+    out.push_u32_le(MEXE_VM_PROT_RX)
+    out.push_u32_le(MEXE_VM_PROT_RX)
+    out.push_u32_le(seg_text.nsects)
+    out.push_u32_le(0)
+
+    for s in 0..5u64 {
+        if !sec_layouts[s].present { continue }
+        let sname = match s {
+            0 => "__text"
+            1 => "__stubs"
+            2 => "__init_offsets"
+            3 => "__const"
+            _ => "__blood_blame"
+        }
+        let sflags = match s {
+            0 => MEXE_S_ATTR_TEXT
+            1 => MEXE_S_ATTR_STUBS
+            2 => MEXE_S_INIT_FUNC_OFFSETS
+            _ => MEXE_S_REGULAR
+        }
+        let sl = sec_layouts[s]
+        mexe_push_fixed_16(mut out, sname)
+        mexe_push_fixed_16(mut out, "__TEXT")
+        out.push_u64_le(sl.vmaddr)
+        out.push_u64_le(sl.size)
+        out.push_u32_le(sl.file_off.to_u32())
+        out.push_u32_le(sl.align_p2)
+        out.push_u32_le(0) // reloff
+        out.push_u32_le(0) // nreloc
+        out.push_u32_le(sflags)
+        out.push_u32_le(sl.reserved1)
+        out.push_u32_le(sl.reserved2)
+        out.push_u32_le(0)
+    }
+
+    // 10d. LC_SEGMENT_64 __DATA_CONST (if present)
+    if has_dc {
+        out.push_u32_le(MEXE_LC_SEGMENT_64)
+        out.push_u32_le(lc_dc_sz)
+        mexe_push_fixed_16(mut out, "__DATA_CONST")
+        out.push_u64_le(seg_dc.vmaddr)
+        out.push_u64_le(seg_dc.vmsize)
+        out.push_u64_le(seg_dc.fileoff)
+        out.push_u64_le(seg_dc.filesize)
+        out.push_u32_le(MEXE_VM_PROT_RW)
+        out.push_u32_le(MEXE_VM_PROT_RW)
+        out.push_u32_le(seg_dc.nsects)
+        out.push_u32_le(MEXE_SG_READ_ONLY)
+
+        for s in 5..7u64 {
+            if !sec_layouts[s].present { continue }
+            let sname = if s == MEXE_SEC_GOT { "__got" } else { "__const" }
+            let sflags = if s == MEXE_SEC_GOT { MEXE_S_NON_LAZY_SYMBOL_POINTERS } else { MEXE_S_REGULAR }
+            let sl = sec_layouts[s]
+            mexe_push_fixed_16(mut out, sname)
+            mexe_push_fixed_16(mut out, "__DATA_CONST")
+            out.push_u64_le(sl.vmaddr)
+            out.push_u64_le(sl.size)
+            out.push_u32_le(sl.file_off.to_u32())
+            out.push_u32_le(sl.align_p2)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+            out.push_u32_le(sflags)
+            out.push_u32_le(sl.reserved1)
+            out.push_u32_le(sl.reserved2)
+            out.push_u32_le(0)
+        }
+    }
+
+    // 10e. LC_SEGMENT_64 __DATA (if present)
+    if has_data {
+        out.push_u32_le(MEXE_LC_SEGMENT_64)
+        out.push_u32_le(lc_data_sz)
+        mexe_push_fixed_16(mut out, "__DATA")
+        out.push_u64_le(seg_data.vmaddr)
+        out.push_u64_le(seg_data.vmsize)
+        out.push_u64_le(seg_data.fileoff)
+        out.push_u64_le(seg_data.filesize)
+        out.push_u32_le(MEXE_VM_PROT_RW)
+        out.push_u32_le(MEXE_VM_PROT_RW)
+        out.push_u32_le(seg_data.nsects)
+        out.push_u32_le(0)
+
+        for s in 7..12u64 {
+            if !sec_layouts[s].present { continue }
+            let sname = match s {
+                7 => "__data"
+                8 => "__thread_vars"
+                9 => "__thread_data"
+                10 => "__thread_bss"
+                _ => "__bss"
+            }
+            let sflags = match s {
+                7 => MEXE_S_REGULAR
+                8 => MEXE_S_THREAD_LOCAL_VARIABLES
+                9 => MEXE_S_THREAD_LOCAL_REGULAR
+                10 => MEXE_S_THREAD_LOCAL_ZEROFILL
+                _ => MEXE_S_ZEROFILL
+            }
+            let sl = sec_layouts[s]
+            mexe_push_fixed_16(mut out, sname)
+            mexe_push_fixed_16(mut out, "__DATA")
+            out.push_u64_le(sl.vmaddr)
+            out.push_u64_le(sl.size)
+            out.push_u32_le(sl.file_off.to_u32())
+            out.push_u32_le(sl.align_p2)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+            out.push_u32_le(sflags)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+        }
+    }
+
+    // 10f. LC_SEGMENT_64 __LINKEDIT
+    out.push_u32_le(MEXE_LC_SEGMENT_64)
+    out.push_u32_le(lc_linkedit_sz)
+    mexe_push_fixed_16(mut out, "__LINKEDIT")
+    out.push_u64_le(seg_linkedit.vmaddr)
+    out.push_u64_le(seg_linkedit.vmsize)
+    out.push_u64_le(seg_linkedit.fileoff)
+    out.push_u64_le(seg_linkedit.filesize)
+    out.push_u32_le(MEXE_VM_PROT_R)
+    out.push_u32_le(MEXE_VM_PROT_R)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+
+    // 10g. LC_DYLD_CHAINED_FIXUPS
+    out.push_u32_le(MEXE_LC_DYLD_CHAINED_FIXUPS)
+    out.push_u32_le(lc_chained_sz)
+    out.push_u32_le(chained_off.to_u32())
+    out.push_u32_le(chained_bytes.len().to_u32())
+
+    // 10h. LC_DYLD_EXPORTS_TRIE
+    out.push_u32_le(MEXE_LC_DYLD_EXPORTS_TRIE)
+    out.push_u32_le(lc_exports_sz)
+    out.push_u32_le(exports_off.to_u32())
+    out.push_u32_le(exports_bytes.len().to_u32())
+
+    // 10i. LC_SYMTAB
+    out.push_u32_le(MEXE_LC_SYMTAB)
+    out.push_u32_le(lc_symtab_sz)
+    out.push_u32_le(symtab_off.to_u32())
+    out.push_u32_le(nsyms)
+    out.push_u32_le(strtab_off.to_u32())
+    out.push_u32_le(strtab.len().to_u32())
+
+    // 10j. LC_DYSYMTAB
+    out.push_u32_le(MEXE_LC_DYSYMTAB)
+    out.push_u32_le(lc_dysymtab_sz)
+    out.push_u32_le(0) // ilocalsym
+    out.push_u32_le(nlocals)
+    out.push_u32_le(nlocals) // iextdefsym
+    out.push_u32_le(nextdefs)
+    out.push_u32_le(nlocals + nextdefs) // iundefsym
+    out.push_u32_le(nundefs)
+    out.push_u32_le(0) // tocoff
+    out.push_u32_le(0) // ntoc
+    out.push_u32_le(0) // modtaboff
+    out.push_u32_le(0) // nmodtab
+    out.push_u32_le(0) // extrefsymoff
+    out.push_u32_le(0) // nextrefsyms
+    out.push_u32_le(indirect_off.to_u32())
+    out.push_u32_le(indirect_syms.len().to_u32())
+    out.push_u32_le(0) // extreloff
+    out.push_u32_le(0) // nextrel
+    out.push_u32_le(0) // locreloff
+    out.push_u32_le(0) // nlocrel
+
+    // 10k. LC_LOAD_DYLINKER ("/usr/lib/dyld")
+    out.push_u32_le(MEXE_LC_LOAD_DYLINKER)
+    out.push_u32_le(lc_dylinker_sz)
+    out.push_u32_le(12) // str offset
+    out.push_bytes(std.bytes.of_str("/usr/lib/dyld").view_of())
+    mexe_pad_zeros(mut out, out.len() + (32 - 12 - 13))
+
+    // 10l. LC_UUID (filled deterministically before code signing!)
+    out.push_u32_le(MEXE_LC_UUID)
+    out.push_u32_le(lc_uuid_sz)
+    let uuid_file_off = out.len()
+    mexe_pad_zeros(mut out, uuid_file_off + 16)
+
+    // 10m. LC_BUILD_VERSION
+    out.push_u32_le(MEXE_LC_BUILD_VERSION)
+    out.push_u32_le(lc_build_ver_sz)
+    out.push_u32_le(1) // PLATFORM_MACOS
+    out.push_u32_le(minos_encoded)
+    out.push_u32_le(minos_encoded) // sdk
+    out.push_u32_le(0) // ntools
+
+    // 10n. LC_SOURCE_VERSION
+    out.push_u32_le(MEXE_LC_SOURCE_VERSION)
+    out.push_u32_le(lc_source_ver_sz)
+    out.push_u64_le(0)
+
+    // 10o. LC_MAIN
+    out.push_u32_le(MEXE_LC_MAIN)
+    out.push_u32_le(lc_main_sz)
+    out.push_u64_le(main_rva)
+    out.push_u64_le(0) // stacksize
+
+    // 10p. LC_LOAD_DYLIB ("/usr/lib/libSystem.B.dylib")
+    out.push_u32_le(MEXE_LC_LOAD_DYLIB)
+    out.push_u32_le(lc_dylib_sz)
+    out.push_u32_le(24) // name offset
+    out.push_u32_le(2) // timestamp
+    out.push_u32_le(0x054c_0000) // current version 1356.0.0
+    out.push_u32_le(0x0001_0000) // compat version 1.0.0
+    let dylib_name = "/usr/lib/libSystem.B.dylib"
+    out.push_bytes(std.bytes.of_str(dylib_name).view_of())
+    mexe_pad_zeros(mut out, out.len() + (56 - 24 - dylib_name.len()))
+
+    // 10q. LC_FUNCTION_STARTS
+    out.push_u32_le(MEXE_LC_FUNCTION_STARTS)
+    out.push_u32_le(lc_func_starts_sz)
+    out.push_u32_le(func_starts_off.to_u32())
+    out.push_u32_le(func_starts_bytes.len().to_u32())
+
+    // 10r. LC_CODE_SIGNATURE
+    out.push_u32_le(MEXE_LC_CODE_SIGNATURE)
+    out.push_u32_le(lc_codesig_sz)
+    out.push_u32_le(codesig_off.to_u32())
+    out.push_u32_le(codesig_datasize.to_u32())
+
+    assert out.len() == 32 + sizeofcmds.to_u64()
+
+    // ------------------------------------------------------------------------
+    // 11. Zero-initialize all file-backed segment regions up to `seg_linkedit.fileoff`,
+    //     then copy surviving atom bytes, synthesized stubs, and `__init_offsets`.
+    // ------------------------------------------------------------------------
+    mexe_pad_zeros(mut out, seg_linkedit.fileoff)
+
+    // Copy surviving atom bytes into their exact file offsets
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let osec = atom_out_sec[ga]
+            if osec >= MEXE_SEC_COUNT || osec == MEXE_SEC_TLV_BSS || osec == MEXE_SEC_BSS {
+                continue
+            }
+            let atom = cu.atoms[a]
+            if atom.file_size == 0 { continue }
+            let dst = sec_layouts[osec].file_off + atom_sec_off[ga]
+            let kidx = cu_atom_kind_idx(atom.kind)
+            let src = atom.buf_off.to_u64()
+            let src_slice = cu.buffers[kidx].view_of()
+            let sz = atom.file_size.to_u64()
+            for bi in 0..sz {
+                out[dst + bi] = src_slice[src + bi]
+            }
+        }
+    }
+
+    // Emit 12-byte stubs in `__TEXT,__stubs`:
+    //   adrp x16, got_slot@PAGE
+    //   ldr  x16, [x16, got_slot@PAGEOFF]
+    //   br   x16
+    if sec_layouts[MEXE_SEC_STUBS].present {
+        let stubs_sec = sec_layouts[MEXE_SEC_STUBS]
+        let got_sec = sec_layouts[MEXE_SEC_GOT]
+        for i in 0..stub_gs_list.len() {
+            let g = stub_gs_list[i].to_u64()
+            let got_idx = gs_to_got_idx[g].to_u64()
+            let got_va = got_sec.vmaddr + got_idx * 8
+            let stub_va = stubs_sec.vmaddr + i * 12
+            let stub_file = stubs_sec.file_off + i * 12
+
+            let page_delta = (got_va / MEXE_ADRP_PAGE).to_i64() - (stub_va / MEXE_ADRP_PAGE).to_i64()
+            if page_delta < -1_048_576 || page_delta > 1_048_575 {
+                return (DirectLinkResult.Fallback("stub ADRP to GOT exceeds +-4 GiB range"), [])
+            }
+            let w0 = enc_adrp(X16, page_delta.to_i32())
+            let got_off12 = (got_va & (MEXE_ADRP_PAGE - 1)).to_u32()
+            assert (got_off12 & 7) == 0
+            let w1 = 0xf940_0000 | ((got_off12 >> 3) << 10) | (X16.to_u32() << 5) | X16.to_u32()
+            let w2 = 0xd61f_0000 | (X16.to_u32() << 5) // BR X16
+            out.put_u32_le(stub_file, w0)
+            out.put_u32_le(stub_file + 4, w1)
+            out.put_u32_le(stub_file + 8, w2)
+        }
+    }
+
+    // Emit `__TEXT,__init_offsets` (`u32(VA(init_fn) - 0x100000000)`)
+    if sec_layouts[MEXE_SEC_INIT_OFFSETS].present {
+        let io_file = sec_layouts[MEXE_SEC_INIT_OFFSETS].file_off
+        for i in 0..init_rvas.len() {
+            out.put_u32_le(io_file + i * 4, init_rvas[i])
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 12. Apply all static fixups (`Call26`/`Jump26`/`Page21`/`PageOff12*`/`Got*`/`Tlv*`/`Delta32`/`TlvTemplateOff64`)
+    // ------------------------------------------------------------------------
+    for u in 0..n_units {
+        let cu = units[u]
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let osec = atom_out_sec[ga]
+            if osec >= MEXE_SEC_COUNT || osec == MEXE_SEC_TLV_BSS || osec == MEXE_SEC_BSS {
+                continue
+            }
+            let atom = cu.atoms[a]
+            let fixes = atom_fix_indices[ga]
+            let atom_va = sec_layouts[osec].vmaddr + atom_sec_off[ga]
+            let atom_file = sec_layouts[osec].file_off + atom_sec_off[ga]
+
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                let patch_va = atom_va + fix.offset.to_u64()
+                let patch_file = atom_file + fix.offset.to_u64()
+                let tgs = sym_to_global[u][fix.target_sym.to_u64()].to_u64()
+
+                let is_tlv_template = (fix.kind is .TlvTemplateOff64)
+                    || ((atom.kind is .TlvVars) && fix.offset == 16 && (fix.kind is .Abs64))
+                if is_tlv_template {
+                    if !gsym_placed[tgs] {
+                        return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                    }
+                    let cur = mexe_rd_u64_le(out.view_of(), patch_file)
+                    let backing_va = gsym_va[tgs]
+                    if backing_va < tls_template_base {
+                        return (DirectLinkResult.Fallback("TLV backing symbol below TLS template base"), [])
+                    }
+                    let rel_off = mexe_add_u64_i64(cur + (backing_va - tls_template_base), fix.addend)
+                    out.put_u64_le(patch_file, rel_off)
+                    continue
+                }
+
+                match fix.kind {
+                    .Call26 | .Jump26 => {
+                        let target_va = if gsyms[tgs].has_def {
+                            if !gsym_placed[tgs] {
+                                return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                            }
+                            mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                        } else {
+                            let sidx = gs_to_stub_idx[tgs].to_u64()
+                            sec_layouts[MEXE_SEC_STUBS].vmaddr + sidx * 12
+                        }
+                        if mexe_patch_branch26(mut out, patch_file, patch_va, target_va) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .Page21 => {
+                        if !gsym_placed[tgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                        }
+                        let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                        if mexe_patch_adrp(mut out, patch_file, patch_va, target_va) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .PageOff12Add | .PageOff12Ldst => {
+                        if !gsym_placed[tgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                        }
+                        let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                        if mexe_patch_pageoff12(mut out, patch_file, target_va, false) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .GotPage21 => {
+                        let gidx = gs_to_got_idx[tgs].to_u64()
+                        let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
+                        if mexe_patch_adrp(mut out, patch_file, patch_va, got_va) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .GotLoad12 => {
+                        let gidx = gs_to_got_idx[tgs].to_u64()
+                        let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
+                        if mexe_patch_pageoff12(mut out, patch_file, got_va, false) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .TlvPage21 => {
+                        if !gsym_placed[tgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                        }
+                        let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                        if mexe_patch_adrp(mut out, patch_file, patch_va, target_va) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .TlvLoad12 => {
+                        if !gsym_placed[tgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                        }
+                        let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                        if mexe_patch_pageoff12(mut out, patch_file, target_va, true) is .Some(err) {
+                            return (DirectLinkResult.Fallback(err), [])
+                        }
+                    }
+                    .Delta32 => {
+                        let sgs = sym_to_global[u][fix.sub_target_sym.to_u64()].to_u64()
+                        if !gsym_placed[tgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                        }
+                        if !gsym_placed[sgs] {
+                            return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[sgs].mangled}"), [])
+                        }
+                        let cur = mexe_u32_sext_i64(mexe_rd_u32_le(out.view_of(), patch_file))
+                        let val = cur + (gsym_va[tgs].to_i64() - gsym_va[sgs].to_i64()) + fix.addend
+                        if val < -2_147_483_648 || val > 2_147_483_647 {
+                            return (DirectLinkResult.Fallback("Delta32 overflow"), [])
+                        }
+                        out.put_u32_le(patch_file, (val & 0xffff_ffff).to_u32())
+                    }
+                    .Abs64 | .TlvTemplateOff64 => {
+                        // Handled by `mexe_patch_chained_pointers` below
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 13. Patch all 64-bit dynamic chained pointer words into `out`
+    // ------------------------------------------------------------------------
+    mexe_patch_chained_pointers(mut out, dyn_fixups.view_of())
+
+    // ------------------------------------------------------------------------
+    // 14. Append __LINKEDIT payloads up to `codesig_off`
+    // ------------------------------------------------------------------------
+    assert out.len() == chained_off
+    out.push_bytes(chained_bytes.view_of())
+    assert out.len() == exports_off
+    out.push_bytes(exports_bytes.view_of())
+    assert out.len() == func_starts_off
+    out.push_bytes(func_starts_bytes.view_of())
+    mexe_pad_zeros(mut out, symtab_off)
+
+    // Write nlist_64 entries: locals, extdefs, undefs
+    for i in 0..sym_locals.len() {
+        let e = sym_locals[i]
+        out.push_u32_le(local_strx[i])
+        out.push(e.n_type)
+        out.push(e.n_sect)
+        out.push_u16_le(e.n_desc)
+        out.push_u64_le(e.n_value)
+    }
+    for i in 0..sym_extdefs.len() {
+        let e = sym_extdefs[i]
+        out.push_u32_le(extdef_strx[i])
+        out.push(e.n_type)
+        out.push(e.n_sect)
+        out.push_u16_le(e.n_desc)
+        out.push_u64_le(e.n_value)
+    }
+    for i in 0..sym_undefs.len() {
+        let e = sym_undefs[i]
+        out.push_u32_le(undef_strx[i])
+        out.push(e.n_type)
+        out.push(e.n_sect)
+        out.push_u16_le(e.n_desc)
+        out.push_u64_le(e.n_value)
+    }
+
+    if !indirect_syms.is_empty() {
+        assert out.len() == indirect_off
+        for i in 0..indirect_syms.len() {
+            out.push_u32_le(indirect_syms[i])
+        }
+        mexe_pad_zeros(mut out, strtab_off)
+    }
+    assert out.len() == strtab_off
+    out.push_bytes(strtab.view_of())
+    mexe_pad_zeros(mut out, codesig_off)
+
+    // ------------------------------------------------------------------------
+    // 15. Fill deterministic LC_UUID & append ad-hoc SHA-256 LC_CODE_SIGNATURE (single SHA-256 pass!)
+    // ------------------------------------------------------------------------
+    mexe_fill_uuid_and_append_code_signature(
+        mut out,
+        uuid_file_off,
+        eff_ident,
+        codesig_off,
+        seg_text.filesize,
+        codesig_datasize,
+    )
+    assert out.len() == total_file_size
+
+    let stats = DirectExeStats {
+        file_bytes: total_file_size,
+        text_bytes: sec_layouts[MEXE_SEC_TEXT].size,
+        atom_count: live_atom_count,
+        stub_count: stub_gs_list.len().to_u32(),
+        fixup_count: dyn_fixups.len().to_u32(),
+        tlv_count: tlv_var_count,
+    }
+    (DirectLinkResult.Ok(stats), move out)
+}
+
+// ============================================================================
+// Atomic File-Writing Entry Point (Temp File + Mode 0755 + Atomic Rename)
+// ============================================================================
+
+priv fn mexe_remove_temp_file(tmp_path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Link `CompiledUnit`s directly to a runnable, ad-hoc signed macOS arm64 executable at `out_path`.
+/// Writes to a sibling temporary file (`out_path + ".tmp.<pid>.<nonce>"`) created with mode `0755`
+/// and atomically `rename()`s over `out_path` so repeated signed builds never trigger macOS
+/// vnode signature-cache `SIGKILL`.
+pub fn link_compiled_units_to_macho_exe(
+    units: [CompiledUnit],
+    out_path: str,
+    deploy_ver: str,
+    run_atom_gc: bool,
+) -> DirectLinkResult needs { std.sys.Fs } {
+    let ident = mexe_basename(out_path)
+    let (res, exe_bytes) = link_compiled_units_to_macho_exe_bytes(units, ident, deploy_ver, run_atom_gc)
+    let stats = match res {
+        DirectLinkResult.Ok(s) => s
+        DirectLinkResult.Fallback(r) => { return DirectLinkResult.Fallback(r) }
+        DirectLinkResult.Err(e) => { return DirectLinkResult.Err(e) }
+    }
+
+    let (pid, nonce) = std.sys.Fs.temp_seed(out_path)
+    let tmp_path = "${out_path}.tmp.${pid}.${nonce}"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, 493) catch { // 0o755 = 493
+        std.sys.IoError { .. } => {
+            return DirectLinkResult.Err("failed to create temp executable '${tmp_path}'")
+        }
+    }
+
+    let write_ok = try {
+        std.sys.Fs.write_all(fd, exe_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        std.sys.Fs.close_quiet(move fd)
+        let cleaned = mexe_remove_temp_file(tmp_path)
+        let suffix = if cleaned { "" } else { " (cleanup failed)" }
+        return DirectLinkResult.Err("failed to write executable bytes to '${tmp_path}'${suffix}")
+    }
+
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => {
+            let cleaned = mexe_remove_temp_file(tmp_path)
+            let suffix = if cleaned { "" } else { " (cleanup failed)" }
+            return DirectLinkResult.Err("failed to close temp executable '${tmp_path}'${suffix}")
+        }
+    }
+
+    std.sys.Fs.rename(tmp_path, out_path) catch {
+        std.sys.IoError { .. } => {
+            let cleaned = mexe_remove_temp_file(tmp_path)
+            let suffix = if cleaned { "" } else { " (cleanup failed)" }
+            return DirectLinkResult.Err("failed to atomically rename '${tmp_path}' to '${out_path}'${suffix}")
+        }
+    }
+
+    DirectLinkResult.Ok(stats)
+}

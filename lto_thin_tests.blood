@@ -1,0 +1,994 @@
+/// Unit, native execution, and determinism tests for Phase F3 Zero-Bitcode ThinLTO (`lto_thin.blood`).
+namespace oxozone
+
+priv fn ltot_exec_exit_code(exe_path: str) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return 255
+        }
+    }
+    match out.status {
+        std.sys.Exit.Code(c) => c
+        _ => 255
+    }
+}
+
+priv fn ltot_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ltot_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => { assert false }
+    }
+}
+
+priv fn ltot_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn ltot_rd_cstr(buf: [u8], off: u64) -> str {
+    let end = off
+    while end < buf.len() && buf[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(buf[off..end])
+}
+
+priv fn ltot_macho_sym_names(obj_bytes: [u8]) -> Vec<str> {
+    let ncmds = ltot_rd_u32_le(obj_bytes, 16).to_u64()
+    let cursor: u64 = 32
+    let symoff: u64 = 0
+    let nsyms: u64 = 0
+    let stroff: u64 = 0
+    let found = false
+    for _ in 0..ncmds {
+        let cmd = ltot_rd_u32_le(obj_bytes, cursor)
+        let cmdsize = ltot_rd_u32_le(obj_bytes, cursor + 4).to_u64()
+        if cmd == 0x02 {
+            symoff = ltot_rd_u32_le(obj_bytes, cursor + 8).to_u64()
+            nsyms = ltot_rd_u32_le(obj_bytes, cursor + 12).to_u64()
+            stroff = ltot_rd_u32_le(obj_bytes, cursor + 16).to_u64()
+            found = true
+        }
+        cursor += cmdsize
+    }
+    assert found
+    let out: Vec<str> = Vec.with_capacity(nsyms)
+    for i in 0..nsyms {
+        let strx = ltot_rd_u32_le(obj_bytes, symoff + i * 16).to_u64()
+        out.push(ltot_rd_cstr(obj_bytes, stroff + strx))
+    }
+    out
+}
+
+priv fn ltot_has_sym(names: [str], needle: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == needle { return true }
+    }
+    false
+}
+
+priv fn ltot_parse_ir_or_fail(src: str) -> Module {
+    parse_llvm_ir(src) catch {
+        ParseError { .. } => {
+            assert false
+            module_new()
+        }
+    }
+}
+
+priv fn ltot_link_obj_bytes(obj_bytes: [u8], dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let obj_path = std.path.join(dir, "${name}.o")
+    let exe_path = std.path.join(dir, name)
+    std.sys.Fs.write_atomic(obj_path, obj_bytes) catch {
+        std.sys.IoError { .. } => { assert false }
+    }
+    let link_args: Vec<str> = ["-o", exe_path.clone(), "--target=arm64-apple-macosx15.0.0", obj_path]
+    let rc = match try_direct_ld_link(link_args.view_of()) {
+        .Some(c) => c
+        .None => delegate_to_clang(link_args.view_of())
+    }
+    assert rc == 0
+    exe_path
+}
+
+priv fn ltot_make_chain_fn(name: str, steps: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("define hidden i64 @${name}(i64 %x) {\nentry:\n")
+    let prev = "%x"
+    for i in 0..steps {
+        let cur = "%t${i}"
+        let k = (i % 5) + 1
+        if (i % 2) == 0 {
+            b.push_str("  ${cur} = add i64 ${prev}, ${k}\n")
+        } else {
+            b.push_str("  ${cur} = xor i64 ${prev}, ${k}\n")
+        }
+        prev = cur
+    }
+    b.push_str("  ret i64 ${prev}\n}\n")
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_cross_shard_tiny_clone_inline_and_native_exec" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_clone_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @reg5_helper(i64)
+declare hidden i64 @add_pair(i64, i64)
+
+define i32 @main() {
+entry:
+  %a = call i64 @reg5_helper(i64 37)
+  %b = call i64 @reg5_helper(i64 69)
+  %c = call i64 @add_pair(i64 %a, i64 %b)
+  %d = call i64 @add_pair(i64 %c, i64 32)
+  %r = trunc i64 %d to i32
+  ret i32 %r
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+define hidden i64 @reg5_helper(i64 %x) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %x, ptr %slot, align 8
+  %v = load i64, ptr %slot, align 8
+  %m = and i64 %v, 31
+  ret i64 %m
+}
+
+define hidden i64 @add_pair(i64 %a, i64 %b) {
+entry:
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        assert stats.preopt_fns >= 2
+        assert stats.planned_clone_inlines >= 4
+        assert stats.inlined_cross_shard >= 4
+
+        // Both helpers were inlined at 100% of their call sites -> dropped by post-codegen atom GC!
+        let syms = ltot_macho_sym_names(obj_bytes.view_of())
+        assert ltot_has_sym(syms.view_of(), "_main")
+        assert !ltot_has_sym(syms.view_of(), "_reg5_helper")
+        assert !ltot_has_sym(syms.view_of(), "_add_pair")
+
+        // (37 & 31) + (69 & 31) + 32 = 5 + 5 + 32 = 42
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "clone_test")
+        assert ltot_exec_exit_code(exe) == 42
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_move_inline_single_site_vs_two_sites_same_caller" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_move_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Each chain function has ~120 instructions (above CloneInline's 65-inst cap, well below MoveInline's 400 cap).
+        let single_fn = ltot_make_chain_fn("big_single_use", 110)
+        let two_site_fn = ltot_make_chain_fn("big_two_sites", 110)
+
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @big_single_use(i64)
+declare hidden i64 @big_two_sites(i64)
+
+define hidden i64 @caller_fn(i64 %x) noinline {
+entry:
+  %a = call i64 @big_single_use(i64 %x)
+  %b = call i64 @big_two_sites(i64 %x)
+  %c = call i64 @big_two_sites(i64 %a)
+  %s1 = add i64 %a, %b
+  %s2 = add i64 %s1, %c
+  ret i64 %s2
+}
+
+define i32 @main() {
+entry:
+  %r = call i64 @caller_fn(i64 13)
+  %m = and i64 %r, 127
+  %r32 = trunc i64 %m to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = "target triple = \"arm64-apple-macosx15.0.0\"\n${single_fn}\n${two_site_fn}\n"
+
+        // Compile without LTO (reference oracle) and with ThinLTO
+        let s0 = std.path.join(td.path(), "s0.ll")
+        let s1 = std.path.join(td.path(), "s1.ll")
+        ltot_write_text(s0, ir0)
+        ltot_write_text(s1, ir1)
+
+        let exe_ref = std.path.join(td.path(), "ref_exe")
+        let cfg_ref = batch_config_default()
+        cfg_ref.inputs.push(s0)
+        cfg_ref.inputs.push(s1)
+        cfg_ref.out_path = exe_ref.clone()
+        cfg_ref.lto_thin = false
+        assert batch_run(cfg_ref) == 0
+        let expected_rc = ltot_exec_exit_code(exe_ref)
+
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        // big_single_use (1 site) MUST be MoveInline'd and its standalone atom GC'd.
+        // big_two_sites (1 caller, 2 sites) MUST NOT be MoveInline'd and MUST survive in merged .o!
+        assert stats.planned_move_inlines == 1
+        assert stats.inlined_cross_shard == 1
+
+        let syms = ltot_macho_sym_names(obj_bytes.view_of())
+        assert !ltot_has_sym(syms.view_of(), "_big_single_use")
+        assert ltot_has_sym(syms.view_of(), "_big_two_sites")
+
+        let exe_lto = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "move_lto_exe")
+        assert ltot_exec_exit_code(exe_lto) == expected_rc
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_private_global_promotion_preserves_single_identity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_priv_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Shard 0 also defines its own unrelated `internal global i64 @counter` (= 100)
+        // to prove promoted shard-1 `@counter` never collides with shard-0's `@counter`!
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@counter = internal global i64 100, align 8
+
+declare hidden i64 @inc_s1_counter(i64)
+declare hidden i64 @add_s1_counter_noinline(i64)
+
+define i32 @main() {
+entry:
+  %a = call i64 @inc_s1_counter(i64 5)
+  %b = call i64 @add_s1_counter_noinline(i64 10)
+  %c = call i64 @inc_s1_counter(i64 7)
+  %local = load i64, ptr @counter, align 8
+  %diff = sub i64 %local, 90
+  %ans = add i64 %c, %diff
+  %r32 = trunc i64 %ans to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@counter = internal global i64 10, align 8
+
+define hidden i64 @inc_s1_counter(i64 %delta) {
+entry:
+  %v = load i64, ptr @counter, align 8
+  %n = add i64 %v, %delta
+  store i64 %n, ptr @counter, align 8
+  ret i64 %n
+}
+
+define hidden i64 @add_s1_counter_noinline(i64 %delta) noinline {
+entry:
+  %v = load i64, ptr @counter, align 8
+  %n = add i64 %v, %delta
+  store i64 %n, ptr @counter, align 8
+  ret i64 %n
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        // Shard 1's `@counter` MUST have been promoted and `inc_s1_counter` inlined across shards!
+        assert stats.promoted_privates >= 1
+        assert stats.inlined_cross_shard >= 2
+
+        // Exact identity check:
+        // s1 counter starts at 10 -> +5 = 15 (inlined in s0) -> +10 = 25 (noinline in s1) -> +7 = 32 (inlined in s0)
+        // s0 local @counter untouched at 100 -> diff = 100 - 90 = 10 -> ans = 32 + 10 = 42!
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "priv_ident")
+        assert ltot_exec_exit_code(exe) == 42
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_cross_shard_recursive_scc_cycle_safe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_scc_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // 3-function cross-shard cycle: cycle_a -> cycle_b -> cycle_c -> cycle_a
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @cycle_b(i64)
+
+define hidden i64 @cycle_a(i64 %n) {
+entry:
+  %done = icmp sle i64 %n, 0
+  br i1 %done, label %base, label %rec
+base:
+  ret i64 0
+rec:
+  %n1 = sub i64 %n, 1
+  %r = call i64 @cycle_b(i64 %n1)
+  %out = add i64 %r, 1
+  ret i64 %out
+}
+
+define i32 @main() {
+entry:
+  %r = call i64 @cycle_a(i64 21)
+  %r32 = trunc i64 %r to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @cycle_c(i64)
+
+define hidden i64 @cycle_b(i64 %n) {
+entry:
+  %done = icmp sle i64 %n, 0
+  br i1 %done, label %base, label %rec
+base:
+  ret i64 0
+rec:
+  %n1 = sub i64 %n, 1
+  %r = call i64 @cycle_c(i64 %n1)
+  %out = add i64 %r, 2
+  ret i64 %out
+}
+"""
+        let ir2 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @cycle_a(i64)
+
+define hidden i64 @cycle_c(i64 %n) {
+entry:
+  %done = icmp sle i64 %n, 0
+  br i1 %done, label %base, label %rec
+base:
+  ret i64 0
+rec:
+  %n1 = sub i64 %n, 1
+  %r = call i64 @cycle_a(i64 %n1)
+  %out = add i64 %r, 3
+  ret i64 %out
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1), ltot_parse_ir_or_fail(ir2)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll", "s2.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            3,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        // Zero intra-SCC inlines; all 3 cycle members MUST survive in merged .o!
+        assert stats.inlined_cross_shard == 0
+        let syms = ltot_macho_sym_names(obj_bytes.view_of())
+        assert ltot_has_sym(syms.view_of(), "_cycle_a")
+        assert ltot_has_sym(syms.view_of(), "_cycle_b")
+        assert ltot_has_sym(syms.view_of(), "_cycle_c")
+
+        // 21 steps = 7 full (a:+1, b:+2, c:+3) cycles = 7 * 6 = 42!
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "scc_cycle")
+        assert ltot_exec_exit_code(exe) == 42
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_odr_dedup_dead_gc_weak_and_tls_import" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_odr_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @get_tls_bonus()
+declare hidden i64 @weak_bonus()
+
+define linkonce_odr hidden i64 @odr_val() noinline {
+entry:
+  ret i64 30
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @odr_val()
+  %b = call i64 @get_tls_bonus()
+  %c = call i64 @weak_bonus()
+  %s1 = add i64 %a, %b
+  %s2 = add i64 %s1, %c
+  %r32 = trunc i64 %s2 to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@tls_bonus = hidden thread_local(initialexec) global i64 7, align 8
+
+define linkonce_odr hidden i64 @odr_val() noinline {
+entry:
+  ret i64 999
+}
+
+define weak hidden i64 @weak_bonus() {
+entry:
+  ret i64 5
+}
+
+define hidden i64 @get_tls_bonus() {
+entry:
+  %v = load i64, ptr @tls_bonus, align 8
+  ret i64 %v
+}
+
+define hidden i64 @dead_leaf() {
+entry:
+  ret i64 111
+}
+
+define hidden i64 @dead_entry() {
+entry:
+  %x = call i64 @dead_leaf()
+  ret i64 %x
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        assert stats.odr_dropped_fns == 1
+        assert stats.dead_gc_fns == 2
+        // get_tls_bonus should be inlined cross-shard; weak_bonus MUST NOT be inlined!
+        assert stats.inlined_cross_shard == 1
+
+        let syms = ltot_macho_sym_names(obj_bytes.view_of())
+        assert !ltot_has_sym(syms.view_of(), "_dead_leaf")
+        assert !ltot_has_sym(syms.view_of(), "_dead_entry")
+        assert !ltot_has_sym(syms.view_of(), "_get_tls_bonus")
+        assert ltot_has_sym(syms.view_of(), "_weak_bonus")
+
+        // 30 (prevailing uid 0 ODR) + 7 (inlined TLS) + 5 (weak) = 42!
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "odr_tls_weak")
+        assert ltot_exec_exit_code(exe) == 42
+
+        // Also verify duplicate strong definitions fail cleanly with LtoError.
+        let dup0 = "define hidden i64 @dup_sym() {\nentry:\n  ret i64 1\n}\n"
+        let dup1 = "define hidden i64 @dup_sym() {\nentry:\n  ret i64 2\n}\n"
+        let dup_mods: Vec<Module> = [ltot_parse_ir_or_fail(dup0), ltot_parse_ir_or_fail(dup1)]
+        let got_dup_err = try {
+            let _ = lto_thin_compile_modules(mut dup_mods, paths.view_of(), empty_emit.view_of(), .Relocatable, 3, 2, true)?
+            false
+        } catch {
+            LtoError { .. } => true
+        }
+        assert got_dup_err
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_determinism_1_vs_4_workers_byte_exact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_det_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let manifest = std.bytes.Bytes.new()
+        manifest.push_str("schema: b2.seed.ir.v1\n")
+        manifest.push_str("cflags: -O3 --target=arm64-apple-macosx15.0\n")
+
+        // 6 shards of varying sizes with private globals, ODR functions, and cross-shard helpers.
+        for k in 0..6u64 {
+            let fname = "000${k}-lto_shard_${k}.ll"
+            let fpath = std.path.join(td.path(), fname)
+            let ir = std.bytes.Bytes.new()
+            ir.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n")
+            ir.push_str("@.priv_k = private unnamed_addr constant i64 ${k + 1}, align 8\n")
+            ir.push_str("define linkonce_odr hidden i64 @shared_odr(i64 %x) {\nentry:\n  %r = add i64 %x, 3\n  ret i64 %r\n}\n")
+            ir.push_str("define hidden i64 @leaf_${k}(i64 %x) {\nentry:\n  %v = load i64, ptr @.priv_k, align 8\n  %r = add i64 %x, %v\n  ret i64 %r\n}\n")
+            let next_k = (k + 1) % 6
+            ir.push_str("declare hidden i64 @leaf_${next_k}(i64)\n")
+            let reps = (k % 3) * 4 + 1
+            for r in 0..reps {
+                ir.push_str("define internal i64 @pad_${k}_${r}(i64 %a) noinline {\nentry:\n  %b = add i64 %a, ${r + 1}\n  ret i64 %b\n}\n")
+            }
+            ir.push_str("define hidden i64 @work_${k}(i64 %x) {\nentry:\n  %a = call i64 @leaf_${next_k}(i64 %x)\n  %b = call i64 @shared_odr(i64 %a)\n  %c = call i64 @pad_${k}_0(i64 %b)\n  ret i64 %c\n}\n")
+            let ir_str = ir.to_str() catch {
+                std.Malformed { .. } => {
+                    assert false
+                    return
+                }
+            }
+            ltot_write_text(fpath, ir_str)
+            manifest.push_str("${fname} ${ir_str.len()} 0000\n")
+        }
+
+        let mpath = std.path.join(td.path(), "MANIFEST.txt")
+        let m_str = manifest.to_str() catch {
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+        }
+        ltot_write_text(mpath, m_str)
+
+        let obj1 = std.path.join(td.path(), "lto_j1.o")
+        let cfg1 = batch_config_default()
+        cfg1.manifest_path = mpath.clone()
+        cfg1.merged_obj_path = obj1.clone()
+        cfg1.lto_thin = true
+        cfg1.jobs = 1
+        assert batch_run(cfg1) == 0
+
+        let obj4 = std.path.join(td.path(), "lto_j4.o")
+        let cfg4 = batch_config_default()
+        cfg4.manifest_path = mpath
+        cfg4.merged_obj_path = obj4.clone()
+        cfg4.lto_thin = true
+        cfg4.jobs = 4
+        assert batch_run(cfg4) == 0
+
+        let b1 = std.sys.Fs.read(obj1) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let b4 = std.sys.Fs.read(obj4) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert b1.len() > 0
+        assert ltot_bytes_equal(b1.view_of(), b4.view_of())
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_audit_ae_drop_and_internal_leaf_promotion_no_shadow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_aud13_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Fix #1: shard 0 has an `available_externally` function calling a dead internal function
+        // (`@dead_only_via_ae`). Dropping ALL original AE bodies prevents dangling refs to GC'd locals!
+        // Fix #3: shard 1 has `internal @leaf_helper` (+10) called by `hidden @mid_fn` (+2), while
+        // shard 0 defines `hidden @leaf_helper` (+30). Transitive import of shard 1's internal leaf
+        // MUST promote it so it NEVER shadows shard 0's `@leaf_helper`!
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @mid_fn(i64)
+
+define internal i64 @dead_only_via_ae(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 77
+  ret i64 %r
+}
+
+define available_externally i64 @unreferenced_ae_wrapper(i64 %x) {
+entry:
+  %r = call i64 @dead_only_via_ae(i64 %x)
+  ret i64 %r
+}
+
+define hidden i64 @leaf_helper(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 30
+  ret i64 %r
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @mid_fn(i64 0)
+  %b = call i64 @leaf_helper(i64 0)
+  %sum = add i64 %a, %b
+  %r32 = trunc i64 %sum to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+define internal i64 @leaf_helper(i64 %x) {
+entry:
+  %r = add i64 %x, 10
+  ret i64 %r
+}
+
+define hidden i64 @mid_fn(i64 %x) {
+entry:
+  %a = call i64 @leaf_helper(i64 %x)
+  %b = add i64 %a, 2
+  ret i64 %b
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        // @dead_only_via_ae must be GC'd, and shard 1's internal @leaf_helper must be promoted.
+        assert stats.dead_gc_fns >= 1
+        assert stats.promoted_privates >= 1
+        let syms = ltot_macho_sym_names(obj_bytes.view_of())
+        assert !ltot_has_sym(syms.view_of(), "_dead_only_via_ae")
+
+        // mid_fn(0) = 10 + 2 = 12; shard0's leaf_helper(0) = 30 -> 12 + 30 = 42!
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "audit_ae_promo")
+        assert ltot_exec_exit_code(exe) == 42
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_audit_conservative_effects_tailcall_and_indirect_call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_aud2678_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Fix #2: variable-index stack load and `unreachable` MUST keep EFF_MAY_TRAP (never hoisted out of guard).
+        // Fix #6: IndirectCall inside imported callee must remap aux_pool sig_id cleanly without double-shift.
+        // Fix #7: TailCall wrapper must NOT be misclassified as is_noreturn.
+        // Fix #8: Volatile memset keeps EFF_IO_SYNC.
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @guarded_oob_or_unreach(i64, i64)
+declare hidden i64 @tail_wrap(i64)
+declare hidden i64 @invoke_fp(ptr, i64)
+declare hidden void @vol_zero_buf(ptr)
+
+define hidden i64 @cb_add20(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 20
+  ret i64 %r
+}
+
+define i32 @main() {
+entry:
+  %buf = alloca i64, align 8
+  store i64 99, ptr %buf, align 8
+  call void @vol_zero_buf(ptr %buf)
+  %z = load i64, ptr %buf, align 8
+  %a = call i64 @tail_wrap(i64 10)
+  %b = call i64 @invoke_fp(ptr @cb_add20, i64 12)
+  %ok = icmp eq i64 %z, 0
+  br i1 %ok, label %done, label %bad
+bad:
+  %u = call i64 @guarded_oob_or_unreach(i64 0, i64 999999)
+  br label %done
+done:
+  %sum = add i64 %a, %b
+  %r32 = trunc i64 %sum to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define hidden i64 @guarded_oob_or_unreach(i64 %flag, i64 %idx) noinline {
+entry:
+  %arr = alloca [2 x i64], align 8
+  %is_zero = icmp eq i64 %flag, 0
+  br i1 %is_zero, label %trap_blk, label %ok_blk
+trap_blk:
+  unreachable
+ok_blk:
+  %p = getelementptr inbounds i64, ptr %arr, i64 %idx
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define hidden i64 @tail_target(i64 %x) noinline {
+entry:
+  ret i64 %x
+}
+
+define hidden i64 @tail_wrap(i64 %x) noinline {
+entry:
+  %r = tail call i64 @tail_target(i64 %x)
+  ret i64 %r
+}
+
+define hidden i64 @invoke_fp(ptr %fp, i64 %x) {
+entry:
+  %r = call i64 %fp(i64 %x)
+  ret i64 %r
+}
+
+define hidden void @vol_zero_buf(ptr %p) noinline {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 8, i1 true)
+  ret void
+}
+"""
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+        let (obj_bytes, stats) = lto_thin_compile_modules(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        // invoke_fp (tiny indirect call helper) should import & inline cleanly; tail_wrap returns 10; cb_add20(12) = 32 -> 42!
+        assert stats.live_fns >= 5
+        let exe = ltot_link_obj_bytes(obj_bytes.view_of(), td.path(), "audit_eff_ind")
+        assert ltot_exec_exit_code(exe) == 42
+    }
+}
+
+@target(os: "macos")
+test "lto_thin_batch_direct_exe_end_to_end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_lto_dexe_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let s0 = std.path.join(td.path(), "0000-main.ll")
+        let s1 = std.path.join(td.path(), "0001-lib.ll")
+
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @inc_priv(i64)
+declare hidden i64 @read_tls_val()
+
+define i32 @main() {
+entry:
+  %a = call i64 @inc_priv(i64 12)
+  %b = call i64 @read_tls_val()
+  %sum = add i64 %a, %b
+  %r32 = trunc i64 %sum to i32
+  ret i32 %r32
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@priv_acc = internal global i64 10, align 8
+@tls_seed = hidden thread_local(initialexec) global i64 15, align 8
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ctor_bump, ptr null }]
+
+define internal void @ctor_bump() {
+entry:
+  %v = load i64, ptr @tls_seed, align 8
+  %n = add i64 %v, 5
+  store i64 %n, ptr @tls_seed, align 8
+  ret void
+}
+
+define hidden i64 @inc_priv(i64 %d) {
+entry:
+  %v = load i64, ptr @priv_acc, align 8
+  %n = add i64 %v, %d
+  store i64 %n, ptr @priv_acc, align 8
+  ret i64 %n
+}
+
+define hidden i64 @read_tls_val() {
+entry:
+  %v = load i64, ptr @tls_seed, align 8
+  ret i64 %v
+}
+"""
+        ltot_write_text(s0, ir0)
+        ltot_write_text(s1, ir1)
+
+        // End-to-end ThinLTO + Direct MH_EXECUTE (zero /usr/bin/ld subprocess!).
+        let exe_path = std.path.join(td.path(), "direct_thin_prog")
+        let cfg = batch_config_default()
+        cfg.inputs.push(s0)
+        cfg.inputs.push(s1)
+        cfg.out_path = exe_path.clone()
+        cfg.lto_thin = true
+        cfg.direct_exe = true
+        cfg.jobs = 2
+        assert batch_run(cfg) == 0
+
+        // priv_acc: 10 + 12 = 22; tls_seed: 15 + 5 (ctor) = 20 -> 22 + 20 = 42!
+        assert ltot_exec_exit_code(exe_path) == 42
+
+        // Verify macOS ad-hoc code signature on the direct-emitted executable.
+        let cs = std.sys.command("codesign")
+        cs.args.push("--verify")
+        cs.args.push("--strict")
+        cs.args.push(exe_path)
+        let cs_out = std.sys.Process.run_status(cs) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert cs_out.status is .Code(0)
+    }
+}
+

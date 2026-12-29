@@ -1,0 +1,777 @@
+/// Comprehensive tests for the direct `arm64-apple-darwin` `MH_EXECUTE` linker (`macho_exe.blood`):
+/// 1. Pure `Code` returning 42 (`codesign --verify --strict`, `otool -l`, `dyld_info`, native exec)
+/// 2. `libSystem` imports (`_malloc`, `_memset`, `_free`, `_write`, `_strlen`) across merged units
+/// 3. `RoPtrs` local rebase, `WritableData`, `ZeroFill`, `Delta32` (`__blood_blame`), `ModInit` (`__init_offsets`)
+/// 4. Multi-threaded TLS (`pthread_create`/`pthread_join`) with BOTH `TlvInit` and `TlvZero` across 2 threads
+/// 5. Real 33-shard `blood_bench` direct-link (zero `ld`), `codesign`, `dyld_info`, exact checksum parity & timing
+/// 6. Byte-for-byte determinism, atomic same-path replacement (no vnode SIGKILL), and eligibility/error gates
+namespace oxozone
+
+priv fn mexet_run_cmd_ok(prog: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return ""
+        }
+    }
+    assert out.status is .Code(0)
+    out.stdout
+}
+
+priv fn mexet_verify_macho_tools(bin_path: str) -> (str, str, str) needs { std.sys.Process } {
+    let cs_args: Vec<str> = ["--verify", "--strict", bin_path.clone()]
+    let _ = mexet_run_cmd_ok("codesign", cs_args.view_of())
+
+    let ot_args: Vec<str> = ["-l", bin_path.clone()]
+    let otool_out = mexet_run_cmd_ok("otool", ot_args.view_of())
+
+    let fx_args: Vec<str> = ["-fixups", bin_path.clone()]
+    let fixups_out = mexet_run_cmd_ok("dyld_info", fx_args.view_of())
+
+    let ex_args: Vec<str> = ["-exports", bin_path.clone()]
+    let exports_out = mexet_run_cmd_ok("dyld_info", ex_args.view_of())
+
+    let fs_args: Vec<str> = ["-function_starts", bin_path.clone()]
+    let _ = mexet_run_cmd_ok("dyld_info", fs_args.view_of())
+
+    (otool_out, fixups_out, exports_out)
+}
+
+priv fn mexet_emit_ret_imm(imm: u16) -> Vec<u8> {
+    let cb = codebuf_new()
+    emit_movz(mut cb, true, X0, imm, 0)
+    emit_ret(mut cb)
+    std.bytes.Bytes.into_vec(move cb.bytes)
+}
+
+priv fn mexet_compile_ll_to_unit(ir: str, uid: u32, name: str, opt_level: u8) -> CompiledUnit {
+    let m = parse_llvm_ir(ir) catch {
+        ParseError { .. } => {
+            assert false
+            return compiled_unit_new(uid, name)
+        }
+    }
+    if opt_level > 0 {
+        optimize_module(mut m, opt_level)
+    }
+    compile_module_to_compiled_unit(m, uid, name)
+}
+
+/// Test 1: Pure `Code` returning 42 -> verify `codesign --verify --strict`, `otool -l`,
+/// `dyld_info -fixups/-exports/-function_starts`, and native execution (exit 42).
+@target(os: "macos")
+test "mexe_test1_pure_code_ret42" {
+    let u0 = compiled_unit_new(0, "ret42")
+    let main_sym = cu_intern_sym(mut u0, "main", .Func, .Strong, .Global)
+    let code = mexet_emit_ret_imm(42)
+    let a0 = cu_add_atom(mut u0, .Code, code.view_of(), code.len(), 2, main_sym, true)
+    cu_define_sym(mut u0, main_sym, a0, 0, code.len().to_u32())
+
+    let units: Vec<CompiledUnit> = []
+    units.push(move u0)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("ret42_bin")?
+
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", true)
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.file_bytes >= MEXE_VM_PAGE
+                assert st.text_bytes == 8
+                assert st.atom_count == 1
+                assert st.stub_count == 0
+                assert st.fixup_count == 0
+                assert st.tlv_count == 0
+            }
+            _ => { assert false }
+        }
+
+        let (otool_out, _fixups_out, exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("__PAGEZERO")
+        assert otool_out.contains("__TEXT")
+        assert otool_out.contains("__LINKEDIT")
+        assert otool_out.contains("LC_CODE_SIGNATURE")
+        assert otool_out.contains("LC_MAIN")
+        assert exports_out.contains("_main")
+        assert exports_out.contains("__mh_execute_header")
+
+        let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+        assert run_out.status is .Code(42)
+    }
+}
+
+/// Test 2: Calling `libSystem` (`_malloc`, `_memset`, `_free`, `_write`, `_strlen`) across
+/// two merged units -> verify stubs, GOT, chained binds, codesign, stdout, and exit code.
+@target(os: "macos")
+test "mexe_test2_libsystem_calls_merged_units" {
+    let ir_u0 = """
+declare ptr @malloc(i64)
+declare ptr @memset(ptr, i32, i64)
+declare void @free(ptr)
+declare i64 @write(i32, ptr, i64)
+declare i64 @strlen(ptr)
+declare i32 @helper_check(ptr, i64)
+
+@.msg = private unnamed_addr constant [11 x i8] c"oxozone-ok\00"
+
+define i32 @main() {
+entry:
+  %n = call i64 @strlen(ptr @.msg)
+  %buf = call ptr @malloc(i64 32)
+  %m = call ptr @memset(ptr %buf, i32 65, i64 8)
+  %w = call i64 @write(i32 1, ptr @.msg, i64 %n)
+  %h = call i32 @helper_check(ptr %buf, i64 %n)
+  call void @free(ptr %buf)
+  %w32 = trunc i64 %w to i32
+  %res = add i32 %h, %w32
+  ret i32 %res
+}
+"""
+    let ir_u1 = """
+define i32 @helper_check(ptr %p, i64 %n) {
+entry:
+  %b0 = load i8, ptr %p
+  %b0i = zext i8 %b0 to i32
+  %n32 = trunc i64 %n to i32
+  %sum = add i32 %b0i, %n32
+  ret i32 %sum
+}
+"""
+    let u0 = mexet_compile_ll_to_unit(ir_u0, 0, "u0_lib", 2)
+    let u1 = mexet_compile_ll_to_unit(ir_u1, 1, "u1_lib", 2)
+    let units: Vec<CompiledUnit> = []
+    units.push(move u0)
+    units.push(move u1)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("libsys_bin")?
+
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", true)
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.stub_count >= 5
+                assert st.fixup_count >= 5
+            }
+            _ => { assert false }
+        }
+
+        let (otool_out, fixups_out, _exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("__stubs")
+        assert otool_out.contains("__got")
+        assert otool_out.contains("__DATA_CONST")
+        assert fixups_out.contains("_malloc")
+        assert fixups_out.contains("_memset")
+        assert fixups_out.contains("_free")
+        assert fixups_out.contains("_write")
+        assert fixups_out.contains("_strlen")
+
+        let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+        assert run_out.stdout == "oxozone-ok"
+        // 'A' (65) + strlen("oxozone-ok") (10) + write_ret (10) = 85
+        assert run_out.status is .Code(85)
+    }
+}
+
+/// Test 3: `RoPtrs` (`Abs64` local pointer rebase in `__DATA_CONST,__const`), `WritableData`,
+/// `ZeroFill`, `Delta32` (`__blood_blame`), and `ModInit` (`__init_offsets` constructor runs
+/// before `main`!).
+@target(os: "macos")
+test "mexe_test3_roptrs_data_bss_blame_modinit" {
+    let ir = """
+@g_writable = global i64 20, align 8
+@g_bss = global i64 0, align 8
+@g_ptrs = constant [2 x ptr] [ptr @g_writable, ptr @g_bss], align 8
+@g_blame = constant [1 x i32] [i32 trunc (i64 sub (i64 ptrtoint (ptr @ctor_fn to i64), i64 ptrtoint (ptr @g_blame to i64)) to i32)], section "__TEXT,__blood_blame", align 4
+
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ctor_fn, ptr null }]
+
+define void @ctor_fn() {
+entry:
+  %w = load i64, ptr @g_writable, align 8
+  %w2 = add i64 %w, 15
+  store i64 %w2, ptr @g_writable, align 8
+  store i64 7, ptr @g_bss, align 8
+  ret void
+}
+
+define i32 @main() {
+entry:
+  %p0 = load ptr, ptr @g_ptrs, align 8
+  %v0 = load i64, ptr %p0, align 8
+  %p1_gep = getelementptr ptr, ptr @g_ptrs, i64 1
+  %p1 = load ptr, ptr %p1_gep, align 8
+  %v1 = load i64, ptr %p1, align 8
+  %delta = load i32, ptr @g_blame, align 4
+  %nz = icmp ne i32 %delta, 0
+  %nz_i = zext i1 %nz to i64
+  %sum0 = add i64 %v0, %v1
+  %sum = add i64 %sum0, %nz_i
+  %ret32 = trunc i64 %sum to i32
+  ret i32 %ret32
+}
+"""
+    let u0 = mexet_compile_ll_to_unit(ir, 0, "u0_rich", 1)
+    let units: Vec<CompiledUnit> = []
+    units.push(move u0)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t3")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("rich_bin")?
+
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", false)
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.fixup_count >= 2
+            }
+            _ => { assert false }
+        }
+
+        let (otool_out, fixups_out, _exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("__init_offsets")
+        assert otool_out.contains("__blood_blame")
+        assert otool_out.contains("__DATA_CONST")
+        assert otool_out.contains("__data")
+        assert otool_out.contains("__bss")
+        assert fixups_out.contains("rebase")
+
+        let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+        // ctor_fn runs BEFORE main: g_writable = 20+15 = 35, g_bss = 7, blame delta != 0 (+1) -> 43
+        assert run_out.status is .Code(43)
+    }
+}
+
+/// Test 4: Multi-threaded TLS test (`pthread_create` + `pthread_join` from `libSystem`)
+/// with BOTH `TlvInit` (initialized TLS global = 100) AND `TlvZero` (zero-filled TLS global = 0)
+/// across 2 threads, verifying each thread sees its own independent initialized storage!
+@target(os: "macos")
+test "mexe_test4_multithreaded_tls_init_and_zero" {
+    let ir = """
+declare i32 @pthread_create(ptr, ptr, ptr, ptr)
+declare i32 @pthread_join(ptr, ptr)
+
+@tls_init = thread_local global i64 100, align 8
+@tls_zero = thread_local global i64 0, align 8
+
+define ptr @worker_fn(ptr %arg) {
+entry:
+  %a = ptrtoint ptr %arg to i64
+  %i0 = load i64, ptr @tls_init, align 8
+  %z0 = load i64, ptr @tls_zero, align 8
+  ; Mutate worker thread's own TLS slots (must NOT affect main thread!)
+  %i1 = add i64 %i0, %a
+  store i64 %i1, ptr @tls_init, align 8
+  %z1 = add i64 %z0, 7
+  store i64 %z1, ptr @tls_zero, align 8
+  %ir = load i64, ptr @tls_init, align 8
+  %zr = load i64, ptr @tls_zero, align 8
+  ; Expected worker result: (100 + 23) + (0 + 7) = 130
+  %sum = add i64 %ir, %zr
+  %res = inttoptr i64 %sum to ptr
+  ret ptr %res
+}
+
+define i32 @main() {
+entry:
+  ; Mutate main thread's TLS BEFORE spawning worker to verify worker starts fresh from template!
+  %mi0 = load i64, ptr @tls_init, align 8
+  %mi1 = add i64 %mi0, 5
+  store i64 %mi1, ptr @tls_init, align 8
+  store i64 11, ptr @tls_zero, align 8
+
+  %tid = alloca ptr, align 8
+  %ret_slot = alloca ptr, align 8
+  %arg_ptr = inttoptr i64 23 to ptr
+  %rc0 = call i32 @pthread_create(ptr %tid, ptr null, ptr @worker_fn, ptr %arg_ptr)
+  %th = load ptr, ptr %tid, align 8
+  %rc1 = call i32 @pthread_join(ptr %th, ptr %ret_slot)
+  %w_ptr = load ptr, ptr %ret_slot, align 8
+  %w_val = ptrtoint ptr %w_ptr to i64
+
+  ; Main thread's TLS must still hold (105, 11) -> 116
+  %mi2 = load i64, ptr @tls_init, align 8
+  %mz2 = load i64, ptr @tls_zero, align 8
+  %m_sum = add i64 %mi2, %mz2
+
+  ; Return (w_val == 130 && m_sum == 116 && rc0 == 0 && rc1 == 0) ? 77 : 1
+  %ok_w = icmp eq i64 %w_val, 130
+  %ok_m = icmp eq i64 %m_sum, 116
+  %ok_r0 = icmp eq i32 %rc0, 0
+  %ok_r1 = icmp eq i32 %rc1, 0
+  %a0 = and i1 %ok_w, %ok_m
+  %a1 = and i1 %ok_r0, %ok_r1
+  %all_ok = and i1 %a0, %a1
+  %code = select i1 %all_ok, i32 77, i32 1
+  ret i32 %code
+}
+"""
+    let u0 = mexet_compile_ll_to_unit(ir, 0, "u0_tls", 1)
+    let units: Vec<CompiledUnit> = []
+    units.push(move u0)
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t4")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("tls_mt_bin")?
+
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", true)
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.tlv_count == 2
+            }
+            _ => { assert false }
+        }
+
+        let (otool_out, fixups_out, _exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("__thread_vars")
+        assert otool_out.contains("__thread_data")
+        assert otool_out.contains("__thread_bss")
+        assert fixups_out.contains("__tlv_bootstrap")
+        assert fixups_out.contains("_pthread_create")
+        assert fixups_out.contains("_pthread_join")
+
+        let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+        assert run_out.status is .Code(77)
+    }
+}
+
+/// Test 5: Real 33-shard `blood_bench` direct-link test (ZERO `ld`!),
+/// verifying `codesign --verify --strict`, `dyld_info -fixups`, exact `CHECKSUM=c590f05871a68ae5`,
+/// and reporting direct link wall time.
+@target(os: "macos")
+test "mexe_test5_real_33_shard_blood_bench_direct_link" {
+    provide { std.sys.Host } {
+        let manifest = "/Users/jezng/src/oxozone/bench/.cache/ir/blood_bench/MANIFEST.txt"
+        let has_manifest = std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }
+        assert has_manifest
+
+        let pm = batch_parse_manifest_full(manifest)?
+        let n_shards = pm.ll_paths.len()
+        assert n_shards == 33
+
+        // Compile all 33 shards into CompiledUnits
+        let units: Vec<CompiledUnit> = Vec.with_capacity(n_shards)
+        for i in 0..n_shards {
+            let src = std.sys.Fs.read_text(pm.ll_paths[i])?
+            let u = mexet_compile_ll_to_unit(src, i.to_u32(), pm.ll_paths[i], 3)
+            units.push(move u)
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t5")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("blood_bench_direct")?
+
+        let t0 = std.perf.now_ns()
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", true)
+        let t1 = std.perf.now_ns()
+        let link_us = (t1 - t0) / 1000
+
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.file_bytes > 100_000
+                assert st.text_bytes > 50_000
+                assert st.stub_count >= 40
+                assert st.fixup_count >= 50
+                std.sys.Stdio.eprintln(
+                    "mexe-blood_bench-33shards: link=${link_us}us file=${st.file_bytes}B text=${st.text_bytes}B atoms=${st.atom_count} stubs=${st.stub_count} fixups=${st.fixup_count} tlvs=${st.tlv_count}",
+                )
+            }
+            DirectLinkResult.Fallback(r) => {
+                std.sys.Stdio.eprintln("UNEXPECTED FALLBACK: ${r}")
+                assert false
+            }
+            DirectLinkResult.Err(e) => {
+                std.sys.Stdio.eprintln("UNEXPECTED ERR: ${e}")
+                assert false
+            }
+        }
+
+        let (otool_out, fixups_out, exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("LC_CODE_SIGNATURE")
+        assert fixups_out.contains("libSystem")
+        assert exports_out.contains("_main")
+
+        // Execute the zero-ld direct-linked Blood binary natively and verify exact checksum!
+        let run_out = std.sys.Process.run_status(std.sys.command(bin_path))?
+        assert run_out.status is .Code(0)
+        assert run_out.stdout.trim() == "CHECKSUM=c590f05871a68ae5"
+    }
+}
+
+/// Test 5b: Real 88-shard Oxozone self-host direct-link test (~3 MB binary, ZERO `ld`!),
+/// verifying `codesign --verify --strict`, `dyld_info -fixups`, link wall time, and native
+/// execution of the direct-linked `oxozone` compiler binary on `sieve.ll`!
+@target(os: "macos")
+test "mexe_test5b_real_88_shard_oxozone_direct_link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let manifest = "/tmp/oxozone-selfhost-f2/MANIFEST.txt"
+        let has_manifest = std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }
+        if !has_manifest {
+            return
+        }
+
+        let pm = batch_parse_manifest_full(manifest)?
+        let n_shards = pm.ll_paths.len()
+        assert n_shards >= 70
+
+        // Read all 88 shard sources, then compile in parallel into CompiledUnits
+        let sources: Vec<str> = Vec.with_capacity(n_shards)
+        for i in 0..n_shards {
+            sources.push(std.sys.Fs.read_text(pm.ll_paths[i])?)
+        }
+        let workers = std.tasks.Tasks.width()
+        let eff_w = if workers == 0 { 1 } else if workers > n_shards { n_shards } else { workers }
+        let paths = pm.ll_paths
+        let units = std.tasks.for_n_bounded(n_shards, eff_w) { idx =>
+            mexet_compile_ll_to_unit(sources[idx], idx.to_u32(), paths[idx], 3)
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t5b")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin_path = dir.join("oxozone_direct")?
+
+        let t0 = std.perf.now_ns()
+        let res = link_compiled_units_to_macho_exe(units.view_of(), bin_path, "15.0.0", true)
+        let t1 = std.perf.now_ns()
+        let link_us = (t1 - t0) / 1000
+
+        match res {
+            DirectLinkResult.Ok(st) => {
+                assert st.file_bytes > 1_000_000
+                assert st.text_bytes > 1_000_000
+                assert st.stub_count >= 80
+                std.sys.Stdio.eprintln(
+                    "mexe-oxozone-${n_shards}shards: link=${link_us}us file=${st.file_bytes}B text=${st.text_bytes}B atoms=${st.atom_count} stubs=${st.stub_count} fixups=${st.fixup_count} tlvs=${st.tlv_count}",
+                )
+            }
+            DirectLinkResult.Fallback(r) => {
+                std.sys.Stdio.eprintln("UNEXPECTED FALLBACK ON 88-SHARD OXOZONE: ${r}")
+                assert false
+            }
+            DirectLinkResult.Err(e) => {
+                std.sys.Stdio.eprintln("UNEXPECTED ERR ON 88-SHARD OXOZONE: ${e}")
+                assert false
+            }
+        }
+
+        let (otool_out, fixups_out, exports_out) = mexet_verify_macho_tools(bin_path)
+        assert otool_out.contains("LC_CODE_SIGNATURE")
+        assert fixups_out.contains("libSystem")
+        assert exports_out.contains("_main")
+
+        // Execute the direct-linked 88-shard `oxozone` binary natively to compile `sieve.ll`!
+        let sieve_ll = "/Users/jezng/src/oxozone/bench/.cache/ir/sieve.ll"
+        let out_o = dir.join("sieve_out.o")?
+        let cmd = std.sys.command(bin_path)
+        cmd.args.push("-c")
+        cmd.args.push("-O3")
+        cmd.args.push(sieve_ll)
+        cmd.args.push("-o")
+        cmd.args.push(out_o.clone())
+        let run_out = std.sys.Process.run_status(cmd)?
+        assert run_out.status is .Code(0)
+        let o_bytes = std.sys.Fs.read(out_o)?
+        assert o_bytes.len() > 256
+    }
+}
+
+/// Test 6: Determinism (byte-identical across repeated runs), atomic same-path replacement
+/// (overwrite the exact same path twice and execute both without macOS vnode SIGKILL),
+/// plus eligibility fallback & error gates (duplicate strong, missing _main, non-libSystem import, Atom GC).
+@target(os: "macos")
+test "mexe_test6_determinism_atomic_replace_and_gates" {
+    // 6a. Determinism: two calls produce byte-identical binaries
+    let ir_det = """
+declare ptr @malloc(i64)
+declare void @free(ptr)
+@g_val = global i64 17, align 8
+@g_ptr = constant ptr @g_val, align 8
+define i32 @main() {
+entry:
+  %m = call ptr @malloc(i64 16)
+  call void @free(ptr %m)
+  %p = load ptr, ptr @g_ptr, align 8
+  %v = load i64, ptr %p, align 8
+  %r = trunc i64 %v to i32
+  ret i32 %r
+}
+"""
+    let ua = mexet_compile_ll_to_unit(ir_det, 0, "det_a", 1)
+    let ub = mexet_compile_ll_to_unit(ir_det, 0, "det_b", 1)
+    let units_a: Vec<CompiledUnit> = []
+    units_a.push(move ua)
+    let units_b: Vec<CompiledUnit> = []
+    units_b.push(move ub)
+
+    provide { std.sys.Host } {
+        let (ra, bytes_a) = link_compiled_units_to_macho_exe_bytes(units_a.view_of(), "det_bin", "15.0.0", true)
+        let (rb, bytes_b) = link_compiled_units_to_macho_exe_bytes(units_b.view_of(), "det_bin", "15.0.0", true)
+        assert ra is DirectLinkResult.Ok(_)
+        assert rb is DirectLinkResult.Ok(_)
+        assert bytes_a.len() == bytes_b.len()
+        for i in 0..bytes_a.len() {
+            assert bytes_a[i] == bytes_b[i]
+        }
+
+        // 6b. Atomic replacement: write exit-17 binary, run it, overwrite SAME path with exit-53 binary, run it!
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t6")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let same_path = dir.join("rebuilt_bin")?
+
+        let res1 = link_compiled_units_to_macho_exe(units_a.view_of(), same_path, "15.0.0", true)
+        assert res1 is DirectLinkResult.Ok(_)
+        let run1 = std.sys.Process.run_status(std.sys.command(same_path))?
+        assert run1.status is .Code(17)
+
+        let u53 = compiled_unit_new(0, "ret53")
+        let s53 = cu_intern_sym(mut u53, "main", .Func, .Strong, .Global)
+        let c53 = mexet_emit_ret_imm(53)
+        let a53 = cu_add_atom(mut u53, .Code, c53.view_of(), c53.len(), 2, s53, true)
+        cu_define_sym(mut u53, s53, a53, 0, c53.len().to_u32())
+        let units53: Vec<CompiledUnit> = []
+        units53.push(move u53)
+
+        let res2 = link_compiled_units_to_macho_exe(units53.view_of(), same_path, "15.0.0", true)
+        assert res2 is DirectLinkResult.Ok(_)
+        let run2 = std.sys.Process.run_status(std.sys.command(same_path))?
+        assert run2.status is .Code(53)
+
+        // 6c. Missing `_main` -> DirectLinkResult.Err
+        let u_nomain = compiled_unit_new(0, "nomain")
+        let sf = cu_intern_sym(mut u_nomain, "not_main", .Func, .Strong, .Global)
+        let cf = mexet_emit_ret_imm(1)
+        let af = cu_add_atom(mut u_nomain, .Code, cf.view_of(), cf.len(), 2, sf, false)
+        cu_define_sym(mut u_nomain, sf, af, 0, cf.len().to_u32())
+        let units_nm: Vec<CompiledUnit> = []
+        units_nm.push(move u_nomain)
+        let (r_nm, _) = link_compiled_units_to_macho_exe_bytes(units_nm.view_of(), "nm", "15.0.0", true)
+        assert r_nm is DirectLinkResult.Err(_)
+
+        // 6d. Duplicate Strong symbol -> DirectLinkResult.Err
+        let ud0 = compiled_unit_new(0, "dup0")
+        let sd0 = cu_intern_sym(mut ud0, "main", .Func, .Strong, .Global)
+        let cd0 = mexet_emit_ret_imm(1)
+        let ad0 = cu_add_atom(mut ud0, .Code, cd0.view_of(), cd0.len(), 2, sd0, true)
+        cu_define_sym(mut ud0, sd0, ad0, 0, cd0.len().to_u32())
+        let ud1 = compiled_unit_new(1, "dup1")
+        let sd1 = cu_intern_sym(mut ud1, "main", .Func, .Strong, .Global)
+        let cd1 = mexet_emit_ret_imm(2)
+        let ad1 = cu_add_atom(mut ud1, .Code, cd1.view_of(), cd1.len(), 2, sd1, true)
+        cu_define_sym(mut ud1, sd1, ad1, 0, cd1.len().to_u32())
+        let units_dup: Vec<CompiledUnit> = []
+        units_dup.push(move ud0)
+        units_dup.push(move ud1)
+        let (r_dup, _) = link_compiled_units_to_macho_exe_bytes(units_dup.view_of(), "dup", "15.0.0", true)
+        assert r_dup is DirectLinkResult.Err(_)
+
+        // 6e. Non-libSystem external symbol -> DirectLinkResult.Fallback (with Atom GC off/live)
+        let ir_fb = """
+declare i32 @definitely_not_in_libsystem_xyz_99999()
+define i32 @main() {
+entry:
+  %r = call i32 @definitely_not_in_libsystem_xyz_99999()
+  ret i32 %r
+}
+"""
+        let u_fb = mexet_compile_ll_to_unit(ir_fb, 0, "fb", 0)
+        let units_fb: Vec<CompiledUnit> = []
+        units_fb.push(move u_fb)
+        let (r_fb, _) = link_compiled_units_to_macho_exe_bytes(units_fb.view_of(), "fb", "15.0.0", true)
+        match r_fb {
+            DirectLinkResult.Fallback(msg) => {
+                assert msg.contains("non-libSystem external symbol")
+            }
+            _ => { assert false }
+        }
+
+        // 6f. Atom GC drops dead function referencing non-libSystem symbol -> succeeds!
+        let ir_gc = """
+declare i32 @dead_non_libsystem_sym_12345()
+define i32 @unused_dead_fn() {
+entry:
+  %r = call i32 @dead_non_libsystem_sym_12345()
+  ret i32 %r
+}
+define i32 @main() {
+entry:
+  ret i32 9
+}
+"""
+        let u_gc = mexet_compile_ll_to_unit(ir_gc, 0, "gc", 0)
+        let units_gc: Vec<CompiledUnit> = []
+        units_gc.push(move u_gc)
+        let (r_gc_off, _) = link_compiled_units_to_macho_exe_bytes(units_gc.view_of(), "gc", "15.0.0", false)
+        assert r_gc_off is DirectLinkResult.Fallback(_)
+        let (r_gc_on, _) = link_compiled_units_to_macho_exe_bytes(units_gc.view_of(), "gc", "15.0.0", true)
+        assert r_gc_on is DirectLinkResult.Ok(_)
+    }
+}
+
+/// Regression tests for Opus audit hardenings:
+/// - #1: `u32` `TlvInit` (align 4) + 16B-aligned `TlvZero` (align 16) -> harmonized TLS template base alignment (`offset % 16 == 0` both in binary and at runtime)
+/// - #4/#5: `ZeroFill` fixup -> `.Fallback`, non-zero `ModInit` addend -> `.Fallback`
+/// - #6: Backward `ADRP` across a >4 KiB page boundary (`page_delta < 0`) executes cleanly!
+@target(os: "macos")
+test "mexe_test7_audit_regressions_tlv_align_zerofill_modinit_and_backward_adrp" {
+    provide { std.sys.Host } {
+        // 7a. #1: u32 TlvInit (align 4) + 16B-aligned TlvZero (align 16)
+        let ir_tlv16 = """
+@tlv_u32_init = thread_local global i32 29, align 4
+@tlv_16b_zero = thread_local global [2 x i64] zeroinitializer, align 16
+
+define i32 @main() {
+entry:
+  %v = load i32, ptr @tlv_u32_init, align 4
+  %p = ptrtoint ptr @tlv_16b_zero to i64
+  %rem = and i64 %p, 15
+  %aligned = icmp eq i64 %rem, 0
+  %bonus = select i1 %aligned, i32 13, i32 0
+  %res = add i32 %v, %bonus
+  ret i32 %res
+}
+"""
+        let u_tlv = mexet_compile_ll_to_unit(ir_tlv16, 0, "tlv16", 1)
+        let units_tlv: Vec<CompiledUnit> = []
+        units_tlv.push(move u_tlv)
+
+        let dir = std.r#test.TempDir.with_prefix("ozo-mexe-t7")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tlv_bin = dir.join("tlv16_bin")?
+
+        let (r_tlv_bytes, raw_tlv) = link_compiled_units_to_macho_exe_bytes(units_tlv.view_of(), "tlv16_bin", "15.0.0", true)
+        assert r_tlv_bytes is DirectLinkResult.Ok(_)
+
+        // Inspect __thread_vars descriptors directly in the emitted Mach-O bytes:
+        // verify BOTH __thread_data and __thread_bss have align == 4 (16B) and the 16B TlvZero descriptor has offset % 16 == 0!
+        let ncmds = mexe_rd_u32_le(raw_tlv.view_of(), 16).to_u64()
+        let lc_off: u64 = 32
+        let found_td = false
+        let found_tb = false
+        let tv_file_off: u64 = 0
+        let tv_size: u64 = 0
+        for _ in 0..ncmds {
+            let cmd = mexe_rd_u32_le(raw_tlv.view_of(), lc_off)
+            let cmdsize = mexe_rd_u32_le(raw_tlv.view_of(), lc_off + 4).to_u64()
+            if cmd == 0x19 {
+                let nsects = mexe_rd_u32_le(raw_tlv.view_of(), lc_off + 64).to_u64()
+                let so = lc_off + 72
+                for _ in 0..nsects {
+                    let sname = std.text.from_utf8_lossy(raw_tlv.view_of()[so..(so + 16)])
+                    let s_size = mexe_rd_u64_le(raw_tlv.view_of(), so + 40)
+                    let s_off = mexe_rd_u32_le(raw_tlv.view_of(), so + 48).to_u64()
+                    let s_align = mexe_rd_u32_le(raw_tlv.view_of(), so + 52)
+                    if sname.starts_with("__thread_data") {
+                        assert s_align == 4
+                        found_td = true
+                    } else if sname.starts_with("__thread_bss") {
+                        assert s_align == 4
+                        found_tb = true
+                    } else if sname.starts_with("__thread_vars") {
+                        tv_file_off = s_off
+                        tv_size = s_size
+                    }
+                    so += 80
+                }
+            }
+            lc_off += cmdsize
+        }
+        assert found_td && found_tb && tv_size == 48
+        let off0 = mexe_rd_u64_le(raw_tlv.view_of(), tv_file_off + 16)
+        let off1 = mexe_rd_u64_le(raw_tlv.view_of(), tv_file_off + 24 + 16)
+        assert off0 == 0
+        assert off1 >= 16 && (off1 % 16) == 0
+
+        let r_tlv = link_compiled_units_to_macho_exe(units_tlv.view_of(), tlv_bin, "15.0.0", true)
+        assert r_tlv is DirectLinkResult.Ok(_)
+        let _ = mexet_verify_macho_tools(tlv_bin)
+        let run_tlv = std.sys.Process.run_status(std.sys.command(tlv_bin))?
+        // 29 + 13 (16B aligned at runtime!) = 42
+        assert run_tlv.status is .Code(42)
+
+        // 7b. #4: Fixup in ZeroFill atom -> DirectLinkResult.Fallback
+        let u_zf = compiled_unit_new(0, "zf_fix")
+        let zf_main = cu_intern_sym(mut u_zf, "main", .Func, .Strong, .Global)
+        let zf_code = mexet_emit_ret_imm(0)
+        let zf_main_atom = cu_add_atom(mut u_zf, .Code, zf_code.view_of(), zf_code.len(), 2, zf_main, true)
+        cu_define_sym(mut u_zf, zf_main, zf_main_atom, 0, zf_code.len().to_u32())
+        let zf_sym = cu_intern_sym(mut u_zf, "bad_bss", .Data, .Strong, .Global)
+        let empty_b: Vec<u8> = []
+        let zf_atom = cu_add_atom(mut u_zf, .ZeroFill, empty_b.view_of(), 8, 3, zf_sym, true)
+        cu_define_sym(mut u_zf, zf_sym, zf_atom, 0, 8)
+        cu_add_fixup(mut u_zf, zf_atom, 0, .Abs64, zf_main, INVALID_ID, 0)
+        let units_zf: Vec<CompiledUnit> = []
+        units_zf.push(move u_zf)
+        let (r_zf, _) = link_compiled_units_to_macho_exe_bytes(units_zf.view_of(), "zf", "15.0.0", false)
+        match r_zf {
+            DirectLinkResult.Fallback(msg) => { assert msg.contains("zerofill") }
+            _ => { assert false }
+        }
+
+        // 7c. #5: Non-zero ModInit addend -> DirectLinkResult.Fallback
+        let u_mi = compiled_unit_new(0, "mi_addend")
+        let mi_main = cu_intern_sym(mut u_mi, "main", .Func, .Strong, .Global)
+        let mi_code = mexet_emit_ret_imm(0)
+        let mi_main_atom = cu_add_atom(mut u_mi, .Code, mi_code.view_of(), mi_code.len(), 2, mi_main, true)
+        cu_define_sym(mut u_mi, mi_main, mi_main_atom, 0, mi_code.len().to_u32())
+        let mi_zeros: Vec<u8> = Vec.filled(8, 0)
+        let mi_atom = cu_add_atom(mut u_mi, .ModInit, mi_zeros.view_of(), 8, 3, INVALID_ID, true)
+        cu_add_fixup(mut u_mi, mi_atom, 0, .Abs64, mi_main, INVALID_ID, 4)
+        let units_mi: Vec<CompiledUnit> = []
+        units_mi.push(move u_mi)
+        let (r_mi, _) = link_compiled_units_to_macho_exe_bytes(units_mi.view_of(), "mi", "15.0.0", false)
+        match r_mi {
+            DirectLinkResult.Fallback(msg) => { assert msg.contains("ModInit addend") }
+            _ => { assert false }
+        }
+
+        // 7d. #6: Backward ADRP across a >4 KiB page boundary (`page_delta < 0`)
+        let u_bwd = compiled_unit_new(0, "bwd_adrp")
+        let early_sym = cu_intern_sym(mut u_bwd, "early_target", .Func, .Local, .Local)
+        let early_code = mexet_emit_ret_imm(61)
+        let early_atom = cu_add_atom(mut u_bwd, .Code, early_code.view_of(), early_code.len(), 2, early_sym, false)
+        cu_define_sym(mut u_bwd, early_sym, early_atom, 0, early_code.len().to_u32())
+
+        // 4096 bytes of NOP padding (1024 instructions) so `main` is strictly on a later 4 KiB page!
+        let cb_pad = codebuf_new()
+        for _ in 0..1024u64 {
+            emit_nop(mut cb_pad)
+        }
+        let pad_bytes = std.bytes.Bytes.into_vec(move cb_pad.bytes)
+        let pad_sym = cu_intern_sym(mut u_bwd, "pad_block", .Func, .Local, .Local)
+        let pad_atom = cu_add_atom(mut u_bwd, .Code, pad_bytes.view_of(), pad_bytes.len(), 2, pad_sym, true)
+        cu_define_sym(mut u_bwd, pad_sym, pad_atom, 0, pad_bytes.len().to_u32())
+
+        let main_sym = cu_intern_sym(mut u_bwd, "main", .Func, .Strong, .Global)
+        let cb_m = codebuf_new()
+        emit_stp_pre(mut cb_m, FP, LR, SP, -16)
+        let adrp_off = codebuf_len(cb_m).to_u32()
+        emit_adrp(mut cb_m, X9)
+        let add_off = codebuf_len(cb_m).to_u32()
+        emit_add_imm(mut cb_m, true, X9, X9, 0, false)
+        emit_blr(mut cb_m, X9)
+        emit_ldp_post(mut cb_m, FP, LR, SP, 16)
+        emit_ret(mut cb_m)
+        let m_bytes = std.bytes.Bytes.into_vec(move cb_m.bytes)
+        let main_atom = cu_add_atom(mut u_bwd, .Code, m_bytes.view_of(), m_bytes.len(), 2, main_sym, true)
+        cu_define_sym(mut u_bwd, main_sym, main_atom, 0, m_bytes.len().to_u32())
+        cu_add_fixup(mut u_bwd, main_atom, adrp_off, .Page21, early_sym, INVALID_ID, 0)
+        cu_add_fixup(mut u_bwd, main_atom, add_off, .PageOff12Add, early_sym, INVALID_ID, 0)
+
+        let units_bwd: Vec<CompiledUnit> = []
+        units_bwd.push(move u_bwd)
+        let bwd_bin = dir.join("bwd_adrp_bin")?
+        let r_bwd = link_compiled_units_to_macho_exe(units_bwd.view_of(), bwd_bin, "15.0.0", false)
+        assert r_bwd is DirectLinkResult.Ok(_)
+        let _ = mexet_verify_macho_tools(bwd_bin)
+        let run_bwd = std.sys.Process.run_status(std.sys.command(bwd_bin))?
+        assert run_bwd.status is .Code(61)
+    }
+}

@@ -17,7 +17,7 @@ Measured via [`bench/bench.py`](bench/bench.py) on identical `.ll` inputs (media
 | `sieve` (2M prime sieve, `_memset` + branchless) | `44.2 ms` | `49.0 ms` | **`1.11×`** | `2.37×` | PASS |
 | `json_scan` (8 MB JSON state machine) | `30.7 ms` | `36.2 ms` | **`1.18×`** | `3.36×` | PASS |
 | **Compute Geomean (8 benchmarks)** | — | — | **`1.040×`** *(within 4.0% of `-O3`)* | — | **8/8** |
-| **Self-Host (70–77 Blood shards, ~30 MB IR)** | `1.69 s` wall (`13.29 s` CPU) | `0.46 s` wall (`1.58 s` CPU) | **`1.27×`** *(self-hosted)* | **`8.4×–10.6×` CPU** (`3.7×` wall) | **Stage 1 == 2 == 3** |
+| **Self-Host (70–100 Blood shards, ~30 MB IR)** | `1.69 s` wall (`13.29 s` CPU) | **`0.46 s` wall** (100-shard ThinLTO + direct exe: **`8.4 ms` link**, 0 `ld`!) | **`1.27×`** (`1.19×` wall Stage 3 vs Stage 1) | **`8.4×–16.8×`** (`36.4 ms` vs `612 ms` `clang -flto=thin` on `blood_bench`) | **Stage 1 == 2 == 3 (`codesign --verify`)** |
 
 ## Architecture
 
@@ -38,9 +38,9 @@ Requires [Blood `0.0.26`](https://github.com/anomalyco/blood) (`macos-arm64`) an
 blood test && blood check
 blood build --release -o ./oxozone
 
-# Drop-in compile any Blood project's emitted IR shards
+# Drop-in compile any Blood project's emitted IR shards (77-process or in-process ThinLTO + zero-ld direct exe!)
 blood build --emit ir -o /tmp/my-blood-ir
-CC=$PWD/oxozone sh /tmp/my-blood-ir/bootstrap.sh
+./oxozone --batch --lto thin --direct-exe --manifest /tmp/my-blood-ir/MANIFEST.txt -o /tmp/my-app --time
 
 # Run canonical 9-benchmark suite vs clang -O3
 python3 bench/bench.py --oxozone ./oxozone --include-selfhost --runs 3
