@@ -1,0 +1,820 @@
+/// Deterministic Neural-Guided Static Branch-Hotness Policy (Wave I3: "Zero-Profile PGO").
+///
+/// Pure `i64` / Q10 fixed-point arithmetic (`Q = 1024`), zero floating-point math, zero
+/// function/symbol-name leakage in features, 100% deterministic across 3-stage self-hosting.
+namespace oxozone
+
+pub const ML_BRANCH_NUM_FEATS: u64 = 28
+pub const ML_Q_SHIFT: u64 = 10
+pub const ML_Q_ONE: i32 = 1024
+
+pub const ML_HIDDEN1: u64 = 32
+pub const ML_HIDDEN2: u64 = 16
+
+/// Branch probability thresholds in Q10 (`0..=1024`, where `512` = 50%):
+pub const ML_PROB_HOT_TAKEN_Q10: u16 = 820    // >= 80.1% taken -> prefer true fallthrough
+pub const ML_PROB_COLD_FALL_Q10: u16 = 960    // >= 93.8% taken -> sink single-pred false target
+pub const ML_PROB_HOT_FALL_Q10: u16 = 180     // <= 17.6% taken -> prefer false fallthrough
+pub const ML_PROB_COLD_TAKEN_Q10: u16 = 64    // <=  6.2% taken -> sink single-pred true target
+
+// ============================================================================
+// Deterministic Branch ID Hash (Offline Instrumentation Only — NEVER a Feature!)
+// ============================================================================
+
+/// Deterministic non-zero 64-bit branch identifier from `(fn_name, block_index)`.
+/// Uses FNV-1a 64-bit + SplitMix64 finalizer. Used ONLY for offline profile join.
+@overflow(wrap)
+pub fn ml_hash_branch_id(fn_name: str, bi: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..fn_name.len() {
+        h = (h ^ fn_name.byte(i).to_u64()) * 1099511628211
+    }
+    h = (h ^ 0xFF) * 1099511628211
+    h = (h ^ bi) * 1099511628211
+    // SplitMix64 avalanche
+    h = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9
+    h = (h ^ (h >> 27)) * 0x94d0_49bb_1331_11eb
+    h = h ^ (h >> 31)
+    if h == 0 { 1 } else { h }
+}
+
+// ============================================================================
+// Pure-Integer CFG Structural Helpers
+// ============================================================================
+
+/// Check if a call instruction `idx` is an inline-lowered LLVM math/minmax intrinsic (not a real call).
+priv fn ml_is_inline_llvm_call(m: Module, sig_id: u32) -> bool {
+    let sid = sig_id.to_u64()
+    if sid >= m.sigs.len() { return false }
+    let nm = m.sigs[sid].name
+    nm.starts_with("llvm.umin.i") || nm.starts_with("llvm.umax.i")
+        || nm.starts_with("llvm.smin.i") || nm.starts_with("llvm.smax.i")
+        || nm.starts_with("llvm.uadd.sat.i") || nm.starts_with("llvm.usub.sat.i")
+        || nm.starts_with("llvm.sadd.sat.i") || nm.starts_with("llvm.ssub.sat.i")
+        || nm.starts_with("llvm.abs.i") || nm.starts_with("llvm.bitreverse.i")
+        || nm == "llvm.fabs.f32" || nm == "llvm.fabs.f64"
+        || nm == "llvm.sqrt.f32" || nm == "llvm.sqrt.f64"
+        || nm == "llvm.floor.f32" || nm == "llvm.floor.f64"
+        || nm == "llvm.ceil.f32" || nm == "llvm.ceil.f64"
+        || nm == "llvm.trunc.f32" || nm == "llvm.trunc.f64"
+        || nm == "llvm.round.f32" || nm == "llvm.round.f64"
+}
+
+/// True iff non-entry block `blk` directly ends in `Unreachable`, traps, is marked `is_cold`,
+/// or calls a `noreturn` / `is_cold` callee.
+pub fn ml_block_direct_trap_or_cold(m: Module, f: Func, blk: u32) -> bool {
+    let bi = blk.to_u64()
+    if bi == 0 || bi >= f.blocks.len() { return false }
+    let b = f.blocks[bi]
+    if b.is_cold { return true }
+    if b.inst_len == 0 { return false }
+    let start = b.inst_start.to_u64()
+    let end = start + b.inst_len.to_u64()
+    let term = end - 1
+    if f.ops[term] == Op.Unreachable { return true }
+    let nsigs = m.sigs.len()
+    for idx in start..end {
+        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+        let op = f.ops[idx]
+        if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Trap {
+            return true
+        }
+        if op == Op.Call || op == Op.TailCall {
+            let sid = f.arg0[idx].to_u64()
+            if sid < nsigs && (m.sigs[sid].is_noreturn || m.sigs[sid].is_cold) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True iff block `blk` ends directly in `Op.Ret`.
+priv fn ml_block_direct_ret(f: Func, bi: u64) -> bool {
+    if bi >= f.blocks.len() { return false }
+    let b = f.blocks[bi]
+    if b.inst_len == 0 { return false }
+    let term = (b.inst_start + b.inst_len - 1).to_u64()
+    f.ops[term] == Op.Ret
+}
+
+/// Compute 2-hop reachability arrays `(blk_reaches_trap_2, blk_reaches_ret_2)` given `succs_cache`:
+/// - `blk_reaches_trap_2[b]`: `b` is directly trap/unreachable/cold OR has a successor within 2 hops
+///   that is directly trap/unreachable/cold (via unconditional `Br` or when all successors trap).
+/// - `blk_reaches_ret_2[b]`: `b` ends directly in `Op.Ret` OR unconditionally chains (`Op.Br`) to
+///   an `Op.Ret` block within 2 hops.
+pub fn ml_compute_cfg_aux(m: Module, f: Func, succs_cache: [Vec<u32>]) -> (Vec<bool>, Vec<bool>) {
+    let nb = f.blocks.len()
+    let trap0 = Vec.filled<bool>(nb, false)
+    let ret0 = Vec.filled<bool>(nb, false)
+    let uncond_succ = Vec.filled<u32>(nb, INVALID_ID)
+    for bi in 0..nb {
+        trap0[bi] = ml_block_direct_trap_or_cold(m, f, bi.to_u32())
+        ret0[bi] = ml_block_direct_ret(f, bi)
+        let b = f.blocks[bi]
+        if b.inst_len > 0 {
+            let term = (b.inst_start + b.inst_len - 1).to_u64()
+            if f.ops[term] == Op.Br {
+                uncond_succ[bi] = f.arg0[term]
+            }
+        }
+    }
+
+    let trap1 = Vec.filled<bool>(nb, false)
+    let ret1 = Vec.filled<bool>(nb, false)
+    for bi in 0..nb {
+        if trap0[bi] {
+            trap1[bi] = true
+        } else if bi != 0 {
+            let sc = succs_cache[bi]
+            if !sc.is_empty() {
+                let all_t = true
+                for k in 0..sc.len() {
+                    let su = sc[k].to_u64()
+                    if su >= nb || !trap0[su] {
+                        all_t = false
+                        break
+                    }
+                }
+                if all_t { trap1[bi] = true }
+            }
+        }
+        if ret0[bi] {
+            ret1[bi] = true
+        } else {
+            let us = uncond_succ[bi]
+            if us != INVALID_ID && us.to_u64() < nb && ret0[us.to_u64()] {
+                ret1[bi] = true
+            }
+        }
+    }
+
+    let trap2 = Vec.filled<bool>(nb, false)
+    let ret2 = Vec.filled<bool>(nb, false)
+    for bi in 0..nb {
+        if trap1[bi] {
+            trap2[bi] = true
+        } else if bi != 0 {
+            let sc = succs_cache[bi]
+            if !sc.is_empty() {
+                let all_t = true
+                for k in 0..sc.len() {
+                    let su = sc[k].to_u64()
+                    if su >= nb || !trap1[su] {
+                        all_t = false
+                        break
+                    }
+                }
+                if all_t { trap2[bi] = true }
+            }
+        }
+        if ret1[bi] {
+            ret2[bi] = true
+        } else {
+            let us = uncond_succ[bi]
+            if us != INVALID_ID && us.to_u64() < nb && ret1[us.to_u64()] {
+                ret2[bi] = true
+            }
+        }
+    }
+    (trap2, ret2)
+}
+
+/// Standalone CFG structural analysis for `f` (used by `opt_mid` instrumentation and `lto_thin`).
+/// Returns `(rpo, visited, succs_cache, rpo_pos, loop_depth, is_loop_hdr, reaches_trap_2, reaches_ret_2)`.
+pub fn ml_compute_func_cfg_info(
+    m: Module,
+    f: Func,
+) -> (Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u32>, Vec<u8>, Vec<bool>, Vec<bool>, Vec<bool>) {
+    let nb = f.blocks.len()
+    let succs_cache: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let sc: Vec<u32> = []
+        let b = f.blocks[bi]
+        if b.inst_len > 0 {
+            let term = (b.inst_start + b.inst_len - 1).to_u64()
+            match f.ops[term] {
+                Op.Br => {
+                    let t = f.arg0[term]
+                    if t.to_u64() < nb { sc.push(t) }
+                }
+                Op.CondBr => {
+                    let t = f.arg1[term]
+                    let fl = f.aux[term]
+                    if t.to_u64() < nb { sc.push(t) }
+                    if fl.to_u64() < nb && fl != t { sc.push(fl) }
+                }
+                Op.Switch => {
+                    let db = f.arg1[term]
+                    if db.to_u64() < nb { sc.push(db) }
+                    let ax = f.aux[term].to_u64()
+                    if ax < f.aux_pool.len() {
+                        let nc = f.aux_pool[ax].to_u64()
+                        if ax + 1 + nc * 2 <= f.aux_pool.len() {
+                            for k in 0..nc {
+                                let tb = f.aux_pool[ax + 1 + k * 2 + 1]
+                                if tb.to_u64() < nb && !sc.contains(tb) {
+                                    sc.push(tb)
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        succs_cache.push(sc)
+    }
+
+    if nb == 0 {
+        return ([], [], succs_cache, [], [], [], [], [])
+    }
+
+    // Iterative DFS RPO from block 0
+    let visited = Vec.filled<bool>(nb, false)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let stk_blk: Vec<u32> = []
+    let stk_idx: Vec<u64> = []
+    visited[0] = true
+    stk_blk.push(0)
+    stk_idx.push(0)
+    while !stk_blk.is_empty() {
+        let top = stk_blk.len() - 1
+        let u = stk_blk[top].to_u64()
+        let si = stk_idx[top]
+        if si < succs_cache[u].len() {
+            let nxt = succs_cache[u][si]
+            stk_idx[top] = si + 1
+            let nu = nxt.to_u64()
+            if nu < nb && !visited[nu] {
+                visited[nu] = true
+                stk_blk.push(nxt)
+                stk_idx.push(0)
+            }
+        } else {
+            let done_b = stk_blk.pop() catch { NotFound => 0 }
+            let _ = stk_idx.pop() catch { NotFound => 0 }
+            post.push(done_b)
+        }
+    }
+
+    let rpo: Vec<u32> = Vec.with_capacity(post.len())
+    let k = post.len()
+    while k > 0 {
+        k -= 1
+        rpo.push(post[k])
+    }
+
+    let rpo_pos = Vec.filled<u32>(nb, INVALID_ID)
+    for ri in 0..rpo.len() {
+        rpo_pos[rpo[ri].to_u64()] = ri.to_u32()
+    }
+
+    // Natural loop depths via backward BFS from backedges (identical to codegen_a64.compute_loop_depths)
+    let preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb { preds.push([]) }
+    for ri in 0..rpo.len() {
+        let u = rpo[ri]
+        let sc = succs_cache[u.to_u64()]
+        for si in 0..sc.len() {
+            let v = sc[si].to_u64()
+            if v < nb && visited[v] {
+                preds[v].push(u)
+            }
+        }
+    }
+    let depth = Vec.filled<u8>(nb, 0)
+    let is_hdr = Vec.filled<bool>(nb, false)
+    let mark = Vec.filled<u32>(nb, 0)
+    let stamp: u32 = 0
+    let wl: Vec<u32> = []
+    for ri in 0..rpo.len() {
+        let u = rpo[ri]
+        let upos = rpo_pos[u.to_u64()]
+        let sc = succs_cache[u.to_u64()]
+        for si in 0..sc.len() {
+            let h = sc[si]
+            let hu = h.to_u64()
+            if hu >= nb || !visited[hu] { continue }
+            if rpo_pos[hu] <= upos {
+                is_hdr[hu] = true
+                stamp += 1
+                mark[hu] = stamp
+                if depth[hu] < 6 { depth[hu] += 1 }
+                if u != h {
+                    mark[u.to_u64()] = stamp
+                    if depth[u.to_u64()] < 6 { depth[u.to_u64()] += 1 }
+                    wl.clear()
+                    wl.push(u)
+                    while !wl.is_empty() {
+                        let cur = wl.pop() catch { NotFound => 0 }
+                        let ps = preds[cur.to_u64()]
+                        for pi in 0..ps.len() {
+                            let p = ps[pi]
+                            let pu = p.to_u64()
+                            if mark[pu] != stamp {
+                                mark[pu] = stamp
+                                if depth[pu] < 6 { depth[pu] += 1 }
+                                wl.push(p)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (trap2, ret2) = ml_compute_cfg_aux(m, f, succs_cache.view_of())
+    (rpo, visited, succs_cache, rpo_pos, depth, is_hdr, trap2, ret2)
+}
+
+// ============================================================================
+// Pure-Integer Q10 log2 & 28-Feature Structural Extractor
+// ============================================================================
+
+/// Pure-integer piecewise-linear `log2(x)` in Q10 (`1024 == 1.0`).
+/// Returns `0` for `x <= 1`.
+pub fn ml_log2_q10(x: u32) -> i32 {
+    if x <= 1 { return 0 }
+    let xu = x.to_u64()
+    let k: u64 = 63 - xu.leading_zeros()
+    let base: u64 = 1u64 << k
+    let rem: u64 = xu - base
+    let frac: u64 = (rem << 10) / base
+    ((k << 10) + frac).to_i32()
+}
+
+/// Scan target block `blk` once to extract `(has_call, has_store, live_inst_count)`.
+priv fn ml_scan_target_block(m: Module, f: Func, blk: u32) -> (bool, bool, u32) {
+    let bi = blk.to_u64()
+    if bi >= f.blocks.len() { return (false, false, 0) }
+    let b = f.blocks[bi]
+    let start = b.inst_start.to_u64()
+    let end = start + b.inst_len.to_u64()
+    let has_call = false
+    let has_store = false
+    let live_cnt: u32 = 0
+    for idx in start..end {
+        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+        live_cnt += 1
+        let op = f.ops[idx]
+        if op == Op.Call || op == Op.TailCall {
+            if !ml_is_inline_llvm_call(m, f.arg0[idx]) {
+                has_call = true
+            }
+        } else if op == Op.IndirectCall {
+            has_call = true
+        } else if op == Op.Store || op == Op.AtomicRmw || op == Op.CmpXchg {
+            has_store = true
+        }
+    }
+    (has_call, has_store, live_cnt)
+}
+
+/// Extract 28 pure structural Q10 features (`[-1024..=1024]`) for `CondBr(cond_id, t_blk, f_blk)`
+/// in block `bi` of function `f`. Zero function names, zero symbol hashes, zero app IDs.
+pub fn ml_extract_branch_features(
+    m: Module,
+    f: Func,
+    bi: u64,
+    cond_id: u32,
+    t_blk: u32,
+    f_blk: u32,
+    loop_depth: [u8],
+    blk_is_loop_hdr: [bool],
+    rpo_pos: [u32],
+    blk_reaches_trap_2: [bool],
+    blk_reaches_ret_2: [bool],
+) -> [i32; 28] {
+    let feats: [i32; 28] = [
+        0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    let cid = cond_id.to_u64()
+
+    // --- 1. Predicate kind (7 binary 0/1024) & 2. Operand shape (6 binary 0/1024) ---
+    let is_icmp = cid < n && f.ops[cid] == Op.ICmp && (f.aux[cid] >> 8) == 0
+    if is_icmp {
+        let pred = icmp_pred_from_u32(f.aux[cid] & 255)
+        match pred {
+            ICmpPred.Eq => { feats[0] = ML_Q_ONE }
+            ICmpPred.Ne => { feats[1] = ML_Q_ONE }
+            ICmpPred.Ult | ICmpPred.Ule => { feats[2] = ML_Q_ONE }
+            ICmpPred.Ugt | ICmpPred.Uge => { feats[3] = ML_Q_ONE }
+            ICmpPred.Slt | ICmpPred.Sle => { feats[4] = ML_Q_ONE }
+            ICmpPred.Sgt | ICmpPred.Sge => { feats[5] = ML_Q_ONE }
+        }
+        let lhs = f.arg0[cid].to_u64()
+        let rhs = f.arg1[cid].to_u64()
+        if rhs < n && f.ops[rhs] == Op.Const {
+            let cidx = f.arg0[rhs].to_u64()
+            if cidx < f.consts.len() {
+                let cv = f.consts[cidx]
+                if cv == 0 {
+                    feats[7] = ML_Q_ONE
+                } else if cv >= 1 && cv <= 64 {
+                    feats[8] = ML_Q_ONE
+                }
+            }
+        }
+        if lhs < n {
+            let lop = f.ops[lhs]
+            if lop == Op.Load { feats[9] = ML_Q_ONE }
+            if lop == Op.Call || lop == Op.IndirectCall || lop == Op.ExtractResult { feats[10] = ML_Q_ONE }
+            if lop == Op.Phi { feats[11] = ML_Q_ONE }
+            let lty = f.tys[lhs]
+            if lty == Ty.Bool || lty == Ty.I8 || lty == Ty.I16 { feats[12] = ML_Q_ONE }
+        }
+    } else {
+        feats[6] = ML_Q_ONE
+        if cid < n {
+            let cop = f.ops[cid]
+            if cop == Op.Load { feats[9] = ML_Q_ONE }
+            if cop == Op.Call || cop == Op.IndirectCall || cop == Op.ExtractResult { feats[10] = ML_Q_ONE }
+            if cop == Op.Phi { feats[11] = ML_Q_ONE }
+        }
+    }
+
+    // --- 3. Loop structure (5) ---
+    let tu = t_blk.to_u64()
+    let fu = f_blk.to_u64()
+    let d_src: u8 = if bi < loop_depth.len() { loop_depth[bi] } else { 0 }
+    let d_t: u8 = if tu < loop_depth.len() { loop_depth[tu] } else { 0 }
+    let d_f: u8 = if fu < loop_depth.len() { loop_depth[fu] } else { 0 }
+
+    let src_pos = if bi < rpo_pos.len() { rpo_pos[bi] } else { INVALID_ID }
+    let t_is_back = tu < blk_is_loop_hdr.len() && blk_is_loop_hdr[tu]
+        && src_pos != INVALID_ID && tu < rpo_pos.len() && rpo_pos[tu] != INVALID_ID && rpo_pos[tu] <= src_pos
+    let f_is_back = fu < blk_is_loop_hdr.len() && blk_is_loop_hdr[fu]
+        && src_pos != INVALID_ID && fu < rpo_pos.len() && rpo_pos[fu] != INVALID_ID && rpo_pos[fu] <= src_pos
+
+    if t_is_back { feats[13] = ML_Q_ONE }
+    if f_is_back { feats[14] = ML_Q_ONE }
+    if d_t < d_src { feats[15] = ML_Q_ONE }
+    if d_f < d_src { feats[16] = ML_Q_ONE }
+    let d_clamped: i32 = if d_src >= 4 { 4 } else { d_src.to_i32() }
+    feats[17] = d_clamped * 256
+
+    // --- 4. Target block structure (10) ---
+    if tu < blk_reaches_ret_2.len() && blk_reaches_ret_2[tu] { feats[18] = ML_Q_ONE }
+    if fu < blk_reaches_ret_2.len() && blk_reaches_ret_2[fu] { feats[19] = ML_Q_ONE }
+    if tu < nb && ml_block_direct_trap_or_cold(m, f, t_blk) { feats[20] = ML_Q_ONE }
+    if fu < nb && ml_block_direct_trap_or_cold(m, f, f_blk) { feats[21] = ML_Q_ONE }
+
+    let (t_call, t_store, t_insts) = ml_scan_target_block(m, f, t_blk)
+    let (f_call, f_store, f_insts) = ml_scan_target_block(m, f, f_blk)
+    if t_call { feats[22] = ML_Q_ONE }
+    if f_call { feats[23] = ML_Q_ONE }
+    if tu < blk_reaches_trap_2.len() && blk_reaches_trap_2[tu] { feats[24] = ML_Q_ONE }
+    if fu < blk_reaches_trap_2.len() && blk_reaches_trap_2[fu] { feats[25] = ML_Q_ONE }
+
+    let store_diff: i32 = (if t_store { ML_Q_ONE } else { 0 }) - (if f_store { ML_Q_ONE } else { 0 })
+    feats[26] = store_diff
+
+    let log_diff = (ml_log2_q10(t_insts) - ml_log2_q10(f_insts)) / 4
+    feats[27] = if log_diff > ML_Q_ONE {
+        ML_Q_ONE
+    } else if log_diff < -ML_Q_ONE {
+        -ML_Q_ONE
+    } else {
+        log_diff
+    }
+
+    feats
+}
+
+// ============================================================================
+// Pure-Integer Q10 Sigmoid LUT (65 entries over [-8.0, +8.0] in 0.25 steps)
+// ============================================================================
+
+/// `round(1024 / (1 + exp(-(-8.0 + 0.25 * k))))` for `k = 0..=64`.
+pub const ML_SIGMOID_LUT: [u16; 65] = [
+    0, 0, 1, 1, 1, 1, 2, 2,
+    2, 3, 4, 5, 7, 9, 11, 14,
+    18, 24, 30, 38, 49, 62, 78, 98,
+    122, 152, 187, 228, 275, 329, 387, 448,
+    512, 576, 637, 695, 749, 796, 837, 872,
+    902, 926, 946, 962, 975, 986, 994, 1000,
+    1006, 1010, 1013, 1015, 1017, 1019, 1020, 1021,
+    1022, 1022, 1022, 1023, 1023, 1023, 1023, 1024,
+    1024,
+]
+
+/// Pure-integer Q10 sigmoid mapping `logit_q10` (1024 == 1.0) to `0..=1024`.
+pub fn ml_sigmoid_q10(logit_q10: i64) -> u16 {
+    if logit_q10 <= -8192 { return 0 }
+    if logit_q10 >= 8192 { return 1024 }
+    let shifted: u64 = (logit_q10 + 8192).to_u64()
+    let idx: u64 = shifted >> 8
+    let rem: u64 = shifted & 255
+    let y0: u64 = ML_SIGMOID_LUT[idx].to_u64()
+    let y1: u64 = ML_SIGMOID_LUT[idx + 1].to_u64()
+    let y: u64 = y0 + (((y1 - y0) * rem + 128) >> 8)
+    y.to_u16()
+}
+
+// ============================================================================
+// Quantized Q10 2-Layer MLP Weights (28 -> 32 -> 16 -> 1)
+// Populated by `ml/train_branch_mlp.py` (trained on real 6-app dynamic counts)
+// ============================================================================
+
+// BEGIN GENERATED ML WEIGHTS
+pub const ML_W1: [i16; 896] = [
+    -58, -233, 202, 200, -51, 35, -99, 169, 94, -448, 256, 351, -199, 17, -354, -179,
+    88, -271, -102, 82, 42, 198, 206, -146, -28, 194, 15, -20, -26, -158, 247, -75,
+    212, 101, 86, 299, -68, -312, -435, -312, 389, 59, -94, -98, 188, 80, 282, -136,
+    -99, 91, -66, 128, -45, 111, -239, -16, -286, 215, -288, 175, -102, -80, 253, 253,
+    578, 158, 65, -210, 66, 127, -57, -114, -73, -345, 38, 467, 73, -53, -75, -273,
+    80, -26, -76, 538, 65, -432, 17, 45, 522, -199, 50, -90, 30, -99, -443, -128,
+    -249, -5, 144, 324, -149, 220, -115, 348, -128, -403, -36, 103, -195, -419, 534, 96,
+    144, -86, 209, -191, -282, 78, 144, -276, -362, 127, 130, 199, -114, -222, -213, 93,
+    -76, -620, -567, 65, 237, 117, -461, 71, 83, 1, 277, 565, 144, -57, -46, -48,
+    104, -54, -6, 225, 24, -66, -157, -178, 203, 30, -470, 539, -183, -33, -209, 145,
+    199, -104, 345, -226, 161, -132, 16, 326, -61, 263, -86, -96, 49, -28, -110, 211,
+    147, 71, 8, 236, 617, -31, 240, 134, 338, 37, 188, -410, -3, -24, 135, 170,
+    109, 20, -164, -116, -163, -196, 203, -187, 16, 89, 123, 360, -376, 101, 134, -245,
+    237, -58, 264, -180, -91, -124, -253, -94, 27, -105, 2, 35, -73, -126, -13, -423,
+    -102, -403, 369, 168, -203, 39, 126, 144, 422, 214, 221, 127, -342, 75, -163, -84,
+    -26, 176, -298, 414, 257, -168, 0, 282, 283, -238, -273, -178, 300, -239, -225, 85,
+    -15, 56, 30, 14, -264, -123, -229, 69, 3, 32, -31, 34, -194, -210, 96, 84,
+    -23, 8, 526, 255, -73, -12, 552, 150, -161, 437, -60, 26, -66, 28, -163, -439,
+    -150, 133, 132, 140, -13, 313, -190, 423, -101, 7, -644, 366, 116, -133, -98, 365,
+    3, -122, 304, 458, -192, -105, 86, 257, 308, -319, 122, 120, 30, -147, 336, -431,
+    189, 84, 409, -90, 359, -23, -427, 120, -311, 83, 404, 362, -311, 60, 155, -381,
+    50, -12, -15, 323, 27, 236, -396, 315, 423, -336, -96, 82, -353, -78, 175, -105,
+    -328, 381, -202, 390, -195, -272, 2, 188, 66, -192, 347, -649, -99, 132, -8, 197,
+    -207, 79, -14, 223, 65, -41, 304, 167, 117, -43, 59, 158, 102, 267, -343, 106,
+    -131, -70, -360, -355, -280, -76, -257, 667, -303, -94, 222, 14, 112, 160, 127, -82,
+    251, -95, -15, -56, 35, 180, 203, -266, -311, 8, -478, -326, 18, 265, -330, 190,
+    266, 308, -228, -110, -50, 100, -370, -323, 151, 32, 273, 524, -153, 317, 189, -338,
+    251, 32, -358, 113, -306, -431, -206, -154, 298, 57, 146, 315, 224, 120, -124, -127,
+    310, 16, -193, -380, -49, -1, 177, 92, -70, -312, -436, -45, 572, 230, 269, -180,
+    169, 285, 5, 89, 204, -124, 169, -232, 23, -124, 219, -271, -72, -309, -51, 749,
+    33, -64, -221, 107, -80, -209, -124, -290, 158, 285, -89, -113, -20, 579, 255, 125,
+    -130, -171, -255, 146, -88, -156, -509, 71, -252, -34, 293, 198, 241, 71, -343, -269,
+    98, -115, -112, -119, 176, -99, 287, 420, -168, -53, 145, 35, -21, -26, 365, -130,
+    -68, -80, -16, -238, 66, 22, -212, 117, 358, -173, -202, 67, -252, -244, 361, -207,
+    -516, 87, 62, 22, 39, 404, -249, 112, 238, 237, 12, -238, 80, 343, -392, -446,
+    290, -204, -35, -73, -59, 50, 15, -14, -47, 421, -11, -186, 94, -163, -205, -319,
+    319, 290, -508, 312, 46, 100, -176, -407, 15, 120, -476, 61, 16, 407, -187, 173,
+    -41, -4, -300, 24, -197, 226, 66, -289, -262, -67, 436, 101, -301, -145, -243, 170,
+    -156, 220, -181, 203, -128, 155, 1, -219, 51, 37, -111, 316, -8, -93, -77, 92,
+    -57, -261, 117, 268, 125, -244, 370, 403, 120, -505, -143, 100, -257, -66, -148, -87,
+    -207, -49, 352, 282, -25, -302, 23, -264, -78, 72, 594, 151, 407, 18, 261, -91,
+    -266, 403, 297, -144, -45, -141, -310, -76, 8, 219, -355, 258, 19, 140, 143, 160,
+    -397, -163, -148, 168, 627, -194, 164, 200, 374, 174, 108, -406, 177, -127, 70, 305,
+    152, -164, -212, 70, -158, 127, -141, -622, -195, 178, -241, 135, 558, -82, -212, -133,
+    -17, -315, 106, 81, -280, 342, -193, 140, -196, 340, 200, -301, -382, -13, 225, -418,
+    -122, -119, -803, -403, -278, -99, 44, 624, -182, -55, 37, -36, 187, -61, -28, -94,
+    177, 347, -337, -68, -101, 17, -81, -489, -363, -192, 378, -225, 145, 91, -331, 424,
+    340, 99, 143, 218, 71, -212, 96, 40, -329, 115, 69, 616, -324, -262, 267, 146,
+    68, -80, -24, 272, 115, 374, 61, -4, -32, 259, 179, -238, 11, 211, -33, 684,
+    -527, 73, 357, 112, 121, 8, -339, -400, -241, 266, -138, -593, 552, 112, 54, -86,
+    -224, 100, -192, 118, -3, -78, 83, -136, 88, -3, 126, 430, -432, 313, 299, 96,
+    -24, 22, -130, -404, -253, 418, -189, -189, -330, -268, -495, -163, -13, -524, 194, 29,
+    -435, -55, -255, 81, -250, 31, 426, -310, 144, -47, -117, -141, -217, 45, 399, 106,
+    -71, 2, -114, 155, 262, 52, 209, -489, 459, 475, -277, 11, 151, -104, -420, -77,
+    -43, -84, 185, -229, -320, 192, 211, 52, -49, -80, -497, 2, 205, -76, -59, -175,
+    318, 131, -412, -380, -42, 320, 469, -330, -179, -184, -186, -38, -222, -208, 109, 103,
+]
+pub const ML_B1: [i16; 32] = [
+    -42, 97, -225, -34, 82, 35, 113, -1, -28, 31, -23, -193, 15, 153, 125, -158,
+    -106, -56, -26, 36, 244, 153, -135, -119, -182, 125, -38, -96, -232, 107, -58, -77,
+]
+pub const ML_W2: [i16; 512] = [
+    -268, -120, -2, -179, -599, 211, 79, -227, 194, 229, 121, -171, 65, -312, -260, 425,
+    389, 39, 30, 119, 124, 105, 404, 282, 530, -344, -182, -690, -414, 140, 107, 245,
+    69, 4, -105, 294, -171, 161, 109, 105, -127, 189, -131, 14, 106, 212, 72, -134,
+    -101, -168, -130, -58, 193, 52, 46, 7, -21, -271, 122, 103, -40, -100, 36, -122,
+    -341, -200, 49, 44, -122, 67, 171, -157, 140, 188, 557, 59, -49, -97, -282, 251,
+    368, -36, 67, 285, 89, -8, 166, 120, 299, -189, -561, -252, -226, 60, 81, 270,
+    312, 216, 50, 372, -5, 8, 212, 281, 250, -369, -379, 519, 385, 117, 234, -409,
+    221, 91, 147, -278, -89, 257, -179, -359, -253, -728, 157, 672, 58, -51, 299, -316,
+    -389, -43, -1034, -260, -535, 440, 358, -310, 221, 484, 272, -406, 771, -415, -364, 519,
+    137, 718, 268, 414, -710, -319, 601, 333, 766, 416, -561, -383, -123, 792, -348, 416,
+    124, 257, 57, 277, 328, -62, 132, 233, 74, -96, -253, 262, 302, -40, 131, -251,
+    -204, -235, -255, -227, 222, 26, -264, -85, -346, -297, 218, 47, -5, -319, -117, -46,
+    38, 34, 188, 321, 443, -290, -452, 323, 204, -192, -140, 530, 536, -104, 410, 153,
+    -508, 163, -330, -229, 305, 426, -68, 13, -52, 153, 206, -9, 283, -439, 36, -316,
+    -66, -52, -48, -451, -184, 91, 216, -92, 67, -79, -74, -293, -102, 98, 50, 363,
+    170, -203, -65, 374, 106, -223, 47, 242, 216, 39, -110, 54, -258, 156, 15, 101,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    168, 95, 63, 262, 620, -328, 566, -43, -337, 209, 580, 455, 63, -501, 453, -236,
+    -637, -748, -106, -655, 219, 269, -265, -587, -360, -215, 373, -49, 694, -690, -944, 108,
+    385, 3, -100, 644, 14, 10, 410, -31, -529, 506, -572, -286, 279, -18, 169, -41,
+    44, -226, -343, -147, 422, 213, -313, -358, -180, -1096, 119, -259, 268, 284, -247, -871,
+    -193, -138, 134, -125, -257, 72, 11, -124, 47, 206, 240, 66, -166, -129, -233, 170,
+    121, 147, 103, 164, 25, -173, 89, 41, 104, 103, -127, -87, -399, -39, -58, 63,
+    306, -717, -236, -146, 67, 530, 56, -399, 770, 17, 415, -294, 3, -733, -63, 356,
+    -26, -106, 268, 14, -432, -477, 119, 361, -45, 395, -79, 509, -20, 136, -196, -84,
+    44, -142, 262, -291, -197, -62, -221, -425, 2, -173, 300, -314, -833, 238, 121, 101,
+    77, -368, 297, 364, 102, -19, -121, 370, 34, -17, 158, 232, -661, -52, 28, -158,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    203, 64, -10, 65, 240, 250, -9, 186, -265, 304, 69, -187, 217, 70, 288, 76,
+    184, -441, -433, -245, -131, -63, -257, -142, -229, 17, 163, 41, 108, -166, -239, -18,
+]
+pub const ML_B2: [i16; 16] = [
+    188, -89, -5, 1, -24, 200, 149, 174, -71, 201, 13, 93, -55, 216, -14, 13,
+]
+pub const ML_W3: [i16; 16] = [
+    -1441, 679, -1168, 1524, -2532, 1027, 1415, -859, 0, 2389, 2135, -774, -1868, -1386, 0, 1041,
+]
+pub const ML_B3: i16 = -101
+// END GENERATED ML WEIGHTS
+
+/// Exact floor division by 1024 (`acc >> 10` in Python) for any signed `i64`.
+priv fn ml_rshift10_floor(acc: i64) -> i64 {
+    if acc >= 0 {
+        acc >> 10
+    } else {
+        -((-acc + 1023) >> 10)
+    }
+}
+
+/// Predict branch-taken probability in Q10 (`0..=1024`, where `512` = 50% taken)
+/// using a pure-integer `i64` 2-layer MLP (`28 -> 32 -> 16 -> 1`, ReLU + table sigmoid).
+pub fn ml_predict_branch_prob_q10(feats: [i32; 28]) -> u16 {
+    let h1: [i64; 32] = [0; 32]
+    for j in 0u64..32 {
+        let acc: i64 = ML_B1[j].to_i64() * 1024
+        let row = j * 28
+        for i in 0u64..28 {
+            acc += ML_W1[row + i].to_i64() * feats[i].to_i64()
+        }
+        h1[j] = if acc > 0 { acc >> 10 } else { 0 }
+    }
+
+    let h2: [i64; 16] = [0; 16]
+    for j in 0u64..16 {
+        let acc: i64 = ML_B2[j].to_i64() * 1024
+        let row = j * 32
+        for i in 0u64..32 {
+            acc += ML_W2[row + i].to_i64() * h1[i]
+        }
+        h2[j] = if acc > 0 { acc >> 10 } else { 0 }
+    }
+
+    let out_acc: i64 = ML_B3.to_i64() * 1024
+    for j in 0u64..16 {
+        out_acc += ML_W3[j].to_i64() * h2[j]
+    }
+    let logit_q10 = ml_rshift10_floor(out_acc)
+    ml_sigmoid_q10(logit_q10)
+}
+
+// ============================================================================
+// High-Confidence ML Cold-Block & Preferred-Successor Prediction
+// ============================================================================
+
+/// Compute `(ml_pref_succ, ml_cold_blk)` for every reachable block in `f`:
+/// - `ml_pref_succ[bi]` is the ML-preferred fallthrough target (`INVALID_ID` if unconfident or
+///   already governed by explicit `!prof` / static cold-trap targets).
+/// - `ml_cold_blk[bi]` marks high-confidence ML-predicted cold single-predecessor targets
+///   (`p_q10 <= 64` or `p_q10 >= 960`) and their exclusively-dominated descendants.
+pub fn ml_predict_func_layout_hints(
+    m: Module,
+    f: Func,
+    dfs_rpo: [u32],
+    visited: [bool],
+    succs_cache: [Vec<u32>],
+    pred_cnt: [u32],
+    blk_loop_depth: [u8],
+    is_loop_hdr: [bool],
+    is_cold_blk: [bool],
+) -> (Vec<u32>, Vec<bool>) {
+    let nb = f.blocks.len()
+    let pref_succ = Vec.filled<u32>(nb, INVALID_ID)
+    let ml_cold = Vec.filled<bool>(nb, false)
+    if f.is_cold || nb <= 1 || dfs_rpo.is_empty() {
+        return (pref_succ, ml_cold)
+    }
+
+    let rpo_pos = Vec.filled<u32>(nb, INVALID_ID)
+    for ri in 0..dfs_rpo.len() {
+        rpo_pos[dfs_rpo[ri].to_u64()] = ri.to_u32()
+    }
+    let (trap2, ret2) = ml_compute_cfg_aux(m, f, succs_cache)
+
+    let any_cold = false
+    for ri in 0..dfs_rpo.len() {
+        let bi = dfs_rpo[ri].to_u64()
+        if is_cold_blk[bi] { continue }
+        let b = f.blocks[bi]
+        if b.inst_len == 0 { continue }
+        let term = (b.inst_start + b.inst_len - 1).to_u64()
+        if f.ops[term] != Op.CondBr { continue }
+        let cond_id = f.arg0[term]
+        let t_blk = f.arg1[term]
+        let f_blk = f.aux[term]
+        let tu = t_blk.to_u64()
+        let fu = f_blk.to_u64()
+        if t_blk == f_blk || tu >= nb || fu >= nb { continue }
+        // Respect explicit `!prof` weights and static cold/trap targets!
+        if f.blocks[tu].is_cold || f.blocks[fu].is_cold || is_cold_blk[tu] || is_cold_blk[fu] {
+            continue
+        }
+
+        let feats = ml_extract_branch_features(
+            m,
+            f,
+            bi,
+            cond_id,
+            t_blk,
+            f_blk,
+            blk_loop_depth,
+            is_loop_hdr,
+            rpo_pos.view_of(),
+            trap2.view_of(),
+            ret2.view_of(),
+        )
+        let p_q10 = ml_predict_branch_prob_q10(feats)
+        if p_q10 >= ML_PROB_HOT_TAKEN_Q10 {
+            pref_succ[bi] = t_blk
+            if p_q10 >= ML_PROB_COLD_FALL_Q10 && fu != 0 && pred_cnt[fu] == 1 && !is_loop_hdr[fu] && blk_loop_depth[fu] <= blk_loop_depth[bi] {
+                ml_cold[fu] = true
+                any_cold = true
+            }
+        } else if p_q10 <= ML_PROB_HOT_FALL_Q10 {
+            pref_succ[bi] = f_blk
+            if p_q10 <= ML_PROB_COLD_TAKEN_Q10 && tu != 0 && pred_cnt[tu] == 1 && !is_loop_hdr[tu] && blk_loop_depth[tu] <= blk_loop_depth[bi] {
+                ml_cold[tu] = true
+                any_cold = true
+            }
+        }
+    }
+
+    // Forward-propagate ML coldness to exclusively-dominated descendants.
+    if any_cold {
+        let pred_cold = Vec.filled<u32>(nb, 0)
+        let changed = true
+        while changed {
+            changed = false
+            for ri in 0..dfs_rpo.len() {
+                pred_cold[dfs_rpo[ri].to_u64()] = 0
+            }
+            for ri in 0..dfs_rpo.len() {
+                let u = dfs_rpo[ri].to_u64()
+                if !is_cold_blk[u] && !ml_cold[u] { continue }
+                let sc = succs_cache[u]
+                for si in 0..sc.len() {
+                    let v = sc[si].to_u64()
+                    if v < nb && visited[v] {
+                        pred_cold[v] += 1
+                    }
+                }
+            }
+            for ri in 0..dfs_rpo.len() {
+                let bi = dfs_rpo[ri].to_u64()
+                if bi != 0 && !is_cold_blk[bi] && !ml_cold[bi] && pred_cnt[bi] > 0 && pred_cold[bi] == pred_cnt[bi] {
+                    ml_cold[bi] = true
+                    changed = true
+                }
+            }
+        }
+    }
+
+    (pref_succ, ml_cold)
+}
+
+/// Convenience wrapper for ThinLTO Step 6: compute ML-predicted cold blocks for `f`.
+pub fn ml_compute_cold_blocks(m: Module, f: Func, static_cold: [bool]) -> Vec<bool> {
+    let nb = f.blocks.len()
+    if f.is_cold || nb <= 1 {
+        return Vec.filled<bool>(nb, false)
+    }
+    let norm_static_cold = Vec.filled<bool>(nb, false)
+    let copy_n = if static_cold.len() < nb { static_cold.len() } else { nb }
+    for bi in 0..copy_n {
+        norm_static_cold[bi] = static_cold[bi]
+    }
+    let (rpo, visited, succs_cache, _rpo_pos, loop_depth, is_hdr, _trap2, _ret2) = ml_compute_func_cfg_info(m, f)
+    let pred_cnt = Vec.filled<u32>(nb, 0)
+    for ri in 0..rpo.len() {
+        let u = rpo[ri].to_u64()
+        let sc = succs_cache[u]
+        for si in 0..sc.len() {
+            let v = sc[si].to_u64()
+            if v < nb && visited[v] {
+                pred_cnt[v] += 1
+            }
+        }
+    }
+    let (_pref, ml_cold) = ml_predict_func_layout_hints(
+        m,
+        f,
+        rpo.view_of(),
+        visited.view_of(),
+        succs_cache.view_of(),
+        pred_cnt.view_of(),
+        loop_depth.view_of(),
+        is_hdr.view_of(),
+        norm_static_cold.view_of(),
+    )
+    ml_cold
+}

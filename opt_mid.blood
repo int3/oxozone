@@ -21219,3 +21219,208 @@ pub fn opt_run_agg_proj_module(mut m: Module, mut stats: OptStats) -> bool {
     }
     any_changed
 }
+
+// ============================================================================
+// Wave I3 Offline Branch-Profile Instrumentation (`--instrument-branches`)
+// ============================================================================
+
+/// Append one compact JSONL branch-metadata record `{"id":<bid>,"c":<cold>,"f":[...]}\n`
+/// to `out`. Pure integer formatting; zero floating-point math.
+priv fn opt_append_branch_meta_line(mut out: std.bytes.Bytes, bid: u64, cold_hint: u8, feats: [i32; 28]) {
+    out.push_str("{\"id\":")
+    out.push_u64(bid)
+    out.push_str(",\"c\":")
+    out.push_u64(cold_hint.to_u64())
+    out.push_str(",\"f\":[")
+    for i in 0u64..28 {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(feats[i].to_i64())
+    }
+    out.push_str("]}\n")
+}
+
+/// Instrument every reachable `Op.CondBr` in every non-cold, non-AvailableExternally function
+/// of `m` with a call `call void @__ozo_prof_hit(i64 bid, i64 zext_cond)`, appending exact
+/// 28-feature structural metadata records to `meta_out`.
+///
+/// Resets Wave I1 calling-convention contracts (`cc_contract = CC_STANDARD`) across the module
+/// so inserting C ABI instrumentation calls never violates `CC_LEAF_NARROW` or `CC_PRESERVE_MOST`.
+pub fn opt_instrument_module_branches(mut m: Module, mut meta_out: std.bytes.Bytes) {
+    // Reset any Wave I1 contracts so inserting C ABI calls is always 100% ABI-sound.
+    for si in 0..m.sigs.len() {
+        m.sigs[si].cc_contract = CC_STANDARD
+    }
+    for fi in 0..m.funcs.len() {
+        m.funcs[fi].cc_contract = CC_STANDARD
+    }
+
+    // Find or register external C ABI signature: `void __ozo_prof_hit(i64, i64)`.
+    // Only reuse an existing Sig if its exact C ABI signature matches `(I64, I64) -> Void`.
+    let prof_sig_id: u32 = INVALID_ID
+    for si in 0..m.sigs.len() {
+        let s = m.sigs[si]
+        if s.name == "__ozo_prof_hit"
+            && s.ret_tys.is_empty()
+            && s.param_tys.len() == 2
+            && s.param_tys[0] == Ty.I64
+            && s.param_tys[1] == Ty.I64
+            && !s.is_fastcc
+            && !s.is_vararg
+            && s.sret_size == 0
+        {
+            prof_sig_id = si.to_u32()
+            break
+        }
+    }
+    if prof_sig_id == INVALID_ID {
+        let s = sig_new("__ozo_prof_hit")
+        s.param_tys.push(Ty.I64)
+        s.param_tys.push(Ty.I64)
+        s.param_ext.push(EXT_NONE)
+        s.param_ext.push(EXT_NONE)
+        s.is_fastcc = false
+        s.effects = EFF_READS_MEM | EFF_WRITES_MEM | EFF_IO_SYNC
+        s.cc_contract = CC_STANDARD
+        prof_sig_id = m.sigs.len().to_u32()
+        m.sigs.push(move s)
+    }
+
+    let nf = m.funcs.len()
+    for fi in 0..nf {
+        if m.funcs[fi].linkage == Linkage.AvailableExternally || m.funcs[fi].is_cold {
+            continue
+        }
+        if m.funcs[fi].name == "__ozo_prof_hit" || m.funcs[fi].blocks.is_empty() {
+            continue
+        }
+        let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+        let has_condbr = for idx in 0..f.ops.len() {
+            if f.ops[idx] == Op.CondBr && (f.flags[idx] & INST_DEAD) == 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_condbr {
+            m.funcs[fi] = f
+            continue
+        }
+
+        let (_rpo, visited, _succs, rpo_pos, loop_depth, is_hdr, trap2, ret2) = ml_compute_func_cfg_info(m, f)
+        let nb = f.blocks.len()
+        let blk_insts: Vec<Vec<u32>> = Vec.with_capacity(nb)
+        let blk_keep = Vec.filled<u8>(nb, 1)
+        let any_inst = false
+
+        for bi in 0..nb {
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            let list: Vec<u32> = Vec.with_capacity(b.inst_len.to_u64() + 4)
+            let is_target_condbr = visited[bi] && b.inst_len > 0 && f.ops[end - 1] == Op.CondBr
+            if is_target_condbr {
+                let term = end - 1
+                for idx in start..term {
+                    list.push(idx.to_u32())
+                }
+                let cond_id = f.arg0[term]
+                let t_blk = f.arg1[term]
+                let f_blk = f.aux[term]
+                let tu = t_blk.to_u64()
+                let fu = f_blk.to_u64()
+                let bid = ml_hash_branch_id(f.name, bi)
+                let feats = ml_extract_branch_features(
+                    m,
+                    f,
+                    bi,
+                    cond_id,
+                    t_blk,
+                    f_blk,
+                    loop_depth.view_of(),
+                    is_hdr.view_of(),
+                    rpo_pos.view_of(),
+                    trap2.view_of(),
+                    ret2.view_of(),
+                )
+                let cold_hint: u8 = if (tu < nb && (f.blocks[tu].is_cold || ml_block_direct_trap_or_cold(m, f, t_blk)))
+                    || (fu < nb && (f.blocks[fu].is_cold || ml_block_direct_trap_or_cold(m, f, f_blk)))
+                {
+                    1
+                } else {
+                    0
+                }
+                opt_append_branch_meta_line(mut meta_out, bid, cold_hint, feats)
+
+                // Emit `bid_inst = Const(I64, bid)`
+                let cidx = func_add_const(mut f, bid)
+                let bid_inst = f.ops.len().to_u32()
+                f.ops.push(Op.Const)
+                f.tys.push(Ty.I64)
+                f.flags.push(INST_NONE)
+                f.inst_block.push(bi.to_u32())
+                f.arg0.push(cidx)
+                f.arg1.push(INVALID_ID)
+                f.aux.push(INVALID_ID)
+                f.regions.push(REGION_GLOBAL)
+                f.scopes.push(alias_scope_empty())
+                f.facts.push(value_fact_none())
+                list.push(bid_inst)
+
+                // Emit `cond_i64 = ZExt(cond_id -> I64)` (or reuse if already I64)
+                let cond_i64: u32 = if f.tys[cond_id.to_u64()] == Ty.I64 {
+                    cond_id
+                } else {
+                    let sbits = ty_bit_width(f.tys[cond_id.to_u64()]).to_u32()
+                    let z_id = f.ops.len().to_u32()
+                    f.ops.push(Op.ZExt)
+                    f.tys.push(Ty.I64)
+                    f.flags.push(INST_NONE)
+                    f.inst_block.push(bi.to_u32())
+                    f.arg0.push(cond_id)
+                    f.arg1.push(INVALID_ID)
+                    f.aux.push(sbits | (64u32 << 8))
+                    f.regions.push(REGION_GLOBAL)
+                    f.scopes.push(alias_scope_empty())
+                    f.facts.push(value_fact_none())
+                    list.push(z_id)
+                    z_id
+                }
+
+                // Emit `call void @__ozo_prof_hit(bid_inst, cond_i64)`
+                let ax_off = f.aux_pool.len().to_u32()
+                f.aux_pool.push(bid_inst)
+                f.aux_pool.push(cond_i64)
+                let call_inst = f.ops.len().to_u32()
+                f.ops.push(Op.Call)
+                f.tys.push(Ty.Void)
+                f.flags.push(INST_NOTAIL)
+                f.inst_block.push(bi.to_u32())
+                f.arg0.push(prof_sig_id)
+                f.arg1.push(2)
+                f.aux.push(ax_off)
+                f.regions.push(REGION_GLOBAL)
+                f.scopes.push(alias_scope_empty())
+                f.facts.push(value_fact_none())
+                list.push(call_inst)
+
+                list.push(term.to_u32())
+                any_inst = true
+            } else {
+                for idx in start..end {
+                    list.push(idx.to_u32())
+                }
+            }
+            blk_insts.push(move list)
+        }
+
+        if any_inst {
+            let new_n = f.ops.len()
+            let val_fwd: Vec<u32> = Vec.with_capacity(new_n)
+            for k in 0..new_n {
+                val_fwd.push(k.to_u32())
+            }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        }
+        m.funcs[fi] = f
+    }
+}

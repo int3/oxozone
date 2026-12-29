@@ -1368,6 +1368,7 @@ priv fn lto_phase2_one(
     opt_level: u8,
     need_unit: bool,
     copts: CompileOpts,
+    instrument_dir: str,
 ) needs { std.sys.Fs } {
     if opt_level > 0 {
         let (st, cross_inlines) = optimize_module_thin_lto(
@@ -1382,6 +1383,21 @@ priv fn lto_phase2_one(
         )
         work.out_inlines = cross_inlines
         work.out_call_slots_elided = st.call_slots_elided
+    }
+
+    if !instrument_dir.is_empty() {
+        let meta_buf = std.bytes.Bytes.new()
+        opt_instrument_module_branches(mut work.m, mut meta_buf)
+        if !meta_buf.is_empty() {
+            let meta_path = std.path.join(instrument_dir, "shard_${work.uid}.jsonl")
+            std.sys.Fs.write_atomic(meta_path, meta_buf.view_of()) catch {
+                std.sys.IoError { .. } => {
+                    work.m = module_new()
+                    work.out_err = "oxozone: failed to write ${meta_path}"
+                    return
+                }
+            }
+        }
     }
 
     let cu = match compile_module_to_compiled_unit_checked(work.m, work.uid, work.path, copts) {
@@ -1426,6 +1442,7 @@ priv fn lto_thin_compile_to_units(
     workers: u64,
     need_units: bool,
     copts: CompileOpts,
+    instrument_dir: str,
 ) -> (Vec<CompiledUnit>, LtoStats) needs { std.sys.Fs, std.tasks.Tasks } fails { LtoError } {
     let stats = lto_stats_new()
     let n_shards = modules.len()
@@ -2071,9 +2088,12 @@ priv fn lto_thin_compile_to_units(
     // (now that `is_noreturn`/`is_cold`/`effects` have been propagated onto every module's Sigs!).
     let has_tiny_wrapper_caller = Vec.filled<bool>(num_gfns, false)
     let fn_cold_blks: Vec<Vec<bool>> = Vec.with_capacity(num_gfns)
+    let fn_ml_cold_blks: Vec<Vec<bool>> = Vec.with_capacity(num_gfns)
+    let fn_ml_cold_done = Vec.filled<bool>(num_gfns, false)
     for gid in 0..num_gfns {
         if !fns[gid].live {
             fn_cold_blks.push([])
+            fn_ml_cold_blks.push([])
             continue
         }
         let uid = fns[gid].uid.to_u64()
@@ -2083,6 +2103,7 @@ priv fn lto_thin_compile_to_units(
         let cb = opt_compute_cold_blocks(m, f)
         fns[gid].cost = opt_compute_func_cost_with_cold(m, f, cb.view_of())
         fn_cold_blks.push(move cb)
+        fn_ml_cold_blks.push([])
     }
     for gid in 0..num_gfns {
         if !fns[gid].live {
@@ -2186,6 +2207,8 @@ priv fn lto_thin_compile_to_units(
                 let cb_new = opt_compute_cold_blocks(modules[uid], f)
                 fns[gid].cost = opt_compute_func_cost_with_cold(modules[uid], f, cb_new.view_of())
                 fn_cold_blks[gid] = move cb_new
+                fn_ml_cold_blks[gid] = []
+                fn_ml_cold_done[gid] = false
                 let (_eff, loc_leaf, loc_ncc) = lto_func_local_effects(
                     modules[uid],
                     f,
@@ -2395,6 +2418,16 @@ priv fn lto_thin_compile_to_units(
                     continue
                 }
             }
+            if copts.ml_branch && !(c_sz <= 24 && (c_cost.is_pure_leaf || cinfo.is_alwaysinline)) {
+                if !fn_ml_cold_done[pi] {
+                    fn_ml_cold_done[pi] = true
+                    fn_ml_cold_blks[pi] = ml_compute_cold_blocks(caller_m_ref, caller_f_ref, caller_cold.view_of())
+                }
+                let caller_ml_cold = fn_ml_cold_blks[pi]
+                if cbi < caller_ml_cold.len() && caller_ml_cold[cbi] {
+                    continue
+                }
+            }
             if !lto_callsite_abi_compatible(
                 caller_m_ref,
                 caller_f_ref,
@@ -2531,6 +2564,17 @@ priv fn lto_thin_compile_to_units(
                 // G3a: NEVER inline into cold blocks unless callee is <= 6 pure 0-call leaf!
                 if site_cold && !(c_sz <= 6 && c_cost.is_pure_leaf) {
                     continue
+                }
+                // Wave I3: Do not waste ThinLTO clone budget cloning medium/large callees into ML-predicted cold blocks!
+                if copts.ml_branch && !(c_sz <= 24 && (c_cost.is_pure_leaf || cinfo.is_alwaysinline)) {
+                    if !fn_ml_cold_done[caller_gid] {
+                        fn_ml_cold_done[caller_gid] = true
+                        fn_ml_cold_blks[caller_gid] = ml_compute_cold_blocks(dst_m, pf, caller_cold_blks.view_of())
+                    }
+                    let caller_ml_cold_blks = fn_ml_cold_blks[caller_gid]
+                    if blk_i < caller_ml_cold_blks.len() && caller_ml_cold_blks[blk_i] {
+                        continue
+                    }
                 }
                 if pinfo.in_recursive_scc && cinfo.alloca_bytes > 256 {
                     continue
@@ -3236,6 +3280,8 @@ priv fn lto_thin_compile_to_units(
                             fns[new_adj[hi].to_u64()].distinct_callers += 1
                         }
                         fn_cold_blks.push(move nf_cb)
+                        fn_ml_cold_blks.push([])
+                        fn_ml_cold_done.push(false)
                         no_clone_export.push(false)
                         same_shard_move.push(0)
                         move_target_of.push(INVALID_ID)
@@ -3403,6 +3449,8 @@ priv fn lto_thin_compile_to_units(
                                 fns[new_adj[hi].to_u64()].distinct_callers += 1
                             }
                             fn_cold_blks.push(move nf_cb)
+                            fn_ml_cold_blks.push([])
+                            fn_ml_cold_done.push(false)
                             no_clone_export.push(false)
                             same_shard_move.push(0)
                             move_target_of.push(INVALID_ID)
@@ -3498,7 +3546,7 @@ priv fn lto_thin_compile_to_units(
     // Assign pre-codegen register-preservation contracts (`CC_LEAF_NARROW` / `CC_PRESERVE_MOST`)
     // deterministically BEFORE Step 7 promotions & Phase 2 parallel codegen so all shards
     // compile 100% in parallel and agree on every caller/callee ABI contract!
-    if opt_level >= 1 {
+    if opt_level >= 1 && instrument_dir.is_empty() {
         let is_closed_world = env is .ClosedExecutable
         let all_tls_raw: Set<str> = Set.new()
         for uid in 0..n_shards {
@@ -4142,11 +4190,11 @@ priv fn lto_thin_compile_to_units(
 
     if workers <= 1 || n_shards <= 1 {
         for slot in 0..n_shards {
-            lto_phase2_one(mut work_items[slot], opt_level, need_units, copts)
+            lto_phase2_one(mut work_items[slot], opt_level, need_units, copts, instrument_dir)
         }
     } else {
         std.tasks.par_for_chunks_mut(mut work_items, 1) { _slot, mut chunk =>
-            lto_phase2_one(mut chunk[0], opt_level, need_units, copts)
+            lto_phase2_one(mut chunk[0], opt_level, need_units, copts, instrument_dir)
         }
     }
 
@@ -4202,7 +4250,7 @@ priv fn lto_thin_compile_to_units(
 /// Run Zero-Bitcode ThinLTO across pre-parsed `modules` (`uid = 0..N`), returning
 /// `(merged_macho_bytes, stats)`. When `need_merged_obj == false` (pure `--emit-objs`),
 /// `merged_macho_bytes` is empty.
-pub fn lto_thin_compile_modules_with_opts(
+pub fn lto_thin_compile_modules_with_opts_and_inst(
     mut modules: Vec<Module>,
     paths: [str],
     emit_obj_paths: [str],
@@ -4211,6 +4259,7 @@ pub fn lto_thin_compile_modules_with_opts(
     workers: u64,
     need_merged_obj: bool,
     copts: CompileOpts,
+    instrument_dir: str,
 ) -> (Vec<u8>, LtoStats) needs { std.sys.Fs, std.tasks.Tasks } fails { LtoError } {
     let (units, stats) = lto_thin_compile_to_units(
         mut modules,
@@ -4221,6 +4270,7 @@ pub fn lto_thin_compile_modules_with_opts(
         workers,
         need_merged_obj,
         copts,
+        instrument_dir,
     )?
     if !need_merged_obj {
         return ([], stats)
@@ -4234,6 +4284,29 @@ pub fn lto_thin_compile_modules_with_opts(
     let t_m1 = std.perf.now_ns()
     stats.merge_ns = t_m1 - t_m0
     (merged_bytes, stats)
+}
+
+pub fn lto_thin_compile_modules_with_opts(
+    mut modules: Vec<Module>,
+    paths: [str],
+    emit_obj_paths: [str],
+    env: LinkEnvironment,
+    opt_level: u8,
+    workers: u64,
+    need_merged_obj: bool,
+    copts: CompileOpts,
+) -> (Vec<u8>, LtoStats) needs { std.sys.Fs, std.tasks.Tasks } fails { LtoError } {
+    lto_thin_compile_modules_with_opts_and_inst(
+        mut modules,
+        paths,
+        emit_obj_paths,
+        env,
+        opt_level,
+        workers,
+        need_merged_obj,
+        copts,
+        "",
+    )?
 }
 
 pub fn lto_thin_compile_modules(
@@ -4295,7 +4368,8 @@ pub fn lto_thin_batch_run(
 
     let merged_bytes: Vec<u8> = []
     let stats = lto_stats_new()
-    let copts = CompileOpts { verify_alloc: cfg.verify_alloc, stress_regs: cfg.stress_regs }
+    let copts = CompileOpts { verify_alloc: cfg.verify_alloc, stress_regs: cfg.stress_regs, ml_branch: cfg.ml_branch }
+    let inst_dir = cfg.instrument_branches_path.clone()
 
     if try_direct_exe {
         let (units, st) = lto_thin_compile_to_units(
@@ -4307,6 +4381,7 @@ pub fn lto_thin_batch_run(
             workers,
             need_units,
             copts,
+            inst_dir,
         ) catch {
             LtoError { message } => {
                 std.sys.Stdio.eprintln(message)
@@ -4365,7 +4440,7 @@ pub fn lto_thin_batch_run(
             }
         }
     } else {
-        let (mbytes, st) = lto_thin_compile_modules_with_opts(
+        let (mbytes, st) = lto_thin_compile_modules_with_opts_and_inst(
             mut modules,
             ll_paths,
             emit_obj_paths,
@@ -4374,6 +4449,7 @@ pub fn lto_thin_batch_run(
             workers,
             need_units,
             copts,
+            inst_dir,
         ) catch {
             LtoError { message } => {
                 std.sys.Stdio.eprintln(message)
