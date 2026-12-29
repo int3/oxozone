@@ -95,16 +95,43 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
 /// `optimize_module_thin_lto`, and `optimize_func`, NOT ThinLTO Phase 1.5 `opt_preopt_func_light`).
 priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats) {
     let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-    run_super_pass(m, mut f, max_rounds, mut stats)
+    let last_changed = run_super_pass(m, mut f, max_rounds, mut stats)
     if level >= 2 && f.has_loops {
         let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
         if loop_changed {
-            run_super_pass(m, mut f, 2, mut stats)
+            last_changed = run_super_pass(m, mut f, 2, mut stats)
         }
+    }
+    if last_changed {
+        run_terminal_const_cleanup(m, mut f, mut stats)
     }
     let _ = erase_assumes_and_dce(m, mut f, mut stats)
     let _ = compact_slots(mut f)
     let _ = promote_sibling_tail_calls(m, mut f, mut stats)
+}
+
+/// Terminal constant cleanup after the final super-pass round when it stopped before fixpoint:
+/// collapses constant `Select`/`Trunc`/`ZExt`/`SExt`/`ICmp`/bitwise/`CondBr` chains and prunes
+/// dead blocks/edges without running `try_if_convert` (so no new `Select`s are created).
+priv fn run_terminal_const_cleanup(m: Module, mut f: Func, mut stats: OptStats) {
+    if f.blocks.is_empty() || f.ops.is_empty() {
+        return
+    }
+    for _round in 0..2 {
+        let changed = false
+        if run_sccp(m, mut f, mut stats) {
+            changed = true
+        }
+        if run_cfg_cleanup_impl(mut f, false, mut stats) {
+            changed = true
+        }
+        if run_dce(m, mut f, mut stats) {
+            changed = true
+        }
+        if !changed {
+            break
+        }
+    }
 }
 
 /// Lightweight pre-optimization for ThinLTO Phase 1.5 candidate export helpers:
@@ -117,7 +144,7 @@ pub fn opt_preopt_func_light(m: Module, mut f: Func) {
     }
     let _ = run_cfg_cleanup(mut f, mut stats)
     let _ = run_dce(m, mut f, mut stats)
-    run_super_pass(m, mut f, 1, mut stats)
+    let _ = run_super_pass(m, mut f, 1, mut stats)
     let _ = compact_slots(mut f)
 }
 
@@ -717,7 +744,7 @@ priv fn inst_can_dce(m: Module, f: Func, idx: u64) -> bool {
         if pop == Op.PtrAdd && f.ops[f.arg0[p].to_u64()] == Op.SlotAddr {
             return true
         }
-        if (f.flags[idx] & INST_INVARIANT) != 0 {
+        if (f.flags[idx] & (INST_INVARIANT | INST_SAFE_DCE_LOAD)) != 0 {
             return true
         }
         return false
@@ -2603,18 +2630,29 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                         if ns_f - s_base_off < lim { lim = ns_f - s_base_off }
                     }
                     let rem = lim - cur
-                    if rem >= 8 && (cur % 8) == 0 {
-                        chosen_lty = Ty.I64
-                        chosen_sty = Ty.I64
-                        chosen_sz = 8
-                    } else if rem >= 4 && (cur % 4) == 0 {
-                        chosen_lty = Ty.I32
-                        chosen_sty = Ty.I32
-                        chosen_sz = 4
-                    } else if rem >= 2 && (cur % 2) == 0 {
+                    // Align using the aligned slot's absolute offset (`d_base_off + cur`, or
+                    // `s_base_off + cur`) before taking wider chunks so padding after a 1B tag
+                    // (Option<i64> 16B: 1+1+2+4+8) or a copy starting at slot offset +4 never
+                    // straddles an 8B boundary like +8.
+                    let align_off: u32 = if d_sid != INVALID_ID && d_al_base >= 2 {
+                        d_base_off + cur
+                    } else if s_sid != INVALID_ID && s_al_base >= 2 {
+                        s_base_off + cur
+                    } else {
+                        cur
+                    }
+                    if (align_off % 2) != 0 {
+                        chosen_lty = Ty.I8
+                        chosen_sty = Ty.I8
+                        chosen_sz = 1
+                    } else if (align_off % 4) != 0 && rem >= 2 {
                         chosen_lty = Ty.I16
                         chosen_sty = Ty.I16
                         chosen_sz = 2
+                    } else if (align_off % 8) != 0 && rem >= 4 {
+                        chosen_lty = Ty.I32
+                        chosen_sty = Ty.I32
+                        chosen_sz = 4
                     } else if rem >= 8 {
                         chosen_lty = Ty.I64
                         chosen_sty = Ty.I64
@@ -2660,6 +2698,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 let lal = memcpy_align_at(s_al_base, s_base_off + rel, sz)
                 let ld = raw_emit(mut f, b_u32, Op.Load, lty, sp, lal, INVALID_ID)
                 f.regions[ld.to_u64()] = s_reg
+                f.flags[ld.to_u64()] = INST_SAFE_DCE_LOAD
                 new_blk_insts[bi].push(ld)
                 let conv = memcpy_convert_scalar(mut f, b_u32, ld, lty, sty, mut new_blk_insts[bi])
                 loaded_vals.push(conv)
@@ -5566,13 +5605,17 @@ priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
 // Phase 3: Fused Click-Cooper Middle-End Super-Pass
 // ============================================================================
 
-priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptStats) {
+priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptStats) -> bool {
     if f.blocks.is_empty() || f.ops.is_empty() {
-        return
+        return false
     }
+    let last_changed = false
     for _round in 0..max_rounds {
         let changed = false
         if run_sccp(m, mut f, mut stats) {
+            changed = true
+        }
+        if run_tls_cse(mut f, mut stats) {
             changed = true
         }
         if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
@@ -5596,10 +5639,295 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         if run_cfg_cleanup(mut f, mut stats) {
             changed = true
         }
+        last_changed = changed
         if !changed {
             break
         }
     }
+    last_changed
+}
+
+/// Fail-closed allowlist: returns true iff `op` (and its `ArchIntr` if `Op.Intr`) is guaranteed
+/// never to suspend or migrate a Blood task across OS threads (preserving cached TLS addresses).
+/// Any call, `Op.FRem`, `Op.TlsAddr`, trapping/unknown intrinsic, or future op defaults to `false`.
+priv fn tls_cse_op_preserves_cache(f: Func, idx: u64) -> bool {
+    let op = f.ops[idx]
+    match op {
+        Op.Const
+        | Op.FConst
+        | Op.VConst
+        | Op.Param
+        | Op.SlotAddr
+        | Op.GlobalAddr
+        | Op.Add
+        | Op.Sub
+        | Op.Mul
+        | Op.UMulHi
+        | Op.SMulHi
+        | Op.UDiv
+        | Op.SDiv
+        | Op.URem
+        | Op.SRem
+        | Op.And
+        | Op.Or
+        | Op.Xor
+        | Op.Shl
+        | Op.LShr
+        | Op.AShr
+        | Op.FAdd
+        | Op.FSub
+        | Op.FMul
+        | Op.FDiv
+        | Op.FNeg
+        | Op.Trunc
+        | Op.ZExt
+        | Op.SExt
+        | Op.FPTrunc
+        | Op.FPExt
+        | Op.FPToSI
+        | Op.FPToUI
+        | Op.SIToFP
+        | Op.UIToFP
+        | Op.Bitcast
+        | Op.PtrToInt
+        | Op.IntToPtr
+        | Op.ICmp
+        | Op.FCmp
+        | Op.Load
+        | Op.Store
+        | Op.PtrAdd
+        | Op.AtomicRmw
+        | Op.CmpXchg
+        | Op.Fence
+        | Op.VExtract
+        | Op.VInsert
+        | Op.VShuffle
+        | Op.ExtractResult
+        | Op.Phi
+        | Op.Select
+        | Op.Br
+        | Op.CondBr
+        | Op.Switch
+        | Op.Ret
+        | Op.Unreachable => true
+        Op.Intr => {
+            let intr = arch_intr_from_u32(f.arg0[idx])
+            match intr {
+                ArchIntr.Memcpy
+                | ArchIntr.Memmove
+                | ArchIntr.Memset
+                | ArchIntr.Assume
+                | ArchIntr.FrameAddr
+                | ArchIntr.LifetimeStart
+                | ArchIntr.LifetimeEnd
+                | ArchIntr.UAddOvf
+                | ArchIntr.SAddOvf
+                | ArchIntr.USubOvf
+                | ArchIntr.SSubOvf
+                | ArchIntr.UMulOvf
+                | ArchIntr.SMulOvf
+                | ArchIntr.Ctlz
+                | ArchIntr.Cttz
+                | ArchIntr.Ctpop
+                | ArchIntr.Bswap
+                | ArchIntr.Fshl
+                | ArchIntr.Fshr
+                | ArchIntr.Fma
+                | ArchIntr.A64Isb
+                | ArchIntr.A64NeonAddp16
+                | ArchIntr.A64NeonTbl1
+                | ArchIntr.USubSatV32
+                | ArchIntr.VReduceAdd
+                | ArchIntr.VReduceOr
+                | ArchIntr.A64Sha256H
+                | ArchIntr.A64Sha256H2
+                | ArchIntr.A64Sha256Su0
+                | ArchIntr.A64Sha256Su1
+                | ArchIntr.USubSatV16
+                | ArchIntr.UAddSatV16
+                | ArchIntr.UAddSatV32
+                | ArchIntr.A64NeonPmull64
+                | ArchIntr.VPackTrunc8
+                | ArchIntr.VPackTrunc16
+                | ArchIntr.VPackTrunc32 => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Conservative local + CFG-flow `Op.TlsAddr` CSE.
+/// Eliminates duplicate `Op.TlsAddr` lookups for the same symbol within a basic block, across
+/// unique-predecessor edges, and across multi-predecessor joins where every reachable predecessor
+/// exits with the exact same dominating `Op.TlsAddr` instance.
+/// Invalidates the entire cache at ANY `Call`/`IndirectCall`/`TailCall` (never trusts `readonly`
+/// against Blood task suspension/migration) or unknown/trapping intrinsic.
+priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 {
+        return false
+    }
+    let tls_cnt: u64 = 0
+    for i in 0..n {
+        if f.ops[i] == Op.TlsAddr {
+            tls_cnt += 1
+            if tls_cnt >= 2 {
+                break
+            }
+        }
+    }
+    if tls_cnt < 2 {
+        return false
+    }
+
+    // Canonicalize symbol indices by symbol name (handles duplicate sym_names after inlining)
+    let nsym = f.sym_names.len()
+    let sym_canon = Vec.filled<u32>(nsym, 0)
+    let name_to_canon = Map.new<str, u32>()
+    for si in 0..nsym {
+        let nm = f.sym_names[si]
+        if name_to_canon.lookup(nm) is .Some(cid) {
+            sym_canon[si] = cid
+        } else {
+            let cid = si.to_u32()
+            sym_canon[si] = cid
+            name_to_canon.insert(nm.clone(), cid)
+        }
+    }
+
+    let cfg = build_cfg(f)
+    let visited = Vec.filled<u8>(nb, 0)
+    let exit_syms: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    let exit_insts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    for _ in 0..nb {
+        exit_syms.push([])
+        exit_insts.push([])
+    }
+
+    let val_fwd = Vec.filled<u32>(n, INVALID_ID)
+    let changed = false
+    let reach_preds: Vec<u32> = []
+
+    for ri in 0..cfg.rpo.len() {
+        let b = cfg.rpo[ri]
+        let bi = b.to_u64()
+
+        let cur_syms: Vec<u32> = []
+        let cur_insts: Vec<u32> = []
+
+        if b != 0 {
+            reach_preds.clear()
+            let p0 = cfg.pred_off[bi].to_u64()
+            let p1 = cfg.pred_off[bi + 1].to_u64()
+            let all_visited = true
+            for pi in p0..p1 {
+                let p = cfg.pred_flat[pi]
+                let pu = p.to_u64()
+                if cfg.rpo_num[pu] == INVALID_ID {
+                    continue
+                }
+                if visited[pu] == 0 {
+                    all_visited = false
+                    break
+                }
+                let dup = for k in 0..reach_preds.len() {
+                    if reach_preds[k] == p {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    reach_preds.push(p)
+                }
+            }
+
+            if all_visited && reach_preds.len() == 1 {
+                let pu = reach_preds[0].to_u64()
+                for k in 0..exit_syms[pu].len() {
+                    let vid = exit_insts[pu][k]
+                    if cfg_dominates(cfg, f.inst_block[vid.to_u64()], b) {
+                        cur_syms.push(exit_syms[pu][k])
+                        cur_insts.push(vid)
+                    }
+                }
+            } else if all_visited && reach_preds.len() >= 2 {
+                let p_first = reach_preds[0].to_u64()
+                for k in 0..exit_syms[p_first].len() {
+                    let sym = exit_syms[p_first][k]
+                    let vid = exit_insts[p_first][k]
+                    if !cfg_dominates(cfg, f.inst_block[vid.to_u64()], b) {
+                        continue
+                    }
+                    let in_all = for rpi in 1..reach_preds.len() {
+                        let opu = reach_preds[rpi].to_u64()
+                        let matched = for ok in 0..exit_syms[opu].len() {
+                            if exit_syms[opu][ok] == sym && exit_insts[opu][ok] == vid {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !matched {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if in_all {
+                        cur_syms.push(sym)
+                        cur_insts.push(vid)
+                    }
+                }
+            }
+        }
+
+        let blk = f.blocks[bi]
+        let start = blk.inst_start.to_u64()
+        let end = start + blk.inst_len.to_u64()
+        for idx in start..end {
+            if f.ops[idx] == Op.TlsAddr && f.arg1[idx] == INVALID_ID && f.aux[idx] == INVALID_ID {
+                let csym = sym_canon[f.arg0[idx].to_u64()]
+                let found_k = cur_syms.len()
+                for k in 0..cur_syms.len() {
+                    if cur_syms[k] == csym {
+                        found_k = k
+                        break
+                    }
+                }
+                if found_k < cur_syms.len() {
+                    let prev_id = cur_insts[found_k]
+                    if cfg_dominates(cfg, f.inst_block[prev_id.to_u64()], b) {
+                        val_fwd[idx] = prev_id
+                        f.flags[idx] = f.flags[idx] | INST_DEAD
+                        stats.insts_folded += 1
+                        changed = true
+                    } else {
+                        cur_insts[found_k] = idx.to_u32()
+                    }
+                } else {
+                    cur_syms.push(csym)
+                    cur_insts.push(idx.to_u32())
+                }
+            } else if !tls_cse_op_preserves_cache(f, idx) {
+                cur_syms.clear()
+                cur_insts.clear()
+            }
+        }
+
+        exit_syms[bi] = cur_syms
+        exit_insts[bi] = cur_insts
+        visited[bi] = 1
+    }
+
+    if changed {
+        let blk_insts = extract_blk_insts(f)
+        let blk_keep = Vec.filled<u8>(nb, 1)
+        compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+    }
+    changed
 }
 
 // ----------------------------------------------------------------------------
@@ -5806,6 +6134,20 @@ priv fn run_sccp(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                 f.flags[idx] = f.flags[idx] | INST_DEAD
                 stats.insts_folded += 1
                 changed = true
+            } else if op == Op.Select && lat_st[idx] != LAT_CONST {
+                let cond = f.arg0[idx].to_u64()
+                if f.tys[cond] == Ty.Bool && lat_st[cond] == LAT_CONST {
+                    let chosen = if (lat_val[cond] & 1) != 0 { f.arg1[idx] } else { f.aux[idx] }
+                    val_fwd[idx] = chosen
+                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                    stats.insts_folded += 1
+                    changed = true
+                } else if f.arg1[idx] == f.aux[idx] {
+                    val_fwd[idx] = f.arg1[idx]
+                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                    stats.insts_folded += 1
+                    changed = true
+                }
             } else if op != Op.Const && op != Op.Param && ty_is_int_scalar(f.tys[idx]) && lat_st[idx] == LAT_CONST && has_unfolded_er[idx] == 0 {
                 if inst_is_pure_non_trapping(m, f, idx) || op == Op.ExtractResult || op == Op.UDiv || op == Op.SDiv || op == Op.URem || op == Op.SRem {
                     let cidx = func_add_const(mut f, mask_val(lat_val[idx], f.tys[idx]))
@@ -6062,7 +6404,7 @@ priv fn sccp_eval_inst(f: Func, idx: u64, edge_off: Vec<u32>, edge_dst: Vec<u32>
                 sccp_update_lat(idx, lat_st[chosen], lat_val[chosen], mut lat_st, mut lat_val, mut ssa_wl, mut in_ssa_wl)
             } else if st == LAT_CONST && sf == LAT_CONST && lat_val[a1.to_u64()] == lat_val[ax.to_u64()] {
                 sccp_update_lat(idx, LAT_CONST, lat_val[a1.to_u64()], mut lat_st, mut lat_val, mut ssa_wl, mut in_ssa_wl)
-            } else if sc == LAT_OVERDEF || st == LAT_OVERDEF || sf == LAT_OVERDEF {
+            } else if sc == LAT_OVERDEF || (st == LAT_OVERDEF && sf == LAT_OVERDEF) {
                 sccp_update_lat(idx, LAT_OVERDEF, 0, mut lat_st, mut lat_val, mut ssa_wl, mut in_ssa_wl)
             }
         }
@@ -8157,6 +8499,42 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     if c1_ok && c1 == 1 && f.ops[a0.to_u64()] == Op.ZExt && f.tys[f.arg0[a0.to_u64()].to_u64()] == Ty.Bool {
                         return a0
                     }
+                    // Canonicalize nested scalar constant And(And(x, C1), C2) -> And(x, C1 & C2)
+                    if c1_ok || c0_ok {
+                        let outer_c = if c1_ok { c1 } else { c0 }
+                        let inner_id = if c1_ok { a0 } else { a1 }
+                        let inner_u = inner_id.to_u64()
+                        if f.ops[inner_u] == Op.And && f.tys[inner_u] == ty && (f.aux[inner_u] == INVALID_ID || f.aux[inner_u] == 0) {
+                            let ia0 = resolve_fwd(mut val_fwd, f.arg0[inner_u])
+                            let ia1 = resolve_fwd(mut val_fwd, f.arg1[inner_u])
+                            let ic0_ok = f.ops[ia0.to_u64()] == Op.Const
+                            let ic1_ok = f.ops[ia1.to_u64()] == Op.Const
+                            if ic0_ok || ic1_ok {
+                                let x_id = if ic1_ok { ia0 } else { ia1 }
+                                let ic = if ic1_ok {
+                                    mask_val(f.consts[f.arg0[ia1.to_u64()].to_u64()], ty)
+                                } else {
+                                    mask_val(f.consts[f.arg0[ia0.to_u64()].to_u64()], ty)
+                                }
+                                let combined = mask_val(ic & outer_c, ty)
+                                if combined == 0 {
+                                    let ci = func_add_const(mut f, 0)
+                                    f.ops[idx] = Op.Const
+                                    f.arg0[idx] = ci
+                                    f.arg1[idx] = INVALID_ID
+                                    f.aux[idx] = INVALID_ID
+                                    return idx.to_u32()
+                                }
+                                if combined == ic {
+                                    return inner_id
+                                }
+                                let mc = emit_b0_const(mut f, ty, combined, mut val_fwd, mut extra_b0)
+                                f.arg0[idx] = x_id
+                                f.arg1[idx] = mc
+                                return idx.to_u32()
+                            }
+                        }
+                    }
                 }
                 Op.Or => {
                     if c1_ok && c1 == 0 { return a0 }
@@ -9370,6 +9748,10 @@ priv fn try_if_convert(mut f: Func, cfg: CfgInfo, mut stats: OptStats) -> bool {
 }
 
 priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
+    run_cfg_cleanup_impl(mut f, true, mut stats)
+}
+
+priv fn run_cfg_cleanup_impl(mut f: Func, allow_if_convert: bool, mut stats: OptStats) -> bool {
     let nb = f.blocks.len()
     if nb == 0 {
         return false
@@ -9456,7 +9838,7 @@ priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
         }
 
         // 2b. Multi-Phi Side-Effect-Free If-Conversion (triangles & diamonds, <= 6 pure ops, <= 6 Phis)
-        if !iter_changed && try_if_convert(mut f, cfg, mut stats) {
+        if allow_if_convert && !iter_changed && try_if_convert(mut f, cfg, mut stats) {
             any_changed = true
             continue
         }
@@ -9951,6 +10333,7 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
             //    constant-offset disjointness can prove non-aliasing even on REGION_GLOBAL!)
             let has_opaque_write = false
             let has_mem_intr = false
+            let has_any_call = false
             let write_insts: Vec<u32> = []
 
             for k in 0..lp.blocks.len() {
@@ -9974,6 +10357,12 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                         has_opaque_write = true
                         has_mem_intr = true
                     } else if op == Op.Intr {
+                        if !tls_cse_op_preserves_cache(f, idx) {
+                            let intr_chk = arch_intr_from_u32(f.arg0[idx])
+                            if intr_chk != ArchIntr.TlsAddr {
+                                has_any_call = true
+                            }
+                        }
                         let ieff = intr_effects(f.arg0[idx])
                         if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
                             let intr = arch_intr_from_u32(f.arg0[idx])
@@ -9983,6 +10372,7 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                             }
                         }
                     } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
+                        has_any_call = true
                         let ceff = inst_effects(m, f, idx)
                         if (ceff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
                             has_opaque_write = true
@@ -10032,9 +10422,10 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                             legal = true
                         } else if is_hdr && !seen_hdr_barrier && (op == Op.UDiv || op == Op.SDiv || op == Op.URem || op == Op.SRem) {
                             legal = true
-                        } else if is_hdr && !seen_hdr_barrier && !has_opaque_write && (op == Op.TlsAddr || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)) {
+                        } else if is_hdr && !seen_hdr_barrier && !has_opaque_write && !has_any_call && (op == Op.TlsAddr || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)) {
                             // Safe to hoist TLS address resolution ONLY when the loop contains NO
-                            // non-readonly calls / sync / opaque writes (no thread migration possible).
+                            // calls (even readonly/memory(none) calls may suspend/migrate a Blood task)
+                            // and NO sync/opaque writes.
                             legal = true
                         } else if op == Op.Load {
                             let flg = f.flags[idx]
@@ -14547,7 +14938,6 @@ priv fn run_known_bits_bounds(mut f: Func, mut stats: OptStats) -> bool {
     let dfs_blk: Vec<u32> = []
     let dfs_exit: Vec<u8> = []
     let dfs_mark: Vec<u64> = []
-    let tmp_children: Vec<u32> = []
 
     dfs_blk.push(0)
     dfs_exit.push(0)
@@ -14902,32 +15292,15 @@ priv fn run_known_bits_bounds(mut f: Func, mut stats: OptStats) -> bool {
         }
 
         // Push dominator-tree children in reverse RPO order so they are visited in RPO order!
+        // `build_cfg` already populates `dom_child_flat[c0..c1]` in strictly ascending RPO order.
         let c0 = cfg.dom_child_off[bi].to_u64()
         let c1 = cfg.dom_child_off[bi + 1].to_u64()
-        if c1 > c0 {
-            tmp_children.clear()
-            for ci in c0..c1 {
-                tmp_children.push(cfg.dom_child_flat[ci])
-            }
-            // Insertion sort ascending by rpo_num
-            let clen = tmp_children.len()
-            for i in 1..clen {
-                let key = tmp_children[i]
-                let key_rpo = cfg.rpo_num[key.to_u64()]
-                let j = i
-                while j > 0 && cfg.rpo_num[tmp_children[j - 1].to_u64()] > key_rpo {
-                    tmp_children[j] = tmp_children[j - 1]
-                    j -= 1
-                }
-                tmp_children[j] = key
-            }
-            let k = clen
-            while k > 0 {
-                k -= 1
-                dfs_blk.push(tmp_children[k])
-                dfs_exit.push(0)
-                dfs_mark.push(0)
-            }
+        let ci = c1
+        while ci > c0 {
+            ci -= 1
+            dfs_blk.push(cfg.dom_child_flat[ci])
+            dfs_exit.push(0)
+            dfs_mark.push(0)
         }
     }
 

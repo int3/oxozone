@@ -6064,3 +6064,210 @@ hot_blk:
     }
 }
 
+test "Wave H1: SCCP Select precision, terminal const cleanup, Option<i64> memcpy + safe DCE load, and sound TLS CSE" {
+    // 1. SCCP Select precision: cond starts LAT_TOP (resolved via loop/phi) while true-arm is overdefined
+    //    and false-arm is constant -> MUST resolve to the constant arm and collapse the branch!
+    {
+        let ll = """
+define hidden i64 @sccp_select_const_arm(i64 %x) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i, %body ]
+  %c = icmp ne i64 %i, 0
+  %sel = select i1 %c, i64 %x, i64 42
+  %tr = trunc i64 %sel to i8
+  %cmp = icmp eq i8 %tr, 42
+  br i1 %cmp, label %done, label %body
+body:
+  br label %loop
+done:
+  ret i64 %sel
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        assert count_op(fo, Op.Select) == 0
+        assert count_op(fo, Op.CondBr) == 0
+        assert fo.blocks.len() == 1
+        assert_equiv(m_b, m_a, 0, [999], [])
+    }
+
+    // 2. 16B Option<i64> (1B tag + 7B pad + 8B payload) memcpy partitions as 1+1+2+4+8,
+    //    promotes cleanly with 0 unaligned wide loads across +8, and DCE deletes dead padding loads!
+    {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)
+
+define hidden i64 @option_i64_memcpy_sroa(ptr %src) {
+entry:
+  %slot = alloca [16 x i8], align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %slot, ptr align 8 %src, i64 16, i1 false)
+  %tag = load i8, ptr %slot, align 1
+  %is_some = icmp eq i8 %tag, 1
+  br i1 %is_some, label %some, label %none
+some:
+  %ppay = getelementptr inbounds i8, ptr %slot, i64 8
+  %val = load i64, ptr %ppay, align 8
+  ret i64 %val
+none:
+  ret i64 0
+}
+"""
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        // Memcpy expanded, slot completely promoted, and all 3 padding-fragment loads (+1,+2,+4) DCE'd!
+        assert count_op(fo, Op.Store) == 0
+        assert fo.slots.len() == 0
+        let ld_i8: u64 = 0
+        let ld_i64: u64 = 0
+        let ld_other: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Load {
+                if fo.tys[i] == Ty.I8 { ld_i8 += 1 }
+                else if fo.tys[i] == Ty.I64 { ld_i64 += 1 }
+                else { ld_other += 1 }
+            }
+        }
+        assert ld_i8 == 1
+        assert ld_i64 == 1
+        assert ld_other == 0
+    }
+
+    // 2b. Arbitrary user load (without INST_SAFE_DCE_LOAD) MUST NOT be DCE'd!
+    {
+        let ll = """
+define hidden i64 @user_load_not_dced(ptr %p) {
+entry:
+  %dead_ld = load i64, ptr %p, align 8
+  ret i64 7
+}
+"""
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert count_op(fo, Op.Load) == 1
+    }
+
+    // 3. Conservative local + unique-pred + join Op.TlsAddr CSE, and call-barrier / LICM soundness!
+    {
+        let ll = """
+@__blood_rt_tls = external thread_local global [4 x i64], align 8
+declare ptr @llvm.threadlocal.address.p0(ptr)
+declare i64 @readonly_may_suspend(i64) memory(none) noinline
+
+define hidden i64 @tls_cse_local_and_unique_pred(i1 %cond) {
+entry:
+  %t0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %v0 = load i64, ptr %t0, align 8
+  %t1 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %p1 = getelementptr inbounds i8, ptr %t1, i64 8
+  %v1 = load i64, ptr %p1, align 8
+  br i1 %cond, label %left, label %right
+left:
+  %t2 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %p2 = getelementptr inbounds i8, ptr %t2, i64 16
+  %v2 = load i64, ptr %p2, align 8
+  br label %join
+right:
+  br label %join
+join:
+  %acc = phi i64 [ %v2, %left ], [ %v1, %right ]
+  %t3 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %p3 = getelementptr inbounds i8, ptr %t3, i64 24
+  %v3 = load i64, ptr %p3, align 8
+  %s0 = add i64 %v0, %acc
+  %s1 = add i64 %s0, %v3
+  ret i64 %s1
+}
+
+define hidden i64 @tls_cse_invalidated_by_readonly_call(i64 %x) {
+entry:
+  %t0 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %v0 = load i64, ptr %t0, align 8
+  %c = call i64 @readonly_may_suspend(i64 %x)
+  %t1 = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %v1 = load i64, ptr %t1, align 8
+  %s0 = add i64 %v0, %c
+  %s1 = add i64 %s0, %v1
+  ret i64 %s1
+}
+
+define hidden i64 @tls_licm_no_hoist_past_readonly_call(i64 %n) {
+entry:
+  %ok = icmp sgt i64 %n, 0
+  br i1 %ok, label %loop, label %done
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %sum = phi i64 [ 0, %entry ], [ %snext, %loop ]
+  %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)
+  %tv = load i64, ptr %t, align 8
+  %c = call i64 @readonly_may_suspend(i64 %i)
+  %s0 = add i64 %sum, %tv
+  %snext = add i64 %s0, %c
+  %inext = add i64 %i, 1
+  %more = icmp slt i64 %inext, %n
+  br i1 %more, label %loop, label %done
+done:
+  %res = phi i64 [ 0, %entry ], [ %snext, %loop ]
+  ret i64 %res
+}
+"""
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+
+        // (a) Local + unique-pred + join: all 4 TLS lookups merge into 1!
+        let f0 = m_a.funcs[0]
+        assert func_verify_detail(f0) == ""
+        assert func_verify_ssa(f0) == ""
+        assert count_op(f0, Op.TlsAddr) == 1
+
+        // (b) Separated by a readonly/memory(none) call: MUST retain 2 TLS lookups!
+        let f1 = m_a.funcs[1]
+        assert func_verify_detail(f1) == ""
+        assert func_verify_ssa(f1) == ""
+        assert count_op(f1, Op.TlsAddr) == 2
+
+        // (c) Loop with readonly call: TlsAddr MUST stay inside the loop (same block as the call), NOT hoisted to entry/preheader!
+        let f2 = m_a.funcs[2]
+        assert func_verify_detail(f2) == ""
+        assert func_verify_ssa(f2) == ""
+        assert count_op(f2, Op.TlsAddr) == 1
+        let tls_blk: u32 = INVALID_ID
+        let call_blk: u32 = INVALID_ID
+        for i in 0..f2.ops.len() {
+            if f2.ops[i] == Op.TlsAddr { tls_blk = f2.inst_block[i] }
+            if f2.ops[i] == Op.Call { call_blk = f2.inst_block[i] }
+        }
+        assert tls_blk != INVALID_ID && tls_blk == call_blk
+    }
+
+    // 4. Nested scalar constant And(And(x, c1), c2) -> And(x, c1 & c2)
+    {
+        let ll = """
+define hidden i64 @nested_and_const(i64 %n) {
+entry:
+  %a = and i64 %n, 7
+  %b = and i64 %a, 63
+  ret i64 %b
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        let fo = m_a.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert count_op(fo, Op.And) == 1
+        assert_equiv(m_b, m_a, 0, [0x1234], [])
+    }
+}
+
+
