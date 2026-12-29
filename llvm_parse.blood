@@ -788,6 +788,66 @@ priv fn ty_uses_gpr(ty: Ty) -> bool {
     }
 }
 
+priv fn is_vec_ty(p: Parser, tid: u32) -> bool {
+    let r = resolve_named_ty(p, tid)
+    p.types[r.to_u64()].kind == LlvmTyKind.VecTy
+}
+
+/// True iff `tid` is a 256-bit (32-byte) vector or `<N x i1>` mask with `16 < N <= 32`,
+/// legalized into a 2-element `ValRep.Tuple([lo: V128, hi: V128])`.
+priv fn is_v256_vec_ty(p: Parser, tid: u32) -> bool {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    if t.kind != LlvmTyKind.VecTy {
+        return false
+    }
+    let eb = vec_elem_bits(p, r)
+    if eb == 1 {
+        t.bits > 16 && t.bits <= 32
+    } else {
+        ty_layout(p, r).size == 32
+    }
+}
+
+/// True iff `tid` is a 512-bit (64-byte) vector or `<N x i1>` mask with `32 < N <= 64`,
+/// legalized into a 4-element `ValRep.Tuple([v0, v1, v2, v3])` of `Ty.V128`.
+priv fn is_v512_vec_ty(p: Parser, tid: u32) -> bool {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    if t.kind != LlvmTyKind.VecTy {
+        return false
+    }
+    let eb = vec_elem_bits(p, r)
+    if eb == 1 {
+        t.bits > 32 && t.bits <= 64
+    } else {
+        ty_layout(p, r).size == 64
+    }
+}
+
+/// True iff `tid` is (or contains) a vector wider than 16 bytes (or `> 16` mask lanes),
+/// which is not supported as a direct by-value ABI parameter/return.
+priv fn ty_contains_wide_vec(p: Parser, tid: u32) -> bool {
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.VecTy => {
+            let eb = vec_elem_bits(p, r)
+            if eb == 1 { t.bits > 16 } else { ty_layout(p, r).size > 16 }
+        }
+        LlvmTyKind.Array => ty_contains_wide_vec(p, t.elem)
+        LlvmTyKind.Struct => {
+            for i in 0..t.field_len.to_u64() {
+                if ty_contains_wide_vec(p, p.type_fields[t.elem.to_u64() + i]) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn ty_contains_wide_int(p: Parser, tid: u32) -> bool {
     let r = resolve_named_ty(p, tid)
     let t = p.types[r.to_u64()]
@@ -812,12 +872,30 @@ priv fn flatten_leaves(p: Parser, tid: u32, base_off: u64, max_leaves: u64, mut 
     let t = p.types[r.to_u64()]
     match t.kind {
         LlvmTyKind.Void => true
-        LlvmTyKind.Ptr | LlvmTyKind.F32 | LlvmTyKind.F64 | LlvmTyKind.VecTy => {
+        LlvmTyKind.Ptr | LlvmTyKind.F32 | LlvmTyKind.F64 => {
             if out.len() >= max_leaves {
                 return false
             }
             out.push(ScalarLeaf { ty: llvm_ty_to_ozo(p, r), byte_off: base_off, llvm_tid: r })
             true
+        }
+        LlvmTyKind.VecTy => {
+            if is_v256_vec_ty(p, r) {
+                if out.len() + 2 > max_leaves {
+                    return false
+                }
+                out.push(ScalarLeaf { ty: Ty.V128, byte_off: base_off, llvm_tid: r })
+                out.push(ScalarLeaf { ty: Ty.V128, byte_off: base_off + 16, llvm_tid: r })
+                true
+            } else if is_v512_vec_ty(p, r) || (vec_elem_bits(p, r) >= 8 && ty_layout(p, r).size > 32) {
+                false
+            } else {
+                if out.len() >= max_leaves {
+                    return false
+                }
+                out.push(ScalarLeaf { ty: Ty.V128, byte_off: base_off, llvm_tid: r })
+                true
+            }
         }
         LlvmTyKind.Int => {
             if t.bits <= 64 {
@@ -2269,6 +2347,11 @@ priv fn fctx_emit_fconst(mut fc: FuncCtx, blk: u32, ty: Ty, bits: u64) -> u32 {
     func_emit(mut fc.f, blk, Op.FConst, ty, cidx, INVALID_ID)
 }
 
+priv fn fctx_emit_vconst_128(mut fc: FuncCtx, blk: u32, w0: u64, w1: u64, lanes: u32) -> u32 {
+    let vidx = func_add_vconst(mut fc.f, w0, w1, 0, 0, false)
+    func_emit(mut fc.f, blk, Op.VConst, Ty.V128, vidx, lanes)
+}
+
 priv fn fctx_emit_vconst_zero(mut fc: FuncCtx, blk: u32, ty: Ty) -> u32 {
     let is_256 = ty == Ty.V256
     let vidx = func_add_vconst(mut fc.f, 0, 0, 0, 0, is_256)
@@ -2284,9 +2367,35 @@ priv fn fctx_emit_zero_scalar(mut fc: FuncCtx, blk: u32, ty: Ty) -> u32 {
 }
 
 priv fn fctx_emit_zero_val(p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> ValRep {
+    if is_v256_vec_ty(p, tid) {
+        let z = fctx_emit_vconst_zero(mut fc, blk, Ty.V128)
+        if vec_elem_bits(p, tid) == 1 {
+            fc.mask_lane_bits.insert(z, 8)
+        }
+        let tup: Vec<u32> = Vec.with_capacity(2)
+        tup.push(z)
+        tup.push(z)
+        return ValRep.Tuple(tup)
+    }
+    if is_v512_vec_ty(p, tid) {
+        let z = fctx_emit_vconst_zero(mut fc, blk, Ty.V128)
+        if vec_elem_bits(p, tid) == 1 {
+            fc.mask_lane_bits.insert(z, 8)
+        }
+        let tup: Vec<u32> = Vec.with_capacity(4)
+        tup.push(z)
+        tup.push(z)
+        tup.push(z)
+        tup.push(z)
+        return ValRep.Tuple(tup)
+    }
     if !is_aggregate_ty(p, tid) {
         let ty = llvm_ty_to_ozo(p, tid)
-        return ValRep.Scalar(fctx_emit_zero_scalar(mut fc, blk, ty))
+        let z = fctx_emit_zero_scalar(mut fc, blk, ty)
+        if vec_elem_bits(p, tid) == 1 {
+            fc.mask_lane_bits.insert(z, 8)
+        }
+        return ValRep.Scalar(z)
     }
     let leaves: Vec<ScalarLeaf> = []
     if flatten_leaves(p, tid, 0, 8, mut leaves) {
@@ -2312,14 +2421,6 @@ priv fn fctx_emit_zero_val(p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Va
     fc.f.aux_pool.push(vol_c)
     let _ = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
     ValRep.Slot(sid, tid)
-}
-
-priv fn val_as_scalar(v: ValRep) -> u32 {
-    match v {
-        ValRep.Scalar(id) => id
-        ValRep.Tuple(xs) => if xs.len() > 0 { xs[0] } else { INVALID_ID }
-        ValRep.Slot(_, _) => INVALID_ID
-    }
 }
 
 priv fn val_clone(v: ValRep) -> ValRep {
@@ -2399,98 +2500,361 @@ priv fn fctx_const_u64(fc: FuncCtx, id: u32) -> Option<u64> {
     }
 }
 
-priv fn is_v512_tuple(fc: FuncCtx, v: ValRep) -> bool {
+priv fn val_strict_scalar(p: Parser, v: ValRep, ctx: str) -> u32 fails { ParseError } {
     match v {
-        ValRep.Tuple(xs) => xs.len() == 2 && xs[0].to_u64() < fc.f.tys.len() && fc.f.tys[xs[0].to_u64()] == Ty.V256
+        ValRep.Scalar(id) => id
+        ValRep.Tuple(xs) => fail err_at(p, "unexpected ${xs.len()}-element tuple operand in scalar context `${ctx}`")
+        ValRep.Slot(_, _) => fail err_at(p, "unexpected aggregate slot operand in scalar context `${ctx}`")
+    }
+}
+
+priv fn val_same_rep(a: ValRep, b: ValRep) -> bool {
+    match a {
+        ValRep.Scalar(x) => match b {
+            ValRep.Scalar(y) => x == y
+            _ => false
+        }
+        ValRep.Tuple(xs) => match b {
+            ValRep.Tuple(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if xs[i] != ys[i] { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        ValRep.Slot(sx, tx) => match b {
+            ValRep.Slot(sy, ty) => sx == sy && tx == ty
+            _ => false
+        }
+    }
+}
+
+priv fn is_v128_leaf(fc: FuncCtx, id: u32) -> bool {
+    id >= PENDING_REF_BASE || (id.to_u64() < fc.f.tys.len() && fc.f.tys[id.to_u64()] == Ty.V128)
+}
+
+priv fn is_v128_tuple(fc: FuncCtx, v: ValRep) -> bool {
+    match v {
+        ValRep.Tuple(xs) => {
+            if xs.is_empty() { return false }
+            for i in 0..xs.len() {
+                if !is_v128_leaf(fc, xs[i]) { return false }
+            }
+            true
+        }
         _ => false
     }
 }
 
-priv fn val_as_v512_pair(p: Parser, fc: FuncCtx, v: ValRep, ctx: str) -> (u32, u32) fails { ParseError } {
+priv fn is_v256_tuple(fc: FuncCtx, v: ValRep) -> bool {
+    match v {
+        ValRep.Tuple(xs) => xs.len() == 2 && is_v128_leaf(fc, xs[0]) && is_v128_leaf(fc, xs[1])
+        _ => false
+    }
+}
+
+priv fn is_v512_tuple(fc: FuncCtx, v: ValRep) -> bool {
+    match v {
+        ValRep.Tuple(xs) => xs.len() == 4
+            && is_v128_leaf(fc, xs[0]) && is_v128_leaf(fc, xs[1])
+            && is_v128_leaf(fc, xs[2]) && is_v128_leaf(fc, xs[3])
+        _ => false
+    }
+}
+
+priv fn val_v256_pair(p: Parser, fc: FuncCtx, v: ValRep, ctx: str) -> (u32, u32) fails { ParseError } {
     match v {
         ValRep.Tuple(xs) => {
-            if xs.len() == 2
-                && xs[0].to_u64() < fc.f.tys.len() && fc.f.tys[xs[0].to_u64()] == Ty.V256
-                && xs[1].to_u64() < fc.f.tys.len() && fc.f.tys[xs[1].to_u64()] == Ty.V256 {
+            if xs.len() == 2 && is_v128_leaf(fc, xs[0]) && is_v128_leaf(fc, xs[1]) {
                 return (xs[0], xs[1])
-            }
-        }
-        ValRep.Scalar(sc) => {
-            let si = sc.to_u64()
-            if si < fc.f.ops.len() && fc.f.ops[si] == Op.VConst && fc.f.tys[si] == Ty.V256 {
-                let vi = fc.f.arg0[si].to_u64()
-                if vi + 4 <= fc.f.vconsts.len()
-                    && fc.f.vconsts[vi] == 0 && fc.f.vconsts[vi + 1] == 0
-                    && fc.f.vconsts[vi + 2] == 0 && fc.f.vconsts[vi + 3] == 0 {
-                    return (sc, sc)
-                }
             }
         }
         _ => {}
     }
-    fail err_at(p, "unsupported mixed 512-bit vector operand in `${ctx}`")
+    fail err_at(p, "expected 2xV128 pair operand in `${ctx}`")
 }
 
-/// Convert a `<nlanes x i1>` vector mask from physical lane width `cur_eb` to `dst_eb`
-/// via `SXTL`/`SXTL2` (widening) or `XTN`/`XTN2` (narrowing), failing closed if unrepresentable.
-priv fn convert_mask_lane_width(p: Parser, mut fc: FuncCtx, blk: u32, mask_id: u32, nlanes: u32, cur_eb: u32, dst_eb: u32, dst_ty: Ty) -> u32 fails { ParseError } {
-    if cur_eb == dst_eb {
-        return mask_id
-    }
-    if cur_eb == 1 {
-        if dst_eb == 8 && dst_ty == Ty.V256 {
-            return mask_id
+priv fn val_v512_quad(p: Parser, fc: FuncCtx, v: ValRep, ctx: str) -> (u32, u32, u32, u32) fails { ParseError } {
+    match v {
+        ValRep.Tuple(xs) => {
+            if xs.len() == 4
+                && is_v128_leaf(fc, xs[0]) && is_v128_leaf(fc, xs[1])
+                && is_v128_leaf(fc, xs[2]) && is_v128_leaf(fc, xs[3]) {
+                return (xs[0], xs[1], xs[2], xs[3])
+            }
         }
-        fail err_at(p, "unsupported packed bitmask <${nlanes} x i1> conversion to ${dst_eb}-bit lanes")
+        _ => {}
     }
-    if (cur_eb != 8 && cur_eb != 16 && cur_eb != 32 && cur_eb != 64)
-        || (dst_eb != 8 && dst_eb != 16 && dst_eb != 32 && dst_eb != 64) {
-        fail err_at(p, "unsupported mask lane conversion <${nlanes} x i1> (${cur_eb}-bit -> ${dst_eb}-bit)")
+    fail err_at(p, "expected 4xV128 quad operand in `${ctx}`")
+}
+
+priv fn val_v128_leaves(p: Parser, fc: FuncCtx, v: ValRep, ctx: str) -> Vec<u32> fails { ParseError } {
+    match v {
+        ValRep.Scalar(id) => {
+            if !is_v128_leaf(fc, id) {
+                fail err_at(p, "expected V128 operand in `${ctx}`")
+            }
+            let out: Vec<u32> = Vec.with_capacity(1)
+            out.push(id)
+            out
+        }
+        ValRep.Tuple(xs) => {
+            if xs.is_empty() {
+                fail err_at(p, "empty vector tuple operand in `${ctx}`")
+            }
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                if !is_v128_leaf(fc, xs[i]) {
+                    fail err_at(p, "non-V128 leaf in vector tuple operand in `${ctx}`")
+                }
+                out.push(xs[i])
+            }
+            out
+        }
+        ValRep.Slot(_, _) => fail err_at(p, "unexpected slot operand in vector context `${ctx}`")
     }
-    let cid = mask_id
+}
+
+priv fn val_v128_tuple_of(xs: Vec<u32>) -> ValRep {
+    if xs.len() == 1 {
+        ValRep.Scalar(xs[0])
+    } else {
+        ValRep.Tuple(xs.clone())
+    }
+}
+
+priv fn val_v256(lo: u32, hi: u32) -> ValRep {
+    let tup: Vec<u32> = Vec.with_capacity(2)
+    tup.push(lo)
+    tup.push(hi)
+    ValRep.Tuple(tup)
+}
+
+priv fn emit_vpack_trunc(mut fc: FuncCtx, blk: u32, lo: u32, hi: u32, deb: u32) -> u32 {
+    let intr = if deb == 8 {
+        ArchIntr.VPackTrunc8
+    } else if deb == 16 {
+        ArchIntr.VPackTrunc16
+    } else {
+        ArchIntr.VPackTrunc32
+    }
+    let ax = fc.f.aux_pool.len().to_u32()
+    fc.f.aux_pool.push(lo)
+    fc.f.aux_pool.push(hi)
+    func_emit_aux(mut fc.f, blk, Op.Intr, Ty.V128, arch_intr_to_u32(intr), 2, ax)
+}
+
+/// If `v_id` is `VInsert(any, Const/FConst(ev), Const(0))` with lane width `eb`,
+/// materialize a single replicated `Ty.V128` `Op.VConst` so splats fold to 1-inst `MOVI`!
+priv fn try_fold_vinsert_const_splat(mut fc: FuncCtx, blk: u32, v_id: u32, eb: u32, out_lanes: u32) -> Option<u32> {
+    let idx = v_id.to_u64()
+    if idx >= fc.f.ops.len() || fc.f.tys[idx] != Ty.V128 {
+        return .None
+    }
+    if fc.f.ops[idx] == Op.VInsert {
+        let iax = fc.f.aux[idx].to_u64()
+        let lane_id = fc.f.aux_pool[iax]
+        let ieb = fc.f.aux_pool[iax + 1]
+        if ieb != eb {
+            return .None
+        }
+        let .Some(lane_v) = fctx_const_u64(fc, lane_id) else {
+            return .None
+        }
+        if lane_v != 0 {
+            return .None
+        }
+        let val_id = fc.f.arg1[idx].to_u64()
+        if val_id >= fc.f.ops.len() || (fc.f.ops[val_id] != Op.Const && fc.f.ops[val_id] != Op.FConst) {
+            return .None
+        }
+        let ev = fc.f.consts[fc.f.arg0[val_id].to_u64()]
+        let bytes: Vec<u8> = Vec.with_capacity(16)
+        while bytes.len() < 16 {
+            if eb <= 8 {
+                bytes.push((ev & 255).to_u8())
+            } else if eb <= 16 {
+                push_u16_le(mut bytes, (ev & 65535).to_u16())
+            } else if eb <= 32 {
+                push_u32_le(mut bytes, (ev & 4294967295).to_u32())
+            } else {
+                push_u64_le(mut bytes, ev)
+            }
+        }
+        let w0 = read_u64_le(bytes.view_of(), 0)
+        let w1 = read_u64_le(bytes.view_of(), 8)
+        return .Some(fctx_emit_vconst_128(mut fc, blk, w0, w1, out_lanes))
+    }
+    .None
+}
+
+priv fn is_all_vconst_val(fc: FuncCtx, v: ValRep) -> bool {
+    match v {
+        ValRep.Scalar(id) => id.to_u64() < fc.f.ops.len() && fc.f.ops[id.to_u64()] == Op.VConst
+        ValRep.Tuple(xs) => {
+            if xs.is_empty() { return false }
+            for i in 0..xs.len() {
+                let idx = xs[i].to_u64()
+                if idx >= fc.f.ops.len() || fc.f.ops[idx] != Op.VConst {
+                    return false
+                }
+            }
+            true
+        }
+        ValRep.Slot(_, _) => false
+    }
+}
+
+/// Return the tracked canonical mask lane width (`8/16/32/64`) for `<N x i1>` value `v`,
+/// failing closed if `v` is untracked or has inconsistent widths across chunks.
+priv fn lookup_mask_lane_bits(p: Parser, fc: FuncCtx, v: ValRep, ctx: str) -> u32 fails { ParseError } {
+    let leaves = val_v128_leaves(p, fc, v, ctx)?
+    let has_eb = false
+    let cur_eb: u32 = 0
+    for i in 0..leaves.len() {
+        let .Some(w) = fc.mask_lane_bits.lookup(leaves[i]) else {
+            fail err_at(p, "unsupported untracked <N x i1> mask in `${ctx}`")
+        }
+        if has_eb && w != cur_eb {
+            fail err_at(p, "inconsistent mask lane widths across halves (${cur_eb}-bit vs ${w}-bit) in `${ctx}`")
+        }
+        has_eb = true
+        cur_eb = w
+    }
+    if !has_eb || (cur_eb != 8 && cur_eb != 16 && cur_eb != 32 && cur_eb != 64) {
+        fail err_at(p, "unsupported untracked or invalid <N x i1> mask lane width (${cur_eb}-bit) in `${ctx}`")
+    }
+    cur_eb
+}
+
+/// Convert a `<nlanes x i1>` vector mask (`ValRep` of 1, 2, or 4 `Ty.V128` full-lane masks)
+/// from its physical lane width `cur_eb` to `dst_eb` via `SXTL`/`SXTL2` (widening) or
+/// `XTN`/`VPackTrunc` (narrowing), failing closed if untracked or unrepresentable.
+priv fn convert_mask_val_lane_width(p: Parser, mut fc: FuncCtx, blk: u32, mv: ValRep, nlanes: u32, dst_eb: u32) -> (ValRep, bool) fails { ParseError } {
+    if dst_eb != 8 && dst_eb != 16 && dst_eb != 32 && dst_eb != 64 {
+        fail err_at(p, "unsupported mask target lane width <${nlanes} x i1> -> ${dst_eb}-bit")
+    }
+    let final_bytes = (nlanes.to_u64() * dst_eb.to_u64() + 7) / 8
+    if final_bytes > 64 {
+        fail err_at(p, "unsupported mask conversion <${nlanes} x i1> -> ${dst_eb}-bit (${final_bytes}B > 64B)")
+    }
+    let leaves = val_v128_leaves(p, fc, mv, "mask_convert")?
+    let cur_eb = lookup_mask_lane_bits(p, fc, mv, "mask_convert")?
+    if cur_eb == dst_eb {
+        return (val_v128_tuple_of(leaves), true)
+    }
+    if final_bytes > 32 {
+        fail err_at(p, "unsupported cross-width mask conversion <${nlanes} x i1> (${cur_eb}-bit -> ${dst_eb}-bit, ${final_bytes}B > 32B)")
+    }
+    // Fast path: if all leaves are Op.VConst (constant mask), expand directly to dst_eb!
+    let all_vconst = for i in 0..leaves.len() {
+        let li = leaves[i].to_u64()
+        if li >= fc.f.ops.len() || fc.f.ops[li] != Op.VConst {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_vconst {
+        let raw_in: Vec<u8> = Vec.with_capacity(leaves.len() * 16)
+        for i in 0..leaves.len() {
+            let vi = fc.f.arg0[leaves[i].to_u64()].to_u64()
+            push_u64_le(mut raw_in, fc.f.vconsts[vi])
+            push_u64_le(mut raw_in, fc.f.vconsts[vi + 1])
+        }
+        let sbytes = (cur_eb / 8).to_u64()
+        let dbytes = (dst_eb / 8).to_u64()
+        let exp: Vec<u8> = Vec.with_capacity(32)
+        for li in 0..nlanes.to_u64() {
+            let off = li * sbytes
+            let fill: u8 = if off < raw_in.len() && (raw_in[off] & 1) != 0 { 0xFF } else { 0 }
+            for _b in 0..dbytes {
+                exp.push(fill)
+            }
+        }
+        if exp.len() < 32 {
+            exp.resize_u8(32, 0)
+        }
+        let w0 = read_u64_le(exp.view_of(), 0)
+        let w1 = read_u64_le(exp.view_of(), 8)
+        if final_bytes <= 16 {
+            let c0 = fctx_emit_vconst_128(mut fc, blk, w0, w1, nlanes)
+            fc.mask_lane_bits.insert(c0, dst_eb)
+            return (ValRep.Scalar(c0), true)
+        }
+        let w2 = read_u64_le(exp.view_of(), 16)
+        let w3 = read_u64_le(exp.view_of(), 24)
+        let c0 = fctx_emit_vconst_128(mut fc, blk, w0, w1, nlanes / 2)
+        fc.mask_lane_bits.insert(c0, dst_eb)
+        if w0 == w2 && w1 == w3 {
+            return (val_v256(c0, c0), true)
+        }
+        let c1 = fctx_emit_vconst_128(mut fc, blk, w2, w3, nlanes / 2)
+        fc.mask_lane_bits.insert(c1, dst_eb)
+        return (val_v256(c0, c1), true)
+    }
+
+    let cur_leaves = leaves
     let eb = cur_eb
     if eb < dst_eb {
-        let final_bytes = (nlanes.to_u64() * dst_eb.to_u64() + 7) / 8
-        if final_bytes > 32 {
-            fail err_at(p, "unsupported mask widening <${nlanes} x i1> (${cur_eb}-bit -> ${dst_eb}-bit, ${final_bytes}B > 32B)")
-        }
         while eb < dst_eb {
             let next_eb = eb * 2
             let next_bytes = (nlanes.to_u64() * next_eb.to_u64() + 7) / 8
-            let next_ty = if next_bytes <= 16 { Ty.V128 } else { Ty.V256 }
-            if cid.to_u64() < fc.f.tys.len() && fc.f.tys[cid.to_u64()] != Ty.V128 {
-                fail err_at(p, "unsupported mask widening from V256 <${nlanes} x i1> (${eb}-bit -> ${next_eb}-bit)")
+            let next_cnt: u64 = if next_bytes <= 16 { 1 } else { 2 }
+            let aux_lo = (eb & 255) | ((next_eb & 255) << 8)
+            let aux_hi = aux_lo | (1 << 16)
+            if cur_leaves.len() == 1 && next_cnt == 1 {
+                let nid = func_emit_aux(mut fc.f, blk, Op.SExt, Ty.V128, cur_leaves[0], INVALID_ID, aux_lo)
+                fc.mask_lane_bits.insert(nid, next_eb)
+                let nl: Vec<u32> = Vec.with_capacity(1)
+                nl.push(nid)
+                cur_leaves = nl
+            } else if cur_leaves.len() == 1 && next_cnt == 2 {
+                let lo = func_emit_aux(mut fc.f, blk, Op.SExt, Ty.V128, cur_leaves[0], INVALID_ID, aux_lo)
+                let hi = func_emit_aux(mut fc.f, blk, Op.SExt, Ty.V128, cur_leaves[0], INVALID_ID, aux_hi)
+                fc.mask_lane_bits.insert(lo, next_eb)
+                fc.mask_lane_bits.insert(hi, next_eb)
+                let nl: Vec<u32> = Vec.with_capacity(2)
+                nl.push(lo)
+                nl.push(hi)
+                cur_leaves = nl
+            } else {
+                fail err_at(p, "unsupported mask widening <${nlanes} x i1> (${eb}-bit -> ${next_eb}-bit)")
             }
-            let aux_v = (eb & 255) | ((next_eb & 255) << 8)
-            cid = func_emit_aux(mut fc.f, blk, Op.SExt, next_ty, cid, INVALID_ID, aux_v)
             eb = next_eb
-            fc.mask_lane_bits.insert(cid, eb)
         }
-        return cid
+        return (val_v128_tuple_of(cur_leaves), true)
     }
-    let init_bytes = (nlanes.to_u64() * cur_eb.to_u64() + 7) / 8
-    if init_bytes > 32 {
-        fail err_at(p, "unsupported mask narrowing <${nlanes} x i1> (${cur_eb}-bit -> ${dst_eb}-bit, ${init_bytes}B > 32B)")
-    }
+
     while eb > dst_eb {
         let next_eb = eb / 2
         let next_bytes = (nlanes.to_u64() * next_eb.to_u64() + 7) / 8
-        if next_bytes > 16 {
-            fail err_at(p, "unsupported mask narrowing to V256 <${nlanes} x i1> (${eb}-bit -> ${next_eb}-bit)")
+        let next_cnt: u64 = if next_bytes <= 16 { 1 } else { 2 }
+        if cur_leaves.len() == 2 && next_cnt == 1 {
+            let nid = emit_vpack_trunc(mut fc, blk, cur_leaves[0], cur_leaves[1], next_eb)
+            fc.mask_lane_bits.insert(nid, next_eb)
+            let nl: Vec<u32> = Vec.with_capacity(1)
+            nl.push(nid)
+            cur_leaves = nl
+        } else if cur_leaves.len() == 1 && next_cnt == 1 {
+            let aux_v = (eb & 255) | ((next_eb & 255) << 8)
+            let nid = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, cur_leaves[0], INVALID_ID, aux_v)
+            fc.mask_lane_bits.insert(nid, next_eb)
+            let nl: Vec<u32> = Vec.with_capacity(1)
+            nl.push(nid)
+            cur_leaves = nl
+        } else {
+            fail err_at(p, "unsupported mask narrowing <${nlanes} x i1> (${eb}-bit -> ${next_eb}-bit)")
         }
-        let aux_v = (eb & 255) | ((next_eb & 255) << 8)
-        cid = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, cid, INVALID_ID, aux_v)
         eb = next_eb
-        fc.mask_lane_bits.insert(cid, eb)
     }
-    cid
+    (val_v128_tuple_of(cur_leaves), true)
 }
 
-/// Sound legalization of casts, including all supported `i128` casts.
+/// Sound legalization of casts, including all supported `i128` and `V128`/`V256`/`V512` casts.
 priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32, sv: ValRep, dst_tid: u32) -> ValRep fails { ParseError } {
-    if is_v512_tuple(fc, sv) {
-        fail err_at(p, "unsupported cast `${op_name(op)}` on 512-bit vector")
-    }
     let src_wide = is_wide_int_ty(p, src_tid)
     let dst_wide = is_wide_int_ty(p, dst_tid)
     let seb = vec_elem_bits(p, src_tid)
@@ -2502,8 +2866,33 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
                 fail err_at(p, "unsupported wide-element vector cast `${op_name(op)}` (src_eb=${seb}, dst_eb=${deb})")
             }
         }
-        let s_id = val_as_scalar(sv)
-        let dst_ty = llvm_ty_to_ozo(p, dst_tid)
+        if op == Op.Bitcast && (is_vec_ty(p, src_tid) || is_vec_ty(p, dst_tid)) {
+            let sbytes = ty_layout(p, src_tid).size
+            let dbytes = ty_layout(p, dst_tid).size
+            if sbytes != dbytes {
+                fail err_at(p, "mismatched vector bitcast sizes (${sbytes}B -> ${dbytes}B)")
+            }
+            if is_v256_vec_ty(p, src_tid) && is_v256_vec_ty(p, dst_tid) {
+                let (lo, hi) = val_v256_pair(p, fc, sv, "bitcast")?
+                return val_v256(lo, hi)
+            }
+            if is_v512_vec_ty(p, src_tid) && is_v512_vec_ty(p, dst_tid) {
+                let (v0, v1, v2, v3) = val_v512_quad(p, fc, sv, "bitcast")?
+                let tup: Vec<u32> = Vec.with_capacity(4)
+                tup.push(v0)
+                tup.push(v1)
+                tup.push(v2)
+                tup.push(v3)
+                return ValRep.Tuple(tup)
+            }
+            if is_v512_vec_ty(p, src_tid) || is_v512_vec_ty(p, dst_tid) || sbytes > 16 {
+                fail err_at(p, "unsupported wide vector bitcast (${sbytes}B)")
+            }
+            let s_id = val_strict_scalar(p, sv, "bitcast")?
+            let dst_ty = llvm_ty_to_ozo(p, dst_tid)
+            let inst = func_emit_aux(mut fc.f, blk, Op.Bitcast, dst_ty, s_id, INVALID_ID, (seb & 255) | ((deb & 255) << 8))
+            return ValRep.Scalar(inst)
+        }
         if (op == Op.ZExt || op == Op.SExt || op == Op.Trunc) && (seb != 0 || deb != 0) {
             let src_r = resolve_named_ty(p, src_tid)
             let dst_r = resolve_named_ty(p, dst_tid)
@@ -2515,72 +2904,118 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             let nlanes = st.bits
             let src_bytes = ty_layout(p, src_r).size
             let dst_bytes = ty_layout(p, dst_r).size
-            let src_ty = if s_id.to_u64() < fc.f.tys.len() { fc.f.tys[s_id.to_u64()] } else { llvm_ty_to_ozo(p, src_tid) }
             if op == Op.ZExt || op == Op.SExt {
                 let is_widen_2x = (seb == 8 && deb == 16) || (seb == 16 && deb == 32) || (seb == 32 && deb == 64)
-                if is_widen_2x && src_bytes == 32 && dst_bytes == 64 {
-                    // Legalize V256 -> V512 widening (e.g. `sext <16 x i16> to <16 x i32>` in madd)
-                    // into two V128 -> V256 widenings stored as a 2-element V256 tuple.
-                    let half = nlanes / 2
-                    let ax_lo = fc.f.aux_pool.len().to_u32()
-                    fc.f.aux_pool.push(half)
-                    fc.f.aux_pool.push(seb)
-                    for k in 0..half { fc.f.aux_pool.push(k) }
-                    let lo128 = func_emit_aux(mut fc.f, blk, Op.VShuffle, Ty.V128, s_id, s_id, ax_lo)
-
-                    let ax_hi = fc.f.aux_pool.len().to_u32()
-                    fc.f.aux_pool.push(half)
-                    fc.f.aux_pool.push(seb)
-                    for k in 0..half { fc.f.aux_pool.push(half + k) }
-                    let hi128 = func_emit_aux(mut fc.f, blk, Op.VShuffle, Ty.V128, s_id, s_id, ax_hi)
-
-                    let caux = (seb & 255) | ((deb & 255) << 8)
-                    let lo256 = func_emit_aux(mut fc.f, blk, op, Ty.V256, lo128, INVALID_ID, caux)
-                    let hi256 = func_emit_aux(mut fc.f, blk, op, Ty.V256, hi128, INVALID_ID, caux)
-                    let tup: Vec<u32> = []
-                    tup.push(lo256)
-                    tup.push(hi256)
-                    return ValRep.Tuple(tup)
-                }
                 if seb == 1 {
-                    if fc.mask_lane_bits.lookup(s_id) is .Some(cur_eb) {
-                        s_id = convert_mask_lane_width(p, mut fc, blk, s_id, nlanes, cur_eb, deb, dst_ty)?
-                        src_ty = fc.f.tys[s_id.to_u64()]
+                    let (conv_v, is_canon) = convert_mask_val_lane_width(p, mut fc, blk, sv, nlanes, deb)?
+                    if op == Op.SExt && is_canon {
+                        // Canonical full-lane mask (0xFF..FF / 0x00..00) is already sign-extended: ZERO-COST IDENTITY!
+                        return conv_v
                     }
-                    if src_ty == Ty.V256 && dst_ty == Ty.V128 {
-                        fail err_at(p, "unsupported vector `${op_name(op)}` from V256 mask to V128 <${nlanes} x i${deb}>")
+                    let leaves = val_v128_leaves(p, fc, conv_v, op_name(op))?
+                    let aux_v = 1u32 | ((deb & 255) << 8)
+                    let out: Vec<u32> = Vec.with_capacity(leaves.len())
+                    for i in 0..leaves.len() {
+                        out.push(func_emit_aux(mut fc.f, blk, op, Ty.V128, leaves[i], INVALID_ID, aux_v))
                     }
+                    return val_v128_tuple_of(out)
                 }
-                let ok_mask = seb == 1
-                    && (deb == 8 || deb == 16 || deb == 32 || deb == 64)
-                    && !(src_ty == Ty.V128 && dst_ty == Ty.V256 && deb != 8)
-                    && !(src_ty == Ty.V256 && dst_ty == Ty.V128)
-                let ok_widen = is_widen_2x
-                    && ((src_bytes == 16 && dst_bytes == 32) || (src_bytes == 8 && dst_bytes == 16))
-                if !ok_mask && !ok_widen {
+                if !is_widen_2x {
                     fail err_at(p, "unsupported vector `${op_name(op)}` <${nlanes} x i${seb}> to <${nlanes} x i${deb}>")
                 }
+                let aux_lo = (seb & 255) | ((deb & 255) << 8)
+                let aux_hi = aux_lo | (1 << 16)
+                if src_bytes == 8 && dst_bytes == 16 {
+                    let s_id = val_strict_scalar(p, sv, op_name(op))?
+                    return ValRep.Scalar(func_emit_aux(mut fc.f, blk, op, Ty.V128, s_id, INVALID_ID, aux_lo))
+                }
+                if src_bytes == 16 && dst_bytes == 32 {
+                    let s_id = val_strict_scalar(p, sv, op_name(op))?
+                    let lo = func_emit_aux(mut fc.f, blk, op, Ty.V128, s_id, INVALID_ID, aux_lo)
+                    let hi = func_emit_aux(mut fc.f, blk, op, Ty.V128, s_id, INVALID_ID, aux_hi)
+                    return val_v256(lo, hi)
+                }
+                if src_bytes == 32 && dst_bytes == 64 {
+                    let (a0, a1) = val_v256_pair(p, fc, sv, op_name(op))?
+                    let v0 = func_emit_aux(mut fc.f, blk, op, Ty.V128, a0, INVALID_ID, aux_lo)
+                    let v1 = func_emit_aux(mut fc.f, blk, op, Ty.V128, a0, INVALID_ID, aux_hi)
+                    let v2 = func_emit_aux(mut fc.f, blk, op, Ty.V128, a1, INVALID_ID, aux_lo)
+                    let v3 = func_emit_aux(mut fc.f, blk, op, Ty.V128, a1, INVALID_ID, aux_hi)
+                    let tup: Vec<u32> = Vec.with_capacity(4)
+                    tup.push(v0)
+                    tup.push(v1)
+                    tup.push(v2)
+                    tup.push(v3)
+                    return ValRep.Tuple(tup)
+                }
+                fail err_at(p, "unsupported vector `${op_name(op)}` <${nlanes} x i${seb}> to <${nlanes} x i${deb}>")
             } else {
                 // Op.Trunc
-                let ok_mask = deb == 1
-                    && dst_ty == Ty.V128
-                    && (seb == 8 || seb == 16 || seb == 32 || seb == 64)
-                    && !(src_ty == Ty.V256 && seb != 8)
+                if deb == 1 {
+                    if seb != 8 && seb != 16 && seb != 32 && seb != 64 {
+                        fail err_at(p, "unsupported vector `trunc` <${nlanes} x i${seb}> to <${nlanes} x i1>")
+                    }
+                    if src_bytes > 64 {
+                        fail err_at(p, "unsupported vector `trunc` <${nlanes} x i${seb}> to <${nlanes} x i1> (${src_bytes}B > 64B)")
+                    }
+                    let aux_v = (seb & 255) | (1u32 << 8)
+                    if src_bytes <= 16 {
+                        let s_id = val_strict_scalar(p, sv, "trunc")?
+                        let inst = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, s_id, INVALID_ID, aux_v)
+                        fc.mask_lane_bits.insert(inst, seb)
+                        return ValRep.Scalar(inst)
+                    }
+                    if src_bytes == 32 {
+                        let (a0, a1) = val_v256_pair(p, fc, sv, "trunc")?
+                        let r0 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, a0, INVALID_ID, aux_v)
+                        let r1 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, a1, INVALID_ID, aux_v)
+                        fc.mask_lane_bits.insert(r0, seb)
+                        fc.mask_lane_bits.insert(r1, seb)
+                        return val_v256(r0, r1)
+                    }
+                    let (v0, v1, v2, v3) = val_v512_quad(p, fc, sv, "trunc")?
+                    let r0 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, v0, INVALID_ID, aux_v)
+                    let r1 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, v1, INVALID_ID, aux_v)
+                    let r2 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, v2, INVALID_ID, aux_v)
+                    let r3 = func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, v3, INVALID_ID, aux_v)
+                    fc.mask_lane_bits.insert(r0, seb)
+                    fc.mask_lane_bits.insert(r1, seb)
+                    fc.mask_lane_bits.insert(r2, seb)
+                    fc.mask_lane_bits.insert(r3, seb)
+                    let tup: Vec<u32> = Vec.with_capacity(4)
+                    tup.push(r0)
+                    tup.push(r1)
+                    tup.push(r2)
+                    tup.push(r3)
+                    return ValRep.Tuple(tup)
+                }
                 let is_narrow_2x = (seb == 16 && deb == 8) || (seb == 32 && deb == 16) || (seb == 64 && deb == 32)
-                let ok_narrow = is_narrow_2x
-                    && ((src_bytes == 32 && dst_bytes == 16) || (src_bytes == 16 && dst_bytes == 8))
-                if !ok_mask && !ok_narrow {
+                if !is_narrow_2x {
                     fail err_at(p, "unsupported vector `trunc` <${nlanes} x i${seb}> to <${nlanes} x i${deb}>")
                 }
-                let aux_v = (seb & 255) | ((deb & 255) << 8)
-                let inst = func_emit_aux(mut fc.f, blk, op, dst_ty, s_id, INVALID_ID, aux_v)
-                if deb == 1 {
-                    let ml = if src_ty == Ty.V256 && dst_ty == Ty.V128 { 1u32 } else { seb }
-                    fc.mask_lane_bits.insert(inst, ml)
+                if src_bytes == 16 && dst_bytes == 8 {
+                    let s_id = val_strict_scalar(p, sv, "trunc")?
+                    let aux_v = (seb & 255) | ((deb & 255) << 8)
+                    return ValRep.Scalar(func_emit_aux(mut fc.f, blk, Op.Trunc, Ty.V128, s_id, INVALID_ID, aux_v))
                 }
-                return ValRep.Scalar(inst)
+                if src_bytes == 32 && dst_bytes == 16 {
+                    let (a0, a1) = val_v256_pair(p, fc, sv, "trunc")?
+                    return ValRep.Scalar(emit_vpack_trunc(mut fc, blk, a0, a1, deb))
+                }
+                if src_bytes == 64 && dst_bytes == 32 {
+                    let (v0, v1, v2, v3) = val_v512_quad(p, fc, sv, "trunc")?
+                    let lo = emit_vpack_trunc(mut fc, blk, v0, v1, deb)
+                    let hi = emit_vpack_trunc(mut fc, blk, v2, v3, deb)
+                    return val_v256(lo, hi)
+                }
+                fail err_at(p, "unsupported vector `trunc` <${nlanes} x i${seb}> to <${nlanes} x i${deb}>")
             }
         }
+        if is_v128_tuple(fc, sv) || is_v256_vec_ty(p, src_tid) || is_v256_vec_ty(p, dst_tid) || is_v512_vec_ty(p, src_tid) || is_v512_vec_ty(p, dst_tid) {
+            fail err_at(p, "unsupported vector cast `${op_name(op)}` on >16B vector")
+        }
+        let s_id = val_strict_scalar(p, sv, op_name(op))?
+        let dst_ty = llvm_ty_to_ozo(p, dst_tid)
         let aux_v = (seb & 255) | ((deb & 255) << 8)
         let inst = func_emit_aux(mut fc.f, blk, op, dst_ty, s_id, INVALID_ID, aux_v)
         return ValRep.Scalar(inst)
@@ -2597,7 +3032,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             if !is_native_int_bits(sbits) {
                 fail err_at(p, "unsupported odd-width zext i${sbits} to i128")
             }
-            let s_inst = val_as_scalar(sv)
+            let s_inst = val_strict_scalar(p, sv, "zext i128")?
             let lo = if sbits == 64 {
                 s_inst
             } else {
@@ -2614,7 +3049,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             if !is_native_int_bits(sbits) {
                 fail err_at(p, "unsupported odd-width sext i${sbits} to i128")
             }
-            let s_inst = val_as_scalar(sv)
+            let s_inst = val_strict_scalar(p, sv, "sext i128")?
             let lo = if sbits == 64 {
                 s_inst
             } else {
@@ -2660,7 +3095,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
                 return ValRep.Scalar(v1)
             }
             if dst_wide && llvm_ty_to_ozo(p, src_tid) == Ty.V128 && ty_layout(p, src_tid).size == 16 {
-                let s_id = val_as_scalar(sv)
+                let s_id = val_strict_scalar(p, sv, "bitcast v128->i128")?
                 let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
                 let c1 = fctx_emit_const(mut fc, blk, Ty.I64, 1)
                 let lo = func_emit_aux(mut fc.f, blk, Op.VExtract, Ty.I64, s_id, c0, 64)
@@ -2673,7 +3108,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             if !dst_wide || src_wide {
                 fail err_at(p, "invalid ptrtoint involving i128")
             }
-            let lo = func_emit(mut fc.f, blk, Op.PtrToInt, Ty.I64, val_as_scalar(sv), INVALID_ID)
+            let lo = func_emit(mut fc.f, blk, Op.PtrToInt, Ty.I64, val_strict_scalar(p, sv, "ptrtoint i128")?, INVALID_ID)
             let hi = fctx_emit_const(mut fc, blk, Ty.I64, 0)
             val_i128(lo, hi)
         }
@@ -2960,6 +3395,24 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
             return val_clone(v)
         }
         // Forward reference to an SSA value defined in a textually later dominating block
+        if is_v256_vec_ty(p, tid) {
+            let tup: Vec<u32> = Vec.with_capacity(2)
+            for li in 0u32..2 {
+                let pid = PENDING_REF_BASE + fc.pending_refs.len().to_u32()
+                fc.pending_refs.push(PendingRef { name: name.clone(), leaf_idx: li })
+                tup.push(pid)
+            }
+            return ValRep.Tuple(tup)
+        }
+        if is_v512_vec_ty(p, tid) {
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            for li in 0u32..4 {
+                let pid = PENDING_REF_BASE + fc.pending_refs.len().to_u32()
+                fc.pending_refs.push(PendingRef { name: name.clone(), leaf_idx: li })
+                tup.push(pid)
+            }
+            return ValRep.Tuple(tup)
+        }
         if !is_aggregate_ty(p, tid) {
             let pid = PENDING_REF_BASE + fc.pending_refs.len().to_u32()
             fc.pending_refs.push(PendingRef { name: name, leaf_idx: 0 })
@@ -3004,8 +3457,6 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
     if c == 60 {
         p.pos += 1
         let r = resolve_named_ty(p, tid)
-        let ty = llvm_ty_to_ozo(p, r)
-        let is_256 = ty == Ty.V256
         let eb = vec_elem_bits(p, r)
         let bytes: Vec<u8> = Vec.with_capacity(32)
         skip_ws(mut p)
@@ -3025,7 +3476,9 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
                         _ => parse_int_bits_tok(mut p)?
                     }
                 }
-                if eb <= 8 {
+                if eb == 1 {
+                    bytes.push(if (ev & 1) != 0 { 0xFF } else { 0 })
+                } else if eb <= 8 {
                     bytes.push((ev & 255).to_u8())
                 } else if eb <= 16 {
                     push_u16_le(mut bytes, (ev & 65535).to_u16())
@@ -3045,58 +3498,83 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         expect_byte(mut p, 62)?
         let lay_sz = ty_layout(p, r).size
         let lanes = p.types[r.to_u64()].bits
-        if lay_sz == 64 && eb > 8 {
+        if is_v512_vec_ty(p, r) {
             if bytes.len() < 64 {
                 bytes.resize_u8(64, 0)
             }
-            let lo_idx = func_add_vconst(
-                mut fc.f,
-                read_u64_le(bytes.view_of(), 0),
-                read_u64_le(bytes.view_of(), 8),
-                read_u64_le(bytes.view_of(), 16),
-                read_u64_le(bytes.view_of(), 24),
-                true,
-            )
-            let hi_idx = func_add_vconst(
-                mut fc.f,
-                read_u64_le(bytes.view_of(), 32),
-                read_u64_le(bytes.view_of(), 40),
-                read_u64_le(bytes.view_of(), 48),
-                read_u64_le(bytes.view_of(), 56),
-                true,
-            )
-            let lo_c = func_emit(mut fc.f, blk, Op.VConst, Ty.V256, lo_idx, lanes / 2)
-            let hi_c = func_emit(mut fc.f, blk, Op.VConst, Ty.V256, hi_idx, lanes / 2)
-            let tup: Vec<u32> = []
-            tup.push(lo_c)
-            tup.push(hi_c)
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            let w0 = read_u64_le(bytes.view_of(), 0)
+            let w1 = read_u64_le(bytes.view_of(), 8)
+            let c0 = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes / 4)
+            if eb == 1 { fc.mask_lane_bits.insert(c0, 8) }
+            tup.push(c0)
+            for ci in 1u64..4 {
+                let wa = read_u64_le(bytes.view_of(), ci * 16)
+                let wb = read_u64_le(bytes.view_of(), ci * 16 + 8)
+                if wa == w0 && wb == w1 {
+                    tup.push(c0)
+                } else {
+                    let ck = fctx_emit_vconst_128(mut fc, blk, wa, wb, lanes / 4)
+                    if eb == 1 { fc.mask_lane_bits.insert(ck, 8) }
+                    tup.push(ck)
+                }
+            }
             return ValRep.Tuple(tup)
         }
-        if bytes.len() < 32 {
-            bytes.resize_u8(32, 0)
+        if is_v256_vec_ty(p, r) {
+            if bytes.len() < 32 {
+                bytes.resize_u8(32, 0)
+            }
+            let w0 = read_u64_le(bytes.view_of(), 0)
+            let w1 = read_u64_le(bytes.view_of(), 8)
+            let w2 = read_u64_le(bytes.view_of(), 16)
+            let w3 = read_u64_le(bytes.view_of(), 24)
+            let c0 = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes / 2)
+            if eb == 1 { fc.mask_lane_bits.insert(c0, 8) }
+            if w0 == w2 && w1 == w3 {
+                return val_v256(c0, c0)
+            }
+            let c1 = fctx_emit_vconst_128(mut fc, blk, w2, w3, lanes / 2)
+            if eb == 1 { fc.mask_lane_bits.insert(c1, 8) }
+            return val_v256(c0, c1)
+        }
+        if lay_sz > 16 && eb >= 8 {
+            fail err_at(p, "unsupported wide constant vector (${lay_sz}B)")
+        }
+        if bytes.len() < 16 {
+            bytes.resize_u8(16, 0)
         }
         let w0 = read_u64_le(bytes.view_of(), 0)
         let w1 = read_u64_le(bytes.view_of(), 8)
-        let w2 = read_u64_le(bytes.view_of(), 16)
-        let w3 = read_u64_le(bytes.view_of(), 24)
-        let vidx = func_add_vconst(mut fc.f, w0, w1, w2, w3, is_256)
-        return ValRep.Scalar(func_emit(mut fc.f, blk, Op.VConst, ty, vidx, lanes))
+        let c0 = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes)
+        if eb == 1 { fc.mask_lane_bits.insert(c0, 8) }
+        return ValRep.Scalar(c0)
     }
     // LLVM 19+ `splat (i8 42)`
     if consume_kw(mut p, "splat") {
         expect_byte(mut p, 40)?
         let etid = parse_type(mut p)?
-        let ev = parse_int_bits_tok(mut p)?
+        skip_ws(mut p)
+        let ev: u64 = if consume_kw(mut p, "poison") || consume_kw(mut p, "undef") || consume_kw(mut p, "false") {
+            0
+        } else if consume_kw(mut p, "true") {
+            1
+        } else {
+            let et = p.types[resolve_named_ty(p, etid).to_u64()]
+            match et.kind {
+                LlvmTyKind.F32 => parse_float_bits_tok(mut p, true)?
+                LlvmTyKind.F64 => parse_float_bits_tok(mut p, false)?
+                _ => parse_int_bits_tok(mut p)?
+            }
+        }
         expect_byte(mut p, 41)?
         let r = resolve_named_ty(p, tid)
-        let ty = llvm_ty_to_ozo(p, r)
-        let is_256 = ty == Ty.V256
         let eb = vec_elem_bits(p, r)
-        let _ = etid
-        let bytes: Vec<u8> = Vec.with_capacity(32)
-        let target_bytes: u64 = if is_256 { 32 } else { 16 }
-        while bytes.len() < target_bytes {
-            if eb <= 8 {
+        let bytes: Vec<u8> = Vec.with_capacity(16)
+        while bytes.len() < 16 {
+            if eb == 1 {
+                bytes.push(if (ev & 1) != 0 { 0xFF } else { 0 })
+            } else if eb <= 8 {
                 bytes.push((ev & 255).to_u8())
             } else if eb <= 16 {
                 push_u16_le(mut bytes, (ev & 65535).to_u16())
@@ -3106,27 +3584,27 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
                 push_u64_le(mut bytes, ev)
             }
         }
-        if bytes.len() < 32 {
-            bytes.resize_u8(32, 0)
-        }
-        let vidx = func_add_vconst(
-            mut fc.f,
-            read_u64_le(bytes.view_of(), 0),
-            read_u64_le(bytes.view_of(), 8),
-            read_u64_le(bytes.view_of(), 16),
-            read_u64_le(bytes.view_of(), 24),
-            is_256
-        )
-        let lay_sz = ty_layout(p, r).size
+        let w0 = read_u64_le(bytes.view_of(), 0)
+        let w1 = read_u64_le(bytes.view_of(), 8)
         let lanes = p.types[r.to_u64()].bits
-        if lay_sz == 64 && eb > 8 {
-            let vc = func_emit(mut fc.f, blk, Op.VConst, Ty.V256, vidx, lanes / 2)
-            let tup: Vec<u32> = []
+        if is_v512_vec_ty(p, r) {
+            let vc = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes / 4)
+            if eb == 1 { fc.mask_lane_bits.insert(vc, 8) }
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            tup.push(vc)
+            tup.push(vc)
             tup.push(vc)
             tup.push(vc)
             return ValRep.Tuple(tup)
         }
-        return ValRep.Scalar(func_emit(mut fc.f, blk, Op.VConst, ty, vidx, lanes))
+        if is_v256_vec_ty(p, r) {
+            let vc = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes / 2)
+            if eb == 1 { fc.mask_lane_bits.insert(vc, 8) }
+            return val_v256(vc, vc)
+        }
+        let vc = fctx_emit_vconst_128(mut fc, blk, w0, w1, lanes)
+        if eb == 1 { fc.mask_lane_bits.insert(vc, 8) }
+        return ValRep.Scalar(vc)
     }
     // Constant struct literal `{ T0 v0, T1 v1 }`
     if c == 123 {
@@ -3185,7 +3663,7 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         let _ = consume_kw(mut p, "to")
         let dt = parse_type(mut p)?
         expect_byte(mut p, 41)?
-        let inst = func_emit(mut fc.f, blk, Op.IntToPtr, llvm_ty_to_ozo(p, dt), val_as_scalar(sv), INVALID_ID)
+        let inst = func_emit(mut fc.f, blk, Op.IntToPtr, llvm_ty_to_ozo(p, dt), val_strict_scalar(p, sv, "inttoptr")?, INVALID_ID)
         return ValRep.Scalar(inst)
     }
     if consume_kw(mut p, "ptrtoint") {
@@ -3196,7 +3674,7 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         let _ = consume_kw(mut p, "to")
         let dt = parse_type(mut p)?
         expect_byte(mut p, 41)?
-        let inst = func_emit(mut fc.f, blk, Op.PtrToInt, llvm_ty_to_ozo(p, dt), val_as_scalar(sv), INVALID_ID)
+        let inst = func_emit(mut fc.f, blk, Op.PtrToInt, llvm_ty_to_ozo(p, dt), val_strict_scalar(p, sv, "ptrtoint")?, INVALID_ID)
         return ValRep.Scalar(inst)
     }
     if consume_kw(mut p, "bitcast") || consume_kw(mut p, "addrspacecast") {
@@ -3207,9 +3685,7 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         let _ = consume_kw(mut p, "to")
         let dt = parse_type(mut p)?
         expect_byte(mut p, 41)?
-        let dty = llvm_ty_to_ozo(p, dt)
-        let inst = func_emit(mut fc.f, blk, Op.Bitcast, dty, val_as_scalar(sv), INVALID_ID)
-        return ValRep.Scalar(inst)
+        return emit_cast_val(p, mut fc, blk, Op.Bitcast, st, sv, dt)?
     }
     if consume_kw(mut p, "getelementptr") {
         skip_ws(mut p)
@@ -3221,7 +3697,7 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let base_val = parse_operand(mut p, mut fc, blk, pty)?
-        let cur_ptr = val_as_scalar(base_val)
+        let cur_ptr = val_strict_scalar(p, base_val, "getelementptr const")?
         let cur_ty = base_ty
         let const_off: i64 = 0
         let first_idx = true
@@ -3321,6 +3797,10 @@ priv fn read_u64_le(b: [u8], off: u64) -> u64 {
 // ============================================================================
 
 priv fn parse_trailing_meta(mut p: Parser, mut fc: FuncCtx, inst_id: u32, is_br: bool, br_t: u32, br_f: u32) fails { ParseError } {
+    parse_trailing_meta_pair(mut p, mut fc, inst_id, INVALID_ID, is_br, br_t, br_f)?
+}
+
+priv fn parse_trailing_meta_pair(mut p: Parser, mut fc: FuncCtx, inst_id: u32, inst_id2: u32, is_br: bool, br_t: u32, br_f: u32) fails { ParseError } {
     loop {
         skip_hws(mut p)
         if peek(p) != 44 {
@@ -3358,9 +3838,16 @@ priv fn parse_trailing_meta(mut p: Parser, mut fc: FuncCtx, inst_id: u32, is_br:
                 fc.f.facts[inst_id.to_u64()].nonnull = true
                 fc.f.flags[inst_id.to_u64()] = fc.f.flags[inst_id.to_u64()] | INST_NONNULL
             }
+            if inst_id2 != INVALID_ID {
+                fc.f.facts[inst_id2.to_u64()].nonnull = true
+                fc.f.flags[inst_id2.to_u64()] = fc.f.flags[inst_id2.to_u64()] | INST_NONNULL
+            }
         } else if span_eq(p, ws, we, "invariant.load") {
             if inst_id != INVALID_ID {
                 fc.f.flags[inst_id.to_u64()] = fc.f.flags[inst_id.to_u64()] | INST_INVARIANT
+            }
+            if inst_id2 != INVALID_ID {
+                fc.f.flags[inst_id2.to_u64()] = fc.f.flags[inst_id2.to_u64()] | INST_INVARIANT
             }
         } else if span_eq(p, ws, we, "range") {
             if inst_id != INVALID_ID {
@@ -3386,9 +3873,15 @@ priv fn parse_trailing_meta(mut p: Parser, mut fc: FuncCtx, inst_id: u32, is_br:
             if inst_id != INVALID_ID && mid != INVALID_ID {
                 p.pending_scope_inst.push((fc.func_idx, inst_id, mid, false))
             }
+            if inst_id2 != INVALID_ID && mid != INVALID_ID {
+                p.pending_scope_inst.push((fc.func_idx, inst_id2, mid, false))
+            }
         } else if span_eq(p, ws, we, "noalias") {
             if inst_id != INVALID_ID && mid != INVALID_ID {
                 p.pending_scope_inst.push((fc.func_idx, inst_id, mid, true))
+            }
+            if inst_id2 != INVALID_ID && mid != INVALID_ID {
+                p.pending_scope_inst.push((fc.func_idx, inst_id2, mid, true))
             }
         } else if span_eq(p, ws, we, "prof") {
             if is_br && mid != INVALID_ID {
@@ -3537,7 +4030,7 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
                 let aa = parsed_attrs_new()
                 parse_param_or_ret_attrs(mut p, mut aa)?
                 let av = parse_operand(mut p, mut fc, blk, atid)?
-                asm_args.push(val_as_scalar(av))
+                asm_args.push(val_strict_scalar(p, av, "inline asm")?)
                 skip_ws(mut p)
                 if peek(p) == 44 {
                     p.pos += 1
@@ -3570,7 +4063,7 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
         callee_name = parse_sigil_name(mut p, 64)?
     } else {
         let cv = parse_operand(mut p, mut fc, blk, p.tid_ptr)?
-        callee_ptr = val_as_scalar(cv)
+        callee_ptr = val_strict_scalar(p, cv, "indirect call")?
     }
 
     // Parse argument list `(...)`
@@ -3579,6 +4072,7 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
     let arg_tys: Vec<Ty> = []
     let arg_exts: Vec<u8> = []
     let has_wide_int_arg = false
+    let has_wide_vec_arg = false
     let call_sret_size: u32 = 0
     let call_gpr_used: u32 = 0
     let call_is_vararg = is_vararg
@@ -3613,6 +4107,9 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
                 if !is_i128_ty(p, atid) {
                     fail err_at(p, "unsupported wide integer call argument i${int_ty_bits(p, atid)}")
                 }
+            }
+            if ty_contains_wide_vec(p, atid) {
+                has_wide_vec_arg = true
             }
             let aa = parsed_attrs_new()
             parse_param_or_ret_attrs(mut p, mut aa)?
@@ -3702,6 +4199,48 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
             if is_wide_int_ty(p, ret_tid) || has_wide_int_arg {
                 fail err_at(p, "unsupported wide integer intrinsic @${callee_name}")
             }
+            if intr == ArchIntr.USubSatV32 || intr == ArchIntr.UAddSatV32 {
+                if arg_insts.len() != 4 {
+                    fail err_at(p, "expected 2xV128 operands for @${callee_name} (got ${arg_insts.len()} leaves)")
+                }
+                let sub_intr = if intr == ArchIntr.USubSatV32 { ArchIntr.USubSatV16 } else { ArchIntr.UAddSatV16 }
+                let ax0 = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(arg_insts[0])
+                fc.f.aux_pool.push(arg_insts[2])
+                let lo = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.V128, arch_intr_to_u32(sub_intr), 2, ax0)
+                let ax1 = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(arg_insts[1])
+                fc.f.aux_pool.push(arg_insts[3])
+                let hi = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.V128, arch_intr_to_u32(sub_intr), 2, ax1)
+                parse_trailing_meta_pair(mut p, mut fc, lo, hi, false, INVALID_ID, INVALID_ID)?
+                if !lhs.is_empty() {
+                    fc.vals.insert(lhs.clone(), val_v256(lo, hi))
+                }
+                return
+            }
+            if (intr == ArchIntr.VReduceAdd || intr == ArchIntr.VReduceOr) && (arg_insts.len() == 2 || arg_insts.len() == 4) {
+                let rty = llvm_ty_to_ozo(p, ret_tid)
+                let eb = ty_size(rty) * 8
+                let comb_op = if intr == ArchIntr.VReduceAdd { Op.Add } else { Op.Or }
+                let reduced = if arg_insts.len() == 2 {
+                    func_emit_aux(mut fc.f, blk, comb_op, Ty.V128, arg_insts[0], arg_insts[1], eb)
+                } else {
+                    let s0 = func_emit_aux(mut fc.f, blk, comb_op, Ty.V128, arg_insts[0], arg_insts[1], eb)
+                    let s1 = func_emit_aux(mut fc.f, blk, comb_op, Ty.V128, arg_insts[2], arg_insts[3], eb)
+                    func_emit_aux(mut fc.f, blk, comb_op, Ty.V128, s0, s1, eb)
+                }
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(reduced)
+                let inst = func_emit_aux(mut fc.f, blk, Op.Intr, rty, arch_intr_to_u32(intr), 1, ax)
+                parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+                if !lhs.is_empty() && rty != Ty.Void {
+                    fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+                }
+                return
+            }
+            if has_wide_vec_arg || ty_contains_wide_vec(p, ret_tid) {
+                fail err_at(p, "unsupported >16B vector intrinsic @${callee_name}")
+            }
             let ax = if arg_insts.is_empty() { INVALID_ID } else { fc.f.aux_pool.len().to_u32() }
             for i in 0..arg_insts.len() {
                 fc.f.aux_pool.push(arg_insts[i])
@@ -3732,6 +4271,10 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
             }
             return
         }
+    }
+
+    if has_wide_vec_arg || ty_contains_wide_vec(p, ret_tid) {
+        fail err_at(p, "unsupported direct >16B vector call ABI")
     }
 
     // Direct or indirect call
@@ -3953,46 +4496,87 @@ priv fn parse_bin_op(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, op: Op,
         }
         return
     }
-    if eb != 0 && (is_v512_tuple(fc, v0) || is_v512_tuple(fc, v1)) {
-        let (a0, a1) = val_as_v512_pair(p, fc, v0, op_name(op))?
-        let (b0, b1) = val_as_v512_pair(p, fc, v1, op_name(op))?
-        let r0 = func_emit_aux(mut fc.f, blk, op, Ty.V256, a0, b0, eb)
-        let r1 = func_emit_aux(mut fc.f, blk, op, Ty.V256, a1, b1, eb)
-        if fmf {
-            fc.f.flags[r0.to_u64()] = fc.f.flags[r0.to_u64()] | INST_FAST_MATH
-            fc.f.flags[r1.to_u64()] = fc.f.flags[r1.to_u64()] | INST_FAST_MATH
+    if eb == 1 {
+        let nlanes = p.types[resolve_named_ty(p, tid).to_u64()].bits
+        let w0 = lookup_mask_lane_bits(p, fc, v0, op_name(op))?
+        let w1 = lookup_mask_lane_bits(p, fc, v1, op_name(op))?
+        let eff_v0 = v0.clone()
+        let eff_v1 = v1.clone()
+        let eff_w = w0
+        if w0 != w1 {
+            let c0 = is_all_vconst_val(fc, v0)
+            let c1 = is_all_vconst_val(fc, v1)
+            if c0 {
+                let (cv0, _) = convert_mask_val_lane_width(p, mut fc, blk, v0, nlanes, w1)?
+                eff_v0 = cv0
+                eff_w = w1
+            } else if c1 {
+                let (cv1, _) = convert_mask_val_lane_width(p, mut fc, blk, v1, nlanes, w0)?
+                eff_v1 = cv1
+                eff_w = w0
+            } else {
+                let target_w: u32 = if w0 < w1 { w0 } else { w1 }
+                let (cv0, _) = convert_mask_val_lane_width(p, mut fc, blk, v0, nlanes, target_w)?
+                let (cv1, _) = convert_mask_val_lane_width(p, mut fc, blk, v1, nlanes, target_w)?
+                eff_v0 = cv0
+                eff_v1 = cv1
+                eff_w = target_w
+            }
+        }
+        let a_leaves = val_v128_leaves(p, fc, eff_v0, op_name(op))?
+        let b_leaves = val_v128_leaves(p, fc, eff_v1, op_name(op))?
+        if a_leaves.len() != b_leaves.len() {
+            fail err_at(p, "mismatched mask tuple arity (${a_leaves.len()} vs ${b_leaves.len()}) in `${op_name(op)}`")
+        }
+        let eff_op = match op {
+            Op.And | Op.Or | Op.Xor => op,
+            Op.Add | Op.Sub => Op.Xor,
+            Op.Mul => Op.And,
+            _ => fail err_at(p, "unsupported `<N x i1>` binary op `${op_name(op)}`"),
+        }
+        let out: Vec<u32> = Vec.with_capacity(a_leaves.len())
+        for i in 0..a_leaves.len() {
+            let ri = func_emit_aux(mut fc.f, blk, eff_op, Ty.V128, a_leaves[i], b_leaves[i], eff_w)
+            fc.mask_lane_bits.insert(ri, eff_w)
+            if fmf {
+                fc.f.flags[ri.to_u64()] = fc.f.flags[ri.to_u64()] | INST_FAST_MATH
+            }
+            out.push(ri)
         }
         parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
-            let tup: Vec<u32> = []
-            tup.push(r0)
-            tup.push(r1)
-            fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            fc.vals.insert(lhs.clone(), val_v128_tuple_of(out))
+        }
+        return
+    }
+    if eb != 0 && (is_v256_vec_ty(p, tid) || is_v512_vec_ty(p, tid) || is_v128_tuple(fc, v0) || is_v128_tuple(fc, v1)) {
+        let a_leaves = val_v128_leaves(p, fc, v0, op_name(op))?
+        let b_leaves = val_v128_leaves(p, fc, v1, op_name(op))?
+        if a_leaves.len() != b_leaves.len() {
+            fail err_at(p, "mismatched vector tuple arity (${a_leaves.len()} vs ${b_leaves.len()}) in `${op_name(op)}`")
+        }
+        let k = a_leaves.len()
+        let out: Vec<u32> = Vec.with_capacity(k)
+        for i in 0..k {
+            let ri = func_emit_aux(mut fc.f, blk, op, Ty.V128, a_leaves[i], b_leaves[i], eb)
+            if fmf {
+                fc.f.flags[ri.to_u64()] = fc.f.flags[ri.to_u64()] | INST_FAST_MATH
+            }
+            if is_float && eb == 32 {
+                fc.f.flags[ri.to_u64()] = fc.f.flags[ri.to_u64()] | INST_V128_F32
+            }
+            out.push(ri)
+        }
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), val_v128_tuple_of(out))
         }
         return
     }
     let ty = llvm_ty_to_ozo(p, tid)
-    let s0 = val_as_scalar(v0)
-    let s1 = val_as_scalar(v1)
-    let eff_ty = ty
-    if eb == 1 {
-        let m0 = fc.mask_lane_bits.lookup(s0)
-        let m1 = fc.mask_lane_bits.lookup(s1)
-        if m0 is .Some(w0) && m1 is .Some(w1) && w0 != w1 {
-            fail err_at(p, "mismatched mask lane widths (${w0}-bit vs ${w1}-bit) in `${op_name(op)}`")
-        }
-        if s0.to_u64() < fc.f.tys.len() && fc.f.tys[s0.to_u64()] == Ty.V256 {
-            eff_ty = Ty.V256
-        }
-    }
-    let inst = func_emit_aux(mut fc.f, blk, op, eff_ty, s0, s1, eb)
-    if eb == 1 {
-        if fc.mask_lane_bits.lookup(s0) is .Some(w0) {
-            fc.mask_lane_bits.insert(inst, w0)
-        } else if fc.mask_lane_bits.lookup(s1) is .Some(w1) {
-            fc.mask_lane_bits.insert(inst, w1)
-        }
-    }
+    let s0 = val_strict_scalar(p, v0, op_name(op))?
+    let s1 = val_strict_scalar(p, v1, op_name(op))?
+    let inst = func_emit_aux(mut fc.f, blk, op, ty, s0, s1, eb)
     if fmf {
         fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
     }
@@ -4086,8 +4670,8 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         }
         let rtid = parse_type(mut p)?
         let rv = parse_operand(mut p, mut fc, blk, rtid)?
-        if is_v512_tuple(fc, rv) {
-            fail err_at(p, "unsupported `ret` of 512-bit vector")
+        if ty_contains_wide_vec(p, rtid) || is_v512_tuple(fc, rv) || is_v256_tuple(fc, rv) {
+            fail err_at(p, "unsupported `ret` of >16B vector")
         }
         let scalars = val_as_scalars(p, mut fc, blk, rv, rtid)
         let inst = if scalars.is_empty() {
@@ -4141,7 +4725,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             fc.f.has_loops = true
             fc.f.blocks[fbid.to_u64()].is_loop_hdr = true
         }
-        let inst = func_emit_aux(mut fc.f, blk, Op.CondBr, Ty.Void, val_as_scalar(cv), tbid, fbid)
+        let inst = func_emit_aux(mut fc.f, blk, Op.CondBr, Ty.Void, val_strict_scalar(p, cv, "br")?, tbid, fbid)
         parse_trailing_meta(mut p, mut fc, inst, true, tbid, fbid)?
         return
     }
@@ -4187,7 +4771,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             fc.f.aux_pool.push(cases_blk[i])
         }
         fc.f.blocks[blk.to_u64()].succ0 = dbid
-        let inst = func_emit_aux(mut fc.f, blk, Op.Switch, Ty.Void, val_as_scalar(vv), dbid, ax)
+        let inst = func_emit_aux(mut fc.f, blk, Op.Switch, Ty.Void, val_strict_scalar(p, vv, "switch")?, dbid, ax)
         parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
         return
     }
@@ -4256,7 +4840,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let pv = parse_operand(mut p, mut fc, blk, pty)?
-        let ptr_inst = val_as_scalar(pv)
+        let ptr_inst = val_strict_scalar(p, pv, "load ptr")?
         skip_syncscope(mut p)?
         let ord = parse_ordering(mut p)
         let lay = ty_layout(p, ltid)
@@ -4283,6 +4867,95 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             flg = inst_flag_with_ordering(flg, ordering_to_u32(ord))
         }
 
+        if is_vec_ty(p, ltid) && vec_elem_bits(p, ltid) == 1 {
+            fail err_at(p, "unsupported memory `load` of <N x i1> bit-packed vector mask")
+        }
+        if is_vec_ty(p, ltid) && vec_elem_bits(p, ltid) >= 8 && lay.size < 16 {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic sub-16B vector load")
+            }
+            let (sty, seb): (Ty, u32) = if lay.size == 8 {
+                (Ty.I64, 64)
+            } else if lay.size == 4 {
+                (Ty.I32, 32)
+            } else if lay.size == 2 {
+                (Ty.I16, 16)
+            } else {
+                fail err_at(p, "unsupported sub-16B vector load (${lay.size}B)")
+            }
+            let l_al = if align < lay.size.to_u32() { align } else { lay.size.to_u32() }
+            let ld = func_emit(mut fc.f, blk, Op.Load, sty, ptr_inst, l_al)
+            fc.f.regions[ld.to_u64()] = reg
+            fc.f.flags[ld.to_u64()] = flg
+            parse_trailing_meta(mut p, mut fc, ld, false, INVALID_ID, INVALID_ID)?
+            let z = fctx_emit_vconst_zero(mut fc, blk, Ty.V128)
+            let c0 = fctx_emit_const(mut fc, blk, Ty.I32, 0)
+            let ax = fc.f.aux_pool.len().to_u32()
+            fc.f.aux_pool.push(c0)
+            fc.f.aux_pool.push(seb)
+            let vinst = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, z, ld, ax)
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(vinst))
+            }
+            return
+        }
+        if is_v512_vec_ty(p, ltid) {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic 512-bit vector load")
+            }
+            let l_al = if align < 16 { align } else { 16 }
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            for ci in 0u64..4 {
+                let lp = if ci == 0 {
+                    ptr_inst
+                } else {
+                    let oc = fctx_emit_const(mut fc, blk, Ty.I64, ci * 16)
+                    let pa = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, oc)
+                    if reg != REGION_GLOBAL {
+                        fc.val_region.insert(pa, reg)
+                    }
+                    pa
+                }
+                let ld = func_emit(mut fc.f, blk, Op.Load, Ty.V128, lp, l_al)
+                fc.f.regions[ld.to_u64()] = reg
+                fc.f.flags[ld.to_u64()] = flg
+                tup.push(ld)
+            }
+            parse_trailing_meta_pair(mut p, mut fc, tup[0], tup[1], false, INVALID_ID, INVALID_ID)?
+            // Copy invariant/nonnull flags to upper halves too
+            let f0 = fc.f.flags[tup[0].to_u64()]
+            fc.f.flags[tup[2].to_u64()] = f0
+            fc.f.flags[tup[3].to_u64()] = f0
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            }
+            return
+        }
+        if is_vec_ty(p, ltid) && vec_elem_bits(p, ltid) >= 8 && lay.size > 32 {
+            fail err_at(p, "unsupported `load` of >64B vector (${lay.size}B)")
+        }
+        if is_v256_vec_ty(p, ltid) {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic 256-bit vector load")
+            }
+            let l_al = if align < 16 { align } else { 16 }
+            let lo = func_emit(mut fc.f, blk, Op.Load, Ty.V128, ptr_inst, l_al)
+            fc.f.regions[lo.to_u64()] = reg
+            fc.f.flags[lo.to_u64()] = flg
+            let c16 = fctx_emit_const(mut fc, blk, Ty.I64, 16)
+            let p16 = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, c16)
+            if reg != REGION_GLOBAL {
+                fc.val_region.insert(p16, reg)
+            }
+            let hi = func_emit(mut fc.f, blk, Op.Load, Ty.V128, p16, l_al)
+            fc.f.regions[hi.to_u64()] = reg
+            fc.f.flags[hi.to_u64()] = flg
+            parse_trailing_meta_pair(mut p, mut fc, lo, hi, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v256(lo, hi))
+            }
+            return
+        }
         if !is_aggregate_ty(p, ltid) {
             let ty = llvm_ty_to_ozo(p, ltid)
             let inst = func_emit(mut fc.f, blk, Op.Load, ty, ptr_inst, align)
@@ -4349,7 +5022,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let pv = parse_operand(mut p, mut fc, blk, pty)?
-        let ptr_inst = val_as_scalar(pv)
+        let ptr_inst = val_strict_scalar(p, pv, "store ptr")?
         skip_syncscope(mut p)?
         let ord = parse_ordering(mut p)
         let lay = ty_layout(p, vtid)
@@ -4376,11 +5049,88 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             flg = inst_flag_with_ordering(flg, ordering_to_u32(ord))
         }
 
+        if is_vec_ty(p, vtid) && vec_elem_bits(p, vtid) == 1 {
+            fail err_at(p, "unsupported memory `store` of <N x i1> bit-packed vector mask")
+        }
+        if is_vec_ty(p, vtid) && vec_elem_bits(p, vtid) >= 8 && lay.size < 16 {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic sub-16B vector store")
+            }
+            let (sty, seb): (Ty, u32) = if lay.size == 8 {
+                (Ty.I64, 64)
+            } else if lay.size == 4 {
+                (Ty.I32, 32)
+            } else if lay.size == 2 {
+                (Ty.I16, 16)
+            } else {
+                fail err_at(p, "unsupported sub-16B vector store (${lay.size}B)")
+            }
+            let sv_id = val_strict_scalar(p, vv, "store")?
+            let c0 = fctx_emit_const(mut fc, blk, Ty.I32, 0)
+            let ex = func_emit_aux(mut fc.f, blk, Op.VExtract, sty, sv_id, c0, seb)
+            let s_al = if align < lay.size.to_u32() { align } else { lay.size.to_u32() }
+            let st = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, ptr_inst, ex, s_al)
+            fc.f.regions[st.to_u64()] = reg
+            fc.f.flags[st.to_u64()] = flg
+            parse_trailing_meta(mut p, mut fc, st, false, INVALID_ID, INVALID_ID)?
+            return
+        }
+        if is_v512_vec_ty(p, vtid) {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic 512-bit vector store")
+            }
+            let (v0, v1, v2, v3) = val_v512_quad(p, fc, vv, "store")?
+            let s_al = if align < 16 { align } else { 16 }
+            let vs: [u32; 4] = [v0, v1, v2, v3]
+            let st_ids: Vec<u32> = Vec.with_capacity(4)
+            for ci in 0u64..4 {
+                let sp = if ci == 0 {
+                    ptr_inst
+                } else {
+                    let oc = fctx_emit_const(mut fc, blk, Ty.I64, ci * 16)
+                    let pa = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, oc)
+                    if reg != REGION_GLOBAL {
+                        fc.val_region.insert(pa, reg)
+                    }
+                    pa
+                }
+                let st = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, sp, vs[ci], s_al)
+                fc.f.regions[st.to_u64()] = reg
+                fc.f.flags[st.to_u64()] = flg
+                st_ids.push(st)
+            }
+            parse_trailing_meta_pair(mut p, mut fc, st_ids[0], st_ids[1], false, INVALID_ID, INVALID_ID)?
+            return
+        }
+        if is_vec_ty(p, vtid) && vec_elem_bits(p, vtid) >= 8 && lay.size > 32 {
+            fail err_at(p, "unsupported `store` of >64B vector (${lay.size}B)")
+        }
+        if is_v256_vec_ty(p, vtid) {
+            if is_vol || is_atomic || ord != AtomicOrdering.NotAtomic {
+                fail err_at(p, "unsupported volatile/atomic 256-bit vector store")
+            }
+            let (lo_v, hi_v) = val_v256_pair(p, fc, vv, "store")?
+            let s_al = if align < 16 { align } else { 16 }
+            let st0 = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, ptr_inst, lo_v, s_al)
+            fc.f.regions[st0.to_u64()] = reg
+            fc.f.flags[st0.to_u64()] = flg
+            let c16 = fctx_emit_const(mut fc, blk, Ty.I64, 16)
+            let p16 = func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, ptr_inst, c16)
+            if reg != REGION_GLOBAL {
+                fc.val_region.insert(p16, reg)
+            }
+            let st1 = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, p16, hi_v, s_al)
+            fc.f.regions[st1.to_u64()] = reg
+            fc.f.flags[st1.to_u64()] = flg
+            parse_trailing_meta_pair(mut p, mut fc, st0, st1, false, INVALID_ID, INVALID_ID)?
+            return
+        }
         if !is_aggregate_ty(p, vtid) {
             if is_v512_tuple(fc, vv) {
                 fail err_at(p, "unsupported `store` of 512-bit vector")
             }
-            let inst = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, ptr_inst, val_as_scalar(vv), align)
+            let sv_id = val_strict_scalar(p, vv, "store")?
+            let inst = func_emit_aux(mut fc.f, blk, Op.Store, Ty.Void, ptr_inst, sv_id, align)
             fc.f.regions[inst.to_u64()] = reg
             fc.f.flags[inst.to_u64()] = flg
             parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
@@ -4411,7 +5161,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         } else {
             let src_ptr = match vv {
                 ValRep.Slot(sid, _) => func_emit(mut fc.f, blk, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID)
-                _ => val_as_scalar(vv)
+                _ => val_strict_scalar(p, vv, "large store src")?
             }
             let len_c = fctx_emit_const(mut fc, blk, Ty.I64, lay.size)
             let vol_c = fctx_emit_const(mut fc, blk, Ty.Bool, if is_vol { 1 } else { 0 })
@@ -4441,7 +5191,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let base_val = parse_operand(mut p, mut fc, blk, pty)?
-        let cur_ptr = val_as_scalar(base_val)
+        let cur_ptr = val_strict_scalar(p, base_val, "getelementptr")?
         let base_reg = ptr_region(fc, cur_ptr)
         let cur_ty = base_ty
         let const_off: i64 = 0
@@ -4488,7 +5238,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
                 }
             } else {
                 let iv_val = parse_operand(mut p, mut fc, blk, itid)?
-                let iv_inst = val_as_scalar(iv_val)
+                let iv_inst = val_strict_scalar(p, iv_val, "getelementptr idx")?
                 let ity = llvm_ty_to_ozo(p, itid)
                 let idx64 = if ity == Ty.I64 {
                     iv_inst
@@ -4570,8 +5320,8 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         }
         let ty = llvm_ty_to_ozo(p, vtid)
         let ax = atomic_op_to_u32(aop) | (ordering_to_u32(ord) << 8)
-        let ptr_inst = val_as_scalar(pv)
-        let inst = func_emit_aux(mut fc.f, blk, Op.AtomicRmw, ty, ptr_inst, val_as_scalar(vv), ax)
+        let ptr_inst = val_strict_scalar(p, pv, "atomicrmw ptr")?
+        let inst = func_emit_aux(mut fc.f, blk, Op.AtomicRmw, ty, ptr_inst, val_strict_scalar(p, vv, "atomicrmw val")?, ax)
         fc.f.regions[inst.to_u64()] = ptr_region(fc, ptr_inst)
         let flg = inst_flag_with_ordering(INST_ATOMIC | (if is_vol { INST_VOLATILE } else { 0 }), ordering_to_u32(ord))
         fc.f.flags[inst.to_u64()] = flg
@@ -4616,12 +5366,12 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             }
         }
         let ax = fc.f.aux_pool.len().to_u32()
-        fc.f.aux_pool.push(val_as_scalar(newv))
+        fc.f.aux_pool.push(val_strict_scalar(p, newv, "cmpxchg new")?)
         fc.f.aux_pool.push(ordering_to_u32(succ_ord))
         fc.f.aux_pool.push(ordering_to_u32(fail_ord))
         let ty = llvm_ty_to_ozo(p, vtid)
-        let ptr_inst = val_as_scalar(pv)
-        let cx = func_emit_aux(mut fc.f, blk, Op.CmpXchg, ty, ptr_inst, val_as_scalar(cmpv), ax)
+        let ptr_inst = val_strict_scalar(p, pv, "cmpxchg ptr")?
+        let cx = func_emit_aux(mut fc.f, blk, Op.CmpXchg, ty, ptr_inst, val_strict_scalar(p, cmpv, "cmpxchg cmp")?, ax)
         fc.f.regions[cx.to_u64()] = ptr_region(fc, ptr_inst)
         let flg = INST_ATOMIC | (if is_weak { INST_WEAK } else { 0 }) | (if is_vol { INST_VOLATILE } else { 0 })
         fc.f.flags[cx.to_u64()] = inst_flag_with_ordering(flg, ordering_to_u32(succ_ord))
@@ -4654,8 +5404,42 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         if eb > 64 {
             fail err_at(p, "unsupported vector of wide integers (elem bits=${eb}) in icmp")
         }
-        if is_v512_tuple(fc, v0) || is_v512_tuple(fc, v1) {
-            fail err_at(p, "unsupported `icmp` on 512-bit vector")
+        if eb != 0 && (is_v512_vec_ty(p, tid) || is_v512_tuple(fc, v0) || is_v512_tuple(fc, v1)) {
+            let (a0, a1, a2, a3) = val_v512_quad(p, fc, v0, "icmp")?
+            let (b0, b1, b2, b3) = val_v512_quad(p, fc, v1, "icmp")?
+            let ax = icmp_pred_to_u32(pred) | (eb << 8)
+            let r0 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a0, b0, ax)
+            let r1 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a1, b1, ax)
+            let r2 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a2, b2, ax)
+            let r3 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a3, b3, ax)
+            fc.mask_lane_bits.insert(r0, eb)
+            fc.mask_lane_bits.insert(r1, eb)
+            fc.mask_lane_bits.insert(r2, eb)
+            fc.mask_lane_bits.insert(r3, eb)
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                let tup: Vec<u32> = Vec.with_capacity(4)
+                tup.push(r0)
+                tup.push(r1)
+                tup.push(r2)
+                tup.push(r3)
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            }
+            return
+        }
+        if eb != 0 && (is_v256_vec_ty(p, tid) || is_v256_tuple(fc, v0) || is_v256_tuple(fc, v1)) {
+            let (a0, a1) = val_v256_pair(p, fc, v0, "icmp")?
+            let (b0, b1) = val_v256_pair(p, fc, v1, "icmp")?
+            let ax = icmp_pred_to_u32(pred) | (eb << 8)
+            let r0 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a0, b0, ax)
+            let r1 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.V128, a1, b1, ax)
+            fc.mask_lane_bits.insert(r0, eb)
+            fc.mask_lane_bits.insert(r1, eb)
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v256(r0, r1))
+            }
+            return
         }
         if is_wide_int_ty(p, tid) {
             if !is_i128_ty(p, tid) {
@@ -4673,10 +5457,12 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let rty = if eb == 0 {
             Ty.Bool
         } else {
-            llvm_ty_to_ozo(p, tid)
+            Ty.V128
         }
+        let s0 = val_strict_scalar(p, v0, "icmp")?
+        let s1 = val_strict_scalar(p, v1, "icmp")?
         let ax = icmp_pred_to_u32(pred) | (eb << 8)
-        let inst = func_emit_aux(mut fc.f, blk, Op.ICmp, rty, val_as_scalar(v0), val_as_scalar(v1), ax)
+        let inst = func_emit_aux(mut fc.f, blk, Op.ICmp, rty, s0, s1, ax)
         if eb != 0 {
             fc.mask_lane_bits.insert(inst, eb)
         }
@@ -4694,10 +5480,42 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         expect_byte(mut p, 44)?
         let v1 = parse_operand(mut p, mut fc, blk, tid)?
         let eb = vec_elem_bits(p, tid)
-        let rty = if eb == 0 { Ty.Bool } else { llvm_ty_to_ozo(p, tid) }
-        let inst = func_emit_aux(mut fc.f, blk, Op.FCmp, rty, val_as_scalar(v0), val_as_scalar(v1), fcmp_pred_to_u32(pred))
+        if is_v512_vec_ty(p, tid) || is_v512_tuple(fc, v0) || is_v512_tuple(fc, v1) {
+            fail err_at(p, "unsupported `fcmp` on 512-bit vector")
+        }
+        if eb != 0 && (is_v256_vec_ty(p, tid) || is_v256_tuple(fc, v0) || is_v256_tuple(fc, v1)) {
+            let (a0, a1) = val_v256_pair(p, fc, v0, "fcmp")?
+            let (b0, b1) = val_v256_pair(p, fc, v1, "fcmp")?
+            let r0 = func_emit_aux(mut fc.f, blk, Op.FCmp, Ty.V128, a0, b0, fcmp_pred_to_u32(pred))
+            let r1 = func_emit_aux(mut fc.f, blk, Op.FCmp, Ty.V128, a1, b1, fcmp_pred_to_u32(pred))
+            if fmf {
+                fc.f.flags[r0.to_u64()] = fc.f.flags[r0.to_u64()] | INST_FAST_MATH
+                fc.f.flags[r1.to_u64()] = fc.f.flags[r1.to_u64()] | INST_FAST_MATH
+            }
+            if eb == 32 {
+                fc.f.flags[r0.to_u64()] = fc.f.flags[r0.to_u64()] | INST_V128_F32
+                fc.f.flags[r1.to_u64()] = fc.f.flags[r1.to_u64()] | INST_V128_F32
+            }
+            fc.mask_lane_bits.insert(r0, eb)
+            fc.mask_lane_bits.insert(r1, eb)
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v256(r0, r1))
+            }
+            return
+        }
+        let rty = if eb == 0 { Ty.Bool } else { Ty.V128 }
+        let s0 = val_strict_scalar(p, v0, "fcmp")?
+        let s1 = val_strict_scalar(p, v1, "fcmp")?
+        let inst = func_emit_aux(mut fc.f, blk, Op.FCmp, rty, s0, s1, fcmp_pred_to_u32(pred))
         if fmf {
             fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
+        }
+        if eb == 32 {
+            fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_V128_F32
+        }
+        if eb != 0 {
+            fc.mask_lane_bits.insert(inst, eb)
         }
         parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
@@ -4785,12 +5603,31 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let fmf = skip_fast_math_flags(mut p)
         let tid = parse_type(mut p)?
         let sv = parse_operand(mut p, mut fc, blk, tid)?
-        if is_v512_tuple(fc, sv) {
+        if is_v512_vec_ty(p, tid) || is_v512_tuple(fc, sv) {
             fail err_at(p, "unsupported `fneg` on 512-bit vector")
         }
         let eb = vec_elem_bits(p, tid)
+        if is_v256_vec_ty(p, tid) || is_v256_tuple(fc, sv) {
+            let (a0, a1) = val_v256_pair(p, fc, sv, "fneg")?
+            let r0 = func_emit_aux(mut fc.f, blk, Op.FNeg, Ty.V128, a0, INVALID_ID, eb)
+            let r1 = func_emit_aux(mut fc.f, blk, Op.FNeg, Ty.V128, a1, INVALID_ID, eb)
+            if fmf {
+                fc.f.flags[r0.to_u64()] = fc.f.flags[r0.to_u64()] | INST_FAST_MATH
+                fc.f.flags[r1.to_u64()] = fc.f.flags[r1.to_u64()] | INST_FAST_MATH
+            }
+            if eb == 32 {
+                fc.f.flags[r0.to_u64()] = fc.f.flags[r0.to_u64()] | INST_V128_F32
+                fc.f.flags[r1.to_u64()] = fc.f.flags[r1.to_u64()] | INST_V128_F32
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v256(r0, r1))
+            }
+            return
+        }
         let ty = llvm_ty_to_ozo(p, tid)
-        let inst = func_emit_aux(mut fc.f, blk, Op.FNeg, ty, val_as_scalar(sv), INVALID_ID, eb)
+        let s_id = val_strict_scalar(p, sv, "fneg")?
+        let inst = func_emit_aux(mut fc.f, blk, Op.FNeg, ty, s_id, INVALID_ID, eb)
         if fmf {
             fc.f.flags[inst.to_u64()] = fc.f.flags[inst.to_u64()] | INST_FAST_MATH
         }
@@ -4884,7 +5721,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let (lstart, lcnt, byte_off, sub_tid) = locate_agg_indices(p, agg_tid, indices.view_of())
         let res = match agg_v {
             ValRep.Tuple(xs) => {
-                if !is_aggregate_ty(p, sub_tid) && lstart < xs.len() {
+                if !is_aggregate_ty(p, sub_tid) && !is_v256_vec_ty(p, sub_tid) && lstart < xs.len() {
                     ValRep.Scalar(xs[lstart])
                 } else {
                     let sub: Vec<u32> = []
@@ -4904,7 +5741,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
                     let oc = fctx_emit_const(mut fc, blk, Ty.I64, byte_off)
                     func_emit(mut fc.f, blk, Op.PtrAdd, Ty.Ptr, saddr, oc)
                 }
-                if !is_aggregate_ty(p, sub_tid) {
+                if !is_aggregate_ty(p, sub_tid) && !is_v256_vec_ty(p, sub_tid) {
                     let sty = llvm_ty_to_ozo(p, sub_tid)
                     ValRep.Scalar(func_emit(mut fc.f, blk, Op.Load, sty, base_p, ty_size(sty)))
                 } else {
@@ -5020,10 +5857,108 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let elem_tid = p.types[vr.to_u64()].elem
         let ety = llvm_ty_to_ozo(p, elem_tid)
         let eb = vec_elem_bits(p, vtid)
-        if is_v512_tuple(fc, vv) {
-            fail err_at(p, "unsupported `extractelement` on 512-bit vector")
+        let nlanes = p.types[vr.to_u64()].bits
+        let idx_id = val_strict_scalar(p, iv, "extractelement")?
+        if eb == 1 {
+            // Canonical full-lane mask extract: use tracked physical lane width and truncate to Bool!
+            let eff_eb = lookup_mask_lane_bits(p, fc, vv, "extractelement")?
+            let leaves = val_v128_leaves(p, fc, vv, "extractelement")?
+            let raw_ty = if eff_eb == 8 { Ty.I8 } else if eff_eb == 16 { Ty.I16 } else if eff_eb == 32 { Ty.I32 } else { Ty.I64 }
+            let clen: u64 = 128 / eff_eb.to_u64()
+            let raw_val: u32 = if leaves.len() == 1 {
+                func_emit_aux(mut fc.f, blk, Op.VExtract, raw_ty, leaves[0], idx_id, eff_eb)
+            } else if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                let qi = ci / clen
+                let rem = ci % clen
+                if qi < leaves.len() {
+                    let rc = fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), rem)
+                    func_emit_aux(mut fc.f, blk, Op.VExtract, raw_ty, leaves[qi], rc, eff_eb)
+                } else {
+                    fctx_emit_const(mut fc, blk, raw_ty, 0)
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                let cur_e = func_emit_aux(mut fc.f, blk, Op.VExtract, raw_ty, leaves[0], idx_id, eff_eb)
+                for qi in 1..leaves.len() {
+                    let q_c = fctx_emit_const(mut fc, blk, ity, qi * clen)
+                    let ge_q = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, q_c, icmp_pred_to_u32(ICmpPred.Uge))
+                    let sub_i = func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, q_c)
+                    let eq_v = func_emit_aux(mut fc.f, blk, Op.VExtract, raw_ty, leaves[qi], sub_i, eff_eb)
+                    cur_e = func_emit_aux(mut fc.f, blk, Op.Select, raw_ty, ge_q, eq_v, cur_e)
+                }
+                cur_e
+            }
+            let bval = func_emit(mut fc.f, blk, Op.Trunc, Ty.Bool, raw_val, INVALID_ID)
+            parse_trailing_meta(mut p, mut fc, bval, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(bval))
+            }
+            return
         }
-        let inst = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, val_as_scalar(vv), val_as_scalar(iv), eb)
+        if is_v512_vec_ty(p, vtid) || is_v512_tuple(fc, vv) {
+            let (v0, v1, v2, v3) = val_v512_quad(p, fc, vv, "extractelement")?
+            let qlen = (nlanes / 4).to_u64()
+            let vs: [u32; 4] = [v0, v1, v2, v3]
+            let inst: u32 = if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                let qi = ci / qlen
+                let rem = ci % qlen
+                if qi < 4 {
+                    let rc = fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), rem)
+                    func_emit_aux(mut fc.f, blk, Op.VExtract, ety, vs[qi], rc, eb)
+                } else {
+                    fctx_emit_zero_scalar(mut fc, blk, ety)
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                let q1c = fctx_emit_const(mut fc, blk, ity, qlen)
+                let q2c = fctx_emit_const(mut fc, blk, ity, qlen * 2)
+                let q3c = fctx_emit_const(mut fc, blk, ity, qlen * 3)
+                let e0 = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, v0, idx_id, eb)
+                let e1 = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, v1, func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, q1c), eb)
+                let e2 = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, v2, func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, q2c), eb)
+                let e3 = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, v3, func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, q3c), eb)
+                let ge1 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, q1c, icmp_pred_to_u32(ICmpPred.Uge))
+                let ge2 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, q2c, icmp_pred_to_u32(ICmpPred.Uge))
+                let ge3 = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, q3c, icmp_pred_to_u32(ICmpPred.Uge))
+                let s01 = func_emit_aux(mut fc.f, blk, Op.Select, ety, ge1, e1, e0)
+                let s23 = func_emit_aux(mut fc.f, blk, Op.Select, ety, ge3, e3, e2)
+                func_emit_aux(mut fc.f, blk, Op.Select, ety, ge2, s23, s01)
+            }
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            }
+            return
+        }
+        if is_v256_vec_ty(p, vtid) || is_v256_tuple(fc, vv) {
+            let (lo, hi) = val_v256_pair(p, fc, vv, "extractelement")?
+            let half = (nlanes / 2).to_u64()
+            let inst: u32 = if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                if ci < half {
+                    func_emit_aux(mut fc.f, blk, Op.VExtract, ety, lo, idx_id, eb)
+                } else if ci < nlanes.to_u64() {
+                    let hc = fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), ci - half)
+                    func_emit_aux(mut fc.f, blk, Op.VExtract, ety, hi, hc, eb)
+                } else {
+                    fctx_emit_zero_scalar(mut fc, blk, ety)
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                let half_c = fctx_emit_const(mut fc, blk, ity, half)
+                let in_hi = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, half_c, icmp_pred_to_u32(ICmpPred.Uge))
+                let lo_v = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, lo, idx_id, eb)
+                let hi_idx = func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, half_c)
+                let hi_v = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, hi, hi_idx, eb)
+                func_emit_aux(mut fc.f, blk, Op.Select, ety, in_hi, hi_v, lo_v)
+            }
+            parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            }
+            return
+        }
+        let sv_id = val_strict_scalar(p, vv, "extractelement")?
+        let inst = func_emit_aux(mut fc.f, blk, Op.VExtract, ety, sv_id, idx_id, eb)
         parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
             fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
@@ -5040,13 +5975,156 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let itid = parse_type(mut p)?
         let iv = parse_operand(mut p, mut fc, blk, itid)?
         let eb = vec_elem_bits(p, vtid)
-        if is_v512_tuple(fc, vv) {
-            fail err_at(p, "unsupported `insertelement` on 512-bit vector")
+        let vr = resolve_named_ty(p, vtid)
+        let nlanes = p.types[vr.to_u64()].bits
+        let ev_id = val_strict_scalar(p, ev, "insertelement")?
+        let idx_id = val_strict_scalar(p, iv, "insertelement")?
+        if eb == 1 {
+            // Canonical full-lane mask insert: sign-extend i1 (0 -> 0, 1 -> -1) at tracked physical width!
+            let eff_eb = lookup_mask_lane_bits(p, fc, vv, "insertelement")?
+            let leaves = val_v128_leaves(p, fc, vv, "insertelement")?
+            let lane_ty = if eff_eb == 8 { Ty.I8 } else if eff_eb == 16 { Ty.I16 } else if eff_eb == 32 { Ty.I32 } else { Ty.I64 }
+            let eff_ev: u32 = if fctx_const_u64(fc, ev_id) is .Some(cv) {
+                fctx_emit_const(mut fc, blk, lane_ty, if (cv & 1) != 0 { 0xFFFF_FFFF_FFFF_FFFF } else { 0 })
+            } else {
+                let c_all1 = fctx_emit_const(mut fc, blk, lane_ty, 0xFFFF_FFFF_FFFF_FFFF)
+                let c_zero = fctx_emit_const(mut fc, blk, lane_ty, 0)
+                func_emit_aux(mut fc.f, blk, Op.Select, lane_ty, ev_id, c_all1, c_zero)
+            }
+            let clen: u64 = 128 / eff_eb.to_u64()
+            let out: Vec<u32> = Vec.with_capacity(leaves.len())
+            for i in 0..leaves.len() { out.push(leaves[i]) }
+            if leaves.len() == 1 {
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(idx_id)
+                fc.f.aux_pool.push(eff_eb)
+                let ins = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, leaves[0], eff_ev, ax)
+                fc.mask_lane_bits.insert(ins, eff_eb)
+                out[0] = ins
+            } else if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                let qi = ci / clen
+                let rem = ci % clen
+                if qi < leaves.len() {
+                    let rc = fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), rem)
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(rc)
+                    fc.f.aux_pool.push(eff_eb)
+                    let ins = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, leaves[qi], eff_ev, ax)
+                    fc.mask_lane_bits.insert(ins, eff_eb)
+                    out[qi] = ins
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                for qi in 0..leaves.len() {
+                    let lo_c = fctx_emit_const(mut fc, blk, ity, qi * clen)
+                    let hi_c = fctx_emit_const(mut fc, blk, ity, (qi + 1) * clen)
+                    let ge_lo = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, lo_c, icmp_pred_to_u32(ICmpPred.Uge))
+                    let lt_hi = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, hi_c, icmp_pred_to_u32(ICmpPred.Ult))
+                    let in_q = func_emit(mut fc.f, blk, Op.And, Ty.Bool, ge_lo, lt_hi)
+                    let rem_idx = if qi == 0 { idx_id } else { func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, lo_c) }
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(rem_idx)
+                    fc.f.aux_pool.push(eff_eb)
+                    let ins_v = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, leaves[qi], eff_ev, ax)
+                    let sel_v = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, in_q, ins_v, leaves[qi])
+                    fc.mask_lane_bits.insert(sel_v, eff_eb)
+                    out[qi] = sel_v
+                }
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v128_tuple_of(out))
+            }
+            return
         }
+        if is_v512_vec_ty(p, vtid) || is_v512_tuple(fc, vv) {
+            let (v0, v1, v2, v3) = val_v512_quad(p, fc, vv, "insertelement")?
+            let qlen = (nlanes / 4).to_u64()
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            tup.push(v0)
+            tup.push(v1)
+            tup.push(v2)
+            tup.push(v3)
+            if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                let qi = ci / qlen
+                let rem = ci % qlen
+                if qi < 4 {
+                    let rc = if rem == 0 { fctx_emit_const(mut fc, blk, Ty.I32, 0) } else { fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), rem) }
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(rc)
+                    fc.f.aux_pool.push(eb)
+                    tup[qi] = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, tup[qi], ev_id, ax)
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                for qi in 0u64..4 {
+                    let lo_c = fctx_emit_const(mut fc, blk, ity, qi * qlen)
+                    let hi_c = fctx_emit_const(mut fc, blk, ity, (qi + 1) * qlen)
+                    let ge_lo = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, lo_c, icmp_pred_to_u32(ICmpPred.Uge))
+                    let lt_hi = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, hi_c, icmp_pred_to_u32(ICmpPred.Ult))
+                    let in_q = func_emit(mut fc.f, blk, Op.And, Ty.Bool, ge_lo, lt_hi)
+                    let rem_idx = if qi == 0 { idx_id } else { func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, lo_c) }
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(rem_idx)
+                    fc.f.aux_pool.push(eb)
+                    let ins_v = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, tup[qi], ev_id, ax)
+                    tup[qi] = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, in_q, ins_v, tup[qi])
+                }
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            }
+            return
+        }
+        if is_v256_vec_ty(p, vtid) || is_v256_tuple(fc, vv) {
+            let (lo, hi) = val_v256_pair(p, fc, vv, "insertelement")?
+            let half = (nlanes / 2).to_u64()
+            let res: ValRep = if fctx_const_u64(fc, idx_id) is .Some(ci) {
+                if ci < half {
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(idx_id)
+                    fc.f.aux_pool.push(eb)
+                    let lo2 = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, lo, ev_id, ax)
+                    val_v256(lo2, hi)
+                } else if ci < nlanes.to_u64() {
+                    let hc = fctx_emit_const(mut fc, blk, llvm_ty_to_ozo(p, itid), ci - half)
+                    let ax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(hc)
+                    fc.f.aux_pool.push(eb)
+                    let hi2 = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, hi, ev_id, ax)
+                    val_v256(lo, hi2)
+                } else {
+                    val_v256(lo, hi)
+                }
+            } else {
+                let ity = llvm_ty_to_ozo(p, itid)
+                let half_c = fctx_emit_const(mut fc, blk, ity, half)
+                let in_hi = func_emit_aux(mut fc.f, blk, Op.ICmp, Ty.Bool, idx_id, half_c, icmp_pred_to_u32(ICmpPred.Uge))
+                let ax_lo = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(idx_id)
+                fc.f.aux_pool.push(eb)
+                let lo_ins = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, lo, ev_id, ax_lo)
+                let hi_idx = func_emit(mut fc.f, blk, Op.Sub, ity, idx_id, half_c)
+                let ax_hi = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(hi_idx)
+                fc.f.aux_pool.push(eb)
+                let hi_ins = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, hi, ev_id, ax_hi)
+                let lo2 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, in_hi, lo, lo_ins)
+                let hi2 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, in_hi, hi_ins, hi)
+                val_v256(lo2, hi2)
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), res)
+            }
+            return
+        }
+        let sv_id = val_strict_scalar(p, vv, "insertelement")?
         let ax = fc.f.aux_pool.len().to_u32()
-        fc.f.aux_pool.push(val_as_scalar(iv))
+        fc.f.aux_pool.push(idx_id)
         fc.f.aux_pool.push(eb)
-        let inst = func_emit_aux(mut fc.f, blk, Op.VInsert, llvm_ty_to_ozo(p, vtid), val_as_scalar(vv), val_as_scalar(ev), ax)
+        let inst = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, sv_id, ev_id, ax)
         parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
             fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
@@ -5093,42 +6171,237 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             expect_byte(mut p, 41)?
             for _i in 0..mask_len.to_u64() { mask.push(mv) }
         }
+        let vr0 = resolve_named_ty(p, vtid0)
+        let src_nlanes = p.types[vr0.to_u64()].bits
         let eb = vec_elem_bits(p, vtid0)
-        let out_bytes = (mask_len.to_u64() * eb.to_u64() + 7) / 8
-        let rty = if out_bytes <= 16 { Ty.V128 } else { Ty.V256 }
-        let ax = fc.f.aux_pool.len().to_u32()
-        fc.f.aux_pool.push(mask.len().to_u32())
-        fc.f.aux_pool.push(eb)
+        if eb == 0 || eb > 64 {
+            fail err_at(p, "unsupported shufflevector element width ${eb}")
+        }
+        let eff_v0 = v0.clone()
+        let eff_v1 = v1.clone()
+        let uses_v1 = for i in 0..mask.len() {
+            if mask[i] != INVALID_ID && mask[i] >= src_nlanes {
+                break true
+            }
+        } else {
+            false
+        }
+        let eff_eb: u32 = if eb == 1 {
+            let eb0 = lookup_mask_lane_bits(p, fc, v0, "shufflevector")?
+            if uses_v1 {
+                let eb1 = lookup_mask_lane_bits(p, fc, v1, "shufflevector")?
+                if eb0 != eb1 {
+                    let c0 = is_all_vconst_val(fc, v0)
+                    let c1 = is_all_vconst_val(fc, v1)
+                    let target_w: u32 = if c0 && !c1 {
+                        eb1
+                    } else if c1 && !c0 {
+                        eb0
+                    } else if eb0 > eb1 {
+                        eb0
+                    } else {
+                        eb1
+                    }
+                    let (cv0, _) = convert_mask_val_lane_width(p, mut fc, blk, v0, src_nlanes, target_w)?
+                    let (cv1, _) = convert_mask_val_lane_width(p, mut fc, blk, v1, src_nlanes, target_w)?
+                    eff_v0 = cv0
+                    eff_v1 = cv1
+                    target_w
+                } else {
+                    eb0
+                }
+            } else {
+                eb0
+            }
+        } else {
+            eb
+        }
+        let s0_leaves = val_v128_leaves(p, fc, eff_v0, "shufflevector")?
+        let s1_leaves = val_v128_leaves(p, fc, eff_v1, "shufflevector")?
+        if (is_v512_vec_ty(p, vtid0) || s0_leaves.len() == 4) && uses_v1 {
+            fail err_at(p, "unsupported 2-input 512-bit shufflevector")
+        }
+        let out_bytes = (mask_len.to_u64() * eff_eb.to_u64() + 7) / 8
+        if out_bytes > 64 {
+            fail err_at(p, "unsupported shufflevector output (${out_bytes}B > 64B)")
+        }
+        let out_chunks: u64 = if out_bytes <= 16 { 1 } else if out_bytes <= 32 { 2 } else { 4 }
+        let lanes_per_v128: u64 = 128 / eff_eb.to_u64()
+        let src_bytes = if eb == 1 { (src_nlanes.to_u64() * eff_eb.to_u64() + 7) / 8 } else { ty_layout(p, vr0).size }
+
+        // Check if mask is an all-zero splat (`<0, 0, ..., 0>` / `zeroinitializer`)
+        let all_zero = mask.len() > 0
         for i in 0..mask.len() {
-            fc.f.aux_pool.push(mask[i])
-        }
-        let s0_id = val_as_scalar(v0)
-        let s1_id = val_as_scalar(v1)
-        if is_v512_tuple(fc, v0) || is_v512_tuple(fc, v1) {
-            if !(v0 is ValRep.Tuple(xs) && xs.len() == 2) {
-                fail err_at(p, "unsupported 512-bit shufflevector with non-tuple first operand")
-            }
-            let src_nlanes = p.types[resolve_named_ty(p, vtid0).to_u64()].bits
-            if out_bytes > 32 {
-                fail err_at(p, "unsupported 512-bit shufflevector output (${out_bytes}B)")
-            }
-            for i in 0..mask.len() {
-                if mask[i] != INVALID_ID && mask[i] >= src_nlanes {
-                    fail err_at(p, "unsupported 2-input 512-bit shufflevector index ${mask[i]}")
-                }
-            }
-            match v0 {
-                ValRep.Tuple(xs) => {
-                    s0_id = xs[0]
-                    s1_id = xs[1]
-                }
-                _ => {}
+            if mask[i] != 0 && mask[i] != INVALID_ID {
+                all_zero = false
+                break
             }
         }
-        let inst = func_emit_aux(mut fc.f, blk, Op.VShuffle, rty, s0_id, s1_id, ax)
-        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if all_zero {
+            let splat_id: u32 = if try_fold_vinsert_const_splat(mut fc, blk, s0_leaves[0], eff_eb, lanes_per_v128.to_u32()) is .Some(vc) {
+                if eb == 1 { fc.mask_lane_bits.insert(vc, eff_eb) }
+                vc
+            } else {
+                let slen = if out_chunks >= 2 { lanes_per_v128 } else { mask.len() }
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(slen.to_u32())
+                fc.f.aux_pool.push(eff_eb)
+                for _k in 0..slen { fc.f.aux_pool.push(0) }
+                let inst = func_emit_aux(mut fc.f, blk, Op.VShuffle, Ty.V128, s0_leaves[0], s0_leaves[0], ax)
+                if eb == 1 { fc.mask_lane_bits.insert(inst, eff_eb) }
+                inst
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                if out_chunks == 4 {
+                    let tup: Vec<u32> = Vec.with_capacity(4)
+                    tup.push(splat_id)
+                    tup.push(splat_id)
+                    tup.push(splat_id)
+                    tup.push(splat_id)
+                    fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+                } else if out_chunks == 2 {
+                    fc.vals.insert(lhs.clone(), val_v256(splat_id, splat_id))
+                } else {
+                    fc.vals.insert(lhs.clone(), ValRep.Scalar(splat_id))
+                }
+            }
+            return
+        }
+
+        // General chunk-based legalization for sub-16B/16B/32B/64B sources -> 1, 2, or 4 V128 outputs!
+        // Build unified addressable chunk list: chunks[0..s0_leaves.len()] from v0, rest from v1.
+        // Note: sub-16B sources (src_chunk_lanes < lanes_per_v128) map v1 indices into lanes_per_v128 + lane
+        // so codegen's `from_second = mu >= (16 / ebytes)` reads v1's lanes accurately!
+        let chunks: Vec<u32> = Vec.with_capacity(s0_leaves.len() + s1_leaves.len())
+        for i in 0..s0_leaves.len() { chunks.push(s0_leaves[i]) }
+        for i in 0..s1_leaves.len() { chunks.push(s1_leaves[i]) }
+        let src_chunk_lanes: u64 = if src_bytes < 16 { src_nlanes.to_u64() } else { lanes_per_v128 }
+
+        let out_ids: Vec<u32> = Vec.with_capacity(out_chunks)
+        for oi in 0..out_chunks {
+            let start_l = oi * lanes_per_v128
+            let end_l = start_l + lanes_per_v128
+            if end_l > mask.len() { end_l = mask.len() }
+            let sub_len = end_l - start_l
+
+            // Fast path: check if sub_mask is an exact identity slice of ONE chunk (ZERO instructions!)
+            let ident_chunk: u64 = 999
+            let is_ident = sub_len > 0 && src_chunk_lanes == lanes_per_v128
+            for k in 0..sub_len {
+                let m = mask[start_l + k]
+                if m == INVALID_ID { continue }
+                let mu = m.to_u64()
+                let ci = mu / src_chunk_lanes
+                let lane = mu % src_chunk_lanes
+                if lane != k || ci >= chunks.len() {
+                    is_ident = false
+                    break
+                }
+                if ident_chunk == 999 {
+                    ident_chunk = ci
+                } else if ident_chunk != ci {
+                    is_ident = false
+                    break
+                }
+            }
+            if is_ident && ident_chunk < chunks.len() {
+                out_ids.push(chunks[ident_chunk])
+                continue
+            }
+
+            // Collect distinct referenced source chunks for this output chunk
+            let ref_chunks: Vec<u64> = []
+            for k in 0..sub_len {
+                let m = mask[start_l + k]
+                if m == INVALID_ID { continue }
+                let ci = m.to_u64() / src_chunk_lanes
+                if ci >= chunks.len() {
+                    fail err_at(p, "shufflevector index ${m} out of bounds")
+                }
+                let seen = for rc in 0..ref_chunks.len() {
+                    if ref_chunks[rc] == ci { break true }
+                } else {
+                    false
+                }
+                if !seen {
+                    ref_chunks.push(ci)
+                }
+            }
+
+            if ref_chunks.is_empty() {
+                let z = fctx_emit_vconst_zero(mut fc, blk, Ty.V128)
+                if eb == 1 { fc.mask_lane_bits.insert(z, eff_eb) }
+                out_ids.push(z)
+            } else if ref_chunks.len() <= 2 {
+                let ca = ref_chunks[0]
+                let cb = if ref_chunks.len() == 2 { ref_chunks[1] } else { ca }
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(sub_len.to_u32())
+                fc.f.aux_pool.push(eff_eb)
+                for k in 0..sub_len {
+                    let m = mask[start_l + k]
+                    if m == INVALID_ID {
+                        fc.f.aux_pool.push(INVALID_ID)
+                    } else {
+                        let mu = m.to_u64()
+                        let ci = mu / src_chunk_lanes
+                        let lane = mu % src_chunk_lanes
+                        let mapped = if ci == ca { lane } else { lanes_per_v128 + lane }
+                        fc.f.aux_pool.push(mapped.to_u32())
+                    }
+                }
+                let inst = func_emit_aux(mut fc.f, blk, Op.VShuffle, Ty.V128, chunks[ca], chunks[cb], ax)
+                if eb == 1 { fc.mask_lane_bits.insert(inst, eff_eb) }
+                out_ids.push(inst)
+            } else {
+                // 3+ distinct source chunks: build from first 2 via VShuffle, then insert remaining lanes via VExtract+VInsert
+                let ca = ref_chunks[0]
+                let cb = ref_chunks[1]
+                let ax = fc.f.aux_pool.len().to_u32()
+                fc.f.aux_pool.push(sub_len.to_u32())
+                fc.f.aux_pool.push(eff_eb)
+                for k in 0..sub_len {
+                    let m = mask[start_l + k]
+                    if m == INVALID_ID {
+                        fc.f.aux_pool.push(INVALID_ID)
+                    } else {
+                        let mu = m.to_u64()
+                        let ci = mu / src_chunk_lanes
+                        let lane = mu % src_chunk_lanes
+                        if ci == ca {
+                            fc.f.aux_pool.push(lane.to_u32())
+                        } else if ci == cb {
+                            fc.f.aux_pool.push((lanes_per_v128 + lane).to_u32())
+                        } else {
+                            fc.f.aux_pool.push(INVALID_ID)
+                        }
+                    }
+                }
+                let cur_v = func_emit_aux(mut fc.f, blk, Op.VShuffle, Ty.V128, chunks[ca], chunks[cb], ax)
+                let lane_ty = if eff_eb <= 8 { Ty.I8 } else if eff_eb <= 16 { Ty.I16 } else if eff_eb <= 32 { Ty.I32 } else { Ty.I64 }
+                for k in 0..sub_len {
+                    let m = mask[start_l + k]
+                    if m == INVALID_ID { continue }
+                    let mu = m.to_u64()
+                    let ci = mu / src_chunk_lanes
+                    if ci == ca || ci == cb { continue }
+                    let lane = mu % src_chunk_lanes
+                    let lc = fctx_emit_const(mut fc, blk, Ty.I32, lane)
+                    let ex = func_emit_aux(mut fc.f, blk, Op.VExtract, lane_ty, chunks[ci], lc, eff_eb)
+                    let dc = fctx_emit_const(mut fc, blk, Ty.I32, k)
+                    let iax = fc.f.aux_pool.len().to_u32()
+                    fc.f.aux_pool.push(dc)
+                    fc.f.aux_pool.push(eff_eb)
+                    cur_v = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, cur_v, ex, iax)
+                }
+                if eb == 1 { fc.mask_lane_bits.insert(cur_v, eff_eb) }
+                out_ids.push(cur_v)
+            }
+        }
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
-            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+            fc.vals.insert(lhs.clone(), val_v128_tuple_of(out_ids))
         }
         return
     }
@@ -5144,79 +6417,201 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         expect_byte(mut p, 44)?
         let _vtid2 = parse_type(mut p)?
         let fv = parse_operand(mut p, mut fc, blk, vtid)?
+
+        // Parse-time fold: `select i1 true/false, %t, %f` and `select %c, %x, %x` -> ZERO instructions!
+        if vec_elem_bits(p, ctid) == 0 {
+            if cv is ValRep.Scalar(cid) {
+                if fctx_const_u64(fc, cid) is .Some(cval) {
+                    parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+                    if !lhs.is_empty() {
+                        fc.vals.insert(lhs.clone(), if (cval & 1) != 0 { tv } else { fv })
+                    }
+                    return
+                }
+            }
+        }
+        if val_same_rep(tv, fv) {
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), tv)
+            }
+            return
+        }
+
         if !is_aggregate_ty(p, vtid) {
-            if is_v512_tuple(fc, cv) {
+            let veb = vec_elem_bits(p, vtid)
+            if veb == 1 {
+                // Unified canonical mask-valued select (`<N x i1>`): harmonize condition + both arms to ONE common width!
+                let nlanes = p.types[resolve_named_ty(p, vtid).to_u64()].bits
+                let wt = lookup_mask_lane_bits(p, fc, tv, "select")?
+                let wf = lookup_mask_lane_bits(p, fc, fv, "select")?
+                let is_vec_cond = vec_elem_bits(p, ctid) == 1
+                let ct = is_all_vconst_val(fc, tv)
+                let cf = is_all_vconst_val(fc, fv)
+                let target_eb: u32 = if ct && !cf {
+                    wf
+                } else if cf && !ct {
+                    wt
+                } else if wt >= wf {
+                    wt
+                } else {
+                    wf
+                }
+                if is_vec_cond {
+                    let wc = lookup_mask_lane_bits(p, fc, cv, "select")?
+                    let cc = is_all_vconst_val(fc, cv)
+                    if ct && cf && !cc {
+                        target_eb = wc
+                    } else if !cc && wc > target_eb && (nlanes.to_u64() * wc.to_u64() + 7) / 8 <= 32 {
+                        target_eb = wc
+                    }
+                }
+                let (ctv, _) = convert_mask_val_lane_width(p, mut fc, blk, tv, nlanes, target_eb)?
+                let (cfv, _) = convert_mask_val_lane_width(p, mut fc, blk, fv, nlanes, target_eb)?
+                let t_leaves = val_v128_leaves(p, fc, ctv, "select")?
+                let f_leaves = val_v128_leaves(p, fc, cfv, "select")?
+                let out: Vec<u32> = Vec.with_capacity(t_leaves.len())
+                if is_vec_cond {
+                    let (ccv, _) = convert_mask_val_lane_width(p, mut fc, blk, cv, nlanes, target_eb)?
+                    let c_leaves = val_v128_leaves(p, fc, ccv, "select")?
+                    if c_leaves.len() != t_leaves.len() || f_leaves.len() != t_leaves.len() {
+                        fail err_at(p, "mismatched mask tuple arity in `select`")
+                    }
+                    for i in 0..t_leaves.len() {
+                        let si = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c_leaves[i], t_leaves[i], f_leaves[i])
+                        fc.mask_lane_bits.insert(si, target_eb)
+                        if fmf { fc.f.flags[si.to_u64()] = fc.f.flags[si.to_u64()] | INST_FAST_MATH }
+                        out.push(si)
+                    }
+                } else {
+                    let cid_s = val_strict_scalar(p, cv, "select")?
+                    if f_leaves.len() != t_leaves.len() {
+                        fail err_at(p, "mismatched mask tuple arity in `select`")
+                    }
+                    for i in 0..t_leaves.len() {
+                        let si = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid_s, t_leaves[i], f_leaves[i])
+                        fc.mask_lane_bits.insert(si, target_eb)
+                        if fmf { fc.f.flags[si.to_u64()] = fc.f.flags[si.to_u64()] | INST_FAST_MATH }
+                        out.push(si)
+                    }
+                }
+                parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+                if !lhs.is_empty() {
+                    fc.vals.insert(lhs.clone(), val_v128_tuple_of(out))
+                }
+                return
+            }
+            if is_v512_vec_ty(p, vtid) || is_v512_tuple(fc, tv) || is_v512_tuple(fc, fv) {
+                let (t0, t1, t2, t3) = val_v512_quad(p, fc, tv, "select")?
+                let (f0, f1, f2, f3) = val_v512_quad(p, fc, fv, "select")?
+                let target_eb: u32 = if veb == 1 {
+                    if fc.mask_lane_bits.lookup(t0) is .Some(wt) { wt }
+                    else if fc.mask_lane_bits.lookup(f0) is .Some(wf) { wf }
+                    else { 8 }
+                } else {
+                    veb
+                }
+                let s0: u32 = INVALID_ID
+                let s1: u32 = INVALID_ID
+                let s2: u32 = INVALID_ID
+                let s3: u32 = INVALID_ID
+                if vec_elem_bits(p, ctid) == 1 {
+                    let nlanes = p.types[resolve_named_ty(p, ctid).to_u64()].bits
+                    let (conv_c, _is_c) = convert_mask_val_lane_width(p, mut fc, blk, cv, nlanes, target_eb)?
+                    let (c0, c1, c2, c3) = val_v512_quad(p, fc, conv_c, "select")?
+                    s0 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c0, t0, f0)
+                    s1 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c1, t1, f1)
+                    s2 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c2, t2, f2)
+                    s3 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c3, t3, f3)
+                } else {
+                    let cid512 = val_strict_scalar(p, cv, "select")?
+                    s0 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid512, t0, f0)
+                    s1 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid512, t1, f1)
+                    s2 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid512, t2, f2)
+                    s3 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid512, t3, f3)
+                }
+                if veb == 1 {
+                    fc.mask_lane_bits.insert(s0, target_eb)
+                    fc.mask_lane_bits.insert(s1, target_eb)
+                    fc.mask_lane_bits.insert(s2, target_eb)
+                    fc.mask_lane_bits.insert(s3, target_eb)
+                }
+                if fmf {
+                    fc.f.flags[s0.to_u64()] = fc.f.flags[s0.to_u64()] | INST_FAST_MATH
+                    fc.f.flags[s1.to_u64()] = fc.f.flags[s1.to_u64()] | INST_FAST_MATH
+                    fc.f.flags[s2.to_u64()] = fc.f.flags[s2.to_u64()] | INST_FAST_MATH
+                    fc.f.flags[s3.to_u64()] = fc.f.flags[s3.to_u64()] | INST_FAST_MATH
+                }
+                parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+                if !lhs.is_empty() {
+                    let tup: Vec<u32> = Vec.with_capacity(4)
+                    tup.push(s0)
+                    tup.push(s1)
+                    tup.push(s2)
+                    tup.push(s3)
+                    fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+                }
+                return
+            }
+            if is_v512_vec_ty(p, ctid) || is_v512_tuple(fc, cv) {
                 fail err_at(p, "unsupported 512-bit vector condition in `select`")
             }
-            if is_v512_tuple(fc, tv) || is_v512_tuple(fc, fv) {
-                if llvm_ty_to_ozo(p, ctid) != Ty.Bool {
-                    fail err_at(p, "unsupported vector-condition `select` on 512-bit vector")
+            if veb != 0 && (is_v256_vec_ty(p, vtid) || is_v256_tuple(fc, tv) || is_v256_tuple(fc, fv)) {
+                let (t0, t1) = val_v256_pair(p, fc, tv, "select")?
+                let (f0, f1) = val_v256_pair(p, fc, fv, "select")?
+                let target_eb: u32 = if veb == 1 {
+                    let mt = fc.mask_lane_bits.lookup(t0)
+                    let mf = fc.mask_lane_bits.lookup(f0)
+                    if mt is .Some(wt) && mf is .Some(wf) && wt != wf {
+                        fail err_at(p, "mismatched mask lane widths (${wt}-bit vs ${wf}-bit) in `select`")
+                    }
+                    if mt is .Some(wt) { wt } else if mf is .Some(wf) { wf } else { 8 }
+                } else {
+                    veb
                 }
-                let (t0, t1) = val_as_v512_pair(p, fc, tv, "select")?
-                let (f0, f1) = val_as_v512_pair(p, fc, fv, "select")?
-                let cid512 = val_as_scalar(cv)
-                let s0 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V256, cid512, t0, f0)
-                let s1 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V256, cid512, t1, f1)
+                let s0: u32 = INVALID_ID
+                let s1: u32 = INVALID_ID
+                if vec_elem_bits(p, ctid) == 1 {
+                    let nlanes = p.types[resolve_named_ty(p, ctid).to_u64()].bits
+                    let (conv_c, _is_c) = convert_mask_val_lane_width(p, mut fc, blk, cv, nlanes, target_eb)?
+                    let (c0, c1) = val_v256_pair(p, fc, conv_c, "select")?
+                    s0 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c0, t0, f0)
+                    s1 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, c1, t1, f1)
+                } else {
+                    let cid = val_strict_scalar(p, cv, "select")?
+                    s0 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid, t0, f0)
+                    s1 = func_emit_aux(mut fc.f, blk, Op.Select, Ty.V128, cid, t1, f1)
+                }
+                if veb == 1 {
+                    fc.mask_lane_bits.insert(s0, target_eb)
+                    fc.mask_lane_bits.insert(s1, target_eb)
+                }
                 if fmf {
                     fc.f.flags[s0.to_u64()] = fc.f.flags[s0.to_u64()] | INST_FAST_MATH
                     fc.f.flags[s1.to_u64()] = fc.f.flags[s1.to_u64()] | INST_FAST_MATH
                 }
                 parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
                 if !lhs.is_empty() {
-                    let tup: Vec<u32> = []
-                    tup.push(s0)
-                    tup.push(s1)
-                    fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+                    fc.vals.insert(lhs.clone(), val_v256(s0, s1))
                 }
                 return
             }
             let vty = llvm_ty_to_ozo(p, vtid)
-            let cid = val_as_scalar(cv)
-            let tid_id = val_as_scalar(tv)
-            let fid_id = val_as_scalar(fv)
-            let veb = vec_elem_bits(p, vtid)
-            if veb == 1 && tid_id.to_u64() < fc.f.tys.len() && fc.f.tys[tid_id.to_u64()] == Ty.V256 {
-                vty = Ty.V256
-            }
-            if vec_elem_bits(p, ctid) == 1 && (vty == Ty.V128 || vty == Ty.V256) {
-                if cid.to_u64() < fc.f.ops.len() && fc.f.ops[cid.to_u64()] == Op.VConst {
-                    // Expand constant `<N x i1>` mask into full-lane `0xFF..FF`/`0x00..00` bytes matching `vtid`
-                    let vi = fc.f.arg0[cid.to_u64()].to_u64()
-                    let raw_in: Vec<u8> = Vec.with_capacity(32)
-                    push_u64_le(mut raw_in, fc.f.vconsts[vi])
-                    push_u64_le(mut raw_in, fc.f.vconsts[vi + 1])
-                    if fc.f.tys[cid.to_u64()] == Ty.V256 {
-                        push_u64_le(mut raw_in, fc.f.vconsts[vi + 2])
-                        push_u64_le(mut raw_in, fc.f.vconsts[vi + 3])
-                    }
-                    let ebytes: u64 = if veb <= 8 { 1 } else if veb <= 16 { 2 } else if veb <= 32 { 4 } else { 8 }
-                    let nlanes = p.types[resolve_named_ty(p, ctid).to_u64()].bits.to_u64()
-                    let exp: Vec<u8> = Vec.with_capacity(32)
-                    for li in 0..nlanes {
-                        let fill: u8 = if li < raw_in.len() && (raw_in[li] & 1) != 0 { 0xFF } else { 0 }
-                        for _b in 0..ebytes {
-                            exp.push(fill)
-                        }
-                    }
-                    if exp.len() < 32 {
-                        exp.resize_u8(32, 0)
-                    }
-                    let is_256 = vty == Ty.V256
-                    let nvidx = func_add_vconst(
-                        mut fc.f,
-                        read_u64_le(exp.view_of(), 0),
-                        read_u64_le(exp.view_of(), 8),
-                        read_u64_le(exp.view_of(), 16),
-                        read_u64_le(exp.view_of(), 24),
-                        is_256,
-                    )
-                    cid = func_emit(mut fc.f, blk, Op.VConst, vty, nvidx, nlanes.to_u32())
-                } else if fc.mask_lane_bits.lookup(cid) is .Some(cur_eb) {
-                    let nlanes = p.types[resolve_named_ty(p, ctid).to_u64()].bits
-                    cid = convert_mask_lane_width(p, mut fc, blk, cid, nlanes, cur_eb, veb, vty)?
-                } else if cid.to_u64() < fc.f.tys.len() && fc.f.tys[cid.to_u64()] == Ty.V256 && vty == Ty.V128 {
-                    fail err_at(p, "unsupported V256 mask condition in V128 `select`")
+            let tid_id = val_strict_scalar(p, tv, "select")?
+            let fid_id = val_strict_scalar(p, fv, "select")?
+            let cid: u32 = if vec_elem_bits(p, ctid) == 1 && vty == Ty.V128 {
+                let nlanes = p.types[resolve_named_ty(p, ctid).to_u64()].bits
+                let target_eb: u32 = if veb == 1 {
+                    if fc.mask_lane_bits.lookup(tid_id) is .Some(wt) { wt }
+                    else if fc.mask_lane_bits.lookup(fid_id) is .Some(wf) { wf }
+                    else { 8 }
+                } else {
+                    veb
                 }
+                let (conv_c, _is_c) = convert_mask_val_lane_width(p, mut fc, blk, cv, nlanes, target_eb)?
+                val_strict_scalar(p, conv_c, "select")?
+            } else {
+                val_strict_scalar(p, cv, "select")?
             }
             let inst = func_emit_aux(mut fc.f, blk, Op.Select, vty, cid, tid_id, fid_id)
             if veb == 1 {
@@ -5243,7 +6638,7 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let ts = val_as_scalars(p, mut fc, blk, tv, vtid)
         let fs = val_as_scalars(p, mut fc, blk, fv, vtid)
         let out: Vec<u32> = []
-        let c_inst = val_as_scalar(cv)
+        let c_inst = val_strict_scalar(p, cv, "select")?
         for i in 0..leaves.len() {
             if i < ts.len() && i < fs.len() {
                 out.push(func_emit_aux(mut fc.f, blk, Op.Select, leaves[i].ty, c_inst, ts[i], fs[i]))
@@ -5283,8 +6678,37 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             break
         }
         let phi_ids: Vec<u32> = []
-        if !is_aggregate_ty(p, ptid) {
+        if is_v256_vec_ty(p, ptid) {
+            let p0 = func_emit(mut fc.f, blk, Op.Phi, Ty.V128, entries.len().to_u32(), INVALID_ID)
+            let p1 = func_emit(mut fc.f, blk, Op.Phi, Ty.V128, entries.len().to_u32(), INVALID_ID)
+            if vec_elem_bits(p, ptid) == 1 {
+                fc.mask_lane_bits.insert(p0, 8)
+                fc.mask_lane_bits.insert(p1, 8)
+            }
+            phi_ids.push(p0)
+            phi_ids.push(p1)
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), val_v256(p0, p1))
+            }
+        } else if is_v512_vec_ty(p, ptid) {
+            let tup: Vec<u32> = Vec.with_capacity(4)
+            let is_m = vec_elem_bits(p, ptid) == 1
+            for _i in 0u64..4 {
+                let pid = func_emit(mut fc.f, blk, Op.Phi, Ty.V128, entries.len().to_u32(), INVALID_ID)
+                if is_m { fc.mask_lane_bits.insert(pid, 8) }
+                phi_ids.push(pid)
+                tup.push(pid)
+            }
+            parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+            if !lhs.is_empty() {
+                fc.vals.insert(lhs.clone(), ValRep.Tuple(tup))
+            }
+        } else if !is_aggregate_ty(p, ptid) {
             let pid = func_emit(mut fc.f, blk, Op.Phi, llvm_ty_to_ozo(p, ptid), entries.len().to_u32(), INVALID_ID)
+            if vec_elem_bits(p, ptid) == 1 {
+                fc.mask_lane_bits.insert(pid, 8)
+            }
             phi_ids.push(pid)
             parse_trailing_meta(mut p, mut fc, pid, false, INVALID_ID, INVALID_ID)?
             if !lhs.is_empty() {
@@ -5469,6 +6893,53 @@ priv fn resolve_forward_refs(p: Parser, mut fc: FuncCtx) fails { ParseError } {
     }
 }
 
+priv struct DeferredMaskPhiConv {
+    phi_idx: u64
+    entry_idx: u64
+    pred_blk: u32
+    phi_blk: u32
+    nlanes: u32
+    vr: ValRep
+}
+
+/// Retarget all terminator edges in `pred_blk` targeting `old_tgt` to `new_tgt`.
+priv fn retarget_block_edge(mut f: Func, pred_blk: u32, old_tgt: u32, new_tgt: u32) {
+    let pb = pred_blk.to_u64()
+    if f.blocks[pb].succ0 == old_tgt {
+        f.blocks[pb].succ0 = new_tgt
+    }
+    if f.blocks[pb].succ1 == old_tgt {
+        f.blocks[pb].succ1 = new_tgt
+    }
+    let blen = f.blocks[pb].inst_len.to_u64()
+    if blen == 0 { return }
+    let term = f.blocks[pb].inst_start.to_u64() + blen - 1
+    let op = f.ops[term]
+    if op == Op.Br {
+        if f.arg0[term] == old_tgt {
+            f.arg0[term] = new_tgt
+        }
+    } else if op == Op.CondBr {
+        if f.arg1[term] == old_tgt {
+            f.arg1[term] = new_tgt
+        }
+        if f.aux[term] == old_tgt {
+            f.aux[term] = new_tgt
+        }
+    } else if op == Op.Switch {
+        if f.arg1[term] == old_tgt {
+            f.arg1[term] = new_tgt
+        }
+        let ax = f.aux[term].to_u64()
+        let ncases = f.aux_pool[ax].to_u64()
+        for ci in 0..ncases {
+            if f.aux_pool[ax + 1 + ci * 2 + 1] == old_tgt {
+                f.aux_pool[ax + 1 + ci * 2 + 1] = new_tgt
+            }
+        }
+    }
+}
+
 /// Resolve all pending Phi incoming operands after all blocks in the function are parsed.
 /// Block 0 holds Op.Param instructions (and Br 1); Block 1 holds hoisted phi constants (and Br 2).
 priv fn resolve_phis(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
@@ -5478,10 +6949,20 @@ priv fn resolve_phis(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     fc.f.blocks[1].inst_start = fc.f.ops.len().to_u32()
     fc.f.blocks[1].inst_len = 0
     let mat_blk: u32 = 1
-    for pi in 0..fc.pending_phis.len() {
+    let nphis = fc.pending_phis.len()
+    let all_entry_blks: Vec<Vec<u32>> = Vec.with_capacity(nphis)
+    let all_entry_vals: Vec<Vec<Vec<u32>>> = Vec.with_capacity(nphis)
+    let all_phi_blks: Vec<u32> = Vec.with_capacity(nphis)
+    let deferred_convs: Vec<DeferredMaskPhiConv> = []
+
+    for pi in 0..nphis {
         let pphi = fc.pending_phis[pi]
         let n_leaves = pphi.inst_ids.len()
-        // Resolve each entry into scalar InstId(s)
+        let phi_blk = if n_leaves > 0 { fc.f.inst_block[pphi.inst_ids[0].to_u64()] } else { 0 }
+        all_phi_blks.push(phi_blk)
+        let is_mask_phi = vec_elem_bits(p, pphi.tid) == 1
+        let nlanes = if is_mask_phi { p.types[resolve_named_ty(p, pphi.tid).to_u64()].bits } else { 0 }
+
         let entry_blks: Vec<u32> = []
         let entry_vals: Vec<Vec<u32>> = []
         for ei in 0..pphi.entries.len() {
@@ -5502,24 +6983,98 @@ priv fn resolve_phis(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             p.pos = saved_pos
             p.len = saved_len
             let vr = val_rep?
+            if is_mask_phi {
+                let cur_eb = lookup_mask_lane_bits(p, fc, vr, "phi")?
+                if cur_eb != 8 {
+                    if is_all_vconst_val(fc, vr) {
+                        let (cv, _) = convert_mask_val_lane_width(p, mut fc, mat_blk, vr, nlanes, 8)?
+                        let sc = val_as_scalars(p, mut fc, mat_blk, cv, pphi.tid)
+                        if sc.len() != n_leaves {
+                            fail err_at(p, "phi incoming mask leaf count mismatch (expected ${n_leaves}, got ${sc.len()})")
+                        }
+                        entry_vals.push(sc)
+                        continue
+                    }
+                    deferred_convs.push(DeferredMaskPhiConv {
+                        phi_idx: pi
+                        entry_idx: ei
+                        pred_blk: pbid
+                        phi_blk: phi_blk
+                        nlanes: nlanes
+                        vr: vr
+                    })
+                    entry_vals.push([])
+                    continue
+                }
+            }
             let scalars = val_as_scalars(p, mut fc, mat_blk, vr, pphi.tid)
+            if scalars.len() != n_leaves {
+                fail err_at(p, "phi incoming leaf count mismatch (expected ${n_leaves}, got ${scalars.len()})")
+            }
             entry_vals.push(scalars)
         }
+        all_entry_blks.push(entry_blks)
+        all_entry_vals.push(entry_vals)
+    }
+    let _br = func_emit(mut fc.f, 1, Op.Br, Ty.Void, 2, INVALID_ID)
+    fc.f.blocks[1].succ0 = 2
+
+    // If any mask phi incoming values needed width conversion, emit edge-trampoline blocks cleanly!
+    let edge_retarget = Map.new<u64, u32>()
+    if !deferred_convs.is_empty() {
+        let done_conv = Vec.filled<bool>(deferred_convs.len(), false)
+        for ci in 0..deferred_convs.len() {
+            if done_conv[ci] { continue }
+            let pbid = deferred_convs[ci].pred_blk
+            let tbid = deferred_convs[ci].phi_blk
+            let conv_blk = func_add_block(mut fc.f)
+            fc.block_started.push(true)
+            fc.f.blocks[conv_blk.to_u64()].inst_start = fc.f.ops.len().to_u32()
+            fc.f.blocks[conv_blk.to_u64()].inst_len = 0
+            for cj in ci..deferred_convs.len() {
+                if !done_conv[cj] && deferred_convs[cj].pred_blk == pbid && deferred_convs[cj].phi_blk == tbid {
+                    done_conv[cj] = true
+                    let d = deferred_convs[cj]
+                    let pphi = fc.pending_phis[d.phi_idx]
+                    let (cv, _) = convert_mask_val_lane_width(p, mut fc, conv_blk, d.vr, d.nlanes, 8)?
+                    let sc = val_as_scalars(p, mut fc, conv_blk, cv, pphi.tid)
+                    if sc.len() != pphi.inst_ids.len() {
+                        fail err_at(p, "phi converted mask leaf count mismatch (expected ${pphi.inst_ids.len()}, got ${sc.len()})")
+                    }
+                    all_entry_vals[d.phi_idx][d.entry_idx] = sc
+                }
+            }
+            let _cbr = func_emit(mut fc.f, conv_blk, Op.Br, Ty.Void, tbid, INVALID_ID)
+            fc.f.blocks[conv_blk.to_u64()].succ0 = tbid
+            retarget_block_edge(mut fc.f, pbid, tbid, conv_blk)
+            edge_retarget.insert((pbid.to_u64() << 32) | tbid.to_u64(), conv_blk)
+        }
+    }
+
+    for pi in 0..nphis {
+        let pphi = fc.pending_phis[pi]
+        let n_leaves = pphi.inst_ids.len()
+        let phi_blk = all_phi_blks[pi]
+        let entry_blks = all_entry_blks[pi]
+        let entry_vals = all_entry_vals[pi]
         for li in 0..n_leaves {
             let phi_inst = pphi.inst_ids[li]
             let ax = fc.f.aux_pool.len().to_u32()
             for ei in 0..entry_blks.len() {
-                fc.f.aux_pool.push(entry_blks[ei])
+                let raw_pb = entry_blks[ei]
+                let eff_pb = if edge_retarget.lookup((raw_pb.to_u64() << 32) | phi_blk.to_u64()) is .Some(cb) {
+                    cb
+                } else {
+                    raw_pb
+                }
+                fc.f.aux_pool.push(eff_pb)
                 let sc = entry_vals[ei]
-                let vid = if li < sc.len() { sc[li] } else { sc[0] }
-                fc.f.aux_pool.push(vid)
+                fc.f.aux_pool.push(sc[li])
             }
             fc.f.arg0[phi_inst.to_u64()] = entry_blks.len().to_u32()
             fc.f.aux[phi_inst.to_u64()] = ax
         }
     }
-    let _br = func_emit(mut fc.f, 1, Op.Br, Ty.Void, 2, INVALID_ID)
-    fc.f.blocks[1].succ0 = 2
 }
 
 /// Parse a `define ... { ... }` function body.
@@ -5561,6 +7116,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
     if is_wide_int_ty(p, hdr.ret_tid) && !is_i128_ty(p, hdr.ret_tid) {
         fail err_at(p, "unsupported wide integer return type i${int_ty_bits(p, hdr.ret_tid)} in @${hdr.name}")
     }
+    if ty_contains_wide_vec(p, hdr.ret_tid) {
+        fail err_at(p, "unsupported >16B vector return type in @${hdr.name}")
+    }
     let param_scalar_idx: u32 = 0
     let unnamed_param_idx: u32 = 0
     let param_gpr_used: u32 = 0
@@ -5582,6 +7140,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
         }
         if is_wide_int_ty(p, pd.tid) && !is_i128_ty(p, pd.tid) {
             fail err_at(p, "unsupported wide integer parameter i${int_ty_bits(p, pd.tid)} in @${hdr.name}")
+        }
+        if ty_contains_wide_vec(p, pd.tid) {
+            fail err_at(p, "unsupported >16B vector parameter in @${hdr.name}")
         }
         if !is_aggregate_ty(p, pd.tid) {
             let pty = llvm_ty_to_ozo(p, pd.tid)

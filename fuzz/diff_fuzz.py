@@ -2,38 +2,53 @@
 """
 Oxozone Differential Fuzzer (`fuzz/diff_fuzz.py`)
 
-Three targeted adversarial generators designed to hunt compiler, optimizer,
-ThinLTO, and direct-Mach-O linker bugs by differential testing against
-`clang -O3`:
+Five targeted adversarial generators designed to hunt compiler, optimizer,
+NEON/SIMD lowering, large-frame/memop lowering, ThinLTO, and direct-Mach-O
+linker bugs by differential testing against `clang -O3` with dual stack-fill
+poisoning (`0x55` vs `0xAA`) to mechanically catch uninitialized stack reads:
 
-  1. `--suite c`       UB-free adversarial C99 generator
+  1. `c99` (`c`)       UB-free adversarial C99 generator (with 0x55 vs 0xAA stack poisoning)
                        (clang -O0 -> .ll -> clang -O3 vs oxozone -c + ld vs
                         oxozone --batch --lto off --direct-exe)
-  2. `--suite ir`      Structured adversarial LLVM-IR generator
+  2. `ir`              Structured adversarial LLVM-IR generator (with 0x55 vs 0xAA stack poisoning)
                        (overflow intrinsics, multi-ret fastcc direct/indirect,
                         NEON vectors live across calls, mixed-width SROA,
                         out-of-order basic blocks)
-  3. `--suite thinlto` Multi-shard (4-shard) ThinLTO + direct MH_EXECUTE fuzzer
+  3. `lto` (`thinlto`) Multi-shard (4-shard) ThinLTO + direct MH_EXECUTE fuzzer
                        (colliding internal/private names + single ptr identity,
                         linkonce_odr/weak_odr, MoveInline chains, 1-caller
                         multi-site, CloneInline, 2/3-shard SCC cycles,
                         available_externally, dead functions, global_ctors,
                         TlvInit/TlvZero align 16 + pthread isolation,
                         --jobs 1 vs --jobs 4 byte-identical determinism)
+  4. `vector`          Exhaustive NEON/SIMD differential generator (128-bit & 256-bit,
+                       all 10 icmp preds, scalar/vector select, widen/narrow + 512-bit madd,
+                       mismatched-width masks, same-source bitcasts, shufflevector,
+                       insert/extract, saturating/reduce/pmull64/addp/tbl1/fshr/bswap/sha256,
+                       Blood movemask, cyclic vector PHI loops; tested at BOTH -O0 and -O3
+                       with 0x55 vs 0xAA stack poisoning)
+  5. `memframe`        Large-frame offset boundary sweep across all 8 AArch64 encoding
+                       boundaries (240..65552B) + 0..256B memcpy/memmove/memset
+                       forward/backward overlap + misaligned + canary-guard sweep
+                       (tested at BOTH -O0 and -O3 with 0x55 vs 0xAA 72KB stack poisoning)
 
 Usage:
-  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --seeds 60 --jobs 8
-  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --suite ir --seed 7 --verbose
+  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --modes all --seeds 40 --jobs 8
+  python3 fuzz/diff_fuzz.py --oxozone /tmp/oxozone --modes vector,memframe --seeds 40 --jobs 8
+  python3 fuzz/diff_fuzz.py --check-corpus
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import difflib
+import glob
 import hashlib
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -42,7 +57,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 TARGET_TRIPLE = "arm64-apple-macosx15.0.0"
 CLANG_TARGET = "arm64-apple-macosx15.0"
@@ -757,21 +772,59 @@ static uint64_t test_regpressure_and_stackargs(uint64_t seed) {{
     return h ^ g_cold_sink;
 }}
 
+__attribute__((noinline))
+static void poison_stack(uint8_t pat) {{
+    volatile uint8_t buf[4096];
+    for (int i = 0; i < 4096; i++) {{
+        buf[i] = pat;
+    }}
+}}
+
+typedef struct {{
+    uint64_t r1, r2, r3, r4, r5, r6, total;
+}} CRunResult;
+
+static CRunResult run_c_pass(uint64_t s0, uint64_t s1, uint8_t pat) {{
+    CRunResult out;
+    poison_stack(pat);
+    out.r1 = test_mixed_widths(s0, s1);
+    poison_stack(pat);
+    out.r2 = test_ranges_and_switches(out.r1 ^ s0);
+    poison_stack(pat);
+    out.r3 = test_struct_loop_alias(out.r2 ^ s1);
+    poison_stack(pat);
+    out.r4 = test_memset_loops(out.r3 ^ s0);
+    poison_stack(pat);
+    out.r5 = test_sret_direct_indirect(out.r4 ^ s1);
+    g_cold_sink = 0;
+    poison_stack(pat);
+    out.r6 = test_regpressure_and_stackargs(out.r5 ^ out.r1);
+    out.total = out.r1 ^ (out.r2 * 3ULL) ^ (out.r3 * 5ULL) ^ (out.r4 * 7ULL)
+                ^ (out.r5 * 11ULL) ^ (out.r6 * 13ULL);
+    return out;
+}}
+
 int main(void) {{
     uint64_t s0 = 0x{c_init[2]:016X}ULL;
     uint64_t s1 = 0x{c_init[3]:016X}ULL;
-    uint64_t r1 = test_mixed_widths(s0, s1);
-    uint64_t r2 = test_ranges_and_switches(r1 ^ s0);
-    uint64_t r3 = test_struct_loop_alias(r2 ^ s1);
-    uint64_t r4 = test_memset_loops(r3 ^ s0);
-    uint64_t r5 = test_sret_direct_indirect(r4 ^ s1);
-    uint64_t r6 = test_regpressure_and_stackargs(r5 ^ r1);
-    uint64_t total = r1 ^ (r2 * 3ULL) ^ (r3 * 5ULL) ^ (r4 * 7ULL) ^ (r5 * 11ULL) ^ (r6 * 13ULL);
+    CRunResult a = run_c_pass(s0, s1, 0x55u);
+    CRunResult b = run_c_pass(s0, s1, 0xAAu);
+    if (a.r1 != b.r1 || a.r2 != b.r2 || a.r3 != b.r3 ||
+        a.r4 != b.r4 || a.r5 != b.r5 || a.r6 != b.r6 || a.total != b.total) {{
+        printf("POISON_MISMATCH c seed={seed} "
+               "a=(%016llx,%016llx,%016llx,%016llx,%016llx,%016llx) "
+               "b=(%016llx,%016llx,%016llx,%016llx,%016llx,%016llx)\\n",
+               (unsigned long long)a.r1, (unsigned long long)a.r2, (unsigned long long)a.r3,
+               (unsigned long long)a.r4, (unsigned long long)a.r5, (unsigned long long)a.r6,
+               (unsigned long long)b.r1, (unsigned long long)b.r2, (unsigned long long)b.r3,
+               (unsigned long long)b.r4, (unsigned long long)b.r5, (unsigned long long)b.r6);
+        return 99;
+    }}
     printf("c seed={seed} r1=%016llx r2=%016llx r3=%016llx r4=%016llx r5=%016llx r6=%016llx tot=%016llx\\n",
-           (unsigned long long)r1, (unsigned long long)r2, (unsigned long long)r3,
-           (unsigned long long)r4, (unsigned long long)r5, (unsigned long long)r6,
-           (unsigned long long)total);
-    return (int)(total & 0x7FULL);
+           (unsigned long long)a.r1, (unsigned long long)a.r2, (unsigned long long)a.r3,
+           (unsigned long long)a.r4, (unsigned long long)a.r5, (unsigned long long)a.r6,
+           (unsigned long long)a.total);
+    return (int)(a.total & 0x7FULL);
 }}
 """
     return code
@@ -1046,6 +1099,9 @@ join_{idx}:
     ir_fmt_len, ir_fmt_lit = llvm_cstr(
         f"ir seed={seed:04d} r1=%016llx r2=%016llx r3=%016llx r4=%016llx r5=%016llx tot=%016llx\n"
     )
+    ir_pfmt_len, ir_pfmt_lit = llvm_cstr(
+        f"POISON_MISMATCH ir seed={seed:04d} a=%016llx b=%016llx\n"
+    )
 
     ir = f"""; Seed {seed} - Structured Adversarial LLVM-IR Differential Test
 target datalayout = "{DATA_LAYOUT}"
@@ -1078,6 +1134,22 @@ declare {{ i8, i1 }} @llvm.umul.with.overflow.i8(i8, i8)
 declare {{ i8, i1 }} @llvm.smul.with.overflow.i8(i8, i8)
 
 @.fmt = private unnamed_addr constant [{ir_fmt_len} x i8] {ir_fmt_lit}, align 1
+@.pfmt = private unnamed_addr constant [{ir_pfmt_len} x i8] {ir_pfmt_lit}, align 1
+
+define internal void @poison_stack(i8 %pat) noinline {{
+entry:
+  %buf = alloca [4096 x i8], align 16
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %p = getelementptr inbounds [4096 x i8], ptr %buf, i64 0, i64 %i
+  store volatile i8 %pat, ptr %p, align 1
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, 4096
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
 
 define internal i64 @id_i64(i64 %x) noinline {{
 entry:
@@ -1431,21 +1503,68 @@ entry:
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
-  %r1 = call i64 @test_overflow(i64 %s0)
-  %r2 = call i64 @test_fastcc_multiret(i64 %r1)
-  %r3 = call i64 @test_neon_across_calls(i64 %r2)
-  %r4 = call i64 @test_mixed_width_sroa(i64 %r3)
-  %r5 = call i64 @test_ooo_blocks(i64 %r4)
-  %t0 = mul i64 %r1, 3
-  %t1 = xor i64 %t0, %r2
+  ; Pass A: 0x55 stack poisoning before every test function
+  call void @poison_stack(i8 85)
+  %r1a = call i64 @test_overflow(i64 %s0)
+  call void @poison_stack(i8 85)
+  %r2a = call i64 @test_fastcc_multiret(i64 %r1a)
+  call void @poison_stack(i8 85)
+  %r3a = call i64 @test_neon_across_calls(i64 %r2a)
+  call void @poison_stack(i8 85)
+  %r4a = call i64 @test_mixed_width_sroa(i64 %r3a)
+  call void @poison_stack(i8 85)
+  %r5a = call i64 @test_ooo_blocks(i64 %r4a)
+
+  ; Pass B: 0xAA stack poisoning before every test function
+  call void @poison_stack(i8 -86)
+  %r1b = call i64 @test_overflow(i64 %s0)
+  call void @poison_stack(i8 -86)
+  %r2b = call i64 @test_fastcc_multiret(i64 %r1b)
+  call void @poison_stack(i8 -86)
+  %r3b = call i64 @test_neon_across_calls(i64 %r2b)
+  call void @poison_stack(i8 -86)
+  %r4b = call i64 @test_mixed_width_sroa(i64 %r3b)
+  call void @poison_stack(i8 -86)
+  %r5b = call i64 @test_ooo_blocks(i64 %r4b)
+
+  %d1 = xor i64 %r1a, %r1b
+  %d2 = xor i64 %r2a, %r2b
+  %d3 = xor i64 %r3a, %r3b
+  %d4 = xor i64 %r4a, %r4b
+  %d5 = xor i64 %r5a, %r5b
+  %do1 = or i64 %d1, %d2
+  %do2 = or i64 %do1, %d3
+  %do3 = or i64 %do2, %d4
+  %diff = or i64 %do3, %d5
+
+  %t0 = mul i64 %r1a, 3
+  %t1 = xor i64 %t0, %r2a
   %t2 = mul i64 %t1, 5
-  %t3 = xor i64 %t2, %r3
+  %t3 = xor i64 %t2, %r3a
   %t4 = mul i64 %t3, 7
-  %t5 = xor i64 %t4, %r4
+  %t5 = xor i64 %t4, %r4a
   %t6 = mul i64 %t5, 11
-  %tot = xor i64 %t6, %r5
-  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, i64 %tot)
-  %rc64 = and i64 %tot, 127
+  %tota = xor i64 %t6, %r5a
+
+  %u0 = mul i64 %r1b, 3
+  %u1 = xor i64 %u0, %r2b
+  %u2 = mul i64 %u1, 5
+  %u3 = xor i64 %u2, %r3b
+  %u4 = mul i64 %u3, 7
+  %u5 = xor i64 %u4, %r4b
+  %u6 = mul i64 %u5, 11
+  %totb = xor i64 %u6, %r5b
+
+  %bad = icmp ne i64 %diff, 0
+  br i1 %bad, label %poison_fail, label %ok
+
+poison_fail:
+  %pf = call i32 (ptr, ...) @printf(ptr @.pfmt, i64 %tota, i64 %totb)
+  ret i32 99
+
+ok:
+  %p = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r1a, i64 %r2a, i64 %r3a, i64 %r4a, i64 %r5a, i64 %tota)
+  %rc64 = and i64 %tota, 127
   %rc = trunc i64 %rc64 to i32
   ret i32 %rc
 }}
@@ -2295,14 +2414,18 @@ def run_c_seed(
 
         # Step 5: Execute all 3 and assert exact stdout + exit code parity
         e_ora = run_exe(oracle_exe, timeout)
-        if e_ora.timed_out:
-            return fail("oracle_timeout", _format_cmd_err("oracle exec", e_ora))
+        if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout:
+            return fail("oracle_exec_or_poison", _format_cmd_err("oracle exec", e_ora))
 
         e_a = run_exe(cand_a_exe, timeout)
+        if "POISON_MISMATCH" in e_a.stdout:
+            return fail("poison_mismatch_obj_ld", _format_diff("oxozone -O3 -c + ld (0x55 vs 0xAA stack poison)", e_ora, e_a))
         if e_a.timed_out or e_a.returncode != e_ora.returncode or e_a.stdout != e_ora.stdout:
             return fail("parity_obj_ld", _format_diff("oxozone -O3 -c + ld", e_ora, e_a))
 
         e_b = run_exe(cand_b_exe, timeout)
+        if "POISON_MISMATCH" in e_b.stdout:
+            return fail("poison_mismatch_direct_exe", _format_diff("oxozone --direct-exe (0x55 vs 0xAA stack poison)", e_ora, e_b))
         if e_b.timed_out or e_b.returncode != e_ora.returncode or e_b.stdout != e_ora.stdout:
             return fail("parity_direct_exe", _format_diff("oxozone --direct-exe", e_ora, e_b))
 
@@ -2370,14 +2493,18 @@ def run_ir_seed(
             return fail("codesign_direct_exe", _format_cmd_err("codesign --verify --strict", r_cs))
 
         e_ora = run_exe(oracle_exe, timeout)
-        if e_ora.timed_out:
-            return fail("oracle_timeout", _format_cmd_err("oracle exec", e_ora))
+        if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout:
+            return fail("oracle_exec_or_poison", _format_cmd_err("oracle exec", e_ora))
 
         e_a = run_exe(cand_a_exe, timeout)
+        if "POISON_MISMATCH" in e_a.stdout:
+            return fail("poison_mismatch_obj_ld", _format_diff("oxozone -O3 -c + ld (0x55 vs 0xAA stack poison)", e_ora, e_a))
         if e_a.timed_out or e_a.returncode != e_ora.returncode or e_a.stdout != e_ora.stdout:
             return fail("parity_obj_ld", _format_diff("oxozone -O3 -c + ld", e_ora, e_a))
 
         e_b = run_exe(cand_b_exe, timeout)
+        if "POISON_MISMATCH" in e_b.stdout:
+            return fail("poison_mismatch_direct_exe", _format_diff("oxozone --direct-exe (0x55 vs 0xAA stack poison)", e_ora, e_b))
         if e_b.timed_out or e_b.returncode != e_ora.returncode or e_b.stdout != e_ora.stdout:
             return fail("parity_direct_exe", _format_diff("oxozone --direct-exe", e_ora, e_b))
 
@@ -2506,12 +2633,2239 @@ def run_thinlto_seed(
         return fail("harness_exception", f"{type(ex).__name__}: {ex}")
 
 
+# ============================================================================
+# Generator 4: Exhaustive NEON/SIMD Differential Fuzzer (`--modes vector`)
+# ============================================================================
+
+def _vec_byte_array_const(data: Sequence[int]) -> str:
+    return "[" + ", ".join(f"i8 {b - 256 if b >= 128 else b}" for b in data) + "]"
+
+
+def _i32_mask_lit(indices: Sequence[int]) -> str:
+    return "<" + ", ".join(f"i32 {i}" for i in indices) + ">"
+
+
+def gen_vector_program(seed: int) -> str:
+    rng = make_rng("vector", seed)
+
+    # Build 128-byte adversarial + seeded input buffers:
+    # First 32 bytes: asymmetric halves with high-bit 0x80..0xFF, 0x00, 0x01, 0x7F, 0xFE, 0xFF
+    edge_a_lo = [0x00, 0x01, 0x02, 0x7E, 0x7F, 0x80, 0x81, 0xFE,
+                 0xFF, 0x55, 0xAA, 0x0F, 0xF0, 0x80, 0x7F, 0x00]
+    edge_a_hi = [0xFF, 0xFE, 0x81, 0x80, 0x7F, 0x7E, 0x02, 0x01,
+                 0x91, 0xA2, 0xB3, 0xC4, 0xD5, 0xE6, 0xF7, 0x88]
+    edge_b_lo = [0x00, 0x01, 0x03, 0x7F, 0x7F, 0x80, 0x7F, 0xFF,
+                 0xFF, 0xAA, 0x55, 0xF0, 0x0F, 0x01, 0x80, 0xFF]
+    edge_b_hi = [0x80, 0x7F, 0x00, 0xFF, 0x80, 0x01, 0xFE, 0x02,
+                 0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F, 0x80]
+    # Rotate edge patterns slightly by seed while keeping asymmetric high-bit values
+    rot = seed % 16
+    in_a = (
+        edge_a_lo[rot:] + edge_a_lo[:rot]
+        + edge_a_hi[(rot * 3) % 16:] + edge_a_hi[:(rot * 3) % 16]
+        + [rng.randint(0, 255) for _ in range(96)]
+    )
+    in_b = (
+        edge_b_lo[(rot * 5) % 16:] + edge_b_lo[:(rot * 5) % 16]
+        + edge_b_hi[(rot * 7) % 16:] + edge_b_hi[:(rot * 7) % 16]
+        + [rng.randint(0, 255) for _ in range(96)]
+    )
+    in_c = (
+        [0x80 | (i * 7 + seed) & 0xFF for i in range(16)]
+        + [(i * 13 + 3 + seed) & 0x7F for i in range(16)]
+        + [rng.randint(0, 255) for _ in range(96)]
+    )
+    # High-bit asymmetric pattern specifically for PHI loops & movemask
+    in_phi_a = [0x80 + ((i * 5 + seed) & 0x7F) for i in range(16)] + [0xF0 ^ ((i * 3 + seed) & 0x0F) for i in range(16)]
+    in_phi_b = [0x01 + ((i * 11 + seed) & 0x7E) for i in range(16)] + [0x80 + ((i * 9 + seed) & 0x7F) for i in range(16)]
+
+    # 16-byte bit patterns that are clean normal finite IEEE-754 values BOTH as <4 x float> AND <2 x double>
+    # (every 32-bit float has magnitude in [0.5 .. 8.0] -> exponent 0x3F0..0x410 -> double exponent 1008..1040)
+    def _dual_fp_bytes() -> List[int]:
+        vals = [
+            rng.choice([-1.0, 1.0]) * round(rng.uniform(0.5, 8.0), 3)
+            for _ in range(4)
+        ]
+        return list(struct.pack("<4f", *vals))
+
+    fp_a_bytes = _dual_fp_bytes()
+    fp_b_bytes = _dual_fp_bytes()
+
+    # Helper to build sequential stores into `ptr %out` with exact tracked byte offsets
+    class OutWriter:
+        def __init__(self) -> None:
+            self.off = 0
+            self.lines: List[str] = []
+            self.idx = 0
+
+        def emit(self, line: str) -> None:
+            self.lines.append("  " + line)
+
+        def store(self, ty: str, val: str, nbytes: int) -> None:
+            p = f"%op_{self.idx}"
+            self.idx += 1
+            self.lines.append(f"  {p} = getelementptr inbounds i8, ptr %out, i64 {self.off}")
+            self.lines.append(f"  store {ty} {val}, ptr {p}, align 1")
+            self.off += nbytes
+
+        def body(self) -> str:
+            return "\n".join(self.lines)
+
+    sections: List[Tuple[str, str, int]] = []  # (fn_name, fn_ir, out_bytes)
+
+    # ------------------------------------------------------------------
+    # 1. Arithmetic, bitwise & shifts across 128-bit & 256-bit widths
+    # ------------------------------------------------------------------
+    def build_arith(name: str, widths: Sequence[Tuple[str, int, int, int]]) -> Tuple[str, str, int]:
+        # widths: list of (vec_ty, lanes, elem_bits, total_bytes)
+        w = OutWriter()
+        for wi, (vty, lanes, ebits, nbytes) in enumerate(widths):
+            ety = f"i{ebits}"
+            sh_mask = ebits - 1
+            sh_vec = "<" + ", ".join(f"{ety} {sh_mask}" for _ in range(lanes)) + ">"
+            w.emit(f"%pa_{wi} = getelementptr inbounds i8, ptr %in_a, i64 {(wi * 16) % 64}")
+            w.emit(f"%pb_{wi} = getelementptr inbounds i8, ptr %in_b, i64 {(wi * 16) % 64}")
+            w.emit(f"%a_{wi} = load {vty}, ptr %pa_{wi}, align 1")
+            w.emit(f"%b_{wi} = load {vty}, ptr %pb_{wi}, align 1")
+            w.emit(f"%add_{wi} = add {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%sub_{wi} = sub {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%mul_{wi} = mul {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%and_{wi} = and {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%or_{wi} = or {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%xor_{wi} = xor {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%shm_{wi} = and {vty} %b_{wi}, {sh_vec}")
+            w.emit(f"%shl_{wi} = shl {vty} %a_{wi}, %shm_{wi}")
+            w.emit(f"%lshr_{wi} = lshr {vty} %a_{wi}, %shm_{wi}")
+            w.emit(f"%ashr_{wi} = ashr {vty} %a_{wi}, %shm_{wi}")
+            # Also constant shift amount!
+            csh = (seed + wi + 1) % ebits
+            if csh == 0:
+                csh = 1
+            csh_vec = "<" + ", ".join(f"{ety} {csh}" for _ in range(lanes)) + ">"
+            w.emit(f"%cshl_{wi} = shl {vty} %a_{wi}, {csh_vec}")
+            w.emit(f"%clshr_{wi} = lshr {vty} %a_{wi}, {csh_vec}")
+            w.emit(f"%cashr_{wi} = ashr {vty} %a_{wi}, {csh_vec}")
+            # Combine into 3 stored results per width to keep buffer compact yet exact
+            w.emit(f"%m0_{wi} = xor {vty} %add_{wi}, %sub_{wi}")
+            w.emit(f"%m1_{wi} = add {vty} %m0_{wi}, %mul_{wi}")
+            w.emit(f"%m2_{wi} = xor {vty} %and_{wi}, %or_{wi}")
+            w.emit(f"%m3_{wi} = add {vty} %m2_{wi}, %xor_{wi}")
+            w.emit(f"%m4_{wi} = xor {vty} %shl_{wi}, %lshr_{wi}")
+            w.emit(f"%m5_{wi} = add {vty} %m4_{wi}, %ashr_{wi}")
+            w.emit(f"%m6_{wi} = xor {vty} %cshl_{wi}, %clshr_{wi}")
+            w.emit(f"%m7_{wi} = xor {vty} %m6_{wi}, %cashr_{wi}")
+            w.store(vty, f"%m1_{wi}", nbytes)
+            w.store(vty, f"%m3_{wi}", nbytes)
+            w.store(vty, f"%m5_{wi}", nbytes)
+            w.store(vty, f"%m7_{wi}", nbytes)
+        w.emit("ret void")
+        fn = f"""define internal void @{name}(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}"""
+        return (name, fn, w.off)
+
+    sections.append(build_arith("vtest_arith_128", [
+        ("<16 x i8>", 16, 8, 16),
+        ("<8 x i16>", 8, 16, 16),
+        ("<4 x i32>", 4, 32, 16),
+        ("<2 x i64>", 2, 64, 16),
+    ]))
+    sections.append(build_arith("vtest_arith_256", [
+        ("<32 x i8>", 32, 8, 32),
+        ("<16 x i16>", 16, 16, 32),
+        ("<8 x i32>", 8, 32, 32),
+        ("<4 x i64>", 4, 64, 32),
+    ]))
+
+    # ------------------------------------------------------------------
+    # 2. All 10 icmp predicates across 128-bit & 256-bit (zext + sext)
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    preds = ["eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle"]
+    icmp_widths = [
+        ("<16 x i8>", "<16 x i1>", 16),
+        ("<8 x i16>", "<8 x i1>", 16),
+        ("<4 x i32>", "<4 x i1>", 16),
+        ("<2 x i64>", "<2 x i1>", 16),
+        ("<32 x i8>", "<32 x i1>", 32),
+        ("<16 x i16>", "<16 x i1>", 32),
+        ("<8 x i32>", "<8 x i1>", 32),
+        ("<4 x i64>", "<4 x i1>", 32),
+    ]
+    for wi, (vty, mty, nbytes) in enumerate(icmp_widths):
+        w.emit(f"%a_{wi} = load {vty}, ptr %in_a, align 1")
+        w.emit(f"%b_{wi} = load {vty}, ptr %in_b, align 1")
+        # Accumulate distinct weighted contributions for all 10 predicates (both zext & sext)
+        # using unique prime multipliers per predicate so NO two predicates can cancel out!
+        primes = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
+        elem_ty = vty.split("x")[1].strip().rstrip(">")
+        lanes = int(vty.split("x")[0].strip().lstrip("<"))
+        acc_z = "zeroinitializer"
+        acc_s = "zeroinitializer"
+        for pi, pred in enumerate(preds):
+            w.emit(f"%c_{wi}_{pi} = icmp {pred} {vty} %a_{wi}, %b_{wi}")
+            w.emit(f"%z_{wi}_{pi} = zext {mty} %c_{wi}_{pi} to {vty}")
+            w.emit(f"%s_{wi}_{pi} = sext {mty} %c_{wi}_{pi} to {vty}")
+            pvec = "<" + ", ".join(f"{elem_ty} {primes[pi]}" for _ in range(lanes)) + ">"
+            w.emit(f"%zm_{wi}_{pi} = mul {vty} %z_{wi}_{pi}, {pvec}")
+            w.emit(f"%sm_{wi}_{pi} = mul {vty} %s_{wi}_{pi}, {pvec}")
+            if pi == 0:
+                acc_z = f"%zm_{wi}_0"
+                acc_s = f"%sm_{wi}_0"
+            else:
+                w.emit(f"%az_{wi}_{pi} = add {vty} {acc_z}, %zm_{wi}_{pi}")
+                w.emit(f"%as_{wi}_{pi} = xor {vty} {acc_s}, %sm_{wi}_{pi}")
+                acc_z = f"%az_{wi}_{pi}"
+                acc_s = f"%as_{wi}_{pi}"
+        w.store(vty, acc_z, nbytes)
+        w.store(vty, acc_s, nbytes)
+    w.emit("ret void")
+    sections.append(("vtest_icmp_all10", f"""define internal void @vtest_icmp_all10(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 3. Select (scalar i1 + vector <N x i1>) across 128-bit & 256-bit
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    w.emit("%scond = call i1 @hide_i1(i1 " + ("true" if (seed % 2 == 0) else "false") + ")")
+    w.emit("%ncond = xor i1 %scond, true")
+    for wi, (vty, mty, nbytes) in enumerate(icmp_widths):
+        w.emit(f"%a_{wi} = load {vty}, ptr %in_a, align 1")
+        w.emit(f"%b_{wi} = load {vty}, ptr %in_b, align 1")
+        w.emit(f"%c_{wi} = load {vty}, ptr %in_c, align 1")
+        # Scalar select: runtime true/false + Blood live-range barrier select i1 true
+        w.emit(f"%bar_{wi} = select i1 true, {vty} %a_{wi}, {vty} %a_{wi}")
+        w.emit(f"%ss1_{wi} = select i1 %scond, {vty} %bar_{wi}, {vty} %b_{wi}")
+        w.emit(f"%ss2_{wi} = select i1 %ncond, {vty} %c_{wi}, {vty} %ss1_{wi}")
+        # Vector select from icmp mask AND from trunc mask (using supported trunc-to-i1 widths)
+        pred = preds[(seed + wi) % len(preds)]
+        w.emit(f"%mk1_{wi} = icmp {pred} {vty} %a_{wi}, %b_{wi}")
+        w.emit(f"%vs1_{wi} = select {mty} %mk1_{wi}, {vty} %a_{wi}, {vty} %c_{wi}")
+        trunc_src_map = {
+            "<16 x i16>": "<16 x i8>",
+            "<8 x i32>": "<8 x i16>",
+            "<4 x i64>": "<4 x i32>",
+        }
+        if vty in trunc_src_map:
+            tsrc_ty = trunc_src_map[vty]
+            w.emit(f"%tsrc_{wi} = load {tsrc_ty}, ptr %in_c, align 1")
+            w.emit(f"%mk2_{wi} = trunc {tsrc_ty} %tsrc_{wi} to {mty}")
+        else:
+            w.emit(f"%mk2_{wi} = trunc {vty} %c_{wi} to {mty}")
+        w.emit(f"%vs2_{wi} = select {mty} %mk2_{wi}, {vty} %vs1_{wi}, {vty} %ss2_{wi}")
+        w.store(vty, f"%ss2_{wi}", nbytes)
+        w.store(vty, f"%vs2_{wi}", nbytes)
+    # Also scalar select i1 on <4 x i8>, <2 x double>, and <64 x i8> (100% corpus coverage)
+    w.emit("%s4_a = load <4 x i8>, ptr %in_a, align 1")
+    w.emit("%s4_b = load <4 x i8>, ptr %in_b, align 1")
+    w.emit("%s4_r = select i1 %scond, <4 x i8> %s4_a, <4 x i8> %s4_b")
+    w.store("<4 x i8>", "%s4_r", 4)
+    w.emit("%s64_a = load <64 x i8>, ptr %in_a, align 1")
+    w.emit("%s64_b = load <64 x i8>, ptr %in_b, align 1")
+    w.emit("%s64_r = select i1 %scond, <64 x i8> %s64_a, <64 x i8> %s64_b")
+    w.store("<64 x i8>", "%s64_r", 64)
+    w.emit("ret void")
+    sections.append(("vtest_select", f"""define internal void @vtest_select(ptr %in_a, ptr %in_b, ptr %in_c, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 4. Widen (zext/sext 8->16, 16->32, 32->64 + 512-bit madd) & Narrow (trunc + to <N x i1>)
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    widen_pairs = [
+        ("<8 x i8>", "<8 x i16>", 16),
+        ("<16 x i8>", "<16 x i16>", 32),
+        ("<4 x i16>", "<4 x i32>", 16),
+        ("<8 x i16>", "<8 x i32>", 32),
+        ("<2 x i32>", "<2 x i64>", 16),
+        ("<4 x i32>", "<4 x i64>", 32),
+    ]
+    for idx, (src_ty, dst_ty, dst_bytes) in enumerate(widen_pairs):
+        w.emit(f"%ws_{idx} = load {src_ty}, ptr %in_a, align 1")
+        w.emit(f"%wz_{idx} = zext {src_ty} %ws_{idx} to {dst_ty}")
+        w.emit(f"%wx_{idx} = sext {src_ty} %ws_{idx} to {dst_ty}")
+        w.store(dst_ty, f"%wz_{idx}", dst_bytes)
+        w.store(dst_ty, f"%wx_{idx}", dst_bytes)
+
+    # 512-bit madd: sext <16 x i16> -> <16 x i32>, mul <16 x i32>, even/odd shuffle -> <8 x i32>, add!
+    w.emit("%madd_a16 = load <16 x i16>, ptr %in_a, align 1")
+    w.emit("%madd_b16 = load <16 x i16>, ptr %in_b, align 1")
+    w.emit("%madd_a32 = sext <16 x i16> %madd_a16 to <16 x i32>")
+    w.emit("%madd_b32 = sext <16 x i16> %madd_b16 to <16 x i32>")
+    w.emit("%madd_prod = mul <16 x i32> %madd_a32, %madd_b32")
+    w.emit("%madd_even = shufflevector <16 x i32> %madd_prod, <16 x i32> poison, <8 x i32> <i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14>")
+    w.emit("%madd_odd = shufflevector <16 x i32> %madd_prod, <16 x i32> poison, <8 x i32> <i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15>")
+    w.emit("%madd_sum = add <8 x i32> %madd_even, %madd_odd")
+    w.store("<8 x i32>", "%madd_sum", 32)
+    # Also zext <16 x i16> -> <16 x i32> low/high extract!
+    w.emit("%z512 = zext <16 x i16> %madd_a16 to <16 x i32>")
+    w.emit("%z512_lo = shufflevector <16 x i32> %z512, <16 x i32> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>")
+    w.emit("%z512_hi = shufflevector <16 x i32> %z512, <16 x i32> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>")
+    w.emit("%z512_mix = xor <8 x i32> %z512_lo, %z512_hi")
+    w.store("<8 x i32>", "%z512_mix", 32)
+
+    # Narrowing trunc: 16->8, 32->16, 64->32
+    narrow_pairs = [
+        ("<8 x i16>", "<8 x i8>", 8),
+        ("<16 x i16>", "<16 x i8>", 16),
+        ("<4 x i32>", "<4 x i16>", 8),
+        ("<8 x i32>", "<8 x i16>", 16),
+        ("<2 x i64>", "<2 x i32>", 8),
+        ("<4 x i64>", "<4 x i32>", 16),
+    ]
+    for idx, (src_ty, dst_ty, dst_bytes) in enumerate(narrow_pairs):
+        w.emit(f"%ns_{idx} = load {src_ty}, ptr %in_b, align 1")
+        w.emit(f"%nt_{idx} = trunc {src_ty} %ns_{idx} to {dst_ty}")
+        w.store(dst_ty, f"%nt_{idx}", dst_bytes)
+
+    # trunc ... to <N x i1> with high-bit non-bool bytes (0x02, 0x80, 0xFE, 0xFF)!
+    trunc_i1_cases = [
+        ("<4 x i8>", "<4 x i1>", 4),
+        ("<8 x i8>", "<8 x i1>", 8),
+        ("<16 x i8>", "<16 x i1>", 16),
+        ("<32 x i8>", "<32 x i1>", 32),
+        ("<8 x i16>", "<8 x i1>", 16),
+        ("<4 x i32>", "<4 x i1>", 16),
+        ("<2 x i64>", "<2 x i1>", 16),
+    ]
+    for idx, (src_ty, mty, nbytes) in enumerate(trunc_i1_cases):
+        w.emit(f"%ti_s_{idx} = load {src_ty}, ptr %in_a, align 1")
+        w.emit(f"%ti_m_{idx} = trunc {src_ty} %ti_s_{idx} to {mty}")
+        w.emit(f"%ti_z_{idx} = zext {mty} %ti_m_{idx} to {src_ty}")
+        w.emit(f"%ti_x_{idx} = sext {mty} %ti_m_{idx} to {src_ty}")
+        w.emit(f"%ti_r_{idx} = xor {src_ty} %ti_z_{idx}, %ti_x_{idx}")
+        w.store(src_ty, f"%ti_r_{idx}", nbytes)
+
+    # Corpus pattern: icmp eq <4 x i32> -> zext <4 x i1> -> <4 x i8> -> trunc <4 x i8> -> <4 x i1> -> bitcast to i4!
+    w.emit("%b4_a = load <4 x i32>, ptr %in_a, align 1")
+    w.emit("%b4_b = load <4 x i32>, ptr %in_b, align 1")
+    w.emit("%b4_c = icmp eq <4 x i32> %b4_a, %b4_b")
+    w.emit("%b4_z = zext <4 x i1> %b4_c to <4 x i8>")
+    w.emit("%b4_t = trunc <4 x i8> %b4_z to <4 x i1>")
+    w.emit("%b4_i4 = bitcast <4 x i1> %b4_t to i4")
+    w.emit("%b4_i32 = zext i4 %b4_i4 to i32")
+    w.store("i32", "%b4_i32", 4)
+    w.emit("ret void")
+    sections.append(("vtest_widen_narrow", f"""define internal void @vtest_widen_narrow(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 5. Mismatched-width mask conversions (icmp/trunc width != zext/sext/select width!)
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    # icmp <8 x i8> -> zext/sext <8 x i16> and <8 x i32>
+    w.emit("%mm_a8 = load <8 x i8>, ptr %in_a, align 1")
+    w.emit("%mm_b8 = load <8 x i8>, ptr %in_b, align 1")
+    w.emit("%mm_c8 = icmp ult <8 x i8> %mm_a8, %mm_b8")
+    w.emit("%mm_z8_16 = zext <8 x i1> %mm_c8 to <8 x i16>")
+    w.emit("%mm_s8_16 = sext <8 x i1> %mm_c8 to <8 x i16>")
+    w.emit("%mm_z8_32 = zext <8 x i1> %mm_c8 to <8 x i32>")
+    w.emit("%mm_s8_32 = sext <8 x i1> %mm_c8 to <8 x i32>")
+    w.store("<8 x i16>", "%mm_z8_16", 16)
+    w.store("<8 x i16>", "%mm_s8_16", 16)
+    w.store("<8 x i32>", "%mm_z8_32", 32)
+    w.store("<8 x i32>", "%mm_s8_32", 32)
+
+    # icmp <4 x i32> -> zext/sext <4 x i8>, <4 x i16>, <4 x i64>
+    w.emit("%mm_a4 = load <4 x i32>, ptr %in_a, align 1")
+    w.emit("%mm_b4 = load <4 x i32>, ptr %in_b, align 1")
+    w.emit("%mm_c4 = icmp sgt <4 x i32> %mm_a4, %mm_b4")
+    w.emit("%mm_z4_8 = zext <4 x i1> %mm_c4 to <4 x i8>")
+    w.emit("%mm_s4_8 = sext <4 x i1> %mm_c4 to <4 x i8>")
+    w.emit("%mm_z4_16 = zext <4 x i1> %mm_c4 to <4 x i16>")
+    w.emit("%mm_z4_64 = zext <4 x i1> %mm_c4 to <4 x i64>")
+    w.emit("%mm_s4_64 = sext <4 x i1> %mm_c4 to <4 x i64>")
+    w.store("<4 x i8>", "%mm_z4_8", 4)
+    w.store("<4 x i8>", "%mm_s4_8", 4)
+    w.store("<4 x i16>", "%mm_z4_16", 8)
+    w.store("<4 x i64>", "%mm_z4_64", 32)
+    w.store("<4 x i64>", "%mm_s4_64", 32)
+
+    # trunc <16 x i8> to <16 x i1> -> select <16 x i16> (and icmp <16 x i8> -> zext/sext <16 x i16>)
+    w.emit("%mm_a16 = load <16 x i8>, ptr %in_a, align 1")
+    w.emit("%mm_b16 = load <16 x i8>, ptr %in_b, align 1")
+    w.emit("%mm_x16 = load <16 x i16>, ptr %in_a, align 1")
+    w.emit("%mm_y16 = load <16 x i16>, ptr %in_b, align 1")
+    w.emit("%mm_t16 = trunc <16 x i8> %mm_a16 to <16 x i1>")
+    w.emit("%mm_sel16 = select <16 x i1> %mm_t16, <16 x i16> %mm_x16, <16 x i16> %mm_y16")
+    w.emit("%mm_c16 = icmp ne <16 x i8> %mm_a16, %mm_b16")
+    w.emit("%mm_z16_16 = zext <16 x i1> %mm_c16 to <16 x i16>")
+    w.emit("%mm_s16_16 = sext <16 x i1> %mm_c16 to <16 x i16>")
+    w.emit("%mm_c16w = icmp slt <16 x i16> %mm_x16, %mm_y16")
+    w.emit("%mm_z16_8 = zext <16 x i1> %mm_c16w to <16 x i8>")
+    w.emit("%mm_s16_8 = sext <16 x i1> %mm_c16w to <16 x i8>")
+    w.store("<16 x i16>", "%mm_sel16", 32)
+    w.store("<16 x i16>", "%mm_z16_16", 32)
+    w.store("<16 x i16>", "%mm_s16_16", 32)
+    w.store("<16 x i8>", "%mm_z16_8", 16)
+    w.store("<16 x i8>", "%mm_s16_8", 16)
+
+    # trunc <8 x i16> to <8 x i1> -> select <8 x i32> (and icmp <8 x i32> -> select <8 x i16>)
+    w.emit("%mm_a8w = load <8 x i32>, ptr %in_a, align 1")
+    w.emit("%mm_b8w = load <8 x i32>, ptr %in_b, align 1")
+    w.emit("%mm_u8_16 = load <8 x i16>, ptr %in_a, align 1")
+    w.emit("%mm_v8_16 = load <8 x i16>, ptr %in_b, align 1")
+    w.emit("%mm_t8h = trunc <8 x i16> %mm_u8_16 to <8 x i1>")
+    w.emit("%mm_sel8w = select <8 x i1> %mm_t8h, <8 x i32> %mm_a8w, <8 x i32> %mm_b8w")
+    w.emit("%mm_c8w = icmp ugt <8 x i32> %mm_a8w, %mm_b8w")
+    w.emit("%mm_sel8 = select <8 x i1> %mm_c8w, <8 x i16> %mm_u8_16, <8 x i16> %mm_v8_16")
+    w.store("<8 x i32>", "%mm_sel8w", 32)
+    w.store("<8 x i16>", "%mm_sel8", 16)
+
+    # icmp <4 x i64> -> zext <4 x i8> -> trunc <4 x i1> -> select <4 x i32>
+    w.emit("%mm_q4a = load <4 x i64>, ptr %in_a, align 1")
+    w.emit("%mm_q4b = load <4 x i64>, ptr %in_b, align 1")
+    w.emit("%mm_q4c = icmp uge <4 x i64> %mm_q4a, %mm_q4b")
+    w.emit("%mm_q4z = zext <4 x i1> %mm_q4c to <4 x i8>")
+    w.emit("%mm_q4t = trunc <4 x i8> %mm_q4z to <4 x i1>")
+    w.emit("%mm_q4sel = select <4 x i1> %mm_q4t, <4 x i32> %mm_a4, <4 x i32> %mm_b4")
+    w.store("<4 x i32>", "%mm_q4sel", 16)
+    w.emit("ret void")
+    sections.append(("vtest_mismatched_masks", f"""define internal void @vtest_mismatched_masks(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 6. Same-source casts through bitcast + <2 x double> / freeze
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    # 128-bit single source cast to 4 distinct types & all used simultaneously!
+    w.emit("%src16 = load <16 x i8>, ptr %in_a, align 1")
+    w.emit("%bc_8x16 = bitcast <16 x i8> %src16 to <8 x i16>")
+    w.emit("%bc_4x32 = bitcast <16 x i8> %src16 to <4 x i32>")
+    w.emit("%bc_2x64 = bitcast <16 x i8> %src16 to <2 x i64>")
+    w.emit("%bc_i128 = bitcast <2 x i64> %bc_2x64 to i128")
+    w.emit("%bc_back = bitcast <2 x i64> %bc_2x64 to <16 x i8>")
+    w.emit("%u_16 = add <16 x i8> %src16, %bc_back")
+    w.emit("%u_8x16_sh = lshr <8 x i16> %bc_8x16, <i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>")
+    w.emit("%u_8x8 = trunc <8 x i16> %u_8x16_sh to <8 x i8>")
+    w.emit("%u_8x8_fr = freeze <8 x i8> %u_8x8")
+    w.emit("%u_i64 = bitcast <8 x i8> %u_8x8_fr to i64")
+    w.emit("%u_4x32 = add <4 x i32> %bc_4x32, <i32 1, i32 2, i32 3, i32 4>")
+    w.emit("%u_i128_sh = lshr i128 %bc_i128, 17")
+    w.emit("%u_i128_lo = trunc i128 %u_i128_sh to i64")
+    w.store("<16 x i8>", "%u_16", 16)
+    w.store("i64", "%u_i64", 8)
+    w.store("<4 x i32>", "%u_4x32", 16)
+    w.store("i64", "%u_i128_lo", 8)
+
+    # 256-bit single source cast to 3 distinct types & all used simultaneously!
+    w.emit("%src32 = load <32 x i8>, ptr %in_b, align 1")
+    w.emit("%bc2_16x16 = bitcast <32 x i8> %src32 to <16 x i16>")
+    w.emit("%bc2_8x32 = bitcast <32 x i8> %src32 to <8 x i32>")
+    w.emit("%bc2_4x64 = bitcast <32 x i8> %src32 to <4 x i64>")
+    w.emit("%u2_16 = add <16 x i16> %bc2_16x16, <i16 1, i16 2, i16 3, i16 4, i16 5, i16 6, i16 7, i16 8, i16 9, i16 10, i16 11, i16 12, i16 13, i16 14, i16 15, i16 16>")
+    w.emit("%u2_32 = xor <8 x i32> %bc2_8x32, <i32 11, i32 22, i32 33, i32 44, i32 55, i32 66, i32 77, i32 88>")
+    w.emit("%u2_64 = sub <4 x i64> %bc2_4x64, <i64 7, i64 13, i64 19, i64 23>")
+    w.store("<16 x i16>", "%u2_16", 32)
+    w.store("<8 x i32>", "%u2_32", 32)
+    w.store("<4 x i64>", "%u2_64", 32)
+
+    # <2 x double> ops + llvm.fma.v2f64 (from macro_ir)
+    d0 = f64_llvm_hex(round(rng.uniform(-10.0, 10.0), 2))
+    d1 = f64_llvm_hex(round(rng.uniform(-10.0, 10.0), 2))
+    d2 = f64_llvm_hex(round(rng.uniform(-5.0, 5.0), 2))
+    d3 = f64_llvm_hex(round(rng.uniform(-5.0, 5.0), 2))
+    w.emit(f"%dp = alloca <2 x double>, align 16")
+    w.emit(f"store <2 x double> <double {d0}, double {d1}>, ptr %dp, align 16")
+    w.emit(f"%dv0 = load <2 x double>, ptr %dp, align 16")
+    w.emit(f"%dv1 = insertelement <2 x double> %dv0, double {d2}, i32 1")
+    w.emit(f"%dv2 = shufflevector <2 x double> %dv0, <2 x double> %dv1, <2 x i32> <i32 1, i32 2>")
+    w.emit(f"%dcond = call i1 @hide_i1(i1 true)")
+    w.emit(f"%dv2s = select i1 %dcond, <2 x double> %dv2, <2 x double> %dv1")
+    w.emit(f"%dv3 = call <2 x double> @llvm.fma.v2f64(<2 x double> %dv0, <2 x double> %dv2s, <2 x double> <double {d2}, double {d3}>)")
+    w.emit(f"%de0 = extractelement <2 x double> %dv3, i32 0")
+    w.emit(f"%de1 = extractelement <2 x double> %dv3, i32 1")
+    w.emit(f"%du0 = bitcast double %de0 to i64")
+    w.emit(f"%du1 = bitcast double %de1 to i64")
+    w.store("i64", "%du0", 8)
+    w.store("i64", "%du1", 8)
+    w.emit("%q2_e0 = extractelement <2 x i64> %bc_2x64, i32 0")
+    w.emit("%q2_e1 = extractelement <2 x i64> %bc_2x64, i32 1")
+    w.store("i64", "%q2_e0", 8)
+    w.store("i64", "%q2_e1", 8)
+
+    # Same-source <4 x float> and <2 x double> fadd/fcmp through bitcast in the SAME block
+    # (directly tests GVN INST_V128_F32 vs F64 separation!)
+    w.emit("%pfa = call ptr @hide_ptr(ptr @g_fp_a)")
+    w.emit("%pfb = call ptr @hide_ptr(ptr @g_fp_b)")
+    w.emit("%fp_raw_a = load <16 x i8>, ptr %pfa, align 16")
+    w.emit("%fp_raw_b = load <16 x i8>, ptr %pfb, align 16")
+    w.emit("%fa = bitcast <16 x i8> %fp_raw_a to <4 x float>")
+    w.emit("%fb = bitcast <16 x i8> %fp_raw_b to <4 x float>")
+    w.emit("%da = bitcast <16 x i8> %fp_raw_a to <2 x double>")
+    w.emit("%db = bitcast <16 x i8> %fp_raw_b to <2 x double>")
+    w.emit("%fadd_f32 = fadd <4 x float> %fa, %fb")
+    w.emit("%fadd_f64 = fadd <2 x double> %da, %db")
+    w.emit("%fcmp_f32_lt = fcmp olt <4 x float> %fa, %fb")
+    w.emit("%fcmp_f64_lt = fcmp olt <2 x double> %da, %db")
+    w.emit("%fcmp_f32_ge = fcmp oge <4 x float> %fa, %fb")
+    w.emit("%fcmp_f64_ge = fcmp oge <2 x double> %da, %db")
+    w.emit("%fcmp_f32_lt_i = sext <4 x i1> %fcmp_f32_lt to <4 x i32>")
+    w.emit("%fcmp_f64_lt_i = sext <2 x i1> %fcmp_f64_lt to <2 x i64>")
+    w.emit("%fcmp_f32_ge_i = zext <4 x i1> %fcmp_f32_ge to <4 x i32>")
+    w.emit("%fcmp_f64_ge_i = zext <2 x i1> %fcmp_f64_ge to <2 x i64>")
+    w.store("<4 x float>", "%fadd_f32", 16)
+    w.store("<2 x double>", "%fadd_f64", 16)
+    w.store("<4 x i32>", "%fcmp_f32_lt_i", 16)
+    w.store("<2 x i64>", "%fcmp_f64_lt_i", 16)
+    w.store("<4 x i32>", "%fcmp_f32_ge_i", 16)
+    w.store("<2 x i64>", "%fcmp_f64_ge_i", 16)
+    w.emit("ret void")
+    sections.append(("vtest_bitcast_samesrc", f"""define internal void @vtest_bitcast_samesrc(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 7. Shufflevector (splat, lo/hi extract, concat, reverse, interleaved, random)
+    #    + insertelement/extractelement (const & dynamic) + <64 x i8> corpus ops
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    w.emit(f"%dyn_i = call i32 @hide_i32(i32 {rng.randint(0, 100)})")
+    # Splat across 128-bit & 256-bit
+    w.emit("%sb = load i8, ptr %in_a, align 1")
+    w.emit("%sh = load i16, ptr %in_a, align 1")
+    w.emit("%sw = load i32, ptr %in_a, align 1")
+    w.emit("%sq = load i64, ptr %in_a, align 1")
+    for s_ty, vty, nbytes, sv in [
+        ("i8", "<16 x i8>", 16, "%sb"), ("i8", "<32 x i8>", 32, "%sb"),
+        ("i16", "<8 x i16>", 16, "%sh"), ("i16", "<16 x i16>", 32, "%sh"),
+        ("i32", "<4 x i32>", 16, "%sw"), ("i32", "<8 x i32>", 32, "%sw"),
+        ("i64", "<2 x i64>", 16, "%sq"), ("i64", "<4 x i64>", 32, "%sq"),
+    ]:
+        lanes = int(vty.split("x")[0].lstrip("<").strip())
+        tag = f"sp_{lanes}_{s_ty}"
+        w.emit(f"%{tag}_i = insertelement {vty} poison, {s_ty} {sv}, i32 0")
+        w.emit(f"%{tag}_v = shufflevector {vty} %{tag}_i, {vty} poison, <{lanes} x i32> zeroinitializer")
+        w.store(vty, f"%{tag}_v", nbytes)
+
+    # Low/high half extract + concat + reverse + interleaved zip/unzip
+    w.emit("%v32_a = load <32 x i8>, ptr %in_a, align 1")
+    w.emit("%v32_b = load <32 x i8>, ptr %in_b, align 1")
+    w.emit(f"%v32_lo = shufflevector <32 x i8> %v32_a, <32 x i8> poison, <16 x i32> {_i32_mask_lit(range(0, 16))}")
+    w.emit(f"%v32_hi = shufflevector <32 x i8> %v32_a, <32 x i8> poison, <16 x i32> {_i32_mask_lit(range(16, 32))}")
+    w.emit(f"%v32_cat = shufflevector <16 x i8> %v32_hi, <16 x i8> %v32_lo, <32 x i32> {_i32_mask_lit(range(0, 32))}")
+    w.emit(f"%v32_rev = shufflevector <32 x i8> %v32_a, <32 x i8> poison, <32 x i32> {_i32_mask_lit(range(31, -1, -1))}")
+    w.emit(f"%v16_rev = shufflevector <16 x i8> %v32_lo, <16 x i8> poison, <16 x i32> {_i32_mask_lit(range(15, -1, -1))}")
+    zip16 = [x for i in range(8) for x in (i, 16 + i)]
+    unzip16 = list(range(0, 32, 2))
+    rand16 = [rng.randint(0, 31) for _ in range(16)]
+    rand32 = [rng.randint(0, 63) for _ in range(32)]
+    w.emit(f"%v16_zip = shufflevector <16 x i8> %v32_lo, <16 x i8> %v32_hi, <16 x i32> {_i32_mask_lit(zip16)}")
+    w.emit(f"%v16_unz = shufflevector <16 x i8> %v32_lo, <16 x i8> %v32_hi, <16 x i32> {_i32_mask_lit(unzip16)}")
+    w.emit(f"%v16_rnd = shufflevector <16 x i8> %v32_lo, <16 x i8> %v32_hi, <16 x i32> {_i32_mask_lit(rand16)}")
+    w.emit(f"%v32_rnd = shufflevector <32 x i8> %v32_a, <32 x i8> %v32_b, <32 x i32> {_i32_mask_lit(rand32)}")
+    # Sub-16B two-input concat shufflevector: <8 x i8> + <8 x i8> -> <16 x i8> (with distinct bytes in %a and %b!)
+    w.emit("%s8_pa = getelementptr inbounds i8, ptr %in_a, i64 16")
+    w.emit("%s8_pb = getelementptr inbounds i8, ptr %in_b, i64 24")
+    w.emit("%s8_a = load <8 x i8>, ptr %s8_pa, align 1")
+    w.emit("%s8_b = load <8 x i8>, ptr %s8_pb, align 1")
+    w.emit(f"%s8_cat = shufflevector <8 x i8> %s8_a, <8 x i8> %s8_b, <16 x i32> {_i32_mask_lit(range(0, 16))}")
+    w.emit(f"%s8_cat_sw = shufflevector <8 x i8> %s8_b, <8 x i8> %s8_a, <16 x i32> {_i32_mask_lit(range(0, 16))}")
+    s8_zip = [x for i in range(8) for x in (i, 8 + i)]
+    w.emit(f"%s8_zip = shufflevector <8 x i8> %s8_a, <8 x i8> %s8_b, <16 x i32> {_i32_mask_lit(s8_zip)}")
+    w.store("<32 x i8>", "%v32_cat", 32)
+    w.store("<32 x i8>", "%v32_rev", 32)
+    w.store("<16 x i8>", "%v16_rev", 16)
+    w.store("<16 x i8>", "%v16_zip", 16)
+    w.store("<16 x i8>", "%v16_unz", 16)
+    w.store("<16 x i8>", "%v16_rnd", 16)
+    w.store("<32 x i8>", "%v32_rnd", 32)
+    w.store("<16 x i8>", "%s8_cat", 16)
+    w.store("<16 x i8>", "%s8_cat_sw", 16)
+    w.store("<16 x i8>", "%s8_zip", 16)
+
+    # 16-bit, 32-bit, 64-bit lo/hi extract, concat, reverse, interleaved
+    w.emit("%v8w_a = load <8 x i32>, ptr %in_a, align 1")
+    w.emit("%v8w_b = load <8 x i32>, ptr %in_b, align 1")
+    w.emit("%v4w_lo = shufflevector <8 x i32> %v8w_a, <8 x i32> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>")
+    w.emit("%v4w_hi = shufflevector <8 x i32> %v8w_a, <8 x i32> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>")
+    w.emit("%v8w_cat = shufflevector <4 x i32> %v4w_hi, <4 x i32> %v4w_lo, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>")
+    w.emit("%v8w_int = shufflevector <8 x i32> %v8w_a, <8 x i32> %v8w_b, <8 x i32> <i32 0, i32 8, i32 2, i32 10, i32 5, i32 13, i32 7, i32 15>")
+    w.emit("%v4w_rev = shufflevector <4 x i32> %v4w_lo, <4 x i32> poison, <4 x i32> <i32 3, i32 2, i32 1, i32 0>")
+    w.store("<8 x i32>", "%v8w_cat", 32)
+    w.store("<8 x i32>", "%v8w_int", 32)
+    w.store("<4 x i32>", "%v4w_rev", 16)
+
+    w.emit("%v4q_a = load <4 x i64>, ptr %in_a, align 1")
+    w.emit("%v2q_lo = shufflevector <4 x i64> %v4q_a, <4 x i64> poison, <2 x i32> <i32 0, i32 1>")
+    w.emit("%v2q_hi = shufflevector <4 x i64> %v4q_a, <4 x i64> poison, <2 x i32> <i32 2, i32 3>")
+    w.emit("%v2q_rev = shufflevector <2 x i64> %v2q_lo, <2 x i64> poison, <2 x i32> <i32 1, i32 0>")
+    w.emit("%v4q_cat = shufflevector <2 x i64> %v2q_hi, <2 x i64> %v2q_rev, <4 x i32> <i32 0, i32 1, i32 2, i32 3>")
+    w.store("<4 x i64>", "%v4q_cat", 32)
+
+    # Constant & dynamic insertelement / extractelement across 128-bit & 256-bit
+    w.emit("%idx16 = and i32 %dyn_i, 15")
+    w.emit("%idx32 = and i32 %dyn_i, 31")
+    w.emit("%idx8 = and i32 %dyn_i, 7")
+    w.emit("%idx4 = and i32 %dyn_i, 3")
+    w.emit("%ie_16c = insertelement <16 x i8> %v32_lo, i8 -55, i32 13")
+    w.emit("%ie_16d = insertelement <16 x i8> %ie_16c, i8 %sb, i32 %idx16")
+    w.emit("%ee_16d = extractelement <16 x i8> %ie_16d, i32 %idx16")
+    w.emit("%ee_16c = extractelement <16 x i8> %ie_16d, i32 15")
+    w.emit("%ie_32d = insertelement <32 x i8> %v32_a, i8 %ee_16c, i32 %idx32")
+    w.emit("%ee_32d = extractelement <32 x i8> %ie_32d, i32 %idx32")
+    w.emit("%ie_8wd = insertelement <8 x i32> %v8w_a, i32 %sw, i32 %idx8")
+    w.emit("%ee_8wd = extractelement <8 x i32> %ie_8wd, i32 %idx8")
+    w.emit("%ee_8wc = extractelement <8 x i32> %ie_8wd, i32 7")
+    w.emit("%ie_4qd = insertelement <4 x i64> %v4q_a, i64 %sq, i32 %idx4")
+    w.emit("%ee_4qd = extractelement <4 x i64> %ie_4qd, i32 %idx4")
+    w.store("<16 x i8>", "%ie_16d", 16)
+    w.store("<32 x i8>", "%ie_32d", 32)
+    w.store("i8", "%ee_16d", 1)
+    w.store("i8", "%ee_32d", 1)
+    w.store("i32", "%ee_8wd", 4)
+    w.store("i32", "%ee_8wc", 4)
+    w.store("i64", "%ee_4qd", 8)
+
+    # <64 x i8> corpus ops (load, splat, icmp ne, zext, and, trunc, sext, 4x 16B shuffle extract)
+    w.emit("%v64_a = load <64 x i8>, ptr %in_a, align 1")
+    w.emit("%v64_si = insertelement <64 x i8> poison, i8 %sb, i32 0")
+    w.emit("%v64_sp = shufflevector <64 x i8> %v64_si, <64 x i8> poison, <64 x i32> zeroinitializer")
+    w.emit("%v64_ne = icmp ne <64 x i8> %v64_a, %v64_sp")
+    w.emit("%v64_z = zext <64 x i1> %v64_ne to <64 x i8>")
+    w.emit("%v64_t = trunc <64 x i8> %v64_z to <64 x i1>")
+    w.emit("%v64_s = sext <64 x i1> %v64_t to <64 x i8>")
+    w.emit("%v64_and = and <64 x i8> %v64_a, %v64_s")
+    for qi in range(4):
+        w.emit(f"%v64_q{qi} = shufflevector <64 x i8> %v64_and, <64 x i8> poison, <16 x i32> {_i32_mask_lit(range(qi * 16, (qi + 1) * 16))}")
+        w.store("<16 x i8>", f"%v64_q{qi}", 16)
+    w.emit("ret void")
+    sections.append(("vtest_shuffle_ins_ext", f"""define internal void @vtest_shuffle_ins_ext(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 8. Vector Intrinsics: uadd.sat, usub.sat, vector.reduce.{add,or},
+    #    pmull64, addp.v16i8, tbl1.v16i8, fshr.v4i32 (0,1,7,16,31,32,48),
+    #    bswap.v4i32, sha256{h,h2,su0,su1}
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    w.emit("%i16_a = load <16 x i8>, ptr %in_a, align 1")
+    w.emit("%i16_b = load <16 x i8>, ptr %in_b, align 1")
+    w.emit("%i32_a = load <32 x i8>, ptr %in_a, align 1")
+    w.emit("%i32_b = load <32 x i8>, ptr %in_b, align 1")
+    # Saturating arithmetic
+    w.emit("%ua16 = call <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8> %i16_a, <16 x i8> %i16_b)")
+    w.emit("%us16 = call <16 x i8> @llvm.usub.sat.v16i8(<16 x i8> %i16_a, <16 x i8> %i16_b)")
+    w.emit("%ua32 = call <32 x i8> @llvm.uadd.sat.v32i8(<32 x i8> %i32_a, <32 x i8> %i32_b)")
+    w.emit("%us32 = call <32 x i8> @llvm.usub.sat.v32i8(<32 x i8> %i32_a, <32 x i8> %i32_b)")
+    w.store("<16 x i8>", "%ua16", 16)
+    w.store("<16 x i8>", "%us16", 16)
+    w.store("<32 x i8>", "%ua32", 32)
+    w.store("<32 x i8>", "%us32", 32)
+
+    # vector.reduce.add & vector.reduce.or
+    w.emit("%r_h8 = load <8 x i16>, ptr %in_a, align 1")
+    w.emit("%r_h16 = load <16 x i16>, ptr %in_a, align 1")
+    w.emit("%r_w4 = load <4 x i32>, ptr %in_a, align 1")
+    w.emit("%r_w8 = load <8 x i32>, ptr %in_a, align 1")
+    w.emit("%r_q2 = load <2 x i64>, ptr %in_a, align 1")
+    w.emit("%r_q4 = load <4 x i64>, ptr %in_a, align 1")
+    w.emit("%ra_b16 = call i8 @llvm.vector.reduce.add.v16i8(<16 x i8> %i16_a)")
+    w.emit("%ra_h8 = call i16 @llvm.vector.reduce.add.v8i16(<8 x i16> %r_h8)")
+    w.emit("%ra_h16 = call i16 @llvm.vector.reduce.add.v16i16(<16 x i16> %r_h16)")
+    w.emit("%ra_w4 = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %r_w4)")
+    w.emit("%ra_w8 = call i32 @llvm.vector.reduce.add.v8i32(<8 x i32> %r_w8)")
+    w.emit("%ra_q2 = call i64 @llvm.vector.reduce.add.v2i64(<2 x i64> %r_q2)")
+    w.emit("%ra_q4 = call i64 @llvm.vector.reduce.add.v4i64(<4 x i64> %r_q4)")
+    w.emit("%ro_b16 = call i8 @llvm.vector.reduce.or.v16i8(<16 x i8> %i16_a)")
+    w.emit("%ro_b32 = call i8 @llvm.vector.reduce.or.v32i8(<32 x i8> %i32_a)")
+    w.emit("%ro_h8 = call i16 @llvm.vector.reduce.or.v8i16(<8 x i16> %r_h8)")
+    w.emit("%ro_w4 = call i32 @llvm.vector.reduce.or.v4i32(<4 x i32> %r_w4)")
+    w.emit("%ro_w8 = call i32 @llvm.vector.reduce.or.v8i32(<8 x i32> %r_w8)")
+    w.emit("%ro_q2 = call i64 @llvm.vector.reduce.or.v2i64(<2 x i64> %r_q2)")
+    w.store("i8", "%ra_b16", 1)
+    w.store("i16", "%ra_h8", 2)
+    w.store("i16", "%ra_h16", 2)
+    w.store("i32", "%ra_w4", 4)
+    w.store("i32", "%ra_w8", 4)
+    w.store("i64", "%ra_q2", 8)
+    w.store("i64", "%ra_q4", 8)
+    w.store("i8", "%ro_b16", 1)
+    w.store("i8", "%ro_b32", 1)
+    w.store("i16", "%ro_h8", 2)
+    w.store("i32", "%ro_w4", 4)
+    w.store("i32", "%ro_w8", 4)
+    w.store("i64", "%ro_q2", 8)
+
+    # pmull64 (3 distinct pairs including high-bit & asymmetric)
+    pm_pairs = [
+        (0x8000000000000001, 0xFFFFFFFFFFFFFFFF),
+        (u64_rand(rng), u64_rand(rng)),
+        (0x0123456789ABCDEF ^ seed, 0xFEDCBA9876543210),
+    ]
+    for pi, (pa, pb) in enumerate(pm_pairs):
+        w.emit(f"%pma_{pi} = call i64 @hide_i64(i64 {s64_hex_or_dec(pa)})")
+        w.emit(f"%pmb_{pi} = call i64 @hide_i64(i64 {s64_hex_or_dec(pb)})")
+        w.emit(f"%pmr_{pi} = call <16 x i8> @llvm.aarch64.neon.pmull64(i64 %pma_{pi}, i64 %pmb_{pi})")
+        w.store("<16 x i8>", f"%pmr_{pi}", 16)
+
+    # addp.v16i8 & tbl1.v16i8 (with indices covering 0..15, 16..127, and 128..255!)
+    w.emit("%addp0 = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %i16_a, <16 x i8> %i16_b)")
+    w.emit("%tbl_idx_ptr = getelementptr inbounds i8, ptr %in_b, i64 32")
+    w.emit("%tbl_idx_raw = load <16 x i8>, ptr %tbl_idx_ptr, align 1")
+    w.emit("%tbl0 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %i16_a, <16 x i8> <i8 0, i8 15, i8 7, i8 8, i8 16, i8 31, i8 127, i8 -128, i8 -1, i8 3, i8 14, i8 1, i8 12, i8 25, i8 -64, i8 5>)")
+    w.emit("%tbl1 = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %i16_b, <16 x i8> %tbl_idx_raw)")
+    w.store("<16 x i8>", "%addp0", 16)
+    w.store("<16 x i8>", "%tbl0", 16)
+    w.store("<16 x i8>", "%tbl1", 16)
+
+    # fshr.v4i32: shifts 0, 1, 7, 16, 31, 32, 48 (rotate AND funnel AND per-lane!)
+    w.emit("%fw_a = load <4 x i32>, ptr %in_a, align 1")
+    w.emit("%fw_b = load <4 x i32>, ptr %in_b, align 1")
+    for sh in [0, 1, 7, 16, 31, 32, 48]:
+        svec = f"<i32 {sh}, i32 {sh}, i32 {sh}, i32 {sh}>"
+        w.emit(f"%fshr_rot_{sh} = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %fw_a, <4 x i32> %fw_a, <4 x i32> {svec})")
+        w.emit(f"%fshr_fun_{sh} = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %fw_a, <4 x i32> %fw_b, <4 x i32> {svec})")
+        w.emit(f"%fshr_mix_{sh} = xor <4 x i32> %fshr_rot_{sh}, %fshr_fun_{sh}")
+        w.store("<4 x i32>", f"%fshr_mix_{sh}", 16)
+    w.emit("%fshr_lane1 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %fw_a, <4 x i32> %fw_b, <4 x i32> <i32 0, i32 7, i32 31, i32 48>)")
+    w.emit("%fshr_lane2 = call <4 x i32> @llvm.fshr.v4i32(<4 x i32> %fw_b, <4 x i32> %fw_a, <4 x i32> <i32 1, i32 16, i32 32, i32 48>)")
+    w.store("<4 x i32>", "%fshr_lane1", 16)
+    w.store("<4 x i32>", "%fshr_lane2", 16)
+
+    # bswap.v4i32 + sha256{h,h2,su0,su1}
+    w.emit("%bsw = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %fw_a)")
+    w.emit("%sh_h = call <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32> %fw_a, <4 x i32> %fw_b, <4 x i32> %bsw)")
+    w.emit("%sh_h2 = call <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32> %fw_b, <4 x i32> %fw_a, <4 x i32> %bsw)")
+    w.emit("%sh_su0 = call <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32> %sh_h, <4 x i32> %sh_h2)")
+    w.emit("%sh_su1 = call <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32> %sh_su0, <4 x i32> %fw_a, <4 x i32> %fw_b)")
+    w.store("<4 x i32>", "%bsw", 16)
+    w.store("<4 x i32>", "%sh_su1", 16)
+    w.emit("ret void")
+    sections.append(("vtest_intrinsics", f"""define internal void @vtest_intrinsics(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 9. Blood's movemask (exact icmp -> zext -> or -> trunc -> sext ->
+    #    shufflevector -> and -> 3x addp -> bitcast -> extractelement)
+    # ------------------------------------------------------------------
+    w = OutWriter()
+    bit_weights = "<i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128, i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128>"
+    lo_mask = _i32_mask_lit(range(0, 16))
+    hi_mask = _i32_mask_lit(range(16, 32))
+    # Run 4 distinct 32-byte movemask probes (offsets 0, 16, 32, 64 in in_a / in_b)
+    for mi, off_in in enumerate([0, 16, 32, 64]):
+        w.emit(f"%mp_a_{mi} = getelementptr inbounds i8, ptr %in_a, i64 {off_in}")
+        w.emit(f"%mp_b_{mi} = getelementptr inbounds i8, ptr %in_b, i64 {off_in}")
+        w.emit(f"%mv_a_{mi} = load <32 x i8>, ptr %mp_a_{mi}, align 1")
+        w.emit(f"%mv_b_{mi} = load <32 x i8>, ptr %mp_b_{mi}, align 1")
+        w.emit(f"%mc1_{mi} = icmp eq <32 x i8> %mv_a_{mi}, %mv_b_{mi}")
+        w.emit(f"%mz1_{mi} = zext <32 x i1> %mc1_{mi} to <32 x i8>")
+        w.emit(f"%mc2_{mi} = icmp uge <32 x i8> %mv_a_{mi}, <" + ", ".join("i8 -128" for _ in range(32)) + ">")
+        w.emit(f"%mz2_{mi} = zext <32 x i1> %mc2_{mi} to <32 x i8>")
+        w.emit(f"%mor_{mi} = or <32 x i8> %mz1_{mi}, %mz2_{mi}")
+        w.emit(f"%mtr_{mi} = trunc <32 x i8> %mor_{mi} to <32 x i1>")
+        w.emit(f"%msx_{mi} = sext <32 x i1> %mtr_{mi} to <32 x i8>")
+        w.emit(f"%mlo_{mi} = shufflevector <32 x i8> %msx_{mi}, <32 x i8> poison, <16 x i32> {lo_mask}")
+        w.emit(f"%mhi_{mi} = shufflevector <32 x i8> %msx_{mi}, <32 x i8> poison, <16 x i32> {hi_mask}")
+        w.emit(f"%ma0_{mi} = and <16 x i8> %mlo_{mi}, {bit_weights}")
+        w.emit(f"%ma1_{mi} = and <16 x i8> %mhi_{mi}, {bit_weights}")
+        w.emit(f"%mp0_{mi} = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %ma0_{mi}, <16 x i8> %ma1_{mi})")
+        w.emit(f"%mp1_{mi} = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %mp0_{mi}, <16 x i8> %mp0_{mi})")
+        w.emit(f"%mp2_{mi} = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %mp1_{mi}, <16 x i8> %mp1_{mi})")
+        w.emit(f"%mbc_{mi} = bitcast <16 x i8> %mp2_{mi} to <4 x i32>")
+        w.emit(f"%mres_{mi} = extractelement <4 x i32> %mbc_{mi}, i32 0")
+        w.store("i32", f"%mres_{mi}", 4)
+
+    # Also 16-byte movemask!
+    w.emit("%m16_a = load <16 x i8>, ptr %in_a, align 1")
+    w.emit("%m16_b = load <16 x i8>, ptr %in_b, align 1")
+    w.emit("%m16_c = icmp ult <16 x i8> %m16_a, %m16_b")
+    w.emit("%m16_z = zext <16 x i1> %m16_c to <16 x i8>")
+    w.emit("%m16_t = trunc <16 x i8> %m16_z to <16 x i1>")
+    w.emit("%m16_s = sext <16 x i1> %m16_t to <16 x i8>")
+    w.emit(f"%m16_w = and <16 x i8> %m16_s, {bit_weights}")
+    w.emit("%m16_p0 = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %m16_w, <16 x i8> %m16_w)")
+    w.emit("%m16_p1 = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %m16_p0, <16 x i8> %m16_p0)")
+    w.emit("%m16_p2 = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %m16_p1, <16 x i8> %m16_p1)")
+    w.emit("%m16_bc = bitcast <16 x i8> %m16_p2 to <8 x i16>")
+    w.emit("%m16_res = extractelement <8 x i16> %m16_bc, i32 0")
+    w.store("i16", "%m16_res", 2)
+    w.emit("ret void")
+    sections.append(("vtest_movemask", f"""define internal void @vtest_movemask(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+{w.body()}
+}}""", w.off))
+
+    # ------------------------------------------------------------------
+    # 10. Vector PHI loops (cyclic 2-way & 3-way swaps, high-bit 0x80..0xFF,
+    #     asymmetric halves, conditional branch + clobber call!)
+    # ------------------------------------------------------------------
+    phi_iters = rng.randint(7, 13)
+    phi_out_bytes = 32 + 32 + 16 + 16 + 16 + 32 + 32 + 16 + 16  # 208 bytes
+    phi_fn = f"""define internal void @vec_clobber_helper(i64 %k) noinline {{
+entry:
+  %tmp = alloca [64 x i8], align 16
+  %k8 = trunc i64 %k to i8
+  %si = insertelement <16 x i8> poison, i8 %k8, i32 0
+  %sv = shufflevector <16 x i8> %si, <16 x i8> poison, <16 x i32> zeroinitializer
+  %sv2 = xor <16 x i8> %sv, <i8 -128, i8 -1, i8 85, i8 -86, i8 1, i8 2, i8 3, i8 4, i8 -16, i8 15, i8 -127, i8 127, i8 0, i8 64, i8 -64, i8 33>
+  store volatile <16 x i8> %sv2, ptr %tmp, align 16
+  ret void
+}}
+
+define internal void @vtest_phi_loops(ptr %in_phi_a, ptr %in_phi_b, ptr %out) noinline {{
+entry:
+  %a32_0 = load <32 x i8>, ptr %in_phi_a, align 1
+  %b32_0 = load <32 x i8>, ptr %in_phi_b, align 1
+  %p16_0 = load <16 x i8>, ptr %in_phi_a, align 1
+  %p16_hi_ptr = getelementptr inbounds i8, ptr %in_phi_a, i64 16
+  %p16_1 = load <16 x i8>, ptr %p16_hi_ptr, align 1
+  %p16_2 = load <16 x i8>, ptr %in_phi_b, align 1
+  %w8_0 = bitcast <32 x i8> %a32_0 to <8 x i32>
+  %w8_1 = bitcast <32 x i8> %b32_0 to <8 x i32>
+  %q4_0 = bitcast <32 x i8> %a32_0 to <4 x i64>
+  %q4_1 = bitcast <32 x i8> %b32_0 to <4 x i64>
+  %w4_0 = bitcast <16 x i8> %p16_0 to <4 x i32>
+  %w4_1 = bitcast <16 x i8> %p16_1 to <4 x i32>
+  %q2_0 = bitcast <16 x i8> %p16_0 to <2 x i64>
+  %q2_1 = bitcast <16 x i8> %p16_2 to <2 x i64>
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  ; 2-way cyclic swap of 256-bit <32 x i8>
+  %va = phi <32 x i8> [ %a32_0, %entry ], [ %vb_upd, %latch ]
+  %vb = phi <32 x i8> [ %b32_0, %entry ], [ %va, %latch ]
+  ; 3-way cyclic swap of 128-bit <16 x i8>: x0 <- x1 <- x2 <- x0_upd
+  %x0 = phi <16 x i8> [ %p16_0, %entry ], [ %x1, %latch ]
+  %x1 = phi <16 x i8> [ %p16_1, %entry ], [ %x2, %latch ]
+  %x2 = phi <16 x i8> [ %p16_2, %entry ], [ %x0_upd, %latch ]
+  ; 2-way cyclic swaps of <8 x i32>, <4 x i64>, <4 x i32>, and <2 x i64>
+  %wa = phi <8 x i32> [ %w8_0, %entry ], [ %wb_upd, %latch ]
+  %wb = phi <8 x i32> [ %w8_1, %entry ], [ %wa, %latch ]
+  %qa = phi <4 x i64> [ %q4_0, %entry ], [ %qb_upd, %latch ]
+  %qb = phi <4 x i64> [ %q4_1, %entry ], [ %qa, %latch ]
+  %w4a = phi <4 x i32> [ %w4_0, %entry ], [ %w4b_upd, %latch ]
+  %w4b = phi <4 x i32> [ %w4_1, %entry ], [ %w4a, %latch ]
+  %q2a = phi <2 x i64> [ %q2_0, %entry ], [ %q2b_upd, %latch ]
+  %q2b = phi <2 x i64> [ %q2_1, %entry ], [ %q2a, %latch ]
+
+  %bit = and i64 %i, 1
+  %is_odd = icmp ne i64 %bit, 0
+  br i1 %is_odd, label %odd_bb, label %even_bb
+
+odd_bb:
+  call void @vec_clobber_helper(i64 %i)
+  %vb_odd = add <32 x i8> %vb, %va
+  %x0_odd = xor <16 x i8> %x0, %x2
+  %wb_odd = add <8 x i32> %wb, %wa
+  %qb_odd = xor <4 x i64> %qb, %qa
+  %w4b_odd = add <4 x i32> %w4b, %w4a
+  %q2b_odd = xor <2 x i64> %q2b, %q2a
+  br label %latch
+
+even_bb:
+  %vb_ev = xor <32 x i8> %vb, %va
+  %x0_ev = add <16 x i8> %x0, %x1
+  %wb_ev = sub <8 x i32> %wb, %wa
+  %qb_ev = add <4 x i64> %qb, %qa
+  %w4b_ev = xor <4 x i32> %w4b, %w4a
+  %q2b_ev = add <2 x i64> %q2b, %q2a
+  br label %latch
+
+latch:
+  %vb_upd = phi <32 x i8> [ %vb_odd, %odd_bb ], [ %vb_ev, %even_bb ]
+  %x0_upd = phi <16 x i8> [ %x0_odd, %odd_bb ], [ %x0_ev, %even_bb ]
+  %wb_upd = phi <8 x i32> [ %wb_odd, %odd_bb ], [ %wb_ev, %even_bb ]
+  %qb_upd = phi <4 x i64> [ %qb_odd, %odd_bb ], [ %qb_ev, %even_bb ]
+  %w4b_upd = phi <4 x i32> [ %w4b_odd, %odd_bb ], [ %w4b_ev, %even_bb ]
+  %q2b_upd = phi <2 x i64> [ %q2b_odd, %odd_bb ], [ %q2b_ev, %even_bb ]
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, {phi_iters}
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %op0 = getelementptr inbounds i8, ptr %out, i64 0
+  store <32 x i8> %vb_upd, ptr %op0, align 1
+  %op1 = getelementptr inbounds i8, ptr %out, i64 32
+  store <32 x i8> %va, ptr %op1, align 1
+  %op2 = getelementptr inbounds i8, ptr %out, i64 64
+  store <16 x i8> %x0_upd, ptr %op2, align 1
+  %op3 = getelementptr inbounds i8, ptr %out, i64 80
+  store <16 x i8> %x1, ptr %op3, align 1
+  %op4 = getelementptr inbounds i8, ptr %out, i64 96
+  store <16 x i8> %x2, ptr %op4, align 1
+  %op5 = getelementptr inbounds i8, ptr %out, i64 112
+  store <8 x i32> %wb_upd, ptr %op5, align 1
+  %op6 = getelementptr inbounds i8, ptr %out, i64 144
+  store <4 x i64> %qb_upd, ptr %op6, align 1
+  %op7 = getelementptr inbounds i8, ptr %out, i64 176
+  store <4 x i32> %w4b_upd, ptr %op7, align 1
+  %op8 = getelementptr inbounds i8, ptr %out, i64 192
+  store <2 x i64> %q2b_upd, ptr %op8, align 1
+  ret void
+}}"""
+    sections.append(("vtest_phi_loops", phi_fn, phi_out_bytes))
+
+    # ------------------------------------------------------------------
+    # 11. <4 x i1> & <8 x i1> mask ops from 32-bit compares:
+    #     extractelement (const & dynamic), insertelement (i1 1 & dynamic i1),
+    #     zero-mask shufflevector splat -> sext & select, mask-valued select OR,
+    #     vector NOT (xor true), and mask-typed phi (icmp <4 x i32> vs trunc <4 x i8>)!
+    # ------------------------------------------------------------------
+    dyn_idx_seed = rng.randint(0, 100)
+    dyn_bool_lit = "true" if (seed % 2 == 0) else "false"
+    # Byte layout in @vtest_mask_ops_and_phi:
+    #   0..4     : 4 extracted i1s (zext to i8)
+    #   4..100   : 6 x <4 x i32> (ins sext/sel, splat1 sext/sel, splatd sext/sel) = 96B
+    #   100..292 : 6 x <8 x i32> (ins sext/sel, splat1 sext/sel, splatd sext/sel) = 192B
+    #   292..356 : 4 x <4 x i32> (or4 sext/sel, not4 sext/sel) = 64B
+    #   356..484 : 4 x <8 x i32> (or8 sext/sel, not8 sext/sel) = 128B
+    #   484..676 : 2 loop iters * (2 x <4 x i32> + 2 x <8 x i32> = 96B) = 192B
+    #   Total = 676 bytes
+    mask_phi_out_bytes = 676
+    mask_phi_fn = f"""define internal void @vtest_mask_ops_and_phi(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+  %pa32 = getelementptr inbounds i8, ptr %in_a, i64 32
+  %a4 = load <4 x i32>, ptr %in_a, align 1
+  %b4 = load <4 x i32>, ptr %in_b, align 1
+  %c4 = load <4 x i32>, ptr %pa32, align 1
+  %a8 = load <8 x i32>, ptr %in_a, align 1
+  %b8 = load <8 x i32>, ptr %in_b, align 1
+  %c8 = load <8 x i32>, ptr %pa32, align 1
+  %b4_raw = load <4 x i8>, ptr %in_a, align 1
+  %b8_raw = load <8 x i8>, ptr %in_b, align 1
+
+  %m4a = icmp sgt <4 x i32> %a4, %b4
+  %m4b = icmp ult <4 x i32> %a4, %c4
+  %m8a = icmp sgt <8 x i32> %a8, %b8
+  %m8b = icmp ult <8 x i32> %a8, %c8
+
+  %didx = call i32 @hide_i32(i32 {dyn_idx_seed})
+  %idx4 = and i32 %didx, 3
+  %idx8 = and i32 %didx, 7
+  %dyn_b = call i1 @hide_i1(i1 {dyn_bool_lit})
+
+  ; 1) extractelement (constant & dynamic index) on <4 x i1> and <8 x i1>
+  %e4_c = extractelement <4 x i1> %m4a, i32 2
+  %e4_d = extractelement <4 x i1> %m4a, i32 %idx4
+  %e8_c = extractelement <8 x i1> %m8a, i32 5
+  %e8_d = extractelement <8 x i1> %m8a, i32 %idx8
+  %e4_c8 = zext i1 %e4_c to i8
+  %e4_d8 = zext i1 %e4_d to i8
+  %e8_c8 = zext i1 %e8_c to i8
+  %e8_d8 = zext i1 %e8_d to i8
+  %o0 = getelementptr inbounds i8, ptr %out, i64 0
+  store i8 %e4_c8, ptr %o0, align 1
+  %o1 = getelementptr inbounds i8, ptr %out, i64 1
+  store i8 %e4_d8, ptr %o1, align 1
+  %o2 = getelementptr inbounds i8, ptr %out, i64 2
+  store i8 %e8_c8, ptr %o2, align 1
+  %o3 = getelementptr inbounds i8, ptr %out, i64 3
+  store i8 %e8_d8, ptr %o3, align 1
+
+  ; 2) insertelement (i1 1 & dynamic i1) + zero-mask shufflevector splat -> sext & select (<4 x i1>)
+  %i4_c = insertelement <4 x i1> %m4a, i1 true, i32 1
+  %i4_d = insertelement <4 x i1> %i4_c, i1 %dyn_b, i32 %idx4
+  %sp4_1_i = insertelement <4 x i1> poison, i1 true, i32 0
+  %sp4_1_v = shufflevector <4 x i1> %sp4_1_i, <4 x i1> poison, <4 x i32> zeroinitializer
+  %sp4_d_i = insertelement <4 x i1> poison, i1 %dyn_b, i32 0
+  %sp4_d_v = shufflevector <4 x i1> %sp4_d_i, <4 x i1> poison, <4 x i32> zeroinitializer
+  %i4_sx = sext <4 x i1> %i4_d to <4 x i32>
+  %i4_sl = select <4 x i1> %i4_d, <4 x i32> %a4, <4 x i32> %b4
+  %sp4_1_sx = sext <4 x i1> %sp4_1_v to <4 x i32>
+  %sp4_1_sl = select <4 x i1> %sp4_1_v, <4 x i32> %a4, <4 x i32> %c4
+  %sp4_d_sx = sext <4 x i1> %sp4_d_v to <4 x i32>
+  %sp4_d_sl = select <4 x i1> %sp4_d_v, <4 x i32> %b4, <4 x i32> %c4
+  %o4 = getelementptr inbounds i8, ptr %out, i64 4
+  store <4 x i32> %i4_sx, ptr %o4, align 1
+  %o5 = getelementptr inbounds i8, ptr %out, i64 20
+  store <4 x i32> %i4_sl, ptr %o5, align 1
+  %o6 = getelementptr inbounds i8, ptr %out, i64 36
+  store <4 x i32> %sp4_1_sx, ptr %o6, align 1
+  %o7 = getelementptr inbounds i8, ptr %out, i64 52
+  store <4 x i32> %sp4_1_sl, ptr %o7, align 1
+  %o8 = getelementptr inbounds i8, ptr %out, i64 68
+  store <4 x i32> %sp4_d_sx, ptr %o8, align 1
+  %o9 = getelementptr inbounds i8, ptr %out, i64 84
+  store <4 x i32> %sp4_d_sl, ptr %o9, align 1
+
+  ; 2b) insertelement (i1 1 & dynamic i1) + zero-mask shufflevector splat -> sext & select (<8 x i1>)
+  %i8_c = insertelement <8 x i1> %m8a, i1 true, i32 5
+  %i8_d = insertelement <8 x i1> %i8_c, i1 %dyn_b, i32 %idx8
+  %sp8_1_i = insertelement <8 x i1> poison, i1 true, i32 0
+  %sp8_1_v = shufflevector <8 x i1> %sp8_1_i, <8 x i1> poison, <8 x i32> zeroinitializer
+  %sp8_d_i = insertelement <8 x i1> poison, i1 %dyn_b, i32 0
+  %sp8_d_v = shufflevector <8 x i1> %sp8_d_i, <8 x i1> poison, <8 x i32> zeroinitializer
+  %i8_sx = sext <8 x i1> %i8_d to <8 x i32>
+  %i8_sl = select <8 x i1> %i8_d, <8 x i32> %a8, <8 x i32> %b8
+  %sp8_1_sx = sext <8 x i1> %sp8_1_v to <8 x i32>
+  %sp8_1_sl = select <8 x i1> %sp8_1_v, <8 x i32> %a8, <8 x i32> %c8
+  %sp8_d_sx = sext <8 x i1> %sp8_d_v to <8 x i32>
+  %sp8_d_sl = select <8 x i1> %sp8_d_v, <8 x i32> %b8, <8 x i32> %c8
+  %o10 = getelementptr inbounds i8, ptr %out, i64 100
+  store <8 x i32> %i8_sx, ptr %o10, align 1
+  %o11 = getelementptr inbounds i8, ptr %out, i64 132
+  store <8 x i32> %i8_sl, ptr %o11, align 1
+  %o12 = getelementptr inbounds i8, ptr %out, i64 164
+  store <8 x i32> %sp8_1_sx, ptr %o12, align 1
+  %o13 = getelementptr inbounds i8, ptr %out, i64 196
+  store <8 x i32> %sp8_1_sl, ptr %o13, align 1
+  %o14 = getelementptr inbounds i8, ptr %out, i64 228
+  store <8 x i32> %sp8_d_sx, ptr %o14, align 1
+  %o15 = getelementptr inbounds i8, ptr %out, i64 260
+  store <8 x i32> %sp8_d_sl, ptr %o15, align 1
+
+  ; 3) Logical OR via mask-valued select + vector NOT via xor <i1 true, ...>
+  %or4 = select <4 x i1> %m4a, <4 x i1> <i1 true, i1 true, i1 true, i1 true>, <4 x i1> %m4b
+  %not4 = xor <4 x i1> %m4a, <i1 true, i1 true, i1 true, i1 true>
+  %or4_sx = sext <4 x i1> %or4 to <4 x i32>
+  %or4_sl = select <4 x i1> %or4, <4 x i32> %a4, <4 x i32> %b4
+  %not4_sx = sext <4 x i1> %not4 to <4 x i32>
+  %not4_sl = select <4 x i1> %not4, <4 x i32> %a4, <4 x i32> %c4
+  %o16 = getelementptr inbounds i8, ptr %out, i64 292
+  store <4 x i32> %or4_sx, ptr %o16, align 1
+  %o17 = getelementptr inbounds i8, ptr %out, i64 308
+  store <4 x i32> %or4_sl, ptr %o17, align 1
+  %o18 = getelementptr inbounds i8, ptr %out, i64 324
+  store <4 x i32> %not4_sx, ptr %o18, align 1
+  %o19 = getelementptr inbounds i8, ptr %out, i64 340
+  store <4 x i32> %not4_sl, ptr %o19, align 1
+
+  %or8 = select <8 x i1> %m8a, <8 x i1> <i1 true, i1 true, i1 true, i1 true, i1 true, i1 true, i1 true, i1 true>, <8 x i1> %m8b
+  %not8 = xor <8 x i1> %m8a, <i1 true, i1 true, i1 true, i1 true, i1 true, i1 true, i1 true, i1 true>
+  %or8_sx = sext <8 x i1> %or8 to <8 x i32>
+  %or8_sl = select <8 x i1> %or8, <8 x i32> %a8, <8 x i32> %b8
+  %not8_sx = sext <8 x i1> %not8 to <8 x i32>
+  %not8_sl = select <8 x i1> %not8, <8 x i32> %a8, <8 x i32> %c8
+  %o20 = getelementptr inbounds i8, ptr %out, i64 356
+  store <8 x i32> %or8_sx, ptr %o20, align 1
+  %o21 = getelementptr inbounds i8, ptr %out, i64 388
+  store <8 x i32> %or8_sl, ptr %o21, align 1
+  %o22 = getelementptr inbounds i8, ptr %out, i64 420
+  store <8 x i32> %not8_sx, ptr %o22, align 1
+  %o23 = getelementptr inbounds i8, ptr %out, i64 452
+  store <8 x i32> %not8_sl, ptr %o23, align 1
+
+  ; 4) Mask-typed phi branching on runtime bool between icmp <N x i32> and trunc <N x i8> (both paths run!)
+  br label %phi_loop
+
+phi_loop:
+  %iter = phi i64 [ 0, %entry ], [ %iter_next, %m_join ]
+  %iter_bit = trunc i64 %iter to i1
+  %rcond = xor i1 %dyn_b, %iter_bit
+  br i1 %rcond, label %m_icmp, label %m_trunc
+
+m_icmp:
+  %m4_ic = icmp sge <4 x i32> %a4, %b4
+  %m8_ic = icmp ule <8 x i32> %a8, %b8
+  br label %m_join
+
+m_trunc:
+  %m4_tr = trunc <4 x i8> %b4_raw to <4 x i1>
+  %m8_tr = trunc <8 x i8> %b8_raw to <8 x i1>
+  br label %m_join
+
+m_join:
+  %phi4 = phi <4 x i1> [ %m4_ic, %m_icmp ], [ %m4_tr, %m_trunc ]
+  %phi8 = phi <8 x i1> [ %m8_ic, %m_icmp ], [ %m8_tr, %m_trunc ]
+  %p4_sx = sext <4 x i1> %phi4 to <4 x i32>
+  %p4_sl = select <4 x i1> %phi4, <4 x i32> %a4, <4 x i32> %b4
+  %p8_sx = sext <8 x i1> %phi8 to <8 x i32>
+  %p8_sl = select <8 x i1> %phi8, <8 x i32> %a8, <8 x i32> %b8
+  %base_off = mul i64 %iter, 96
+  %off0 = add i64 484, %base_off
+  %off1 = add i64 500, %base_off
+  %off2 = add i64 516, %base_off
+  %off3 = add i64 548, %base_off
+  %po0 = getelementptr inbounds i8, ptr %out, i64 %off0
+  store <4 x i32> %p4_sx, ptr %po0, align 1
+  %po1 = getelementptr inbounds i8, ptr %out, i64 %off1
+  store <4 x i32> %p4_sl, ptr %po1, align 1
+  %po2 = getelementptr inbounds i8, ptr %out, i64 %off2
+  store <8 x i32> %p8_sx, ptr %po2, align 1
+  %po3 = getelementptr inbounds i8, ptr %out, i64 %off3
+  store <8 x i32> %p8_sl, ptr %po3, align 1
+  %iter_next = add i64 %iter, 1
+  %done = icmp uge i64 %iter_next, 2
+  br i1 %done, label %exit, label %phi_loop
+
+exit:
+  ret void
+}}"""
+    sections.append(("vtest_mask_ops_and_phi", mask_phi_fn, mask_phi_out_bytes))
+
+    # Compute section offsets inside the unified output buffer
+    sec_layout: List[Tuple[str, int, int]] = []
+    cur_off = 0
+    for sname, _, sbytes in sections:
+        sec_layout.append((sname, cur_off, sbytes))
+        cur_off += sbytes
+    total_bytes = cur_off
+
+    # Build pass runner calls for Pass A (0x55) and Pass B (0xAA)
+    def emit_pass_calls(buf_reg: str, pat_lit: str, pfx: str) -> str:
+        lines: List[str] = []
+        lines.append(f"  call void @llvm.memset.p0.i64(ptr align 16 {buf_reg}, i8 {pat_lit}, i64 {total_bytes}, i1 false)")
+        for idx, (sname, soff, _) in enumerate(sec_layout):
+            lines.append(f"  call void @poison_stack(i8 {pat_lit})")
+            lines.append(f"  %{pfx}_o{idx} = getelementptr inbounds i8, ptr {buf_reg}, i64 {soff}")
+            if sname == "vtest_select":
+                lines.append(f"  call void @{sname}(ptr %pa, ptr %pb, ptr %pc, ptr %{pfx}_o{idx})")
+            elif sname == "vtest_phi_loops":
+                lines.append(f"  call void @{sname}(ptr %ppha, ptr %pphb, ptr %{pfx}_o{idx})")
+            else:
+                lines.append(f"  call void @{sname}(ptr %pa, ptr %pb, ptr %{pfx}_o{idx})")
+        return "\n".join(lines)
+
+    # Per-section print calls (prints section name, hash, and exact hex dump!)
+    sec_name_globals: List[str] = []
+    sec_print_lines: List[str] = []
+    for idx, (sname, soff, sbytes) in enumerate(sec_layout):
+        slen, slit = llvm_cstr(sname)
+        sec_name_globals.append(f"@.sn_{idx} = private unnamed_addr constant [{slen} x i8] {slit}, align 1")
+        sec_print_lines.append(f"  %pr_p{idx} = getelementptr inbounds i8, ptr %buf_a, i64 {soff}")
+        sec_print_lines.append(f"  %pr_h{idx} = call i64 @dump_section(ptr @.sn_{idx}, ptr %pr_p{idx}, i64 {sbytes})")
+        if idx == 0:
+            sec_print_lines.append("  %tot_0 = add i64 %pr_h0, 0")
+        else:
+            sec_print_lines.append(f"  %tot_m{idx} = mul i64 %tot_{idx - 1}, 131")
+            sec_print_lines.append(f"  %tot_{idx} = xor i64 %tot_m{idx}, %pr_h{idx}")
+    final_tot = f"%tot_{len(sec_layout) - 1}"
+
+    hdr_fmt_len, hdr_fmt_lit = llvm_cstr(f"vector seed={seed:04d} bytes={total_bytes} tot=%016llx\n")
+    pfail_fmt_len, pfail_fmt_lit = llvm_cstr(
+        f"POISON_MISMATCH vector seed={seed:04d} off=%lld a=%02x b=%02x\n"
+    )
+    sec_hdr_len, sec_hdr_lit = llvm_cstr("%s h=%016llx hex=")
+    hex_fmt_len, hex_fmt_lit = llvm_cstr("%02x")
+    nl_fmt_len, nl_fmt_lit = llvm_cstr("\n")
+
+    ir = f"""; Seed {seed} - Exhaustive NEON/SIMD Differential Fuzzer
+target datalayout = "{DATA_LAYOUT}"
+target triple = "{TARGET_TRIPLE}"
+
+declare i32 @printf(ptr, ...)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <32 x i8> @llvm.uadd.sat.v32i8(<32 x i8>, <32 x i8>)
+declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <32 x i8> @llvm.usub.sat.v32i8(<32 x i8>, <32 x i8>)
+declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.add.v8i16(<8 x i16>)
+declare i16 @llvm.vector.reduce.add.v16i16(<16 x i16>)
+declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)
+declare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)
+declare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)
+declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)
+declare i8 @llvm.vector.reduce.or.v16i8(<16 x i8>)
+declare i8 @llvm.vector.reduce.or.v32i8(<32 x i8>)
+declare i16 @llvm.vector.reduce.or.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.or.v4i32(<4 x i32>)
+declare i32 @llvm.vector.reduce.or.v8i32(<8 x i32>)
+declare i64 @llvm.vector.reduce.or.v2i64(<2 x i64>)
+declare <16 x i8> @llvm.aarch64.neon.pmull64(i64, i64)
+declare <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8>, <16 x i8>)
+declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)
+declare <4 x i32> @llvm.fshr.v4i32(<4 x i32>, <4 x i32>, <4 x i32>)
+declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>)
+declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
+declare <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32>, <4 x i32>, <4 x i32>)
+declare <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32>, <4 x i32>, <4 x i32>)
+declare <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32>, <4 x i32>)
+declare <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32>, <4 x i32>, <4 x i32>)
+
+@g_in_a = private unnamed_addr constant [128 x i8] {_vec_byte_array_const(in_a)}, align 16
+@g_in_b = private unnamed_addr constant [128 x i8] {_vec_byte_array_const(in_b)}, align 16
+@g_in_c = private unnamed_addr constant [128 x i8] {_vec_byte_array_const(in_c)}, align 16
+@g_phi_a = private unnamed_addr constant [32 x i8] {_vec_byte_array_const(in_phi_a)}, align 16
+@g_phi_b = private unnamed_addr constant [32 x i8] {_vec_byte_array_const(in_phi_b)}, align 16
+@g_fp_a = private unnamed_addr constant [16 x i8] {_vec_byte_array_const(fp_a_bytes)}, align 16
+@g_fp_b = private unnamed_addr constant [16 x i8] {_vec_byte_array_const(fp_b_bytes)}, align 16
+
+@.hdr_fmt = private unnamed_addr constant [{hdr_fmt_len} x i8] {hdr_fmt_lit}, align 1
+@.pfail_fmt = private unnamed_addr constant [{pfail_fmt_len} x i8] {pfail_fmt_lit}, align 1
+@.sec_hdr = private unnamed_addr constant [{sec_hdr_len} x i8] {sec_hdr_lit}, align 1
+@.hex_fmt = private unnamed_addr constant [{hex_fmt_len} x i8] {hex_fmt_lit}, align 1
+@.nl_fmt = private unnamed_addr constant [{nl_fmt_len} x i8] {nl_fmt_lit}, align 1
+{chr(10).join(sec_name_globals)}
+
+define internal ptr @hide_ptr(ptr %p) noinline {{
+entry:
+  ret ptr %p
+}}
+
+define internal i64 @hide_i64(i64 %x) noinline {{
+entry:
+  ret i64 %x
+}}
+
+define internal i32 @hide_i32(i32 %x) noinline {{
+entry:
+  ret i32 %x
+}}
+
+define internal i1 @hide_i1(i1 %x) noinline {{
+entry:
+  ret i1 %x
+}}
+
+define internal void @poison_stack(i8 %pat) noinline {{
+entry:
+  %buf = alloca [4096 x i8], align 16
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %p = getelementptr inbounds [4096 x i8], ptr %buf, i64 0, i64 %i
+  store volatile i8 %pat, ptr %p, align 1
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, 4096
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+
+define internal i64 @dump_section(ptr %name, ptr %buf, i64 %len) noinline {{
+entry:
+  br label %hloop
+hloop:
+  %hi = phi i64 [ 0, %entry ], [ %hinext, %hloop ]
+  %h = phi i64 [ -3750763034362895579, %entry ], [ %hnext, %hloop ]
+  %hp = getelementptr inbounds i8, ptr %buf, i64 %hi
+  %hb = load i8, ptr %hp, align 1
+  %hb64 = zext i8 %hb to i64
+  %hx = xor i64 %h, %hb64
+  %hnext = mul i64 %hx, 1099511628211
+  %hinext = add i64 %hi, 1
+  %hdone = icmp uge i64 %hinext, %len
+  br i1 %hdone, label %print_hdr, label %hloop
+print_hdr:
+  %p0 = call i32 (ptr, ...) @printf(ptr @.sec_hdr, ptr %name, i64 %hnext)
+  br label %ploop
+ploop:
+  %pi = phi i64 [ 0, %print_hdr ], [ %pinext, %ploop ]
+  %pp = getelementptr inbounds i8, ptr %buf, i64 %pi
+  %pb = load i8, ptr %pp, align 1
+  %pb32 = zext i8 %pb to i32
+  %p1 = call i32 (ptr, ...) @printf(ptr @.hex_fmt, i32 %pb32)
+  %pinext = add i64 %pi, 1
+  %pdone = icmp uge i64 %pinext, %len
+  br i1 %pdone, label %pexit, label %ploop
+pexit:
+  %p2 = call i32 (ptr, ...) @printf(ptr @.nl_fmt)
+  ret i64 %hnext
+}}
+
+{chr(10).join(fn_ir for _, fn_ir, _ in sections)}
+
+define i32 @main() {{
+entry:
+  %pa = call ptr @hide_ptr(ptr @g_in_a)
+  %pb = call ptr @hide_ptr(ptr @g_in_b)
+  %pc = call ptr @hide_ptr(ptr @g_in_c)
+  %ppha = call ptr @hide_ptr(ptr @g_phi_a)
+  %pphb = call ptr @hide_ptr(ptr @g_phi_b)
+  %buf_a = alloca [{total_bytes} x i8], align 16
+  %buf_b = alloca [{total_bytes} x i8], align 16
+
+  ; Pass A: 0x55 stack poisoning before EVERY vector test
+{emit_pass_calls("%buf_a", "85", "pa")}
+
+  ; Pass B: 0xAA stack poisoning before EVERY vector test
+{emit_pass_calls("%buf_b", "-86", "pb")}
+
+  ; Byte-exact comparison of Pass A vs Pass B (catches ANY uninitialized stack/slot read!)
+  br label %cmp_loop
+
+cmp_loop:
+  %ci = phi i64 [ 0, %entry ], [ %cinext, %cmp_cont ]
+  %cpa = getelementptr inbounds i8, ptr %buf_a, i64 %ci
+  %cpb = getelementptr inbounds i8, ptr %buf_b, i64 %ci
+  %ba = load i8, ptr %cpa, align 1
+  %bb = load i8, ptr %cpb, align 1
+  %neq = icmp ne i8 %ba, %bb
+  br i1 %neq, label %poison_fail, label %cmp_cont
+
+cmp_cont:
+  %cinext = add i64 %ci, 1
+  %cdone = icmp uge i64 %cinext, {total_bytes}
+  br i1 %cdone, label %dump_all, label %cmp_loop
+
+poison_fail:
+  %ba32 = zext i8 %ba to i32
+  %bb32 = zext i8 %bb to i32
+  %pf = call i32 (ptr, ...) @printf(ptr @.pfail_fmt, i64 %ci, i32 %ba32, i32 %bb32)
+  ret i32 99
+
+dump_all:
+{chr(10).join(sec_print_lines)}
+  %ph = call i32 (ptr, ...) @printf(ptr @.hdr_fmt, i64 {final_tot})
+  %rc64 = and i64 {final_tot}, 127
+  %rc = trunc i64 %rc64 to i32
+  ret i32 %rc
+}}
+"""
+    return ir
+
+
+# ============================================================================
+# Generator 5: Large-Frame Offset Boundaries + 0..256B Memop Overlap-Canary
+#              Fuzzer (`--modes memframe`)
+# ============================================================================
+
+FRAME_BOUNDARY_BANDS: List[Tuple[int, int, int]] = [
+    (240, 272, 256),       # signed 9-bit LDUR/STUR boundary (255/256)
+    (496, 528, 512),       # 7-bit scaled STP/LDP i64 boundary (504/512)
+    (992, 1040, 1024),     # 7-bit scaled STP/LDP Q-reg boundary (1008/1024)
+    (4080, 4112, 4096),    # 12-bit ADD/SUB imm12 & LDRB/STRB boundary (4095/4096)
+    (8176, 8208, 8192),    # 12-bit scaled LDRH/STRH boundary (8190/8192)
+    (16368, 16400, 16384), # 12-bit scaled LDR/STR W-reg boundary (16380/16384)
+    (32744, 32784, 32768), # 12-bit scaled LDR/STR X-reg boundary (32760/32768)
+    (65504, 65552, 65536), # 12-bit scaled LDR/STR Q-reg boundary (65520/65536)
+]
+
+MANDATORY_MEM_LENS: List[int] = (
+    list(range(0, 66))
+    + [71, 72, 80, 88, 95, 96, 104, 112, 119, 120, 127, 128, 129, 144, 160, 192, 255, 256]
+)
+
+MEMMOVE_OVERLAP_DELTAS: List[int] = [0, 1, 3, 7, 8, 15, 16, 31, 32, 63, 64]
+MISALIGN_OFFSETS: List[int] = [0, 1, 2, 3, 4, 7]
+
+
+def gen_memframe_program(seed: int) -> str:
+    rng = make_rng("memframe", seed)
+
+    # Pick 2 padding sizes per boundary band (16 large-frame functions total per seed):
+    # - First sweeps every single byte in [lo..hi] deterministically across seeds 0..39
+    # - Second sweeps from the opposite side / exact boundary so 40 seeds cover 100% of every band!
+    frame_funcs: List[Tuple[str, int, str]] = []
+    for bidx, (lo, hi, crit) in enumerate(FRAME_BOUNDARY_BANDS):
+        span = hi - lo + 1
+        p1 = lo + ((seed * 2 + bidx) % span)
+        p2 = lo + ((seed * 2 + 1 + bidx * 5) % span)
+        if p2 == p1:
+            p2 = crit if crit != p1 else lo
+        for k, pad_sz in enumerate([p1, p2]):
+            fname = f"frame_b{bidx}_{k}"
+            cp_len1 = rng.choice([7, 15, 16, 17, 24, 31, 32, 48, 63, 64, 96, 113])
+            cp_len2 = rng.choice([1, 8, 16, 23, 33, 47, 64, 72, 95, 120, 128])
+            mv_len = rng.choice([15, 16, 31, 32, 48, 64, 80, 96])
+            mv_d = rng.choice([1, 3, 7, 8, 15, 16])
+            ms_len = rng.choice([16, 31, 32, 48, 64, 96])
+            ms_val = rng.randint(1, 254)
+            # 14 live GP locals across a cold call inside a loop to force spills at large frame offsets!
+            rp_init = []
+            rp_phi = []
+            rp_step = []
+            rp_mix = []
+            for ri in range(14):
+                c_k = s64_hex_or_dec(u64_rand(rng))
+                rp_init.append(f"  %r0_{ri} = xor i64 %s, {c_k}")
+                rp_phi.append(f"  %rv_{ri} = phi i64 [ %r0_{ri}, %entry ], [ %rn_{ri}, %lj ]")
+                rp_step.append(f"  %rn_{ri} = add i64 %rv_{ri}, %rv_{(ri + 1) % 14}")
+                if ri == 0:
+                    rp_mix.append("  %rm_0 = add i64 %rn_0, 0")
+                else:
+                    rp_mix.append(f"  %rm_{ri} = xor i64 %rm_{ri - 1}, %rn_{ri}")
+
+            pad_tail_off = pad_sz - 8
+            fn_ir = f"""define internal i64 @{fname}(i64 %s, ptr %err_out) noinline {{
+entry:
+  %low_slot = alloca [128 x i8], align 16
+  %pad = alloca [{pad_sz} x i8], align 16
+  %hi_a = alloca [128 x i8], align 16
+  %hi_b = alloca [128 x i8], align 16
+  %hi_s8 = alloca i8, align 1
+  %hi_s16 = alloca i16, align 2
+  %hi_s32 = alloca i32, align 4
+  %hi_s64 = alloca i64, align 8
+  %hi_v16 = alloca <16 x i8>, align 16
+  %hi_v32 = alloca <32 x i8>, align 16
+
+  ; Canary markers at head and tail of padding
+  store i64 -6148914691236517206, ptr %pad, align 8
+  %pad_tail = getelementptr inbounds i8, ptr %pad, i64 {pad_tail_off}
+  store i64 6148914691236517205, ptr %pad_tail, align 8
+
+  ; Initialize low_slot, hi_a, hi_b
+  call void @fill_pattern(ptr %low_slot, i64 128, i64 %s)
+  %s_hi = add i64 %s, 17
+  call void @fill_pattern(ptr %hi_a, i64 128, i64 %s_hi)
+  %s_hb = add i64 %s, 53
+  call void @fill_pattern(ptr %hi_b, i64 128, i64 %s_hb)
+
+  ; Scalar & vector stores to high-offset allocas (> {pad_sz}B!)
+  %v8 = trunc i64 %s to i8
+  %v16 = trunc i64 %s to i16
+  %v32 = trunc i64 %s to i32
+  store i8 %v8, ptr %hi_s8, align 1
+  store i16 %v16, ptr %hi_s16, align 2
+  store i32 %v32, ptr %hi_s32, align 4
+  store i64 %s, ptr %hi_s64, align 8
+  %ld_v16 = load <16 x i8>, ptr %low_slot, align 16
+  %ld_v32 = load <32 x i8>, ptr %low_slot, align 16
+  store <16 x i8> %ld_v16, ptr %hi_v16, align 16
+  store <32 x i8> %ld_v32, ptr %hi_v32, align 16
+
+  ; Inline memset + low->high memcpy + DUAL-LARGE-OFFSET slot-to-slot memcpy + memmove!
+  %ha_ms = getelementptr inbounds i8, ptr %hi_a, i64 8
+  call void @llvm.memset.p0.i64(ptr align 1 %ha_ms, i8 {ms_val - 256 if ms_val >= 128 else ms_val}, i64 {ms_len}, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %hi_a, ptr align 1 %low_slot, i64 {cp_len1}, i1 false)
+  ; Dual-large-offset slot-to-slot copy: hi_a -> hi_b (BOTH at offset >= {pad_sz}!)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %hi_b, ptr align 1 %hi_a, i64 {cp_len2}, i1 false)
+  ; Overlapping forward & backward memmove inside high-offset hi_b
+  %hb_fwd = getelementptr inbounds i8, ptr %hi_b, i64 {mv_d}
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %hb_fwd, ptr align 1 %hi_b, i64 {mv_len}, i1 false)
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %hi_b, ptr align 1 %hb_fwd, i64 {mv_len}, i1 false)
+  ; Dual-large-offset memmove: hi_b -> hi_a
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %hi_a, ptr align 1 %hi_b, i64 {cp_len1}, i1 false)
+
+  ; High register-pressure loop with cold call (forces callee/caller saves at large frame offsets!)
+{chr(10).join(rp_init)}
+  br label %lhdr
+
+lhdr:
+  %li = phi i64 [ 0, %entry ], [ %linext, %lj ]
+{chr(10).join(rp_phi)}
+  %cold_c = icmp eq i64 %li, 3
+  br i1 %cold_c, label %lcold, label %lj
+
+lcold:
+  %cc = call i64 @cold_frame_clobber(i64 %rv_0, i64 %rv_7)
+  br label %lj
+
+lj:
+  %cm = phi i64 [ 0, %lhdr ], [ %cc, %lcold ]
+{chr(10).join(rp_step)}
+  %linext = add i64 %li, 1
+  %ldone = icmp uge i64 %linext, 6
+  br i1 %ldone, label %lexit, label %lhdr
+
+lexit:
+{chr(10).join(rp_mix)}
+  ; Reload all high-offset scalar & vector slots after cold call + memops
+  %r8 = load i8, ptr %hi_s8, align 1
+  %r16 = load i16, ptr %hi_s16, align 2
+  %r32 = load i32, ptr %hi_s32, align 4
+  %r64 = load i64, ptr %hi_s64, align 8
+  %rv16 = load <16 x i8>, ptr %hi_v16, align 16
+  %rv32 = load <32 x i8>, ptr %hi_v32, align 16
+  %r8_64 = zext i8 %r8 to i64
+  %r16_64 = zext i16 %r16 to i64
+  %r32_64 = zext i32 %r32 to i64
+  %rv16_0 = extractelement <16 x i8> %rv16, i32 0
+  %rv16_15 = extractelement <16 x i8> %rv16, i32 15
+  %rv32_0 = extractelement <32 x i8> %rv32, i32 0
+  %rv32_31 = extractelement <32 x i8> %rv32, i32 31
+  %e1 = zext i8 %rv16_0 to i64
+  %e2 = zext i8 %rv16_15 to i64
+  %e3 = zext i8 %rv32_0 to i64
+  %e4 = zext i8 %rv32_31 to i64
+
+  ; Check pad canaries weren't clobbered!
+  %c_hd = load i64, ptr %pad, align 8
+  %c_tl = load i64, ptr %pad_tail, align 8
+  %bad_hd = icmp ne i64 %c_hd, -6148914691236517206
+  %bad_tl = icmp ne i64 %c_tl, 6148914691236517205
+  %bad_c = or i1 %bad_hd, %bad_tl
+  br i1 %bad_c, label %canary_bad, label %canary_ok
+
+canary_bad:
+  store i64 {pad_sz}, ptr %err_out, align 8
+  br label %canary_ok
+
+canary_ok:
+  %ha_h = call i64 @fnv_bytes(ptr %hi_a, i64 128)
+  %hb_h = call i64 @fnv_bytes(ptr %hi_b, i64 128)
+  %m0 = xor i64 %ha_h, %hb_h
+  %m1 = mul i64 %m0, 131
+  %m2 = xor i64 %m1, %rm_13
+  %m3 = xor i64 %m2, %cm
+  %m4 = xor i64 %m3, %r64
+  %m5 = add i64 %m4, %r32_64
+  %m6 = xor i64 %m5, %r16_64
+  %m7 = add i64 %m6, %r8_64
+  %m8 = xor i64 %m7, %e1
+  %m9 = mul i64 %m8, 31
+  %m10 = xor i64 %m9, %e2
+  %m11 = xor i64 %m10, %e3
+  %m12 = add i64 %m11, %e4
+  ret i64 %m12
+}}"""
+            frame_funcs.append((fname, pad_sz, fn_ir))
+
+    # Build constant-length memcpy & memset sweeps (all 83 mandatory lengths + 8 seeded random lengths in 66..254)
+    extra_pool = [x for x in range(66, 255) if x not in MANDATORY_MEM_LENS]
+    extra_lens = rng.sample(extra_pool, min(8, len(extra_pool)))
+    const_lens = sorted(set(MANDATORY_MEM_LENS + extra_lens))
+
+    # 1) Constant-length memcpy sweep with misaligned pointers + prefix/suffix canary guards
+    cp_lines: List[str] = [
+        "  %src = alloca [512 x i8], align 16",
+        "  %dst = alloca [512 x i8], align 16",
+        "  call void @fill_pattern(ptr %src, i64 512, i64 %seed)",
+    ]
+    prev_h = "%seed"
+    for idx, clen in enumerate(const_lens):
+        d_mis = MISALIGN_OFFSETS[(idx + seed) % len(MISALIGN_OFFSETS)]
+        s_mis = MISALIGN_OFFSETS[(idx * 3 + seed + 1) % len(MISALIGN_OFFSETS)]
+        d_start = 64 + d_mis
+        s_start = 64 + s_mis
+        tag = seed * 1009 + idx + 1
+        cp_lines.append(f"  call void @fill_pattern(ptr %dst, i64 512, i64 {tag})")
+        cp_lines.append(f"  %dp_{idx} = getelementptr inbounds i8, ptr %dst, i64 {d_start}")
+        cp_lines.append(f"  %sp_{idx} = getelementptr inbounds i8, ptr %src, i64 {s_start}")
+        cp_lines.append(f"  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %dp_{idx}, ptr align 1 %sp_{idx}, i64 {clen}, i1 false)")
+        cp_lines.append(f"  %h_{idx} = call i64 @check_canaries_and_hash(ptr %dst, i64 {tag}, i64 {d_start}, i64 {clen}, i64 1, ptr %err_out)")
+        cp_lines.append(f"  %acc0_{idx} = mul i64 {prev_h}, 131")
+        cp_lines.append(f"  %acc_{idx} = xor i64 %acc0_{idx}, %h_{idx}")
+        prev_h = f"%acc_{idx}"
+    cp_lines.append(f"  ret i64 {prev_h}")
+
+    # 2) Constant-length memset sweep (zero, non-zero const, and dynamic byte) with misaligned ptrs + canaries
+    ms_lines: List[str] = [
+        "  %dst = alloca [512 x i8], align 16",
+        "  %dyn_b = trunc i64 %seed to i8",
+    ]
+    prev_h = "%seed"
+    for idx, clen in enumerate(const_lens):
+        d_mis = MISALIGN_OFFSETS[(idx * 2 + seed) % len(MISALIGN_OFFSETS)]
+        d_start = 64 + d_mis
+        tag = seed * 2003 + idx + 1
+        kind = idx % 3
+        if kind == 0:
+            val_tok = "0"
+        elif kind == 1:
+            bv = rng.randint(1, 255)
+            val_tok = str(bv - 256 if bv >= 128 else bv)
+        else:
+            val_tok = "%dyn_b"
+        ms_lines.append(f"  call void @fill_pattern(ptr %dst, i64 512, i64 {tag})")
+        ms_lines.append(f"  %dp_{idx} = getelementptr inbounds i8, ptr %dst, i64 {d_start}")
+        ms_lines.append(f"  call void @llvm.memset.p0.i64(ptr align 1 %dp_{idx}, i8 {val_tok}, i64 {clen}, i1 false)")
+        ms_lines.append(f"  %h_{idx} = call i64 @check_canaries_and_hash(ptr %dst, i64 {tag}, i64 {d_start}, i64 {clen}, i64 2, ptr %err_out)")
+        ms_lines.append(f"  %acc0_{idx} = mul i64 {prev_h}, 137")
+        ms_lines.append(f"  %acc_{idx} = xor i64 %acc0_{idx}, %h_{idx}")
+        prev_h = f"%acc_{idx}"
+    ms_lines.append(f"  ret i64 {prev_h}")
+
+    # 3) Constant-length memmove overlap sweep (forward dst=src+d AND backward dst=src-d!)
+    mv_const_lens = [0, 1, 2, 3, 7, 8, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 72, 88, 95, 96, 112, 120, 127, 128, 129, 144, 160, 192, 255, 256]
+    mv_lines: List[str] = ["  %buf = alloca [512 x i8], align 16"]
+    prev_h = "%seed"
+    mv_idx = 0
+    for li, clen in enumerate(mv_const_lens):
+        # Test 2 overlap deltas per length (rotating through ALL 11 deltas including 0,1,3,7,8,15,16,31,32,63,64)
+        for k in range(2):
+            d = MEMMOVE_OVERLAP_DELTAS[(li * 2 + k + seed) % len(MEMMOVE_OVERLAP_DELTAS)]
+            mis = MISALIGN_OFFSETS[(li + k + seed) % len(MISALIGN_OFFSETS)]
+            # Forward overlap: src = 64 + mis, dst = src + d (max end = 64+7+64+256 = 391 <= 448, leaving >= 64B suffix canary!)
+            src_f = 64 + mis
+            dst_f = src_f + d
+            tag_f = seed * 3001 + mv_idx * 2 + 1
+            mv_lines.append(f"  call void @fill_pattern(ptr %buf, i64 512, i64 {tag_f})")
+            mv_lines.append(f"  %sf_{mv_idx} = getelementptr inbounds i8, ptr %buf, i64 {src_f}")
+            mv_lines.append(f"  %df_{mv_idx} = getelementptr inbounds i8, ptr %buf, i64 {dst_f}")
+            mv_lines.append(f"  call void @llvm.memmove.p0.p0.i64(ptr align 1 %df_{mv_idx}, ptr align 1 %sf_{mv_idx}, i64 {clen}, i1 false)")
+            mv_lines.append(f"  %hf_{mv_idx} = call i64 @check_canaries_and_hash(ptr %buf, i64 {tag_f}, i64 {dst_f}, i64 {clen}, i64 3, ptr %err_out)")
+            mv_lines.append(f"  %a0f_{mv_idx} = mul i64 {prev_h}, 139")
+            mv_lines.append(f"  %af_{mv_idx} = xor i64 %a0f_{mv_idx}, %hf_{mv_idx}")
+
+            # Backward overlap: dst = 64 + mis, src = dst + d (dst = src - d)
+            dst_b = 64 + mis
+            src_b = dst_b + d
+            tag_b = tag_f + 1
+            mv_lines.append(f"  call void @fill_pattern(ptr %buf, i64 512, i64 {tag_b})")
+            mv_lines.append(f"  %sb_{mv_idx} = getelementptr inbounds i8, ptr %buf, i64 {src_b}")
+            mv_lines.append(f"  %db_{mv_idx} = getelementptr inbounds i8, ptr %buf, i64 {dst_b}")
+            mv_lines.append(f"  call void @llvm.memmove.p0.p0.i64(ptr align 1 %db_{mv_idx}, ptr align 1 %sb_{mv_idx}, i64 {clen}, i1 false)")
+            mv_lines.append(f"  %hb_{mv_idx} = call i64 @check_canaries_and_hash(ptr %buf, i64 {tag_b}, i64 {dst_b}, i64 {clen}, i64 4, ptr %err_out)")
+            mv_lines.append(f"  %a0b_{mv_idx} = mul i64 %af_{mv_idx}, 149")
+            mv_lines.append(f"  %ab_{mv_idx} = xor i64 %a0b_{mv_idx}, %hb_{mv_idx}")
+            prev_h = f"%ab_{mv_idx}"
+            mv_idx += 1
+    mv_lines.append(f"  ret i64 {prev_h}")
+
+    # Build pass calls in main() for all 16 frame functions + 4 memop sweep functions
+    # Total 20 functions, run under 0x55 and 0xAA 72KB stack poisoning!
+    all_tests: List[Tuple[str, str]] = (
+        [(fn, f"call i64 @{fn}(i64 %s0, ptr %err)") for fn, _, _ in frame_funcs]
+        + [
+            ("test_const_memcpy", "call i64 @test_const_memcpy(i64 %s0, ptr %err)"),
+            ("test_const_memset", "call i64 @test_const_memset(i64 %s0, ptr %err)"),
+            ("test_const_memmove", "call i64 @test_const_memmove(i64 %s0, ptr %err)"),
+            ("test_dynamic_memops", "call i64 @test_dynamic_memops(i64 %s0, ptr %err)"),
+        ]
+    )
+
+    def emit_mf_pass(pfx: str, pat_lit: str) -> Tuple[str, str]:
+        lines: List[str] = []
+        acc_reg = "0"
+        for idx, (tname, call_expr) in enumerate(all_tests):
+            lines.append(f"  call void @poison_stack_72k(i8 {pat_lit})")
+            lines.append(f"  %{pfx}_r{idx} = {call_expr}")
+            if idx == 0:
+                lines.append(f"  %{pfx}_a0 = add i64 %{pfx}_r0, 0")
+            else:
+                lines.append(f"  %{pfx}_m{idx} = mul i64 %{pfx}_a{idx - 1}, 131")
+                lines.append(f"  %{pfx}_a{idx} = xor i64 %{pfx}_m{idx}, %{pfx}_r{idx}")
+            acc_reg = f"%{pfx}_a{idx}"
+        return "\n".join(lines), acc_reg
+
+    pass_a_ir, tot_a = emit_mf_pass("pa", "85")
+    pass_b_ir, tot_b = emit_mf_pass("pb", "-86")
+
+    # Compare every individual test result between Pass A and Pass B
+    cmp_lines: List[str] = []
+    for idx in range(len(all_tests)):
+        cmp_lines.append(f"  %df_{idx} = xor i64 %pa_r{idx}, %pb_r{idx}")
+        if idx == 0:
+            cmp_lines.append("  %dor_0 = add i64 %df_0, 0")
+        else:
+            cmp_lines.append(f"  %dor_{idx} = or i64 %dor_{idx - 1}, %df_{idx}")
+    final_diff = f"%dor_{len(all_tests) - 1}"
+
+    seed_val = s64_hex_or_dec(u64_rand(rng))
+    ok_fmt_len, ok_fmt_lit = llvm_cstr(
+        f"memframe seed={seed:04d} frames=%016llx cp=%016llx ms=%016llx mv=%016llx dyn=%016llx tot=%016llx\n"
+    )
+    pf_fmt_len, pf_fmt_lit = llvm_cstr(
+        f"POISON_MISMATCH memframe seed={seed:04d} a=%016llx b=%016llx diff=%016llx\n"
+    )
+    cn_fmt_len, cn_fmt_lit = llvm_cstr(
+        f"CANARY_CLOBBER memframe seed={seed:04d} code=%lld\n"
+    )
+    n_fr = len(frame_funcs)
+
+    ir = f"""; Seed {seed} - Large-Frame Offset Boundaries + 0..256B Memop Overlap-Canary Sweep
+target datalayout = "{DATA_LAYOUT}"
+target triple = "{TARGET_TRIPLE}"
+
+declare i32 @printf(ptr, ...)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture, ptr nocapture readonly, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+@.ok_fmt = private unnamed_addr constant [{ok_fmt_len} x i8] {ok_fmt_lit}, align 1
+@.pf_fmt = private unnamed_addr constant [{pf_fmt_len} x i8] {pf_fmt_lit}, align 1
+@.cn_fmt = private unnamed_addr constant [{cn_fmt_len} x i8] {cn_fmt_lit}, align 1
+@g_deltas = private unnamed_addr constant [10 x i64] [i64 1, i64 3, i64 7, i64 8, i64 15, i64 16, i64 31, i64 32, i64 63, i64 64], align 8
+@g_mis = private unnamed_addr constant [6 x i64] [i64 0, i64 1, i64 2, i64 3, i64 4, i64 7], align 8
+
+define internal i64 @hide_i64(i64 %x) noinline {{
+entry:
+  ret i64 %x
+}}
+
+; 72KB volatile stack poisoner (covers even 65552-byte frames!)
+define internal void @poison_stack_72k(i8 %pat) noinline {{
+entry:
+  %buf = alloca [73728 x i8], align 16
+  %p64 = zext i8 %pat to i64
+  %pat64 = mul i64 %p64, 72340172838076673
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  store volatile i64 %pat64, ptr %p, align 8
+  %inext = add i64 %i, 8
+  %done = icmp uge i64 %inext, 73728
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+
+define internal i64 @cold_frame_clobber(i64 %a, i64 %b) noinline {{
+entry:
+  %t0 = mul i64 %a, -4658895280553007687
+  %t1 = xor i64 %t0, %b
+  %t2 = lshr i64 %t1, 29
+  %t3 = xor i64 %t1, %t2
+  ret i64 %t3
+}}
+
+define internal void @fill_pattern(ptr %buf, i64 %len, i64 %tag) noinline {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %t0 = mul i64 %tag, 37
+  %t1 = mul i64 %i, 131
+  %t2 = add i64 %t0, %t1
+  %t3 = add i64 %t2, 17
+  %b = trunc i64 %t3 to i8
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  store i8 %b, ptr %p, align 1
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, %len
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+
+define internal i64 @fnv_bytes(ptr %buf, i64 %len) noinline {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %h = phi i64 [ -3750763034362895579, %entry ], [ %hnext, %loop ]
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  %b = load i8, ptr %p, align 1
+  %b64 = zext i8 %b to i64
+  %hx = xor i64 %h, %b64
+  %hnext = mul i64 %hx, 1099511628211
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, %len
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %hnext
+}}
+
+; Verifies EVERY guard byte outside [mod_start .. mod_start+mod_len) is untouched,
+; records error code into *err_out if ANY canary was clobbered, and hashes all 512 bytes!
+define internal i64 @check_canaries_and_hash(ptr %buf, i64 %tag, i64 %mod_start, i64 %mod_len, i64 %op_id, ptr %err_out) noinline {{
+entry:
+  %mod_end = add i64 %mod_start, %mod_len
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop_next ]
+  %h = phi i64 [ -3750763034362895579, %entry ], [ %hnext, %loop_next ]
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  %b = load i8, ptr %p, align 1
+  %b64 = zext i8 %b to i64
+  %hx = xor i64 %h, %b64
+  %hnext = mul i64 %hx, 1099511628211
+  %is_pre = icmp ult i64 %i, %mod_start
+  %is_post = icmp uge i64 %i, %mod_end
+  %is_guard = or i1 %is_pre, %is_post
+  br i1 %is_guard, label %check_guard, label %loop_next
+
+check_guard:
+  %t0 = mul i64 %tag, 37
+  %t1 = mul i64 %i, 131
+  %t2 = add i64 %t0, %t1
+  %t3 = add i64 %t2, 17
+  %exp = trunc i64 %t3 to i8
+  %clob = icmp ne i8 %b, %exp
+  br i1 %clob, label %rec_err, label %loop_next
+
+rec_err:
+  %e0 = mul i64 %op_id, 1000000
+  %e1 = mul i64 %mod_len, 1000
+  %e2 = add i64 %e0, %e1
+  %code = add i64 %e2, %i
+  store i64 %code, ptr %err_out, align 8
+  br label %loop_next
+
+loop_next:
+  %inext = add i64 %i, 1
+  %done = icmp uge i64 %inext, 512
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 %hnext
+}}
+
+; ---- Part A: 16 Large-Frame Boundary Functions (2 per AArch64 encoding boundary band) ----
+{chr(10).join(fn_ir for _, _, fn_ir in frame_funcs)}
+
+; ---- Part B: 0..256B Constant-Length memcpy Sweep (misaligned + canaries) ----
+define internal i64 @test_const_memcpy(i64 %seed, ptr %err_out) noinline {{
+entry:
+{chr(10).join(cp_lines)}
+}}
+
+; ---- Part C: 0..256B Constant-Length memset Sweep (zero/const/dynamic + canaries) ----
+define internal i64 @test_const_memset(i64 %seed, ptr %err_out) noinline {{
+entry:
+{chr(10).join(ms_lines)}
+}}
+
+; ---- Part D: 0..256B Constant-Length memmove Forward/Backward Overlap Sweep ----
+define internal i64 @test_const_memmove(i64 %seed, ptr %err_out) noinline {{
+entry:
+{chr(10).join(mv_lines)}
+}}
+
+; ---- Part E: Dynamic-Length 0..256B memcpy / memset / memmove Overlap Sweep ----
+define internal i64 @test_dynamic_memops(i64 %seed, ptr %err_out) noinline {{
+entry:
+  %src = alloca [512 x i8], align 16
+  %dst = alloca [512 x i8], align 16
+  call void @fill_pattern(ptr %src, i64 512, i64 %seed)
+  br label %loop
+
+loop:
+  %len = phi i64 [ 0, %entry ], [ %len_next, %loop ]
+  %acc = phi i64 [ %seed, %entry ], [ %acc_next, %loop ]
+  %m_idx = urem i64 %len, 6
+  %m_ptr = getelementptr inbounds [6 x i64], ptr @g_mis, i64 0, i64 %m_idx
+  %mis = load i64, ptr %m_ptr, align 8
+  %d_idx = urem i64 %len, 10
+  %d_ptr = getelementptr inbounds [10 x i64], ptr @g_deltas, i64 0, i64 %d_idx
+  %delta = load i64, ptr %d_ptr, align 8
+
+  ; Dynamic memcpy
+  %tag1 = add i64 %len, 1001
+  call void @fill_pattern(ptr %dst, i64 512, i64 %tag1)
+  %dstart = add i64 64, %mis
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %dstart
+  %sstart = add i64 64, %m_idx
+  %sp = getelementptr inbounds i8, ptr %src, i64 %sstart
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %dp, ptr align 1 %sp, i64 %len, i1 false)
+  %h1 = call i64 @check_canaries_and_hash(ptr %dst, i64 %tag1, i64 %dstart, i64 %len, i64 5, ptr %err_out)
+
+  ; Dynamic memset
+  %tag2 = add i64 %len, 2001
+  call void @fill_pattern(ptr %dst, i64 512, i64 %tag2)
+  %fval = trunc i64 %len to i8
+  call void @llvm.memset.p0.i64(ptr align 1 %dp, i8 %fval, i64 %len, i1 false)
+  %h2 = call i64 @check_canaries_and_hash(ptr %dst, i64 %tag2, i64 %dstart, i64 %len, i64 6, ptr %err_out)
+
+  ; Dynamic forward-overlap memmove (dst = src + delta)
+  %tag3 = add i64 %len, 3001
+  call void @fill_pattern(ptr %dst, i64 512, i64 %tag3)
+  %f_dst_off = add i64 %dstart, %delta
+  %f_dst = getelementptr inbounds i8, ptr %dst, i64 %f_dst_off
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %f_dst, ptr align 1 %dp, i64 %len, i1 false)
+  %h3 = call i64 @check_canaries_and_hash(ptr %dst, i64 %tag3, i64 %f_dst_off, i64 %len, i64 7, ptr %err_out)
+
+  ; Dynamic backward-overlap memmove (dst = src - delta)
+  %tag4 = add i64 %len, 4001
+  call void @fill_pattern(ptr %dst, i64 512, i64 %tag4)
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %dp, ptr align 1 %f_dst, i64 %len, i1 false)
+  %h4 = call i64 @check_canaries_and_hash(ptr %dst, i64 %tag4, i64 %dstart, i64 %len, i64 8, ptr %err_out)
+
+  %t0 = mul i64 %acc, 131
+  %t1 = xor i64 %t0, %h1
+  %t2 = xor i64 %t1, %h2
+  %t3 = mul i64 %t2, 31
+  %t4 = xor i64 %t3, %h3
+  %acc_next = xor i64 %t4, %h4
+  %len_next = add i64 %len, 1
+  %done = icmp ugt i64 %len_next, 256
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 %acc_next
+}}
+
+define i32 @main() {{
+entry:
+  %s0 = call i64 @hide_i64(i64 {seed_val})
+  %err = alloca i64, align 8
+  store i64 0, ptr %err, align 8
+
+  ; Pass A: 0x55 72KB stack poisoning before EVERY test
+{pass_a_ir}
+
+  ; Pass B: 0xAA 72KB stack poisoning before EVERY test
+{pass_b_ir}
+
+  ; Check canary clobber first
+  %ec = load i64, ptr %err, align 8
+  %has_cn = icmp ne i64 %ec, 0
+  br i1 %has_cn, label %canary_fail, label %check_poison
+
+canary_fail:
+  %pcn = call i32 (ptr, ...) @printf(ptr @.cn_fmt, i64 %ec)
+  ret i32 98
+
+check_poison:
+{chr(10).join(cmp_lines)}
+  %bad_p = icmp ne i64 {final_diff}, 0
+  br i1 %bad_p, label %poison_fail, label %ok
+
+poison_fail:
+  %ppf = call i32 (ptr, ...) @printf(ptr @.pf_fmt, i64 {tot_a}, i64 {tot_b}, i64 {final_diff})
+  ret i32 99
+
+ok:
+  %pok = call i32 (ptr, ...) @printf(ptr @.ok_fmt, i64 %pa_a{n_fr - 1}, i64 %pa_r{n_fr}, i64 %pa_r{n_fr + 1}, i64 %pa_r{n_fr + 2}, i64 %pa_r{n_fr + 3}, i64 {tot_a})
+  %rc64 = and i64 {tot_a}, 127
+  %rc = trunc i64 %rc64 to i32
+  ret i32 %rc
+}}
+"""
+    return ir
+
+
+# ============================================================================
+# Corpus Coverage Checker (`--check-corpus`)
+# ============================================================================
+
+_VEC_OP_RE = re.compile(
+    r"=\s*([a-z]+)\s+"
+    r"(?:(?:nsw|nuw|exact|inbounds|nneg|disjoint|fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)\s+)*"
+    r"((?:eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle|oeq|one|ogt|oge|olt|ole|ord|uno|ueq|une)\s+)?"
+    r"(<[^>]+>)"
+)
+_VEC_STORE_RE = re.compile(r"^\s*store\s+(?:volatile\s+)?(<[^>]+>)")
+_VEC_SELECT_SCALAR_RE = re.compile(r"=\s*select\s+(?:[a-z]+\s+)*(i1)\s+[^,]+,\s*(<[^>]+>)")
+_INTR_CALL_RE = re.compile(r"\bcall\s+[^@\n]*@(llvm\.[a-zA-Z0-9_.]+)\s*\(")
+_TO_TY_RE = re.compile(r"\bto\s+(<[^>]+>|[a-z][0-9a-z]*)")
+
+
+def _is_tracked_intrinsic(name: str) -> bool:
+    return (
+        ".v" in name
+        or ".neon." in name
+        or ".vector." in name
+        or ".crypto." in name
+        or name.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset."))
+    )
+
+
+def extract_ir_signatures(ir_text: str) -> Tuple[collections.Counter, collections.Counter]:
+    """Harvest all unique vector (op, type_sig) and vector/memory intrinsic signatures."""
+    vec_ops: collections.Counter = collections.Counter()
+    intrs: collections.Counter = collections.Counter()
+
+    for m in _INTR_CALL_RE.finditer(ir_text):
+        iname = m.group(1)
+        if _is_tracked_intrinsic(iname):
+            intrs[iname] += 1
+
+    for line in ir_text.splitlines():
+        if "<" not in line or " x " not in line or ">" not in line:
+            continue
+        ms = _VEC_STORE_RE.match(line)
+        if ms:
+            vec_ops[("store", ms.group(1))] += 1
+            continue
+        msel = _VEC_SELECT_SCALAR_RE.search(line)
+        if msel:
+            vec_ops[("select", f"i1 -> {msel.group(2)}")] += 1
+            continue
+        m = _VEC_OP_RE.search(line)
+        if not m:
+            continue
+        op = m.group(1)
+        if op in ("call", "getelementptr"):
+            continue
+        pred = (m.group(2) or "").strip()
+        ty = m.group(3)
+        if op in ("zext", "sext", "trunc", "bitcast", "sitofp", "uitofp", "fptosi", "fptoui", "fpext", "fptrunc"):
+            tm = _TO_TY_RE.search(line)
+            sig = f"{ty} -> {tm.group(1)}" if tm else ty
+        elif op == "shufflevector":
+            vecs = re.findall(r"<[^>]+>", line)
+            if len(vecs) >= 3:
+                sig = f"{vecs[0]} | {vecs[2]}"
+            else:
+                sig = ty
+        elif op == "select":
+            vecs = re.findall(r"<[^>]+>", line)
+            sig = f"{vecs[0]} -> {vecs[1]}" if len(vecs) >= 2 else ty
+        elif pred:
+            sig = f"{pred} {ty}"
+        else:
+            sig = ty
+        vec_ops[(op, sig)] += 1
+
+    return vec_ops, intrs
+
+
+def check_corpus_coverage(corpus_dir: Path) -> int:
+    ll_files = sorted(glob.glob(str(corpus_dir / "*" / "ir" / "*.ll")))
+    if not ll_files:
+        print(f"[check-corpus] No macro IR files found under {corpus_dir}/*/ir/*.ll")
+        return 0
+
+    corpus_ops: collections.Counter = collections.Counter()
+    corpus_intrs: collections.Counter = collections.Counter()
+    op_apps: Dict[Tuple[str, str], Set[str]] = collections.defaultdict(set)
+    intr_apps: Dict[str, Set[str]] = collections.defaultdict(set)
+    apps: Set[str] = set()
+
+    for fpath in ll_files:
+        app = Path(fpath).parent.parent.name
+        apps.add(app)
+        txt = Path(fpath).read_text(encoding="utf-8", errors="replace")
+        vops, intrs = extract_ir_signatures(txt)
+        corpus_ops.update(vops)
+        corpus_intrs.update(intrs)
+        for k in vops:
+            op_apps[k].add(app)
+        for k in intrs:
+            intr_apps[k].add(app)
+
+    # Harvest signatures exercised by `vector` + `memframe` modes (across 8 seeds)
+    fuzz_ops: collections.Counter = collections.Counter()
+    fuzz_intrs: collections.Counter = collections.Counter()
+    for sd in range(8):
+        for gen_txt in (gen_vector_program(sd), gen_memframe_program(sd)):
+            vops, intrs = extract_ir_signatures(gen_txt)
+            fuzz_ops.update(vops)
+            fuzz_intrs.update(intrs)
+
+    print(f"\n=== Macro-IR Corpus Coverage Check (`vector` + `memframe`) ===")
+    print(f"Corpus root : {corpus_dir}")
+    print(f"Apps ({len(apps)})    : {', '.join(sorted(apps))}")
+    print(f"IR files    : {len(ll_files)}")
+
+    op_covered = sum(1 for k in corpus_ops if k in fuzz_ops)
+    intr_covered = sum(1 for k in corpus_intrs if k in fuzz_intrs)
+    total_sigs = len(corpus_ops) + len(corpus_intrs)
+    total_cov = op_covered + intr_covered
+
+    print(f"\n--- Vector/Memory Intrinsics ({intr_covered}/{len(corpus_intrs)} covered) ---")
+    print(f"{'Status':8s} {'CorpusCnt':>9s} {'Intrinsic':40s} {'Apps'}")
+    print("-" * 80)
+    for k, cnt in corpus_intrs.most_common():
+        st = "COVERED" if k in fuzz_intrs else "MISSING"
+        alist = ",".join(sorted(intr_apps[k]))
+        print(f"{st:8s} {cnt:9d} {k:40s} {alist}")
+
+    print(f"\n--- Vector Operations ({op_covered}/{len(corpus_ops)} covered) ---")
+    print(f"{'Status':8s} {'CorpusCnt':>9s} {'Op':16s} {'Type Signature':34s} {'Apps'}")
+    print("-" * 92)
+    for (op, sig), cnt in corpus_ops.most_common():
+        st = "COVERED" if (op, sig) in fuzz_ops else "MISSING"
+        alist = ",".join(sorted(op_apps[(op, sig)]))
+        print(f"{st:8s} {cnt:9d} {op:16s} {sig:34s} {alist}")
+
+    pct = (100.0 * total_cov / total_sigs) if total_sigs else 100.0
+    print(
+        f"\nOverall Corpus Signature Coverage: {total_cov}/{total_sigs} ({pct:.1f}%) "
+        f"[ops={op_covered}/{len(corpus_ops)}, intrinsics={intr_covered}/{len(corpus_intrs)}]"
+    )
+    print(
+        f"Extra signatures exercised by vector+memframe beyond corpus: "
+        f"{len(set(fuzz_ops) - set(corpus_ops))} vector ops, "
+        f"{len(set(fuzz_intrs) - set(corpus_intrs))} intrinsics"
+    )
+    return 0
+
+
+def run_vector_seed(
+    seed: int,
+    oxozone: str,
+    clang: str,
+    timeout: float,
+    repro_root: Path,
+    keep_temp: bool,
+) -> SeedOutcome:
+    t0 = time.monotonic()
+    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-vector-{seed}-")
+    ir_src = gen_vector_program(seed)
+    ll_path = os.path.join(td, f"seed_{seed}.ll")
+    Path(ll_path).write_text(ir_src, encoding="utf-8")
+    saved_files = {f"seed_{seed}.ll": ir_src}
+
+    def fail(stage: str, detail: str) -> SeedOutcome:
+        rdir = save_repro(repro_root, "vector", seed, saved_files, stage, detail)
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("vector", seed, False, stage, detail, time.monotonic() - t0, rdir)
+
+    try:
+        # Oracle: clang -O3
+        oracle_exe = os.path.join(td, "oracle_exe")
+        r_ora = run_cmd([
+            clang, "-O3", "-mcpu=apple-m1", f"--target={CLANG_TARGET}",
+            "-Wno-override-module", ll_path, "-o", oracle_exe,
+        ], timeout)
+        if not r_ora.ok:
+            return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
+
+        # Candidate O0: oxozone -O0 -c + oxozone direct ld
+        cand_o0_o = os.path.join(td, "cand_o0.o")
+        cand_o0_exe = os.path.join(td, "cand_o0_exe")
+        r_o0_c = run_cmd([oxozone, "-O0", "-c", ll_path, "-o", cand_o0_o], timeout)
+        if not r_o0_c.ok:
+            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 -c", r_o0_c))
+        r_o0_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o0_o, "-o", cand_o0_exe], timeout)
+        if not r_o0_l.ok:
+            return fail("oxozone_O0_ld", _format_cmd_err("oxozone direct ld (-O0)", r_o0_l))
+
+        # Candidate O3: oxozone -O3 -c + oxozone direct ld
+        cand_o3_o = os.path.join(td, "cand_o3.o")
+        cand_o3_exe = os.path.join(td, "cand_o3_exe")
+        r_o3_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_o3_o], timeout)
+        if not r_o3_c.ok:
+            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 -c", r_o3_c))
+        r_o3_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o3_o, "-o", cand_o3_exe], timeout)
+        if not r_o3_l.ok:
+            return fail("oxozone_O3_ld", _format_cmd_err("oxozone direct ld (-O3)", r_o3_l))
+
+        # Candidate Direct-Exe: oxozone --batch -O3 --lto off --direct-exe + codesign
+        cand_de_exe = os.path.join(td, "cand_de_exe")
+        r_de = run_cmd([
+            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            ll_path, "-o", cand_de_exe,
+        ], timeout)
+        if not r_de.ok:
+            return fail("oxozone_direct_exe", _format_cmd_err("oxozone --direct-exe", r_de))
+        if "direct-exe fallback" in r_de.stderr:
+            return fail("direct_exe_fallback", _format_cmd_err("unexpected direct-exe fallback", r_de))
+        r_cs = verify_codesign(cand_de_exe, timeout)
+        if not r_cs.ok:
+            return fail("codesign_direct_exe", _format_cmd_err("codesign --verify --strict", r_cs))
+
+        # Execute Oracle, O0, O3, Direct-Exe
+        e_ora = run_exe(oracle_exe, timeout)
+        if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout:
+            return fail("oracle_exec_or_poison", _format_cmd_err("oracle exec", e_ora))
+
+        for label, stg_pfx, exe_p in [
+            ("oxozone -O0", "O0", cand_o0_exe),
+            ("oxozone -O3", "O3", cand_o3_exe),
+            ("oxozone -O3 --direct-exe", "direct_exe", cand_de_exe),
+        ]:
+            ev = run_exe(exe_p, timeout)
+            if "POISON_MISMATCH" in ev.stdout:
+                return fail(f"poison_mismatch_{stg_pfx}", _format_diff(f"{label} (0x55 vs 0xAA stack poison)", e_ora, ev))
+            if ev.timed_out or ev.returncode != e_ora.returncode or ev.stdout != e_ora.stdout:
+                return fail(f"parity_{stg_pfx}", _format_diff(label, e_ora, ev))
+
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("vector", seed, True, elapsed_s=time.monotonic() - t0)
+    except Exception as ex:
+        return fail("harness_exception", f"{type(ex).__name__}: {ex}")
+
+
+def run_memframe_seed(
+    seed: int,
+    oxozone: str,
+    clang: str,
+    timeout: float,
+    repro_root: Path,
+    keep_temp: bool,
+) -> SeedOutcome:
+    t0 = time.monotonic()
+    td = tempfile.mkdtemp(prefix=f"ozo-fuzz-memframe-{seed}-")
+    ir_src = gen_memframe_program(seed)
+    ll_path = os.path.join(td, f"seed_{seed}.ll")
+    Path(ll_path).write_text(ir_src, encoding="utf-8")
+    saved_files = {f"seed_{seed}.ll": ir_src}
+
+    def fail(stage: str, detail: str) -> SeedOutcome:
+        rdir = save_repro(repro_root, "memframe", seed, saved_files, stage, detail)
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("memframe", seed, False, stage, detail, time.monotonic() - t0, rdir)
+
+    try:
+        # Oracle: clang -O3
+        oracle_exe = os.path.join(td, "oracle_exe")
+        r_ora = run_cmd([
+            clang, "-O3", "-mcpu=apple-m1", f"--target={CLANG_TARGET}",
+            "-Wno-override-module", ll_path, "-o", oracle_exe,
+        ], timeout)
+        if not r_ora.ok:
+            return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
+
+        # Candidate O0: oxozone -O0 -c + oxozone direct ld
+        cand_o0_o = os.path.join(td, "cand_o0.o")
+        cand_o0_exe = os.path.join(td, "cand_o0_exe")
+        r_o0_c = run_cmd([oxozone, "-O0", "-c", ll_path, "-o", cand_o0_o], timeout)
+        if not r_o0_c.ok:
+            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 -c", r_o0_c))
+        r_o0_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o0_o, "-o", cand_o0_exe], timeout)
+        if not r_o0_l.ok:
+            return fail("oxozone_O0_ld", _format_cmd_err("oxozone direct ld (-O0)", r_o0_l))
+
+        # Candidate O3: oxozone -O3 -c + oxozone direct ld
+        cand_o3_o = os.path.join(td, "cand_o3.o")
+        cand_o3_exe = os.path.join(td, "cand_o3_exe")
+        r_o3_c = run_cmd([oxozone, "-O3", "-c", ll_path, "-o", cand_o3_o], timeout)
+        if not r_o3_c.ok:
+            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 -c", r_o3_c))
+        r_o3_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o3_o, "-o", cand_o3_exe], timeout)
+        if not r_o3_l.ok:
+            return fail("oxozone_O3_ld", _format_cmd_err("oxozone direct ld (-O3)", r_o3_l))
+
+        # Candidate Direct-Exe: oxozone --batch -O3 --lto off --direct-exe + codesign
+        cand_de_exe = os.path.join(td, "cand_de_exe")
+        r_de = run_cmd([
+            oxozone, "--batch", "-O3", "--lto", "off", "--direct-exe", "--time",
+            ll_path, "-o", cand_de_exe,
+        ], timeout)
+        if not r_de.ok:
+            return fail("oxozone_direct_exe", _format_cmd_err("oxozone --direct-exe", r_de))
+        if "direct-exe fallback" in r_de.stderr:
+            return fail("direct_exe_fallback", _format_cmd_err("unexpected direct-exe fallback", r_de))
+        r_cs = verify_codesign(cand_de_exe, timeout)
+        if not r_cs.ok:
+            return fail("codesign_direct_exe", _format_cmd_err("codesign --verify --strict", r_cs))
+
+        # Execute Oracle, O0, O3, Direct-Exe
+        e_ora = run_exe(oracle_exe, timeout)
+        if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout or "CANARY_CLOBBER" in e_ora.stdout:
+            return fail("oracle_exec_err", _format_cmd_err("oracle exec", e_ora))
+
+        for label, stg_pfx, exe_p in [
+            ("oxozone -O0", "O0", cand_o0_exe),
+            ("oxozone -O3", "O3", cand_o3_exe),
+            ("oxozone -O3 --direct-exe", "direct_exe", cand_de_exe),
+        ]:
+            ev = run_exe(exe_p, timeout)
+            if "CANARY_CLOBBER" in ev.stdout:
+                return fail(f"canary_clobber_{stg_pfx}", _format_diff(f"{label} (out-of-bounds canary write)", e_ora, ev))
+            if "POISON_MISMATCH" in ev.stdout:
+                return fail(f"poison_mismatch_{stg_pfx}", _format_diff(f"{label} (0x55 vs 0xAA stack poison)", e_ora, ev))
+            if ev.timed_out or ev.returncode != e_ora.returncode or ev.stdout != e_ora.stdout:
+                return fail(f"parity_{stg_pfx}", _format_diff(label, e_ora, ev))
+
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("memframe", seed, True, elapsed_s=time.monotonic() - t0)
+    except Exception as ex:
+        return fail("harness_exception", f"{type(ex).__name__}: {ex}")
+
+
+ALL_MODES = ["c99", "ir", "lto", "vector", "memframe"]
+MODE_ALIASES = {
+    "c": "c99",
+    "c99": "c99",
+    "ir": "ir",
+    "thinlto": "lto",
+    "lto": "lto",
+    "vector": "vector",
+    "memframe": "memframe",
+}
+
+
+def parse_modes(raw: str) -> List[str]:
+    out: List[str] = []
+    for tok in raw.split(","):
+        tok = tok.strip().lower()
+        if not tok:
+            continue
+        if tok == "all":
+            for m in ALL_MODES:
+                if m not in out:
+                    out.append(m)
+        elif tok in MODE_ALIASES:
+            canon = MODE_ALIASES[tok]
+            if canon not in out:
+                out.append(canon)
+        else:
+            raise ValueError(f"unknown mode '{tok}' (valid: all, c99/c, ir, lto/thinlto, vector, memframe)")
+    return out or list(ALL_MODES)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Oxozone Differential Fuzzer")
     parser.add_argument("--oxozone", default="/tmp/oxozone", help="Path to oxozone binary")
     parser.add_argument("--clang", default=shutil.which("clang") or "clang", help="Path to clang")
-    parser.add_argument("--suite", choices=["all", "c", "ir", "thinlto"], default="all", help="Generator suite to run")
-    parser.add_argument("--seeds", type=int, default=60, help="Number of seeds per suite (0..seeds-1)")
+    parser.add_argument(
+        "--modes", default=None,
+        help="Comma-separated modes to run (default: all -> c99,ir,lto,vector,memframe)",
+    )
+    parser.add_argument(
+        "--suite", default=None,
+        help="Backward-compatible alias for --modes (all, c/c99, ir, thinlto/lto, vector, memframe)",
+    )
+    parser.add_argument("--seeds", type=int, default=60, help="Number of seeds per mode (0..seeds-1)")
     parser.add_argument("--seed", type=int, default=None, help="Run a single specific seed")
     parser.add_argument("--jobs", type=int, default=8, help="Parallel worker count")
     parser.add_argument("--timeout", type=float, default=20.0, help="Per-command timeout in seconds")
@@ -2524,35 +4878,63 @@ def main() -> int:
         default=str(Path(__file__).resolve().parent / "repro"),
         help="Directory to save failing reproducers",
     )
+    parser.add_argument(
+        "--check-corpus", action="store_true",
+        help="Scan bench/.cache/macro_ir/*/ir/*.ll and print vector/intrinsic coverage summary",
+    )
+    parser.add_argument(
+        "--corpus-dir",
+        default=str(Path(__file__).resolve().parent.parent / "bench" / ".cache" / "macro_ir"),
+        help="Path to macro_ir cache directory for --check-corpus",
+    )
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary working directories")
     parser.add_argument("--verbose", action="store_true", help="Print per-seed status")
     args = parser.parse_args()
+
+    if args.check_corpus:
+        check_corpus_coverage(Path(args.corpus_dir))
+        if args.modes is None and args.suite is None:
+            return 0
+
+    raw_modes = args.modes if args.modes is not None else (args.suite if args.suite is not None else "all")
+    try:
+        suites = parse_modes(raw_modes)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
     if not os.path.isfile(args.oxozone) or not os.access(args.oxozone, os.X_OK):
         print(f"error: oxozone binary not found or not executable: {args.oxozone}", file=sys.stderr)
         return 2
 
-    suites = ["c", "ir", "thinlto"] if args.suite == "all" else [args.suite]
     seed_list = [args.seed] if args.seed is not None else list(range(args.seeds))
     repro_root = Path(args.repro_dir)
 
     tasks: List[Tuple[str, int]] = [(s, sd) for s in suites for sd in seed_list]
     total = len(tasks)
     print(
-        f"Oxozone Differential Fuzzer: oxozone={args.oxozone} suites={','.join(suites)} "
-        f"seeds={len(seed_list)}/suite total={total} jobs={args.jobs}"
+        f"Oxozone Differential Fuzzer: oxozone={args.oxozone} modes={','.join(suites)} "
+        f"seeds={len(seed_list)}/mode total={total} jobs={args.jobs}"
     )
 
     def _run_one(item: Tuple[str, int]) -> SeedOutcome:
         suite, sd = item
-        if suite == "c":
-            return run_c_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+        if suite == "c99":
+            res = run_c_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+            res.suite = "c99"
+            return res
         elif suite == "ir":
             return run_ir_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
-        else:
-            return run_thinlto_seed(
+        elif suite == "lto":
+            res = run_thinlto_seed(
                 sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp, args.determinism_every
             )
+            res.suite = "lto"
+            return res
+        elif suite == "vector":
+            return run_vector_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
+        else:
+            return run_memframe_seed(sd, args.oxozone, args.clang, args.timeout, repro_root, args.keep_temp)
 
     t_start = time.monotonic()
     outcomes: List[SeedOutcome] = []
@@ -2565,15 +4947,15 @@ def main() -> int:
             done += 1
             if not res.passed:
                 print(
-                    f"[FAIL] {res.suite:7s} seed={res.seed:4d} stage={res.failure_stage} "
+                    f"[FAIL] {res.suite:8s} seed={res.seed:4d} stage={res.failure_stage} "
                     f"repro={res.repro_dir} ({res.elapsed_s:.2f}s)"
                 )
             elif args.verbose or (done % 20 == 0) or done == total:
-                print(f"[{done:3d}/{total:3d}] {res.suite:7s} seed={res.seed:4d} PASS ({res.elapsed_s:.2f}s)")
+                print(f"[{done:3d}/{total:3d}] {res.suite:8s} seed={res.seed:4d} PASS ({res.elapsed_s:.2f}s)")
 
     elapsed = time.monotonic() - t_start
     print("\n=== Differential Fuzzing Summary ===")
-    print(f"{'Suite':10s} {'Passed':>8s} {'Failed':>8s} {'Total':>8s} {'Avg(s)':>8s}")
+    print(f"{'Mode':10s} {'Passed':>8s} {'Failed':>8s} {'Total':>8s} {'Avg(s)':>8s}")
     print("-" * 46)
     total_fail = 0
     for s in suites:

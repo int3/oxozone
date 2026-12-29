@@ -171,13 +171,6 @@ priv fn emit_ins_s_from_gpr(mut cb: CodeBuf, vd: u8, idx: u8, rn: u8) {
     codebuf_emit32(mut cb, 0x4E00_1C00 | (imm5 << 16) | (r5(rn) << 5) | r5(vd))
 }
 
-/// `MOVI Vd.16B, #imm8` (broadcast 8-bit constant into all 16 bytes)
-priv fn emit_movi_v16b(mut cb: CodeBuf, vd: u8, imm8: u8) {
-    let abc = ((imm8 >> 5) & 7).to_u32()
-    let defgh = (imm8 & 31).to_u32()
-    codebuf_emit32(mut cb, 0x4F00_E400 | (abc << 16) | (defgh << 5) | r5(vd))
-}
-
 /// `STP Dt1, Dt2, [Rn, #byte_off]` (64-bit FP pair store, `byte_off` in -512..504, multiple of 8)
 priv fn emit_stp_d_off(mut cb: CodeBuf, dt1: u8, dt2: u8, rn: u8, byte_off: i16) {
     let imm7 = (byte_off >> 3).to_u32() & 0x7F
@@ -747,6 +740,7 @@ priv struct FuncAlloc {
     call_save_gpr_mask: Vec<u32>  // bit r (0..=15) => save/restore Xr
     call_save_fpr_mask: Vec<u32>  // bit r (0..=7, 16..=27) => save/restore Dr (64-bit)
     call_save_v128_mask: Vec<u32> // bit r (0..=7, 16..=27) => save/restore Qr (128-bit)
+    dyn_vec_sp_off: i64           // 16B-aligned scratch SP offset for dynamic VInsert/VExtract (-1 if unused)
     frame_size: u64               // 16-byte aligned total frame bytes (0 for frameless leaf)
     fp_lr_sp_off: u64             // positive SP offset where (FP, LR) is saved when save_fp_lr
     out_arg_size: u64
@@ -1837,6 +1831,16 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     always_remat[idx] = true
                     locs[idx] = loc_remat(idx.to_u32())
                 }
+            } else if op == Op.VConst && f.tys[idx] == Ty.V128 {
+                let vi = f.arg0[idx].to_u64()
+                if vconst128_is_movi(f.vconsts[vi], f.vconsts[vi + 1]) {
+                    if max_loop_depth[idx] > 0 || use_count[idx] > 1 {
+                        remat_fallback[idx] = true
+                    } else {
+                        always_remat[idx] = true
+                        locs[idx] = loc_remat(idx.to_u32())
+                    }
+                }
             }
         }
     }
@@ -2138,11 +2142,12 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     }
                 }
             } else if op == Op.VShuffle && f.tys[idx] == Ty.V128 {
-                // Fuse single-use same-block `VInsert(any, scalar_f64/f32, 0)` into all-zero `VShuffle` splat -> `DUP.2D`/`DUP.4S`!
+                // Fuse single-use same-block `VInsert(any, scalar, 0)` into all-zero `VShuffle` splat ->
+                // 1-inst `DUP.2D`/`DUP.4S` (FP) or `DUP.16B/8H/4S/2D Vd, Wn/Xn` (int)!
                 let ax = f.aux[idx].to_u64()
                 let mlen = f.aux_pool[ax].to_u64()
                 let eb = f.aux_pool[ax + 1]
-                if mlen > 0 && (eb == 32 || eb == 64) {
+                if mlen > 0 && (eb == 8 || eb == 16 || eb == 32 || eb == 64) {
                     let all_zero = for k in 0..mlen {
                         let mv = f.aux_pool[ax + 2 + k]
                         if mv != 0 && mv != INVALID_ID {
@@ -2159,7 +2164,13 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                         let elem_ty = f.tys[f.arg1[ins_id].to_u64()]
                         let lane_is_zero = f.ops[lane_id] == Op.Const && f.consts[f.arg0[lane_id].to_u64()] == 0
                         let fp_match = (eb == 64 && ieb == 64 && elem_ty == Ty.F64) || (eb == 32 && ieb == 32 && elem_ty == Ty.F32)
-                        if lane_is_zero && fp_match {
+                        let int_match = ieb == eb && (
+                            (eb == 8 && (elem_ty == Ty.I8 || elem_ty == Ty.Bool))
+                            || (eb == 16 && elem_ty == Ty.I16)
+                            || (eb == 32 && elem_ty == Ty.I32)
+                            || (eb == 64 && (elem_ty == Ty.I64 || elem_ty == Ty.Ptr))
+                        )
+                        if lane_is_zero && (fp_match || int_match) {
                             fused_skip[ins_id] = true
                             has_fused_child[idx] = true
                         }
@@ -3456,10 +3467,14 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         let split_cost = iv.call_cross_weight * 2
         let can_split_call = !has_returns_twice && iv.crosses_call && split_cost < iv.weight
 
-        // V128 crossing a HOT call (not profitable to split) MUST spill (AAPCS64 only preserves D8..D15, not Q8..Q15!)
+        // V128 crossing a HOT call (not profitable to split) MUST spill (or remat if cheap MOVI VConst!)
         if iv.crosses_call && iv.ty == Ty.V128 && !can_split_call {
-            locs[iid] = loc_spill(0)
-            spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: 2 })
+            if iv.remat_fallback {
+                locs[iid] = loc_remat(iv.inst)
+            } else {
+                locs[iid] = loc_spill(0)
+                spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: 2 })
+            }
             continue
         }
 
@@ -3542,6 +3557,9 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 used_callee_fpr_mask = used_callee_fpr_mask | (1u32 << chosen.to_u32())
             }
             fpr_active.push(iv)
+        } else if iv.remat_fallback {
+            // Never spill or evict for a rematerializable MOVI VConst!
+            locs[iid] = loc_remat(iv.inst)
         } else {
             let free_split_r: u8 = 255
             if can_split_call {
@@ -3632,9 +3650,13 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ai in 0..fpr_active.len() {
                     let a = fpr_active[ai]
                     if locs[a.inst.to_u64()].reg == best_r {
-                        let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
-                        locs[a.inst.to_u64()] = loc_spill(0)
-                        spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                        if a.remat_fallback {
+                            locs[a.inst.to_u64()] = loc_remat(a.inst)
+                        } else {
+                            let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
+                            locs[a.inst.to_u64()] = loc_spill(0)
+                            spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                        }
                     } else {
                         fpr_active[awi2] = a
                         awi2 += 1
@@ -3647,9 +3669,13 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ii in 0..fpr_inactive.len() {
                     let a = fpr_inactive[ii]
                     if locs[a.inst.to_u64()].reg == best_r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
-                        let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
-                        locs[a.inst.to_u64()] = loc_spill(0)
-                        spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                        if a.remat_fallback {
+                            locs[a.inst.to_u64()] = loc_remat(a.inst)
+                        } else {
+                            let vsc: u8 = if a.ty == Ty.V128 { 2 } else { 1 }
+                            locs[a.inst.to_u64()] = loc_spill(0)
+                            spill_items.push(SpillItem { inst: a.inst, start: a.start, end: a.end, size_cls: vsc })
+                        }
                     } else {
                         fpr_inactive[iwi2] = a
                         iwi2 += 1
@@ -3870,6 +3896,37 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         sp_cursor += sz
     }
 
+    // 8b2. Reserve a 16B scratch slot ONLY when the function has a dynamic (non-constant) VExtract/VInsert
+    let has_dyn_vindex = false
+    for ri in 0..rpo.len() {
+        let b = f.blocks[rpo[ri].to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if fused_skip[idx] || locs[idx].kind == LOC_NONE { continue }
+            let op = f.ops[idx]
+            if op == Op.VExtract && f.tys[f.arg0[idx].to_u64()] == Ty.V128 {
+                if f.ops[f.arg1[idx].to_u64()] != Op.Const {
+                    has_dyn_vindex = true
+                    break
+                }
+            } else if op == Op.VInsert && f.tys[idx] == Ty.V128 {
+                let lane_id = f.aux_pool[f.aux[idx].to_u64()].to_u64()
+                if f.ops[lane_id] != Op.Const {
+                    has_dyn_vindex = true
+                    break
+                }
+            }
+        }
+        if has_dyn_vindex { break }
+    }
+    let dyn_vec_sp_off: i64 = -1
+    if has_dyn_vindex {
+        sp_cursor = align_up_u64(sp_cursor, 16)
+        dyn_vec_sp_off = sp_cursor.to_i64()
+        sp_cursor += 16
+    }
+
     // 8c. Callee-saved GPRs and FPRs (8-byte slots, 16-byte aligned blocks)
     sp_cursor = align_up_u64(sp_cursor, 16)
     let callee_gpr_sp_off: Vec<i64> = []
@@ -3911,6 +3968,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         call_save_gpr_mask: call_save_gpr_mask
         call_save_fpr_mask: call_save_fpr_mask
         call_save_v128_mask: call_save_v128_mask
+        dyn_vec_sp_off: dyn_vec_sp_off
         frame_size: frame_size
         fp_lr_sp_off: fp_lr_sp_off
         out_arg_size: max_out_arg_size
@@ -4009,6 +4067,18 @@ priv fn emit_single_move(mut cb: CodeBuf, f: Func, alloc: FuncAlloc, dst: ValLoc
         }
     } else if cls == CLASS_FPR {
         let mty = if ty == Ty.V128 { Ty.V128 } else { Ty.F64 }
+        if src.kind == LOC_REMAT {
+            let vid = src.sp_off.to_u32()
+            assert f.ops[vid.to_u64()] == Op.VConst
+            let vi = f.arg0[vid.to_u64()].to_u64()
+            if dst.kind == LOC_REG {
+                emit_load_vconst128(mut cb, dst.reg, f.vconsts[vi], f.vconsts[vi + 1])
+            } else if dst.kind == LOC_SPILL {
+                emit_load_vconst128(mut cb, VSCRATCH1, f.vconsts[vi], f.vconsts[vi + 1])
+                emit_store_mem(mut cb, mty, VSCRATCH1, SP, dst.sp_off, SCRATCH0)
+            }
+            return
+        }
         if dst.kind == LOC_REG && src.kind == LOC_REG {
             if ty == Ty.V128 {
                 emit_mov_v128(mut cb, dst.reg, src.reg)
@@ -4231,6 +4301,11 @@ priv fn get_fpr_with_tmp(mut cb: CodeBuf, f: Func, alloc: FuncAlloc, val: u32, s
     let loc = alloc.locs[val.to_u64()]
     if loc.kind == LOC_REG {
         loc.reg
+    } else if loc.kind == LOC_REMAT {
+        assert f.ops[val.to_u64()] == Op.VConst
+        let vi = f.arg0[val.to_u64()].to_u64()
+        emit_load_vconst128(mut cb, scratch, f.vconsts[vi], f.vconsts[vi + 1])
+        scratch
     } else if loc.kind == LOC_SPILL {
         let mty = if f.tys[val.to_u64()] == Ty.V128 { Ty.V128 } else { Ty.F64 }
         emit_load_mem(mut cb, mty, scratch, SP, loc.sp_off, gpr_tmp)
@@ -4740,15 +4815,72 @@ priv fn emit_tls_addr_into(mut ec: EmitCtx, rd: u8, sym_name: str) {
     }
 }
 
+/// True iff 128-bit constant `(w0, w1)` can be materialized in 1 single NEON `MOVI` instruction.
+priv fn vconst128_is_movi(w0: u64, w1: u64) -> bool {
+    if w0 != w1 { return false }
+    if w0 == 0 { return true }
+    let b = w0 & 0xFF
+    if w0 == b.wrapping_mul(0x0101_0101_0101_0101) { return true }
+    let h = w0 & 0xFFFF
+    if w0 == h.wrapping_mul(0x0001_0001_0001_0001) {
+        if (h & 0xFF00) == 0 || (h & 0x00FF) == 0 { return true }
+    }
+    let s = w0 & 0xFFFF_FFFF
+    if w0 == (s | (s << 32)) {
+        if (s & 0xFFFF_FF00) == 0 || (s & 0xFFFF_00FF) == 0
+            || (s & 0xFF00_FFFF) == 0 || (s & 0x00FF_FFFF) == 0 {
+            return true
+        }
+    }
+    false
+}
+
 /// Emit a 128-bit constant (two 64-bit little-endian words) into vector register `vd`.
 priv fn emit_load_vconst128(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64) {
-    if w0 == 0 && w1 == 0 {
-        emit_eor_v16b(mut cb, vd, vd, vd)
+    if w0 == w1 {
+        if w0 == 0 {
+            emit_movi_v2d_zero(mut cb, vd)
+            return
+        }
+        let b = w0 & 0xFF
+        if w0 == b.wrapping_mul(0x0101_0101_0101_0101) {
+            emit_movi_v16b(mut cb, vd, b.to_u8())
+            return
+        }
+        let h = w0 & 0xFFFF
+        if w0 == h.wrapping_mul(0x0001_0001_0001_0001) {
+            if (h & 0xFF00) == 0 {
+                emit_movi_v8h(mut cb, vd, (h & 0xFF).to_u8(), 0)
+                return
+            } else if (h & 0x00FF) == 0 {
+                emit_movi_v8h(mut cb, vd, ((h >> 8) & 0xFF).to_u8(), 8)
+                return
+            }
+        }
+        let s = w0 & 0xFFFF_FFFF
+        if w0 == (s | (s << 32)) {
+            if (s & 0xFFFF_FF00) == 0 {
+                emit_movi_v4s_shift(mut cb, vd, (s & 0xFF).to_u8(), 0)
+                return
+            } else if (s & 0xFFFF_00FF) == 0 {
+                emit_movi_v4s_shift(mut cb, vd, ((s >> 8) & 0xFF).to_u8(), 8)
+                return
+            } else if (s & 0xFF00_FFFF) == 0 {
+                emit_movi_v4s_shift(mut cb, vd, ((s >> 16) & 0xFF).to_u8(), 16)
+                return
+            } else if (s & 0x00FF_FFFF) == 0 {
+                emit_movi_v4s_shift(mut cb, vd, ((s >> 24) & 0xFF).to_u8(), 24)
+                return
+            }
+        }
+        // Repeating 64-bit word (e.g. bitmask 0x8040_2010_0804_0201): load once + DUP.2D!
+        emit_mov_imm64_smart(mut cb, SCRATCH0, w0)
+        emit_dup_v2d(mut cb, vd, SCRATCH0)
         return
     }
-    emit_mov_imm64(mut cb, SCRATCH0, w0)
+    emit_mov_imm64_smart(mut cb, SCRATCH0, w0)
     emit_ins_x_from_gpr(mut cb, vd, 0, SCRATCH0)
-    emit_mov_imm64(mut cb, SCRATCH0, w1)
+    emit_mov_imm64_smart(mut cb, SCRATCH0, w1)
     emit_ins_x_from_gpr(mut cb, vd, 1, SCRATCH0)
 }
 
@@ -4770,6 +4902,92 @@ priv fn emit_vec_icmp_128(mut cb: CodeBuf, vd: u8, vn: u8, vm: u8, elem_bits: u3
         ICmpPred.Sgt => emit_cmgt_vec(mut cb, sc, vd, vn, vm)
         ICmpPred.Sle => emit_cmge_vec(mut cb, sc, vd, vm, vn)
         ICmpPred.Slt => emit_cmgt_vec(mut cb, sc, vd, vm, vn)
+    }
+}
+
+/// Emit one 128-bit floating-point vector comparison `(vn, vm) -> vd` (`4x f32` or `2x f64`).
+/// Output lanes are all-1s (`0xFFFF_FFFF` / `0xFFFF_FFFF_FFFF_FFFF`) when true and `0` when false.
+priv fn emit_vec_fcmp_128(mut cb: CodeBuf, vd: u8, vn: u8, vm: u8, is_f32: bool, pred: FCmpPred) {
+    match pred {
+        FCmpPred.False => emit_movi_v2d_zero(mut cb, vd)
+        FCmpPred.True => emit_movi_v16b(mut cb, vd, 0xFF)
+        FCmpPred.Oeq => {
+            if is_f32 { emit_fcmeq_v4s(mut cb, vd, vn, vm) } else { emit_fcmeq_v2d(mut cb, vd, vn, vm) }
+        }
+        FCmpPred.Ogt => {
+            if is_f32 { emit_fcmgt_v4s(mut cb, vd, vn, vm) } else { emit_fcmgt_v2d(mut cb, vd, vn, vm) }
+        }
+        FCmpPred.Oge => {
+            if is_f32 { emit_fcmge_v4s(mut cb, vd, vn, vm) } else { emit_fcmge_v2d(mut cb, vd, vn, vm) }
+        }
+        FCmpPred.Olt => {
+            if is_f32 { emit_fcmgt_v4s(mut cb, vd, vm, vn) } else { emit_fcmgt_v2d(mut cb, vd, vm, vn) }
+        }
+        FCmpPred.Ole => {
+            if is_f32 { emit_fcmge_v4s(mut cb, vd, vm, vn) } else { emit_fcmge_v2d(mut cb, vd, vm, vn) }
+        }
+        FCmpPred.One => {
+            if is_f32 {
+                emit_fcmgt_v4s(mut cb, VSCRATCH2, vn, vm)
+                emit_fcmgt_v4s(mut cb, VSCRATCH3, vm, vn)
+            } else {
+                emit_fcmgt_v2d(mut cb, VSCRATCH2, vn, vm)
+                emit_fcmgt_v2d(mut cb, VSCRATCH3, vm, vn)
+            }
+            emit_orr_v16b(mut cb, vd, VSCRATCH2, VSCRATCH3)
+        }
+        FCmpPred.Ord => {
+            if is_f32 {
+                emit_fcmeq_v4s(mut cb, VSCRATCH2, vn, vn)
+                emit_fcmeq_v4s(mut cb, VSCRATCH3, vm, vm)
+            } else {
+                emit_fcmeq_v2d(mut cb, VSCRATCH2, vn, vn)
+                emit_fcmeq_v2d(mut cb, VSCRATCH3, vm, vm)
+            }
+            emit_and_v16b(mut cb, vd, VSCRATCH2, VSCRATCH3)
+        }
+        FCmpPred.Uno => {
+            if is_f32 {
+                emit_fcmeq_v4s(mut cb, VSCRATCH2, vn, vn)
+                emit_fcmeq_v4s(mut cb, VSCRATCH3, vm, vm)
+            } else {
+                emit_fcmeq_v2d(mut cb, VSCRATCH2, vn, vn)
+                emit_fcmeq_v2d(mut cb, VSCRATCH3, vm, vm)
+            }
+            emit_and_v16b(mut cb, vd, VSCRATCH2, VSCRATCH3)
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Ueq => {
+            if is_f32 {
+                emit_fcmgt_v4s(mut cb, VSCRATCH2, vn, vm)
+                emit_fcmgt_v4s(mut cb, VSCRATCH3, vm, vn)
+            } else {
+                emit_fcmgt_v2d(mut cb, VSCRATCH2, vn, vm)
+                emit_fcmgt_v2d(mut cb, VSCRATCH3, vm, vn)
+            }
+            emit_orr_v16b(mut cb, vd, VSCRATCH2, VSCRATCH3)
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Ugt => {
+            if is_f32 { emit_fcmge_v4s(mut cb, vd, vm, vn) } else { emit_fcmge_v2d(mut cb, vd, vm, vn) }
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Uge => {
+            if is_f32 { emit_fcmgt_v4s(mut cb, vd, vm, vn) } else { emit_fcmgt_v2d(mut cb, vd, vm, vn) }
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Ult => {
+            if is_f32 { emit_fcmge_v4s(mut cb, vd, vn, vm) } else { emit_fcmge_v2d(mut cb, vd, vn, vm) }
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Ule => {
+            if is_f32 { emit_fcmgt_v4s(mut cb, vd, vn, vm) } else { emit_fcmgt_v2d(mut cb, vd, vn, vm) }
+            emit_not_v16b(mut cb, vd, vd)
+        }
+        FCmpPred.Une => {
+            if is_f32 { emit_fcmeq_v4s(mut cb, vd, vn, vm) } else { emit_fcmeq_v2d(mut cb, vd, vn, vm) }
+            emit_not_v16b(mut cb, vd, vd)
+        }
     }
 }
 
@@ -6037,6 +6255,16 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
             emit_pmull_1q(mut ec.cb, vd, VSCRATCH0, VSCRATCH1)
             commit_fpr(mut ec.cb, f, alloc, id, vd)
         }
+        ArchIntr.VPackTrunc8 | ArchIntr.VPackTrunc16 | ArchIntr.VPackTrunc32 => {
+            let a0 = f.aux_pool[ax]
+            let a1 = f.aux_pool[ax + 1]
+            let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+            let vb = get_fpr(mut ec.cb, f, alloc, a1, VSCRATCH1)
+            let vd = dst_fpr(alloc, id, VSCRATCH2)
+            let sc: u8 = if intr == ArchIntr.VPackTrunc8 { 0 } else if intr == ArchIntr.VPackTrunc16 { 1 } else { 2 }
+            emit_uzp1_vec(mut ec.cb, sc, vd, va, vb)
+            commit_fpr(mut ec.cb, f, alloc, id, vd)
+        }
         ArchIntr.USubSatV16 => {
             let a0 = f.aux_pool[ax]
             let a1 = f.aux_pool[ax + 1]
@@ -6240,14 +6468,27 @@ priv fn emit_vshuffle(mut cb: CodeBuf, f: Func, alloc: FuncAlloc, idx: u64) {
     }
     if all_zero && (eb == 8 || eb == 16 || eb == 32 || eb == 64) {
         if dty == Ty.V128 && alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.VInsert {
-            // Fused `VInsert(any, scalar_f64/f32, 0)` + all-zero `VShuffle` -> 1-inst `DUP.2D` / `DUP.4S`!
+            // Fused `VInsert(any, scalar, 0)` + all-zero `VShuffle` -> 1-inst `DUP` (FP or GPR)!
             let scalar_id = f.arg1[a0.to_u64()]
-            let vs = get_fpr(mut cb, f, alloc, scalar_id, VSCRATCH0)
+            let sty_elem = f.tys[scalar_id.to_u64()]
             let vd = dst_fpr(alloc, id, VSCRATCH0)
-            if eb == 64 {
+            if sty_elem == Ty.F64 {
+                let vs = get_fpr(mut cb, f, alloc, scalar_id, VSCRATCH0)
                 emit_dup_v2d_from_elem0(mut cb, vd, vs)
-            } else {
+            } else if sty_elem == Ty.F32 {
+                let vs = get_fpr(mut cb, f, alloc, scalar_id, VSCRATCH0)
                 emit_dup_v4s_from_elem0(mut cb, vd, vs)
+            } else {
+                let rs = get_gpr_or_xzr(mut cb, f, alloc, scalar_id, SCRATCH0)
+                if eb == 8 {
+                    emit_dup_v16b(mut cb, vd, rs)
+                } else if eb == 16 {
+                    emit_dup_v8h(mut cb, vd, rs)
+                } else if eb == 32 {
+                    emit_dup_v4s(mut cb, vd, rs)
+                } else {
+                    emit_dup_v2d(mut cb, vd, rs)
+                }
             }
             commit_fpr(mut cb, f, alloc, id, vd)
             return
@@ -6295,6 +6536,30 @@ priv fn emit_vshuffle(mut cb: CodeBuf, f: Func, alloc: FuncAlloc, idx: u64) {
             let vd = dst_fpr(alloc, id, VSCRATCH0)
             let off = if is_lo { la.sp_off } else { la.sp_off + 16 }
             emit_load_mem(mut cb, Ty.V128, vd, SP, off, SCRATCH0)
+            commit_fpr(mut cb, f, alloc, id, vd)
+            return
+        }
+    }
+
+    // 2b. Even/Odd deinterleave on two V128s -> 1-inst `UZP1` / `UZP2`!
+    if sty == Ty.V128 && f.tys[a1.to_u64()] == Ty.V128 && dty == Ty.V128 && mlen == half_lanes && (eb == 8 || eb == 16 || eb == 32 || eb == 64) {
+        let is_uzp1 = true
+        let is_uzp2 = true
+        for k in 0..half_lanes {
+            let m = f.aux_pool[ax + 2 + k].to_u64()
+            if m != k * 2 { is_uzp1 = false }
+            if m != k * 2 + 1 { is_uzp2 = false }
+        }
+        if is_uzp1 || is_uzp2 {
+            let va = get_fpr(mut cb, f, alloc, a0, VSCRATCH0)
+            let vb = get_fpr(mut cb, f, alloc, a1, VSCRATCH1)
+            let vd = dst_fpr(alloc, id, VSCRATCH2)
+            let sc = elem_bits_to_size_code(eb).to_u8()
+            if is_uzp1 {
+                emit_uzp1_vec(mut cb, sc, vd, va, vb)
+            } else {
+                emit_uzp2_vec(mut cb, sc, vd, va, vb)
+            }
             commit_fpr(mut cb, f, alloc, id, vd)
             return
         }
@@ -6650,6 +6915,103 @@ priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
     }
 }
 
+@derive(Copy, Eq)
+priv struct V128MemAddr {
+    ok: bool
+    use_sp: bool
+    base_id: u32
+    off: i64
+}
+
+/// Resolve base + constant byte offset for a non-atomic, non-volatile `Ty.V128` Load/Store.
+/// Returns `ok: false` if addressing requires a dynamic register index.
+priv fn v128_mem_addr(f: Func, alloc: FuncAlloc, idx: u64) -> V128MemAddr {
+    let a0 = f.arg0[idx]
+    let base_id = a0
+    let base_off: i64 = 0
+    if alloc.remat_ptr_base[a0.to_u64()] != INVALID_ID {
+        base_id = alloc.remat_ptr_base[a0.to_u64()]
+        base_off = alloc.remat_ptr_off[a0.to_u64()]
+    } else if alloc.fused_skip[a0.to_u64()] {
+        if f.ops[a0.to_u64()] != Op.PtrAdd {
+            return V128MemAddr { ok: false, use_sp: false, base_id: INVALID_ID, off: 0 }
+        }
+        let pbase = f.arg0[a0.to_u64()]
+        let oid = f.arg1[a0.to_u64()]
+        if f.ops[oid.to_u64()] == Op.Const {
+            base_id = pbase
+            base_off = std.u64.cast_signed(f.consts[f.arg0[oid.to_u64()].to_u64()])
+        } else {
+            return V128MemAddr { ok: false, use_sp: false, base_id: INVALID_ID, off: 0 }
+        }
+    }
+    if alloc.remat_slot_id[base_id.to_u64()] != INVALID_ID {
+        let soff = alloc.slot_sp_off[alloc.remat_slot_id[base_id.to_u64()].to_u64()] + alloc.remat_slot_off[base_id.to_u64()] + base_off
+        return V128MemAddr { ok: true, use_sp: true, base_id: INVALID_ID, off: soff }
+    }
+    V128MemAddr { ok: true, use_sp: false, base_id: base_id, off: base_off }
+}
+
+/// Look ahead past non-emitting instructions in the same block to find an adjacent `Ty.V128`
+/// Load or Store (`±16` bytes from the same base, `LDP Q`/`STP Q` offset range) to pair with `idx`.
+priv fn try_find_v128_pair(f: Func, alloc: FuncAlloc, er_emitted: [bool], idx: u64, end: u64, is_load: bool) -> Option<(u64, V128MemAddr, V128MemAddr)> {
+    if (f.flags[idx] & (INST_ATOMIC | INST_VOLATILE)) != 0 {
+        return .None
+    }
+    if is_load && alloc.locs[idx].kind == LOC_NONE {
+        return .None
+    }
+    let addr0 = v128_mem_addr(f, alloc, idx)
+    if !addr0.ok {
+        return .None
+    }
+    for k in (idx + 1)..end {
+        if alloc.fused_skip[k] || er_emitted[k] {
+            continue
+        }
+        let kop = f.ops[k]
+        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd)
+            && (alloc.locs[k].kind == LOC_NONE || alloc.locs[k].kind == LOC_REMAT) {
+            continue
+        }
+        if kop == Op.Intr {
+            let intr = arch_intr_from_u32(f.arg0[k])
+            if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume {
+                continue
+            }
+        }
+        if is_load {
+            if kop == Op.Load && f.tys[k] == Ty.V128 && (f.flags[k] & (INST_ATOMIC | INST_VOLATILE)) == 0 && alloc.locs[k].kind != LOC_NONE {
+                let addr1 = v128_mem_addr(f, alloc, k)
+                if addr1.ok && addr1.use_sp == addr0.use_sp && addr1.base_id == addr0.base_id {
+                    let is_adj = addr1.off == addr0.off + 16 || addr0.off == addr1.off + 16
+                    let pair_off = if addr0.off < addr1.off { addr0.off } else { addr1.off }
+                    if is_adj && pair_off >= -1024 && pair_off <= 1008 && (pair_off % 16) == 0 {
+                        let vt0 = dst_fpr(alloc, idx.to_u32(), VSCRATCH0)
+                        let vt1 = dst_fpr(alloc, k.to_u32(), VSCRATCH1)
+                        if vt0 != vt1 {
+                            return .Some((k, addr0, addr1))
+                        }
+                    }
+                }
+            }
+        } else {
+            if kop == Op.Store && f.tys[f.arg1[k].to_u64()] == Ty.V128 && (f.flags[k] & (INST_ATOMIC | INST_VOLATILE)) == 0 {
+                let addr1 = v128_mem_addr(f, alloc, k)
+                if addr1.ok && addr1.use_sp == addr0.use_sp && addr1.base_id == addr0.base_id {
+                    let is_adj = addr1.off == addr0.off + 16 || addr0.off == addr1.off + 16
+                    let pair_off = if addr0.off < addr1.off { addr0.off } else { addr1.off }
+                    if is_adj && pair_off >= -1024 && pair_off <= 1008 && (pair_off % 16) == 0 {
+                        return .Some((k, addr0, addr1))
+                    }
+                }
+            }
+        }
+        break
+    }
+    .None
+}
+
 /// Emit fused `MADD` (`acc + m0 * m1`) or `MSUB` (`acc - m0 * m1`) safely using at most 2 GPR scratches!
 priv fn emit_madd_or_msub(
     mut cb: CodeBuf,
@@ -6784,8 +7146,9 @@ priv fn emit_block(
     }
 
     let tested_bool_cond: u32 = INVALID_ID
+    let paired_skip: Vec<bool> = Vec.filled(end - start, false)
     for idx in start..end {
-        if alloc.fused_skip[idx] || ec.er_emitted[idx] { continue }
+        if alloc.fused_skip[idx] || ec.er_emitted[idx] || paired_skip[idx - start] { continue }
         let op = f.ops[idx]
         if op != Op.Select {
             tested_bool_cond = INVALID_ID
@@ -6829,7 +7192,8 @@ priv fn emit_block(
                 commit_fpr(mut ec.cb, f, alloc, id, vd)
             }
             Op.VConst => {
-                if alloc.locs[idx].kind == LOC_NONE { continue }
+                let lk = alloc.locs[idx].kind
+                if lk != LOC_REG && lk != LOC_SPILL { continue }
                 let vi = a0.to_u64()
                 if ty == Ty.V256 {
                     emit_load_vconst128(mut ec.cb, VSCRATCH0, f.vconsts[vi], f.vconsts[vi + 1])
@@ -7580,6 +7944,7 @@ priv fn emit_block(
                     } else if sty == Ty.V128 && ty == Ty.V128 {
                         let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
                         let vd = dst_fpr(alloc, id, VSCRATCH0)
+                        let is_hi = ax != INVALID_ID && ((ax >> 16) & 1) != 0
                         if seb == 1 && (deb == 8 || deb == 16 || deb == 32 || deb == 64) {
                             let dsc = elem_bits_to_size_code(deb)
                             if dsc == 0 {
@@ -7596,14 +7961,29 @@ priv fn emit_block(
                                 emit_neg_vec(mut ec.cb, dsc, vd, vd)
                             }
                         } else if seb == 8 && deb == 16 {
-                            if is_sext { emit_sxtl_v8h(mut ec.cb, vd, va) }
-                            else { emit_uxtl_v8h(mut ec.cb, vd, va) }
+                            if is_hi {
+                                if is_sext { emit_sxtl2_v8h(mut ec.cb, vd, va) }
+                                else { emit_uxtl2_v8h(mut ec.cb, vd, va) }
+                            } else {
+                                if is_sext { emit_sxtl_v8h(mut ec.cb, vd, va) }
+                                else { emit_uxtl_v8h(mut ec.cb, vd, va) }
+                            }
                         } else if seb == 16 && deb == 32 {
-                            if is_sext { emit_sxtl_v4s(mut ec.cb, vd, va) }
-                            else { emit_uxtl_v4s(mut ec.cb, vd, va) }
+                            if is_hi {
+                                if is_sext { emit_sxtl2_v4s(mut ec.cb, vd, va) }
+                                else { emit_uxtl2_v4s(mut ec.cb, vd, va) }
+                            } else {
+                                if is_sext { emit_sxtl_v4s(mut ec.cb, vd, va) }
+                                else { emit_uxtl_v4s(mut ec.cb, vd, va) }
+                            }
                         } else if seb == 32 && deb == 64 {
-                            if is_sext { emit_sxtl_v2d(mut ec.cb, vd, va) }
-                            else { emit_uxtl_v2d(mut ec.cb, vd, va) }
+                            if is_hi {
+                                if is_sext { emit_sxtl2_v2d(mut ec.cb, vd, va) }
+                                else { emit_uxtl2_v2d(mut ec.cb, vd, va) }
+                            } else {
+                                if is_sext { emit_sxtl_v2d(mut ec.cb, vd, va) }
+                                else { emit_uxtl_v2d(mut ec.cb, vd, va) }
+                            }
                         } else {
                             assert false
                         }
@@ -7771,6 +8151,15 @@ priv fn emit_block(
             Op.FCmp => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let pred = fcmp_pred_from_u32(ax)
+                if ty == Ty.V128 {
+                    let is_f32 = (f.flags[idx] & INST_V128_F32) != 0
+                    let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                    let vb = get_fpr(mut ec.cb, f, alloc, a1, VSCRATCH1)
+                    let vd = dst_fpr(alloc, id, VSCRATCH2)
+                    emit_vec_fcmp_128(mut ec.cb, vd, va, vb, is_f32, pred)
+                    commit_fpr(mut ec.cb, f, alloc, id, vd)
+                    continue
+                }
                 let is_f64 = f.tys[a0.to_u64()] == Ty.F64
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 if pred == FCmpPred.False {
@@ -7950,6 +8339,22 @@ priv fn emit_block(
                 }
             }
             Op.Load => {
+                if ty == Ty.V128 {
+                    if try_find_v128_pair(f, alloc, ec.er_emitted.view_of(), idx, end, true) is .Some((idx2, addr0, addr1)) {
+                        let rbase = if addr0.use_sp { SP } else { get_gpr(mut ec.cb, f, alloc, addr0.base_id, SCRATCH0) }
+                        let vt0 = dst_fpr(alloc, id, VSCRATCH0)
+                        let vt1 = dst_fpr(alloc, idx2.to_u32(), VSCRATCH1)
+                        if addr0.off < addr1.off {
+                            emit_ldp_q_off(mut ec.cb, vt0, vt1, rbase, addr0.off.to_i16())
+                        } else {
+                            emit_ldp_q_off(mut ec.cb, vt1, vt0, rbase, addr1.off.to_i16())
+                        }
+                        commit_fpr(mut ec.cb, f, alloc, id, vt0)
+                        commit_fpr(mut ec.cb, f, alloc, idx2.to_u32(), vt1)
+                        paired_skip[idx2 - start] = true
+                        continue
+                    }
+                }
                 let is_atomic = (f.flags[idx] & INST_ATOMIC) != 0
                 let ord = ordering_from_u32(inst_flag_ordering(f.flags[idx]))
                 let use_reg_idx = false
@@ -8072,9 +8477,23 @@ priv fn emit_block(
                 }
             }
             Op.Store => {
+                let vty = f.tys[a1.to_u64()]
+                if vty == Ty.V128 {
+                    if try_find_v128_pair(f, alloc, ec.er_emitted.view_of(), idx, end, false) is .Some((idx2, addr0, addr1)) {
+                        let rbase = if addr0.use_sp { SP } else { get_gpr(mut ec.cb, f, alloc, addr0.base_id, SCRATCH0) }
+                        let v0 = get_fpr_with_tmp(mut ec.cb, f, alloc, a1, VSCRATCH0, SCRATCH1)
+                        let v1 = get_fpr_with_tmp(mut ec.cb, f, alloc, f.arg1[idx2], VSCRATCH1, SCRATCH1)
+                        if addr0.off < addr1.off {
+                            emit_stp_q_off(mut ec.cb, v0, v1, rbase, addr0.off.to_i16())
+                        } else {
+                            emit_stp_q_off(mut ec.cb, v1, v0, rbase, addr1.off.to_i16())
+                        }
+                        paired_skip[idx2 - start] = true
+                        continue
+                    }
+                }
                 let is_atomic = (f.flags[idx] & INST_ATOMIC) != 0
                 let ord = ordering_from_u32(inst_flag_ordering(f.flags[idx]))
-                let vty = f.tys[a1.to_u64()]
                 let use_reg_idx = false
                 let idx_id: u32 = INVALID_ID
                 let idx_ext: u8 = EXT_UXTX
@@ -8133,7 +8552,7 @@ priv fn emit_block(
                         let vv = if alloc.locs[a1.to_u64()].kind == LOC_REG {
                             alloc.locs[a1.to_u64()].reg
                         } else {
-                            if alloc.locs[a1.to_u64()].sp_off > 32760 && rbase == SCRATCH0 && ridx == SCRATCH1 {
+                            if alloc.locs[a1.to_u64()].kind == LOC_SPILL && alloc.locs[a1.to_u64()].sp_off > 32760 && rbase == SCRATCH0 && ridx == SCRATCH1 {
                                 let sh: u8 = if !idx_scaled { 0 } else if vty == Ty.F32 { 2 } else if vty == Ty.F64 { 3 } else { 4 }
                                 emit_add_ext_reg(mut ec.cb, SCRATCH0, rbase, ridx, idx_ext, sh)
                                 let vv2 = get_fpr_with_tmp(mut ec.cb, f, alloc, a1, VSCRATCH0, SCRATCH1)
@@ -8227,7 +8646,38 @@ priv fn emit_block(
                 let sty = f.tys[a0.to_u64()]
                 let eb = if ax == INVALID_ID { 8 } else { ax }
                 let ebytes = if eb <= 8 { 1u64 } else if eb <= 16 { 2 } else if eb <= 32 { 4 } else { 8 }
-                let lane: u64 = if f.ops[a1.to_u64()] == Op.Const {
+                let is_const_lane = f.ops[a1.to_u64()] == Op.Const
+                if !is_const_lane && sty == Ty.V128 {
+                    // Dynamic lane index: spill V128 to 16B scratch slot and load [slot + (idx & mask) * ebytes]!
+                    assert alloc.dyn_vec_sp_off >= 0
+                    let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                    emit_store_mem(mut ec.cb, Ty.V128, va, SP, alloc.dyn_vec_sp_off, SCRATCH0)
+                    emit_add_signed_imm(mut ec.cb, SCRATCH0, SP, alloc.dyn_vec_sp_off, SCRATCH1)
+                    let ridx = get_gpr_or_xzr(mut ec.cb, f, alloc, a1, SCRATCH1)
+                    let mask_v: u64 = (16 / ebytes) - 1
+                    if encode_logical_imm(false, mask_v) is .Some(enc) {
+                        emit_and_imm(mut ec.cb, false, SCRATCH1, ridx, enc)
+                    } else {
+                        emit_mov_reg(mut ec.cb, false, SCRATCH1, ridx)
+                    }
+                    if ty == Ty.F64 || ty == Ty.F32 {
+                        let vd = dst_fpr(alloc, id, VSCRATCH0)
+                        emit_load_reg_mem_ext(mut ec.cb, ty, vd, SCRATCH0, SCRATCH1, EXT_UXTW, ebytes > 1)
+                        commit_fpr(mut ec.cb, f, alloc, id, vd)
+                    } else {
+                        let rd = dst_gpr(alloc, id, SCRATCH0)
+                        let lty = if ebytes == 1 { Ty.I8 } else if ebytes == 2 { Ty.I16 } else if ebytes == 4 { Ty.I32 } else { Ty.I64 }
+                        emit_load_reg_mem_ext(mut ec.cb, lty, rd, SCRATCH0, SCRATCH1, EXT_UXTW, ebytes > 1)
+                        if ty == Ty.Bool {
+                            if encode_logical_imm(false, 1) is .Some(enc1) {
+                                emit_and_imm(mut ec.cb, false, rd, rd, enc1)
+                            }
+                        }
+                        commit_gpr(mut ec.cb, alloc, id, rd)
+                    }
+                    continue
+                }
+                let lane: u64 = if is_const_lane {
                     f.consts[f.arg0[a1.to_u64()].to_u64()]
                 } else {
                     0
@@ -8277,12 +8727,41 @@ priv fn emit_block(
                 let lane_id = f.aux_pool[ax.to_u64()]
                 let eb = f.aux_pool[ax.to_u64() + 1]
                 let ebytes = if eb <= 8 { 1u64 } else if eb <= 16 { 2 } else if eb <= 32 { 4 } else { 8 }
-                let lane: u64 = if f.ops[lane_id.to_u64()] == Op.Const {
+                let is_const_lane = f.ops[lane_id.to_u64()] == Op.Const
+                let elem_ty = f.tys[a1.to_u64()]
+                if !is_const_lane && ty == Ty.V128 {
+                    // Dynamic lane index: store V128 to 16B scratch slot, store element at [slot + (idx & mask) * ebytes], reload V128!
+                    assert alloc.dyn_vec_sp_off >= 0
+                    let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                    emit_store_mem(mut ec.cb, Ty.V128, va, SP, alloc.dyn_vec_sp_off, SCRATCH0)
+                    emit_add_signed_imm(mut ec.cb, SCRATCH0, SP, alloc.dyn_vec_sp_off, SCRATCH1)
+                    let ridx = get_gpr_or_xzr(mut ec.cb, f, alloc, lane_id, SCRATCH1)
+                    let mask_v: u64 = (16 / ebytes) - 1
+                    if encode_logical_imm(false, mask_v) is .Some(enc) {
+                        emit_and_imm(mut ec.cb, false, SCRATCH1, ridx, enc)
+                    } else {
+                        emit_mov_reg(mut ec.cb, false, SCRATCH1, ridx)
+                    }
+                    let sh: u8 = if ebytes == 1 { 0 } else if ebytes == 2 { 1 } else if ebytes == 4 { 2 } else { 3 }
+                    emit_add_ext_reg(mut ec.cb, SCRATCH0, SCRATCH0, SCRATCH1, EXT_UXTW, sh)
+                    if elem_ty == Ty.F64 || elem_ty == Ty.F32 {
+                        let vs = get_fpr_with_tmp(mut ec.cb, f, alloc, a1, VSCRATCH1, SCRATCH1)
+                        emit_store_mem(mut ec.cb, elem_ty, vs, SCRATCH0, 0, SCRATCH1)
+                    } else {
+                        let rval = get_gpr_or_xzr(mut ec.cb, f, alloc, a1, SCRATCH1)
+                        let sty = if ebytes == 1 { Ty.I8 } else if ebytes == 2 { Ty.I16 } else if ebytes == 4 { Ty.I32 } else { Ty.I64 }
+                        emit_store_mem(mut ec.cb, sty, rval, SCRATCH0, 0, SCRATCH1)
+                    }
+                    let vd = dst_fpr(alloc, id, VSCRATCH0)
+                    emit_load_mem(mut ec.cb, Ty.V128, vd, SP, alloc.dyn_vec_sp_off, SCRATCH0)
+                    commit_fpr(mut ec.cb, f, alloc, id, vd)
+                    continue
+                }
+                let lane: u64 = if is_const_lane {
                     f.consts[f.arg0[lane_id.to_u64()].to_u64()]
                 } else {
                     0
                 }
-                let elem_ty = f.tys[a1.to_u64()]
                 if elem_ty == Ty.F64 || elem_ty == Ty.F32 {
                     if ty == Ty.V256 {
                         let la = alloc.locs[a0.to_u64()]
