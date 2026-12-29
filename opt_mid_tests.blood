@@ -362,6 +362,20 @@ priv fn interp_call(m: Module, f: Func, args: Vec<u64>, mut mem: Vec<u8>, mut ca
                             for k in 0..ln { tmp.push(mem[src + k]) }
                             for k in 0..ln { mem[dst + k] = tmp[k] }
                         }
+                        ArchIntr.Fshr | ArchIntr.Fshl => {
+                            let v0 = interp_mask(vals[f.aux_pool[ax.to_u64()].to_u64()], ty)
+                            let v1 = interp_mask(vals[f.aux_pool[ax.to_u64() + 1].to_u64()], ty)
+                            let vs = interp_mask(vals[f.aux_pool[ax.to_u64() + 2].to_u64()], ty)
+                            let w = ty_bit_width(ty)
+                            let sh = vs % w
+                            if sh == 0 {
+                                vals[idx] = if intr == ArchIntr.Fshr { v1 } else { v0 }
+                            } else if intr == ArchIntr.Fshr {
+                                vals[idx] = interp_mask((v1 >> sh) | (v0 << (w - sh)), ty)
+                            } else {
+                                vals[idx] = interp_mask((v0 << sh) | (v1 >> (w - sh)), ty)
+                            }
+                        }
                         ArchIntr.UAddOvf | ArchIntr.USubOvf | ArchIntr.SAddOvf | ArchIntr.SSubOvf | ArchIntr.UMulOvf | ArchIntr.SMulOvf => {
                             let v0 = vals[f.aux_pool[ax.to_u64()].to_u64()]
                             let v1 = vals[f.aux_pool[ax.to_u64() + 1].to_u64()]
@@ -687,7 +701,7 @@ test "soundness: escaping alloca is NOT promoted and NOT wrongly forwarded acros
     assert run_interp(m_after, 0, [], []).ret_vals[0] == 777
 }
 
-priv fn build_partial_width_module() -> Module {
+priv fn build_partial_width_module(load_off: u64) -> Module {
     let m = module_new()
     let s0 = sig_new("partial")
     s0.param_tys.push(Ty.I64)
@@ -701,20 +715,36 @@ priv fn build_partial_width_module() -> Module {
     let p0 = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
     let sa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl, INVALID_ID)
     let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa, p0, 8)
-    let ld32 = func_emit(mut f, b0, Op.Load, Ty.I32, sa, 4)
+    let lp = if load_off == 0 {
+        sa
+    } else {
+        let co = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, load_off), INVALID_ID)
+        func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, sa, co)
+    }
+    let ld32 = func_emit(mut f, b0, Op.Load, Ty.I32, lp, 4)
     let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, ld32, 1)
     m.funcs.push(f)
     m
 }
 
 test "soundness: partial-width load/store slot is NOT promoted" {
-    let m_before = build_partial_width_module()
-    let m_after = build_partial_width_module()
-    optimize_module(mut m_after, 3)
+    // Low-offset (off=0) I64 store -> I32 load IS soundly normalized to Trunc(Load(I64)) and promoted!
+    let m0_b = build_partial_width_module(0)
+    let m0_a = build_partial_width_module(0)
+    optimize_module(mut m0_a, 3)
+    assert func_verify_ssa(m0_a.funcs[0]) == ""
+    assert m0_a.funcs[0].slots.len() == 0
+    assert_equiv(m0_b, m0_a, 0, [0x1234_5678_9abc_def0], [])
+    assert run_interp(m0_a, 0, [0x1234_5678_9abc_def0], []).ret_vals[0] == 0x9abc_def0
 
-    assert m_after.funcs[0].slots.len() == 1
-    assert_equiv(m_before, m_after, 0, [0x1234_5678_9abc_def0], [])
-    assert run_interp(m_after, 0, [0x1234_5678_9abc_def0], []).ret_vals[0] == 0x9abc_def0
+    // Upper-half (off=4) overlapping I32 load MUST NOT be normalized or promoted!
+    let m4_b = build_partial_width_module(4)
+    let m4_a = build_partial_width_module(4)
+    optimize_module(mut m4_a, 3)
+    assert func_verify_ssa(m4_a.funcs[0]) == ""
+    assert m4_a.funcs[0].slots.len() == 1
+    assert_equiv(m4_b, m4_a, 0, [0x1234_5678_9abc_def0], [])
+    assert run_interp(m4_a, 0, [0x1234_5678_9abc_def0], []).ret_vals[0] == 0x1234_5678
 }
 
 priv fn build_inline_multiret_module() -> Module {
@@ -3469,5 +3499,424 @@ test "Wave B #4: real benchmark IR verification on sieve.ll (branchless) and mat
             }
         }
         assert found_mm
+    }
+}
+
+// ============================================================================
+// Wave C Tests: Enum Slot Normalization, Single-Caller Inlining, Rotate->Fshr
+// ============================================================================
+
+priv fn build_wave_c_enum_pack_unpack_module() -> Module {
+    // Models Blood Option<u64> pack + unpack:
+    //   slot s0 (16B): store i64 0, [s0+0]; store i64 0, [s0+8]; store i8 tag, [s0+0]; store i64 val, [s0+8]
+    //   w0 = load i64 [s0+0]; w1 = load i64 [s0+8]
+    //   slot s1 (16B): store i64 w0, [s1+0]; store i64 w1, [s1+8]
+    //   t = load i8 [s1+0]; p = load i64 [s1+8]
+    //   return (zext(t) << 32) ^ p
+    let m = module_new()
+    let s0 = sig_new("enum_pack_unpack")
+    s0.param_tys.push(Ty.I8)
+    s0.param_tys.push(Ty.I64)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("enum_pack_unpack")
+    f.sig_id = 0
+    let sl0 = func_add_slot(mut f, 16, 8, 1)
+    let sl1 = func_add_slot(mut f, 16, 8, 2)
+    let b0 = func_add_block(mut f)
+    let p_tag = func_emit(mut f, b0, Op.Param, Ty.I8, 0, INVALID_ID)
+    let p_val = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c0 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+    let c32 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 32), INVALID_ID)
+
+    let sa0 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl0, INVALID_ID)
+    let sa0_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, sa0, c8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa0, c0, 8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa0_8, c0, 8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa0, p_tag, 1)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa0_8, p_val, 8)
+    let w0 = func_emit(mut f, b0, Op.Load, Ty.I64, sa0, 8)
+    let w1 = func_emit(mut f, b0, Op.Load, Ty.I64, sa0_8, 8)
+
+    let sa1 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl1, INVALID_ID)
+    let sa1_8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, sa1, c8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa1, w0, 8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa1_8, w1, 8)
+    let t_ld = func_emit(mut f, b0, Op.Load, Ty.I8, sa1, 1)
+    let p_ld = func_emit(mut f, b0, Op.Load, Ty.I64, sa1_8, 8)
+
+    let t64 = func_emit_aux(mut f, b0, Op.ZExt, Ty.I64, t_ld, INVALID_ID, 0)
+    let sh = func_emit_aux(mut f, b0, Op.Shl, Ty.I64, t64, c32, 0)
+    let out = func_emit_aux(mut f, b0, Op.Xor, Ty.I64, sh, p_ld, 0)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, out, 1)
+    m.funcs.push(f)
+    m
+}
+
+priv fn build_wave_c_enum_rmw_module() -> Module {
+    // Models non-zero I64 store followed by narrow I8 overwrite in same block (RMW must preserve bytes 1..7!)
+    let m = module_new()
+    let s0 = sig_new("enum_rmw")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I8)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("enum_rmw")
+    f.sig_id = 0
+    let sl = func_add_slot(mut f, 8, 8, 1)
+    let b0 = func_add_block(mut f)
+    let p_word = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_byte = func_emit(mut f, b0, Op.Param, Ty.I8, 1, INVALID_ID)
+    let sa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl, INVALID_ID)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa, p_word, 8)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa, p_byte, 1)
+    let res = func_emit(mut f, b0, Op.Load, Ty.I64, sa, 8)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, res, 1)
+    m.funcs.push(f)
+    m
+}
+
+priv fn build_wave_c_enum_cross_block_uninit_guard_module() -> Module {
+    // Negative guard: narrow store in bb1 with NO same-block I64 store -> MUST NOT normalize!
+    let m = module_new()
+    let s0 = sig_new("enum_guard")
+    s0.param_tys.push(Ty.I64)
+    s0.param_tys.push(Ty.I8)
+    s0.ret_tys.push(Ty.I64)
+    m.sigs.push(s0)
+
+    let f = func_new("enum_guard")
+    f.sig_id = 0
+    let sl = func_add_slot(mut f, 8, 8, 1)
+    let b0 = func_add_block(mut f)
+    let p_word = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_byte = func_emit(mut f, b0, Op.Param, Ty.I8, 1, INVALID_ID)
+    let c0 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let sa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sl, INVALID_ID)
+    let _ = func_emit_aux(mut f, b0, Op.Store, Ty.Void, sa, p_word, 8)
+    let cmp = func_emit_aux(mut f, b0, Op.ICmp, Ty.Bool, p_word, c0, icmp_pred_to_u32(ICmpPred.Ne))
+    let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, cmp, 1, 2)
+    f.blocks[0].succ0 = 1
+    f.blocks[0].succ1 = 2
+
+    let b1 = func_add_block(mut f)
+    let _ = func_emit_aux(mut f, b1, Op.Store, Ty.Void, sa, p_byte, 1)
+    let _ = func_emit(mut f, b1, Op.Br, Ty.Void, 2, INVALID_ID)
+    f.blocks[1].succ0 = 2
+
+    let b2 = func_add_block(mut f)
+    let res = func_emit(mut f, b2, Op.Load, Ty.I64, sa, 8)
+    let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, res, 1)
+    m.funcs.push(f)
+    m
+}
+
+test "Wave C #1: normalize_enum_slot_accesses promotes Blood enum slots to 0 with bit-exact semantics" {
+    // 1. Pack (zero-init + i8 tag) & unpack (i64 store + i8 load) -> 0 slots!
+    let mp_b = build_wave_c_enum_pack_unpack_module()
+    let mp_a = build_wave_c_enum_pack_unpack_module()
+    optimize_module(mut mp_a, 3)
+    assert func_verify_ssa(mp_a.funcs[0]) == ""
+    assert mp_a.funcs[0].slots.len() == 0
+    assert count_op(mp_a.funcs[0], Op.Load) == 0
+    assert count_op(mp_a.funcs[0], Op.Store) == 0
+    assert_equiv(mp_b, mp_a, 0, [0, 0xdead_beef], [])
+    assert_equiv(mp_b, mp_a, 0, [1, 0x1234_5678_9abc_def0], [])
+    assert_equiv(mp_b, mp_a, 0, [255, 0], [])
+
+    // 2. Same-block RMW (non-zero I64 store + I8 store -> preserves upper 7 bytes!) -> 0 slots!
+    let mr_b = build_wave_c_enum_rmw_module()
+    let mr_a = build_wave_c_enum_rmw_module()
+    optimize_module(mut mr_a, 3)
+    assert func_verify_ssa(mr_a.funcs[0]) == ""
+    assert mr_a.funcs[0].slots.len() == 0
+    assert_equiv(mr_b, mr_a, 0, [0x1122_3344_5566_7788, 0xab], [])
+    assert run_interp(mr_a, 0, [0x1122_3344_5566_7788, 0xab], []).ret_vals[0] == 0x1122_3344_5566_77ab
+
+    // 3. Negative guard: cross-block narrow store without same-block I64 store is NOT normalized!
+    let mg_b = build_wave_c_enum_cross_block_uninit_guard_module()
+    let mg_a = build_wave_c_enum_cross_block_uninit_guard_module()
+    optimize_module(mut mg_a, 3)
+    assert func_verify_ssa(mg_a.funcs[0]) == ""
+    assert mg_a.funcs[0].slots.len() == 1
+    assert_equiv(mg_b, mg_a, 0, [0, 0x55], [])
+    assert_equiv(mg_b, mg_a, 0, [0x1122_3344_5566_7788, 0x55], [])
+}
+
+priv fn build_wave_c_single_caller_module(callee_link: Linkage, callee_noinline: bool, num_calls: u64) -> Module {
+    // Callee has ~140 insts (above general 75 threshold, below 300 single-caller cap!)
+    let m = module_new()
+    let sc = sig_new("caller")
+    sc.param_tys.push(Ty.I64)
+    sc.ret_tys.push(Ty.I64)
+    m.sigs.push(sc)
+
+    let sh = sig_new("big_helper")
+    sh.param_tys.push(Ty.I64)
+    sh.ret_tys.push(Ty.I64)
+    sh.is_noinline = callee_noinline
+    m.sigs.push(sh)
+
+    // Callee: chain of 140 arithmetic ops using a param (non-constant so it won't fold away before inlining)
+    let fh = func_new("big_helper")
+    fh.sig_id = 1
+    fh.linkage = callee_link
+    let hb0 = func_add_block(mut fh)
+    let hx = func_emit(mut fh, hb0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let cur = hx
+    for step in 0..70 {
+        let kc = func_emit(mut fh, hb0, Op.Const, Ty.I64, func_add_const(mut fh, step * 3 + 1), INVALID_ID)
+        let nx = if (step % 2) == 0 {
+            func_emit_aux(mut fh, hb0, Op.Xor, Ty.I64, cur, kc, 0)
+        } else {
+            func_emit_aux(mut fh, hb0, Op.Add, Ty.I64, cur, hx, 0)
+        }
+        cur = nx
+    }
+    let _ = func_emit(mut fh, hb0, Op.Ret, Ty.Void, cur, 1)
+
+    // Caller calls big_helper `num_calls` times
+    let fc = func_new("caller")
+    fc.sig_id = 0
+    fc.linkage = Linkage.Global
+    let cb0 = func_add_block(mut fc)
+    let cx = func_emit(mut fc, cb0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let acc = cx
+    for _ in 0..num_calls {
+        let ax = fc.aux_pool.len().to_u32()
+        fc.aux_pool.push(acc)
+        acc = func_emit_aux(mut fc, cb0, Op.Call, Ty.I64, 1, 1, ax)
+    }
+    let _ = func_emit(mut fc, cb0, Op.Ret, Ty.Void, acc, 1)
+
+    m.funcs.push(fc)
+    m.funcs.push(fh)
+    m
+}
+
+test "Wave C #2: single-caller Internal inlining (up to 300 insts) and multi-caller/noinline/Global guards" {
+    // 1. Single-caller Internal (~140 insts) -> ALWAYS INLINED!
+    let m1_b = build_wave_c_single_caller_module(Linkage.Internal, false, 1)
+    let m1_a = build_wave_c_single_caller_module(Linkage.Internal, false, 1)
+    optimize_module(mut m1_a, 3)
+    assert func_verify_ssa(m1_a.funcs[0]) == ""
+    assert count_op(m1_a.funcs[0], Op.Call) == 0
+    assert_equiv(m1_b, m1_a, 0, [42], [])
+    assert_equiv(m1_b, m1_a, 0, [0x1234_5678], [])
+
+    // 2. Multi-caller Internal (~140 insts, 2 call sites) -> NOT inlined (above 75 general threshold)!
+    let m2_b = build_wave_c_single_caller_module(Linkage.Internal, false, 2)
+    let m2_a = build_wave_c_single_caller_module(Linkage.Internal, false, 2)
+    optimize_module(mut m2_a, 3)
+    assert func_verify_ssa(m2_a.funcs[0]) == ""
+    assert count_op(m2_a.funcs[0], Op.Call) == 2
+    assert_equiv(m2_b, m2_a, 0, [42], [])
+
+    // 3. Single-caller Internal with `noinline` -> NEVER inlined!
+    let m3_b = build_wave_c_single_caller_module(Linkage.Internal, true, 1)
+    let m3_a = build_wave_c_single_caller_module(Linkage.Internal, true, 1)
+    optimize_module(mut m3_a, 3)
+    assert func_verify_ssa(m3_a.funcs[0]) == ""
+    assert count_op(m3_a.funcs[0], Op.Call) == 1
+    assert_equiv(m3_b, m3_a, 0, [42], [])
+
+    // 4. Single-caller Global (~140 insts) -> NOT inlined (external callers may exist)!
+    let m4_b = build_wave_c_single_caller_module(Linkage.Global, false, 1)
+    let m4_a = build_wave_c_single_caller_module(Linkage.Global, false, 1)
+    optimize_module(mut m4_a, 3)
+    assert func_verify_ssa(m4_a.funcs[0]) == ""
+    assert count_op(m4_a.funcs[0], Op.Call) == 1
+    assert_equiv(m4_b, m4_a, 0, [42], [])
+}
+
+priv fn build_wave_c_rotate_module(ty: Ty, c_shr: u64, c_shl: u64, use_add: bool, swap_ops: bool) -> Module {
+    let m = module_new()
+    let s0 = sig_new("rot")
+    s0.param_tys.push(ty)
+    s0.ret_tys.push(ty)
+    m.sigs.push(s0)
+
+    let f = func_new("rot")
+    f.sig_id = 0
+    let b0 = func_add_block(mut f)
+    let px = func_emit(mut f, b0, Op.Param, ty, 0, INVALID_ID)
+    let cs1 = func_emit(mut f, b0, Op.Const, ty, func_add_const(mut f, c_shr), INVALID_ID)
+    let cs2 = func_emit(mut f, b0, Op.Const, ty, func_add_const(mut f, c_shl), INVALID_ID)
+    let r1 = func_emit_aux(mut f, b0, Op.LShr, ty, px, cs1, 0)
+    let r2 = func_emit_aux(mut f, b0, Op.Shl, ty, px, cs2, 0)
+    let lhs = if swap_ops { r2 } else { r1 }
+    let rhs = if swap_ops { r1 } else { r2 }
+    let comb_op = if use_add { Op.Add } else { Op.Or }
+    let out = func_emit_aux(mut f, b0, comb_op, ty, lhs, rhs, 0)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, out, 1)
+    m.funcs.push(f)
+    m
+}
+
+test "Wave C #3: rotate-right peephole (I32 & I64, Or & Add, both orders) -> ArchIntr.Fshr" {
+    // 1. I32 (x >> 7) | (x << 25) -> intr.fshr(x, x, 7)
+    let m32_b = build_wave_c_rotate_module(Ty.I32, 7, 25, false, false)
+    let m32_a = build_wave_c_rotate_module(Ty.I32, 7, 25, false, false)
+    optimize_module(mut m32_a, 3)
+    let f32 = m32_a.funcs[0]
+    assert func_verify_ssa(f32) == ""
+    assert count_op(f32, Op.LShr) == 0
+    assert count_op(f32, Op.Shl) == 0
+    assert count_op(f32, Op.Or) == 0
+    assert count_op(f32, Op.Intr) == 1
+    assert arch_intr_from_u32(f32.arg0[2]) == ArchIntr.Fshr
+    assert_equiv(m32_b, m32_a, 0, [0], [])
+    assert_equiv(m32_b, m32_a, 0, [1], [])
+    assert_equiv(m32_b, m32_a, 0, [0xdead_beef], [])
+    assert_equiv(m32_b, m32_a, 0, [0x8000_0001], [])
+
+    // 2. I32 reversed operands (x << 25) + (x >> 7) -> intr.fshr(x, x, 7)
+    let m32r_b = build_wave_c_rotate_module(Ty.I32, 7, 25, true, true)
+    let m32r_a = build_wave_c_rotate_module(Ty.I32, 7, 25, true, true)
+    optimize_module(mut m32r_a, 3)
+    assert func_verify_ssa(m32r_a.funcs[0]) == ""
+    assert count_op(m32r_a.funcs[0], Op.Intr) == 1
+    assert count_op(m32r_a.funcs[0], Op.Add) == 0
+    assert_equiv(m32r_b, m32r_a, 0, [0x1234_5678], [])
+    assert_equiv(m32r_b, m32r_a, 0, [0xffff_ffff], [])
+
+    // 3. I64 (x >> 13) | (x << 51) -> intr.fshr(x, x, 13)
+    let m64_b = build_wave_c_rotate_module(Ty.I64, 13, 51, false, false)
+    let m64_a = build_wave_c_rotate_module(Ty.I64, 13, 51, false, false)
+    optimize_module(mut m64_a, 3)
+    assert func_verify_ssa(m64_a.funcs[0]) == ""
+    assert count_op(m64_a.funcs[0], Op.LShr) == 0
+    assert count_op(m64_a.funcs[0], Op.Shl) == 0
+    assert count_op(m64_a.funcs[0], Op.Or) == 0
+    assert count_op(m64_a.funcs[0], Op.Intr) == 1
+    assert_equiv(m64_b, m64_a, 0, [0], [])
+    assert_equiv(m64_b, m64_a, 0, [0xdead_beef_cafe_babe], [])
+    assert_equiv(m64_b, m64_a, 0, [0x8000_0000_0000_0001], [])
+    assert_equiv(m64_b, m64_a, 0, [0xffff_ffff_ffff_ffff], [])
+
+    // 4. Negative guard: mismatched shift sum (7 + 24 != 32) MUST NOT fold to Fshr!
+    let mbad_b = build_wave_c_rotate_module(Ty.I32, 7, 24, false, false)
+    let mbad_a = build_wave_c_rotate_module(Ty.I32, 7, 24, false, false)
+    optimize_module(mut mbad_a, 3)
+    assert func_verify_ssa(mbad_a.funcs[0]) == ""
+    assert count_op(mbad_a.funcs[0], Op.Intr) == 0
+    assert_equiv(mbad_b, mbad_a, 0, [0xdead_beef], [])
+}
+
+test "Wave C #4: real IR verification on 0048-shard_50.ll (eval_int_binop), json_scan.ll, and sha256.ll" {
+    provide { std.sys.Host } {
+        let dir = "/Users/jezng/src/oxozone/bench/.cache/ir"
+        if !(std.sys.Fs.exists("${dir}/json_scan.ll") ?? false) || !(std.sys.Fs.exists("${dir}/sha256.ll") ?? false) {
+            return
+        }
+
+        // 1. 0048-shard_50.ll: eval_int_binop slots 49 -> 0 (0 loads, 0 stores!)
+        let sh50 = "/tmp/oxozone-selfhost/0048-shard_50.ll"
+        if std.sys.Fs.exists(sh50) ?? false {
+            let txt = std.sys.Fs.read_text(sh50) catch {
+                std.sys.IoError { .. } => { assert false; "" }
+                std.Malformed { .. } => { assert false; "" }
+            }
+            let m = parse_llvm_ir(txt) catch {
+                ParseError { .. } => { assert false; module_new() }
+            }
+            let pre_slots: u64 = 0
+            let pre_calls: u64 = 0
+            for fi in 0..m.funcs.len() {
+                if m.funcs[fi].name.contains("eval_int_binop") {
+                    pre_slots = m.funcs[fi].slots.len()
+                    pre_calls = count_op(m.funcs[fi], Op.Call) + count_op(m.funcs[fi], Op.TailCall)
+                }
+            }
+            optimize_module(mut m, 3)
+            let found = false
+            for fi in 0..m.funcs.len() {
+                assert func_verify_ssa(m.funcs[fi]) == ""
+                if m.funcs[fi].name.contains("eval_int_binop") {
+                    found = true
+                    let f = m.funcs[fi]
+                    let ld_cnt = count_op(f, Op.Load)
+                    let st_cnt = count_op(f, Op.Store)
+                    let call_cnt = count_op(f, Op.Call) + count_op(f, Op.TailCall)
+                    std.sys.Stdio.eprintln("=== Wave C shard_50 eval_int_binop: slots ${pre_slots}->${f.slots.len()}, loads=${ld_cnt}, stores=${st_cnt}, calls ${pre_calls}->${call_cnt}, insts=${f.ops.len()}, blks=${f.blocks.len()} ===")
+                    assert f.slots.len() == 0
+                    assert ld_cnt == 0
+                    assert st_cnt == 0
+                }
+            }
+            assert found
+        }
+
+        // 2. json_scan.ll: verify scan_string / scan_number inline into scan_json (when not forced noinline)
+        let jtxt = std.sys.Fs.read_text("${dir}/json_scan.ll") catch {
+            std.sys.IoError { .. } => { assert false; "" }
+            std.Malformed { .. } => { assert false; "" }
+        }
+        // Also verify unmodified IR passes strict SSA
+        let jm_raw = parse_llvm_ir(jtxt) catch {
+            ParseError { .. } => { assert false; module_new() }
+        }
+        optimize_module(mut jm_raw, 3)
+        for fi in 0..jm_raw.funcs.len() {
+            assert func_verify_ssa(jm_raw.funcs[fi]) == ""
+        }
+        // Strip clang -O0's artificial `noinline ` from attributes #0 to verify single-caller inlining!
+        let jtxt_opt = jtxt.replace("noinline ", "")
+        let jm = parse_llvm_ir(jtxt_opt) catch {
+            ParseError { .. } => { assert false; module_new() }
+        }
+        optimize_module(mut jm, 3)
+        let found_sj = false
+        for fi in 0..jm.funcs.len() {
+            let f = jm.funcs[fi]
+            assert func_verify_ssa(f) == ""
+            if f.name == "scan_json" {
+                found_sj = true
+                let calls = count_op(f, Op.Call) + count_op(f, Op.TailCall)
+                std.sys.Stdio.eprintln("=== Wave C json_scan scan_json (noinline stripped): calls=${calls}, insts=${f.ops.len()}, blks=${f.blocks.len()} ===")
+                assert calls == 0
+            }
+        }
+        assert found_sj
+
+        // 3. sha256.ll: verify rotr32 inlines into sha256_transform AND folds all 10 rotates to intr.fshr!
+        let stxt = std.sys.Fs.read_text("${dir}/sha256.ll") catch {
+            std.sys.IoError { .. } => { assert false; "" }
+            std.Malformed { .. } => { assert false; "" }
+        }
+        let sm_raw = parse_llvm_ir(stxt) catch {
+            ParseError { .. } => { assert false; module_new() }
+        }
+        optimize_module(mut sm_raw, 3)
+        for fi in 0..sm_raw.funcs.len() {
+            assert func_verify_ssa(sm_raw.funcs[fi]) == ""
+        }
+        let stxt_opt = stxt.replace("noinline ", "")
+        let sm = parse_llvm_ir(stxt_opt) catch {
+            ParseError { .. } => { assert false; module_new() }
+        }
+        optimize_module(mut sm, 3)
+        let found_sha = false
+        for fi in 0..sm.funcs.len() {
+            let f = sm.funcs[fi]
+            assert func_verify_ssa(f) == ""
+            if f.name == "sha256_transform" {
+                found_sha = true
+                let calls = count_op(f, Op.Call) + count_op(f, Op.TailCall)
+                let fshr_cnt: u64 = 0
+                for i in 0..f.ops.len() {
+                    if f.ops[i] == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.Fshr {
+                        fshr_cnt += 1
+                    }
+                }
+                std.sys.Stdio.eprintln("=== Wave C sha256_transform (noinline stripped): calls=${calls}, fshr=${fshr_cnt}, insts=${f.ops.len()}, blks=${f.blocks.len()} ===")
+                assert calls == 0
+                assert fshr_cnt >= 10
+            }
+        }
+        assert found_sha
     }
 }

@@ -1453,14 +1453,460 @@ priv fn run_mem2reg_and_sroa(mut f: Func, mut stats: OptStats) -> bool {
         return false
     }
     let mc_did = expand_small_local_memcpy(mut f, mut stats)
+    let norm_did = normalize_enum_slot_accesses(mut f, mut stats)
     let sroa_did = run_scalar_sroa(mut f, mut stats)
     let mem2reg_did = run_mem2reg(mut f, mut stats)
-    if mc_did || sroa_did || mem2reg_did {
+    if mc_did || norm_did || sroa_did || mem2reg_did {
         let _ = compact_slots(mut f)
         true
     } else {
         false
     }
+}
+
+priv fn ty_is_narrow_int(t: Ty) -> bool {
+    match t {
+        Ty.Bool | Ty.I8 | Ty.I16 | Ty.I32 => true
+        _ => false
+    }
+}
+
+priv fn narrow_int_clear_mask(t: Ty) -> u64 {
+    match t {
+        Ty.Bool | Ty.I8 => 0xffff_ffff_ffff_ff00
+        Ty.I16 => 0xffff_ffff_ffff_0000
+        Ty.I32 => 0xffff_ffff_0000_0000
+        _ => 0
+    }
+}
+
+@derive(Copy, Eq)
+priv struct EnumSlotAccess {
+    pub off: u32
+    pub ty: Ty
+}
+
+@derive(Copy, Eq)
+priv struct EnumWordCand {
+    pub slot: u32
+    pub off: u32
+    pub next: u32
+}
+
+priv fn enum_record_access(mut alist: Vec<EnumSlotAccess>, mut slot_bad: Vec<u8>, s: u64, off: u32, ty: Ty) {
+    for i in 0..alist.len() {
+        if alist[i].off == off && alist[i].ty == ty {
+            return
+        }
+    }
+    if alist.len() >= 32 {
+        slot_bad[s] = 1
+        return
+    }
+    alist.push(EnumSlotAccess { off: off, ty: ty })
+}
+
+priv fn enum_find_cand(slot_cand_head: Vec<u32>, cands: Vec<EnumWordCand>, sid: u64, off: u32) -> u32 {
+    let cur = slot_cand_head[sid]
+    while cur != INVALID_ID {
+        let c = cands[cur.to_u64()]
+        if c.off == off {
+            return cur
+        }
+        cur = c.next
+    }
+    INVALID_ID
+}
+
+/// Pre-SROA little-endian normalization for Blood `Option<T>` / `Result` / `enum` slots:
+/// when a non-escaping `StackSlot` has both `Ty.I64` and narrower integer (`Bool`/`I8`/`I16`/`I32`)
+/// accesses ONLY at the exact same 8-byte-aligned offset `off` (no accesses at `off + 1..off + 7`),
+/// normalize every narrow load to `Trunc(Load(I64))` and every narrow store (preceded in the same
+/// block by `Store(I64, Const(0))` or an earlier `Store(I64)`) to `Store(I64, ZExt)` / RMW so
+/// `run_scalar_sroa` + `run_mem2reg` promote the entire enum slot into SSA registers.
+priv fn normalize_enum_slot_accesses(mut f: Func, mut stats: OptStats) -> bool {
+    let ns = f.slots.len()
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if ns == 0 || n == 0 || nb == 0 {
+        return false
+    }
+
+    // Pass 1: tag direct SlotAddr and constant PtrAdd chains
+    let ptr_slot = Vec.filled<u32>(n, INVALID_ID)
+    let ptr_off = Vec.filled<u32>(n, 0)
+    let slot_bad = Vec.filled<u8>(ns, 0)
+
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.SlotAddr {
+            let sid = f.arg0[i]
+            ptr_slot[i] = sid
+            ptr_off[i] = 0
+        }
+    }
+    let prop = true
+    let prop_rounds: u32 = 0
+    while prop && prop_rounds < 4 {
+        prop = false
+        prop_rounds += 1
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.PtrAdd && ptr_slot[i] == INVALID_ID {
+                let base = f.arg0[i].to_u64()
+                let off_id = f.arg1[i].to_u64()
+                if ptr_slot[base] != INVALID_ID && f.ops[off_id] == Op.Const {
+                    let sid = ptr_slot[base]
+                    let c = f.consts[f.arg0[off_id].to_u64()]
+                    let total = wrap_add_u64(ptr_off[base].to_u64(), c)
+                    if total <= f.slots[sid.to_u64()].size.to_u64() && total <= 0xffff_ffff {
+                        ptr_slot[i] = sid
+                        ptr_off[i] = total.to_u32()
+                        prop = true
+                    } else {
+                        slot_bad[sid.to_u64()] = 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: check escape/volatility/atomicity/memcpy/memset and collect accessed (off, ty) pairs
+    let accesses: Vec<Vec<EnumSlotAccess>> = []
+    for _ in 0..ns {
+        accesses.push([])
+    }
+    let uses_buf: Vec<u32> = []
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[i]
+        let flg = f.flags[i]
+        match op {
+            Op.Load => {
+                let p = f.arg0[i].to_u64()
+                let sid = ptr_slot[p]
+                if sid != INVALID_ID {
+                    let s = sid.to_u64()
+                    let ty = f.tys[i]
+                    let off = ptr_off[p]
+                    let sz = ty_size(ty)
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || !ty_is_scalar_mem(ty) || off + sz > f.slots[s].size {
+                        slot_bad[s] = 1
+                    } else {
+                        enum_record_access(mut accesses[s], mut slot_bad, s, off, ty)
+                    }
+                }
+            }
+            Op.Store => {
+                let p = f.arg0[i].to_u64()
+                let v = f.arg1[i].to_u64()
+                if ptr_slot[v] != INVALID_ID {
+                    slot_bad[ptr_slot[v].to_u64()] = 1
+                }
+                let sid = ptr_slot[p]
+                if sid != INVALID_ID {
+                    let s = sid.to_u64()
+                    let ty = f.tys[v]
+                    let off = ptr_off[p]
+                    let sz = ty_size(ty)
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || !ty_is_scalar_mem(ty) || off + sz > f.slots[s].size {
+                        slot_bad[s] = 1
+                    } else {
+                        enum_record_access(mut accesses[s], mut slot_bad, s, off, ty)
+                    }
+                }
+            }
+            Op.PtrAdd => {
+                let base = f.arg0[i].to_u64()
+                let off_id = f.arg1[i].to_u64()
+                if ptr_slot[off_id] != INVALID_ID {
+                    slot_bad[ptr_slot[off_id].to_u64()] = 1
+                }
+                if ptr_slot[base] != INVALID_ID && ptr_slot[i] == INVALID_ID {
+                    slot_bad[ptr_slot[base].to_u64()] = 1
+                }
+            }
+            Op.Intr => {
+                let intr = arch_intr_from_u32(f.arg0[i])
+                let argc = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
+                    for k in 0..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if ptr_slot[u] != INVALID_ID {
+                            slot_bad[ptr_slot[u].to_u64()] = 1
+                        }
+                    }
+                }
+            }
+            _ => {
+                uses_buf.clear()
+                opt_collect_inst_uses(f, i, mut uses_buf)
+                for k in 0..uses_buf.len() {
+                    let u = uses_buf[k].to_u64()
+                    if ptr_slot[u] != INVALID_ID {
+                        slot_bad[ptr_slot[u].to_u64()] = 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2b: find candidate (slot, off) 8-byte words mixing Ty.I64 with narrow ints at exact `off`
+    let slot_cand_head = Vec.filled<u32>(ns, INVALID_ID)
+    let cands: Vec<EnumWordCand> = []
+    for s in 0..ns {
+        if slot_bad[s] != 0 || accesses[s].len() < 2 {
+            continue
+        }
+        let ssz = f.slots[s].size
+        let na = accesses[s].len()
+        for ai in 0..na {
+            if accesses[s][ai].ty != Ty.I64 {
+                continue
+            }
+            let off = accesses[s][ai].off
+            if (off % 8) != 0 || off + 8 > ssz {
+                continue
+            }
+            let has_narrow = false
+            let bad_off = for bi in 0..na {
+                let a = accesses[s][bi]
+                let asz = ty_size(a.ty)
+                if a.off == off {
+                    if a.ty == Ty.I64 {
+                        // ok
+                    } else if ty_is_narrow_int(a.ty) {
+                        has_narrow = true
+                    } else {
+                        break true
+                    }
+                } else if a.off < off + 8 && a.off + asz > off {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !bad_off && has_narrow {
+                let cid = cands.len().to_u32()
+                cands.push(EnumWordCand { slot: s.to_u32(), off: off, next: slot_cand_head[s] })
+                slot_cand_head[s] = cid
+            }
+        }
+    }
+
+    if cands.is_empty() {
+        return false
+    }
+
+    // Pass 3: per-block soundness check & rewrite planning
+    // Actions: 0=none, 1=narrow load, 2=kill zero-init store, 3=fuse narrow store w/ zero, 4=rmw narrow store
+    let ncands = cands.len()
+    let cand_ok = Vec.filled<u8>(ncands, 1)
+    let cand_seen_gen = Vec.filled<u32>(ncands, 0)
+    let cand_has_i64_st = Vec.filled<u8>(ncands, 0)
+    let cand_prev_zero = Vec.filled<u32>(ncands, INVALID_ID)
+    let inst_act = Vec.filled<u8>(n, 0)
+    let inst_cand = Vec.filled<u32>(n, INVALID_ID)
+
+    for bi in 0..nb {
+        let gen = bi.to_u32() + 1
+        let blk = f.blocks[bi]
+        let start = blk.inst_start.to_u64()
+        let end = start + blk.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            if op != Op.Load && op != Op.Store {
+                continue
+            }
+            let p = f.arg0[idx].to_u64()
+            let sid = ptr_slot[p]
+            if sid == INVALID_ID {
+                continue
+            }
+            let cid = enum_find_cand(slot_cand_head, cands, sid.to_u64(), ptr_off[p])
+            if cid == INVALID_ID {
+                continue
+            }
+            let ci = cid.to_u64()
+            if cand_ok[ci] == 0 {
+                continue
+            }
+            if cand_seen_gen[ci] != gen {
+                cand_seen_gen[ci] = gen
+                cand_has_i64_st[ci] = 0
+                cand_prev_zero[ci] = INVALID_ID
+            }
+            if op == Op.Load {
+                cand_prev_zero[ci] = INVALID_ID
+                if f.tys[idx] != Ty.I64 {
+                    inst_act[idx] = 1
+                    inst_cand[idx] = cid
+                }
+            } else {
+                let v = f.arg1[idx].to_u64()
+                let vty = f.tys[v]
+                if vty == Ty.I64 {
+                    cand_has_i64_st[ci] = 1
+                    if f.ops[v] == Op.Const && f.consts[f.arg0[v].to_u64()] == 0 {
+                        cand_prev_zero[ci] = idx.to_u32()
+                    } else {
+                        cand_prev_zero[ci] = INVALID_ID
+                    }
+                } else {
+                    if cand_prev_zero[ci] != INVALID_ID {
+                        let zid = cand_prev_zero[ci].to_u64()
+                        inst_act[zid] = 2
+                        inst_cand[zid] = cid
+                        inst_act[idx] = 3
+                        inst_cand[idx] = cid
+                        cand_has_i64_st[ci] = 1
+                        cand_prev_zero[ci] = INVALID_ID
+                    } else if cand_has_i64_st[ci] != 0 {
+                        inst_act[idx] = 4
+                        inst_cand[idx] = cid
+                        cand_prev_zero[ci] = INVALID_ID
+                    } else {
+                        cand_ok[ci] = 0
+                    }
+                }
+            }
+        }
+    }
+
+    let any_ok = for ci in 0..ncands {
+        if cand_ok[ci] != 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_ok {
+        return false
+    }
+
+    // Pass 4: rewrite validated candidates in-place across blocks
+    let blk_insts = extract_blk_insts(f)
+    let new_blk_insts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    for _ in 0..nb {
+        new_blk_insts.push([])
+    }
+    let fwd_src: Vec<u32> = []
+    let fwd_dst: Vec<u32> = []
+    let changed = false
+
+    for bi in 0..nb {
+        let b_u32 = bi.to_u32()
+        let list = blk_insts[bi]
+        for k in 0..list.len() {
+            let id = list[k]
+            let idx = id.to_u64()
+            let act: u8 = if idx < n { inst_act[idx] } else { 0 }
+            if act == 0 {
+                new_blk_insts[bi].push(id)
+                continue
+            }
+            let ci = inst_cand[idx].to_u64()
+            if cand_ok[ci] == 0 {
+                new_blk_insts[bi].push(id)
+                continue
+            }
+            changed = true
+            let c = cands[ci]
+            let al8 = memcpy_align_at(f.slots[c.slot.to_u64()].align.to_u32(), c.off, 8)
+            let reg = f.regions[idx]
+            let scp = f.scopes[idx]
+            let ptr_id = f.arg0[idx]
+            if act == 2 {
+                // Killed zero-init store (fused into subsequent narrow store)
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                stats.insts_folded += 1
+            } else if act == 1 {
+                // Narrow load -> Trunc(Load(I64))
+                let nty = f.tys[idx]
+                let old_fact = f.facts[idx]
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                let ld = raw_emit(mut f, b_u32, Op.Load, Ty.I64, ptr_id, al8, INVALID_ID)
+                f.regions[ld.to_u64()] = reg
+                f.scopes[ld.to_u64()] = scp
+                let tr = raw_emit(mut f, b_u32, Op.Trunc, nty, ld, INVALID_ID, 0)
+                f.facts[tr.to_u64()] = old_fact
+                new_blk_insts[bi].push(ld)
+                new_blk_insts[bi].push(tr)
+                fwd_src.push(id)
+                fwd_dst.push(tr)
+                stats.insts_folded += 1
+            } else if act == 3 {
+                // Narrow store immediately after zero-init I64 store -> Store(I64, ZExt(val))
+                let val_id = f.arg1[idx]
+                let vty = f.tys[val_id.to_u64()]
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                let wide_v = if f.ops[val_id.to_u64()] == Op.Const {
+                    let cv = mask_val(f.consts[f.arg0[val_id.to_u64()].to_u64()], vty)
+                    let cidx = func_add_const(mut f, cv)
+                    let ci_inst = raw_emit(mut f, b_u32, Op.Const, Ty.I64, cidx, INVALID_ID, INVALID_ID)
+                    new_blk_insts[bi].push(ci_inst)
+                    ci_inst
+                } else {
+                    let zx = raw_emit(mut f, b_u32, Op.ZExt, Ty.I64, val_id, INVALID_ID, 0)
+                    new_blk_insts[bi].push(zx)
+                    zx
+                }
+                let st = raw_emit(mut f, b_u32, Op.Store, Ty.Void, ptr_id, wide_v, al8)
+                f.regions[st.to_u64()] = reg
+                f.scopes[st.to_u64()] = scp
+                new_blk_insts[bi].push(st)
+                stats.insts_folded += 1
+            } else {
+                // act == 4: Narrow store RMW after prior I64 store in same block
+                let val_id = f.arg1[idx]
+                let vty = f.tys[val_id.to_u64()]
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                let old_w = raw_emit(mut f, b_u32, Op.Load, Ty.I64, ptr_id, al8, INVALID_ID)
+                f.regions[old_w.to_u64()] = reg
+                f.scopes[old_w.to_u64()] = scp
+                let cm_idx = func_add_const(mut f, narrow_int_clear_mask(vty))
+                let cm = raw_emit(mut f, b_u32, Op.Const, Ty.I64, cm_idx, INVALID_ID, INVALID_ID)
+                let masked = raw_emit(mut f, b_u32, Op.And, Ty.I64, old_w, cm, 0)
+                new_blk_insts[bi].push(old_w)
+                new_blk_insts[bi].push(cm)
+                new_blk_insts[bi].push(masked)
+                let wide_v = if f.ops[val_id.to_u64()] == Op.Const {
+                    let cv = mask_val(f.consts[f.arg0[val_id.to_u64()].to_u64()], vty)
+                    let cidx = func_add_const(mut f, cv)
+                    let ci_inst = raw_emit(mut f, b_u32, Op.Const, Ty.I64, cidx, INVALID_ID, INVALID_ID)
+                    new_blk_insts[bi].push(ci_inst)
+                    ci_inst
+                } else {
+                    let zx = raw_emit(mut f, b_u32, Op.ZExt, Ty.I64, val_id, INVALID_ID, 0)
+                    new_blk_insts[bi].push(zx)
+                    zx
+                }
+                let merged = raw_emit(mut f, b_u32, Op.Or, Ty.I64, masked, wide_v, 0)
+                let st = raw_emit(mut f, b_u32, Op.Store, Ty.Void, ptr_id, merged, al8)
+                f.regions[st.to_u64()] = reg
+                f.scopes[st.to_u64()] = scp
+                new_blk_insts[bi].push(merged)
+                new_blk_insts[bi].push(st)
+                stats.insts_folded += 1
+            }
+        }
+    }
+
+    if !changed {
+        return false
+    }
+
+    let blk_keep = Vec.filled<u8>(nb, 1)
+    let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
+    for k in 0..fwd_src.len() {
+        val_fwd[fwd_src[k].to_u64()] = fwd_dst[k]
+    }
+    compact_func(mut f, new_blk_insts, blk_keep, mut val_fwd)
+    true
 }
 
 priv fn memcpy_align_at(slot_align: u32, off: u32, chunk_sz: u32) -> u32 {
@@ -2968,22 +3414,45 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
 
     // Track per-caller added instruction budgets across up to 4 inline rounds:
     // - Tier 1 (tiny `alwaysinline` <= 24 or leaf <= 16): caller ceiling 8000, tiny growth <= 2400
-    // - Tier 2 (loop-hot medium <= 60, or alwaysinline <= 160 in loop): caller ceiling 3000, growth <= 1000
-    // - Tier 3 (normal non-loop <= 40, or alwaysinline <= 160): caller ceiling 1600, growth <= 500
+    // - Tier 1b (zero-bloat single-caller `Internal` <= 300): caller ceiling 8000, single growth <= 2400
+    // - Tier 2 (loop-hot medium <= 110, or alwaysinline <= 160 in loop): caller ceiling 4000, growth <= 1800
+    // - Tier 3 (normal non-loop <= 75, or alwaysinline <= 160): caller ceiling 4000, growth <= 1800
     let caller_growth = Vec.filled<u64>(nf, 0)
     let tiny_growth = Vec.filled<u64>(nf, 0)
+    let single_growth = Vec.filled<u64>(nf, 0)
     let max_caller_tiny: u64 = 8000
-    let max_caller_loop: u64 = 3000
-    let max_caller_norm: u64 = 1600
+    let max_caller_loop: u64 = 4000
+    let max_caller_norm: u64 = 4000
     let max_tiny_growth: u64 = 2400
-    let max_loop_growth: u64 = 1000
-    let max_norm_growth: u64 = 500
+    let max_single_growth: u64 = 2400
+    let max_loop_growth: u64 = 1800
+    let max_norm_growth: u64 = 1800
 
     let fn_is_leaf = Vec.filled<u8>(nf, 0)
     let fn_is_always = Vec.filled<u8>(nf, 0)
     let fn_blocked = Vec.filled<u8>(nf, 0)
 
     for _round in 0..4 {
+        // Count intra-module call sites to every defined function before each round
+        let call_sites = Vec.filled<u32>(nf, 0)
+        let single_done = Vec.filled<u8>(nf, 0)
+        for sfi in 0..nf {
+            let sf = m.funcs[sfi]
+            let sn = sf.ops.len()
+            for sidx in 0..sn {
+                let sop = sf.ops[sidx]
+                if sop == Op.Call || sop == Op.TailCall {
+                    let ssid = sf.arg0[sidx].to_u64()
+                    if ssid < nsigs {
+                        let scfi = sig_to_fn[ssid]
+                        if scfi != INVALID_ID {
+                            call_sites[scfi.to_u64()] += 1
+                        }
+                    }
+                }
+            }
+        }
+
         // Refresh per-callee summary once per round
         for fi in 0..nf {
             let f_ref = m.funcs[fi]
@@ -3010,7 +3479,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
             if m.funcs[fi].is_cold || m.funcs[fi].ops.len() >= max_caller_tiny {
                 continue
             }
-            if tiny_growth[fi] >= max_tiny_growth && caller_growth[fi] >= max_loop_growth {
+            if tiny_growth[fi] >= max_tiny_growth && single_growth[fi] >= max_single_growth && caller_growth[fi] >= max_loop_growth {
                 continue
             }
 
@@ -3027,11 +3496,11 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                 }
 
                 // Scan for highest-priority eligible call site:
-                // priority 2 = Tier 1 (tiny), priority 1 = Tier 2 (loop-hot), priority 0 = Tier 3 (normal)
+                // priority 3 = Tier 1 (tiny), priority 2 = Tier 1b (single-caller Internal <= 300),
+                // priority 1 = Tier 2 (loop-hot), priority 0 = Tier 3 (normal)
                 let best_call: u32 = INVALID_ID
                 let best_callee: u32 = INVALID_ID
                 let best_prio: u8 = 0
-                let best_is_tiny = false
                 let cur_n = m.funcs[fi].ops.len()
                 for idx in 0..cur_n {
                     let op = m.funcs[fi].ops[idx]
@@ -3062,6 +3531,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     let c_size = m.funcs[cidx].ops.len()
 
                     let is_tiny = (is_always && c_size <= 24) || (is_leaf && c_size <= 16)
+                    let is_single_internal = m.funcs[cidx].linkage == Linkage.Internal && call_sites[cidx] == 1 && single_done[cidx] == 0 && c_size <= 300
                     let blk_i = m.funcs[fi].inst_block[idx].to_u64()
                     let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
 
@@ -3070,16 +3540,21 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     if is_tiny {
                         if cur_size < max_caller_tiny && tiny_growth[fi] + c_size <= max_tiny_growth {
                             elig = true
+                            prio = 3
+                        }
+                    } else if is_single_internal {
+                        if cur_size < max_caller_tiny && single_growth[fi] + c_size <= max_single_growth {
+                            elig = true
                             prio = 2
                         }
                     } else if in_loop {
-                        let lim: u64 = if is_always { 160 } else { 60 }
+                        let lim: u64 = if is_always { 160 } else { 110 }
                         if c_size <= lim && cur_size < max_caller_loop && caller_growth[fi] + c_size <= max_loop_growth {
                             elig = true
                             prio = 1
                         }
                     } else {
-                        let lim: u64 = if is_always { 160 } else { 40 }
+                        let lim: u64 = if is_always { 160 } else { 75 }
                         if c_size <= lim && cur_size < max_caller_norm && caller_growth[fi] + c_size <= max_norm_growth {
                             elig = true
                             prio = 0
@@ -3103,8 +3578,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     best_call = idx.to_u32()
                     best_callee = cfi
                     best_prio = prio
-                    best_is_tiny = is_tiny
-                    if best_prio == 2 {
+                    if best_prio >= 2 {
                         break
                     }
                 }
@@ -3116,8 +3590,11 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
                 let ok = inline_call_site(mut caller, best_call, m.funcs[best_callee.to_u64()])
                 if ok {
-                    if best_is_tiny {
+                    if best_prio == 3 {
                         tiny_growth[fi] += added
+                    } else if best_prio == 2 {
+                        single_growth[fi] += added
+                        single_done[best_callee.to_u64()] = 1
                     } else {
                         caller_growth[fi] += added
                     }
@@ -5007,6 +5484,55 @@ priv fn emit_b0_const(mut f: Func, ty: Ty, val: u64, mut val_fwd: Vec<u32>, mut 
 }
 
 /// Peephole algebraic simplification & strength reduction.
+priv fn try_fold_rotate_right(mut f: Func, idx: u64, ty: Ty, a0: u32, a1: u32, mut val_fwd: Vec<u32>) -> u32 {
+    if ty != Ty.I32 && ty != Ty.I64 {
+        return INVALID_ID
+    }
+    let u0 = a0.to_u64()
+    let u1 = a1.to_u64()
+    if (f.aux[u0] != INVALID_ID && f.aux[u0] != 0) || (f.aux[u1] != INVALID_ID && f.aux[u1] != 0) {
+        return INVALID_ID
+    }
+    let op0 = f.ops[u0]
+    let op1 = f.ops[u1]
+    let lshr_u: u64 = 0
+    let shl_u: u64 = 0
+    if op0 == Op.LShr && op1 == Op.Shl {
+        lshr_u = u0
+        shl_u = u1
+    } else if op0 == Op.Shl && op1 == Op.LShr {
+        lshr_u = u1
+        shl_u = u0
+    } else {
+        return INVALID_ID
+    }
+    let x1 = resolve_fwd(mut val_fwd, f.arg0[lshr_u])
+    let x2 = resolve_fwd(mut val_fwd, f.arg0[shl_u])
+    if x1 != x2 {
+        return INVALID_ID
+    }
+    let s1 = resolve_fwd(mut val_fwd, f.arg1[lshr_u])
+    let s2 = resolve_fwd(mut val_fwd, f.arg1[shl_u])
+    if f.ops[s1.to_u64()] != Op.Const || f.ops[s2.to_u64()] != Op.Const {
+        return INVALID_ID
+    }
+    let w = ty_bit_width(ty)
+    let c1 = mask_val(f.consts[f.arg0[s1.to_u64()].to_u64()], ty)
+    let c2 = mask_val(f.consts[f.arg0[s2.to_u64()].to_u64()], ty)
+    if c1 == 0 || c1 >= w || c2 != w - c1 {
+        return INVALID_ID
+    }
+    let new_ax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(x1)
+    f.aux_pool.push(x1)
+    f.aux_pool.push(s1)
+    f.ops[idx] = Op.Intr
+    f.arg0[idx] = arch_intr_to_u32(ArchIntr.Fshr)
+    f.arg1[idx] = 3
+    f.aux[idx] = new_ax
+    idx.to_u32()
+}
+
 /// Returns:
 /// - `INVALID_ID`: no change
 /// - `idx.to_u32()`: instruction `idx` was rewritten in-place (still live!)
@@ -5058,6 +5584,10 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                             f.arg1[idx] = sc
                             return idx.to_u32()
                         }
+                    }
+                    let rot = try_fold_rotate_right(mut f, idx, ty, a0, a1, mut val_fwd)
+                    if rot != INVALID_ID {
+                        return rot
                     }
                 }
                 Op.Sub => {
@@ -5193,6 +5723,10 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                         return idx.to_u32()
                     }
                     if a0 == a1 { return a0 }
+                    let rot = try_fold_rotate_right(mut f, idx, ty, a0, a1, mut val_fwd)
+                    if rot != INVALID_ID {
+                        return rot
+                    }
                 }
                 Op.Xor => {
                     if c1_ok && c1 == 0 { return a0 }
