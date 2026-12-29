@@ -6270,4 +6270,616 @@ entry:
     }
 }
 
+test "wave_h2_relational_bce_and_desc_forwarding" {
+    // 1. zstd hash-table pattern + descriptor-preserving call chain (leaf -> mid -> caller)
+    {
+        let ll = """
+declare void @__blood_trap_bounds(i64, i64) noreturn cold
+
+define internal void @leaf_touch(ptr %desc) noinline {
+entry:
+  %p = load ptr, ptr %desc, align 8
+  %lp = getelementptr inbounds i8, ptr %desc, i64 8
+  %len = load i64, ptr %lp, align 8
+  %ok = icmp ugt i64 %len, 0
+  br i1 %ok, label %do_w, label %done
+do_w:
+  store i32 42, ptr %p, align 4
+  br label %done
+done:
+  ret void
+}
+
+define internal void @mid_seed(ptr %desc) noinline {
+entry:
+  call void @leaf_touch(ptr %desc)
+  ret void
+}
+
+define hidden i32 @zstd_hash_desc_hot(ptr %buf, i64 %bits, i64 %h, i64 %n) {
+entry:
+  %lo_bad = icmp ult i64 %bits, 10
+  %hi_bad = icmp ugt i64 %bits, 20
+  %bad = or i1 %lo_bad, %hi_bad
+  br i1 %bad, label %bail, label %ok_bits
+bail:
+  ret i32 0
+ok_bits:
+  %sh = and i64 %bits, 63
+  %size = shl i64 1, %sh
+  %mask = sub i64 %size, 1
+  %slot = alloca { ptr, i64 }, align 8
+  store ptr %buf, ptr %slot, align 8
+  %slot_l = getelementptr inbounds i8, ptr %slot, i64 8
+  store i64 %size, ptr %slot_l, align 8
+  call void @mid_seed(ptr %slot)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %ok_bits ], [ %inext, %body_ok ]
+  %acc = phi i32 [ 0, %ok_bits ], [ %acc2, %body_ok ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %h2 = xor i64 %h, %i
+  %idx = and i64 %h2, %mask
+  %tptr = load ptr, ptr %slot, align 8
+  %tlen = load i64, ptr %slot_l, align 8
+  %oob = icmp uge i64 %idx, %tlen
+  br i1 %oob, label %trap, label %body_ok
+trap:
+  call void @__blood_trap_bounds(i64 %idx, i64 %tlen)
+  unreachable
+body_ok:
+  %ep = getelementptr inbounds i32, ptr %tptr, i64 %idx
+  %v = load i32, ptr %ep, align 4
+  store i32 %acc, ptr %ep, align 4
+  %acc2 = add i32 %acc, %v
+  %inext = add i64 %i, 1
+  br label %loop
+exit:
+  ret i32 %acc
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        // Both leaf_touch and mid_seed must have bit 0 set in desc_ro_nocap_mask!
+        for si in 0..m.sigs.len() {
+            if m.sigs[si].name == "leaf_touch" || m.sigs[si].name == "mid_seed" {
+                assert (m.sigs[si].desc_ro_nocap_mask & 1) == 1
+            }
+        }
+        let fh = m.funcs[2]
+        assert func_verify_detail(fh) == ""
+        assert func_verify_ssa(fh) == ""
+        // Only 1 call remains (mid_seed); the __blood_trap_bounds call is 100% eliminated!
+        assert count_op(fh, Op.Call) == 1
+        // Zero loads from the local stack slot remain!
+        let slot_loads: u64 = 0
+        let pd = build_ptr_decomp(fh)
+        for i in 0..fh.ops.len() {
+            if fh.ops[i] == Op.Load {
+                let r = pd.root[fh.arg0[i].to_u64()].to_u64()
+                if fh.ops[r] == Op.SlotAddr {
+                    slot_loads += 1
+                }
+            }
+        }
+        assert slot_loads == 0
+    }
+
+    // 2. zstd source-limit pattern: ip <= len - 8 => ip, ip+4, ip+7 eliminated; ip+8 RETAINED!
+    //    Also uadd_ovf(ip, 4) overflow bit eliminated preserving ExtractResult adjacency.
+    {
+        let ll = """
+declare void @__blood_trap_bounds(i64, i64) noreturn cold
+declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)
+
+define hidden i64 @zstd_src_limit(i64 %len, i64 %ip) {
+entry:
+  %short = icmp ult i64 %len, 8
+  br i1 %short, label %bail, label %ok_len
+bail:
+  ret i64 0
+ok_len:
+  %limit = sub i64 %len, 8
+  %in_lim = icmp ule i64 %ip, %limit
+  br i1 %in_lim, label %chk0, label %bail
+chk0:
+  %oob0 = icmp uge i64 %ip, %len
+  br i1 %oob0, label %trap0, label %chk4
+trap0:
+  call void @__blood_trap_bounds(i64 %ip, i64 %len)
+  unreachable
+chk4:
+  %ov4 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %ip, i64 4)
+  %ip4 = extractvalue { i64, i1 } %ov4, 0
+  %of4 = extractvalue { i64, i1 } %ov4, 1
+  br i1 %of4, label %trap4, label %chk4b
+trap4:
+  call void @__blood_trap_bounds(i64 %ip4, i64 %len)
+  unreachable
+chk4b:
+  %oob4 = icmp uge i64 %ip4, %len
+  br i1 %oob4, label %trap4, label %chk7
+chk7:
+  %ip7 = add i64 %ip, 7
+  %oob7 = icmp uge i64 %ip7, %len
+  br i1 %oob7, label %trap7, label %chk8
+trap7:
+  call void @__blood_trap_bounds(i64 %ip7, i64 %len)
+  unreachable
+chk8:
+  %ip8 = add i64 %ip, 8
+  %oob8 = icmp uge i64 %ip8, %len
+  br i1 %oob8, label %trap8, label %done
+trap8:
+  call void @__blood_trap_bounds(i64 %ip8, i64 %len)
+  unreachable
+done:
+  %s = add i64 %ip4, %ip7
+  %s2 = add i64 %s, %ip8
+  ret i64 %s2
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        let f = m.funcs[0]
+        assert func_verify_detail(f) == ""
+        assert func_verify_ssa(f) == ""
+        // ip, ip+4 (and its uadd_ovf), ip+7 traps ALL eliminated; ONLY ip+8 trap RETAINED!
+        assert count_op(f, Op.Call) == 1
+    }
+
+    // 3. Descriptor-writing and descriptor-escaping callees MUST invalidate forwarding!
+    //    External `readonly nocapture` / `readonly captures(none)` decl MUST allow forwarding!
+    {
+        let ll = """
+@g_sink = internal global ptr null, align 8
+
+declare void @ext_ro_nc(ptr readonly nocapture)
+declare void @ext_ro_capnone(ptr readonly captures(none))
+
+define internal void @writes_desc(ptr %desc) noinline {
+entry:
+  %lp = getelementptr inbounds i8, ptr %desc, i64 8
+  store i64 999, ptr %lp, align 8
+  ret void
+}
+
+define internal void @escapes_desc(ptr %desc) noinline {
+entry:
+  store ptr %desc, ptr @g_sink, align 8
+  ret void
+}
+
+define hidden i64 @caller_writes_desc(ptr %p, i64 %n) {
+entry:
+  %s = alloca { ptr, i64 }, align 8
+  store ptr %p, ptr %s, align 8
+  %sl = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 %n, ptr %sl, align 8
+  call void @writes_desc(ptr %s)
+  %r = load i64, ptr %sl, align 8
+  ret i64 %r
+}
+
+define hidden i64 @caller_escapes_desc(ptr %p, i64 %n) {
+entry:
+  %s = alloca { ptr, i64 }, align 8
+  store ptr %p, ptr %s, align 8
+  %sl = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 %n, ptr %sl, align 8
+  call void @escapes_desc(ptr %s)
+  %r = load i64, ptr %sl, align 8
+  ret i64 %r
+}
+
+define hidden i64 @caller_ext_ro(ptr %p, i64 %n) {
+entry:
+  %s = alloca { ptr, i64 }, align 8
+  store ptr %p, ptr %s, align 8
+  %sl = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 %n, ptr %sl, align 8
+  call void @ext_ro_nc(ptr %s)
+  call void @ext_ro_capnone(ptr %s)
+  %r = load i64, ptr %sl, align 8
+  ret i64 %r
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        for si in 0..m.sigs.len() {
+            let nm = m.sigs[si].name
+            if nm == "writes_desc" || nm == "escapes_desc" {
+                assert m.sigs[si].desc_ro_nocap_mask == 0
+            } else if nm == "ext_ro_nc" || nm == "ext_ro_capnone" {
+                assert (m.sigs[si].arg_readonly_mask & 1) == 1
+                assert (m.sigs[si].arg_nocapture_mask & 1) == 1
+                assert (m.sigs[si].desc_ro_nocap_mask & 1) == 1
+            }
+        }
+        // caller_writes_desc (funcs[2]) and caller_escapes_desc (funcs[3]) MUST retain their load!
+        assert count_op(m.funcs[2], Op.Load) == 1
+        assert count_op(m.funcs[3], Op.Load) == 1
+        // caller_ext_ro (funcs[4]) MUST forward %n across both external readonly+nocapture calls!
+        assert count_op(m.funcs[4], Op.Load) == 0
+    }
+
+    // 4. Tier-2 loop-IV monotonicity: i = phi(start, i+1) guarded by i < len proves i >= start,
+    //    whereas i = phi(start, i+2) guarded by i < len (can wrap!) MUST NOT eliminate i < start!
+    {
+        let ll = """
+declare void @__blood_trap_bounds(i64, i64) noreturn cold
+
+define hidden i64 @loop_iv_step1(i64 %start, i64 %len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %inext, %ok ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %ok ]
+  %more = icmp ult i64 %i, %len
+  br i1 %more, label %body, label %exit
+body:
+  %bad = icmp ult i64 %i, %start
+  br i1 %bad, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %i, i64 %start)
+  unreachable
+ok:
+  %acc2 = add i64 %acc, %i
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+
+define hidden i64 @loop_iv_step2_unsafe(i64 %start, i64 %len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %inext, %ok ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %ok ]
+  %more = icmp ult i64 %i, %len
+  br i1 %more, label %body, label %exit
+body:
+  %bad = icmp ult i64 %i, %start
+  br i1 %bad, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %i, i64 %start)
+  unreachable
+ok:
+  %acc2 = add i64 %acc, %i
+  %inext = add i64 %i, 2
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        assert func_verify_detail(m.funcs[0]) == ""
+        assert func_verify_ssa(m.funcs[0]) == ""
+        assert count_op(m.funcs[0], Op.Call) == 0
+        assert func_verify_detail(m.funcs[1]) == ""
+        assert func_verify_ssa(m.funcs[1]) == ""
+        assert count_op(m.funcs[1], Op.Call) == 1
+    }
+
+    // 5. Jump-threading follow-up: resume_range_cursor (`const 1` in dblk) and win_push_row (`Select` on phi in dblk)
+    {
+        let ll = """
+define hidden i64 @jt_resume_const1(i64 %a, i64 %b, ptr %p) {
+entry:
+  %c0 = icmp eq i64 %a, 1
+  br i1 %c0, label %p1, label %p2
+p1:
+  store i64 7, ptr %p, align 8
+  br label %join
+p2:
+  %lv = load i64, ptr %p, align 8
+  %c1 = icmp ule i64 %lv, %b
+  br i1 %c1, label %p2_t, label %join
+p2_t:
+  store i64 9, ptr %p, align 8
+  br label %join
+join:
+  %flag = phi i8 [ 1, %p1 ], [ 0, %p2 ], [ 1, %p2_t ]
+  %b1 = trunc i8 %flag to i1
+  %inv = xor i1 %b1, true
+  br i1 %inv, label %go_a, label %go_b
+go_a:
+  %r1 = add i64 %b, 100
+  ret i64 %r1
+go_b:
+  %r2 = add i64 %b, 200
+  ret i64 %r2
+}
+
+define hidden { i64, i64 } @jt_win_push_select(i64 %x, i64 %lim, ptr %p) {
+entry:
+  %gt = icmp ugt i64 %x, %lim
+  br i1 %gt, label %err_path, label %ok_path
+err_path:
+  store i64 99, ptr %p, align 8
+  br label %join
+ok_path:
+  %lv = load i64, ptr %p, align 8
+  br label %join
+join:
+  %ph = phi i8 [ 1, %err_path ], [ 0, %ok_path ]
+  %val_p = phi i64 [ 0, %err_path ], [ %lv, %ok_path ]
+  %c = trunc i8 %ph to i1
+  %tag64 = select i1 %c, i64 1, i64 0
+  %code = select i1 %c, i64 10, i64 0
+  %tag8 = trunc i64 %tag64 to i8
+  switch i8 %tag8, label %exit_err [
+    i8 0, label %ok_cont
+  ]
+exit_err:
+  %r0 = insertvalue { i64, i64 } poison, i64 1, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %code, 1
+  ret { i64, i64 } %r1
+ok_cont:
+  %v = add i64 %val_p, 10
+  %o0 = insertvalue { i64, i64 } poison, i64 0, 0
+  %o1 = insertvalue { i64, i64 } %o0, i64 %v, 1
+  ret { i64, i64 } %o1
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+
+        let f0 = m_a.funcs[0]
+        assert func_verify_detail(f0) == ""
+        assert func_verify_ssa(f0) == ""
+        assert count_op(f0, Op.Xor) == 0
+        assert count_op(f0, Op.Phi) == 0
+        let mem0: Vec<u8> = [3, 0, 0, 0, 0, 0, 0, 0]
+        assert_equiv(m_b, m_a, 0, [1, 5, 0], mem0)
+        assert_equiv(m_b, m_a, 0, [0, 1, 0], mem0)
+        assert_equiv(m_b, m_a, 0, [0, 5, 0], mem0)
+
+        let f1 = m_a.funcs[1]
+        assert func_verify_detail(f1) == ""
+        assert func_verify_ssa(f1) == ""
+        assert count_op(f1, Op.Select) == 0
+        assert count_op(f1, Op.Switch) == 0
+        assert count_op(f1, Op.Phi) == 0
+        let mem: Vec<u8> = [7, 0, 0, 0, 0, 0, 0, 0]
+        assert_equiv(m_b, m_a, 1, [5, 10, 0], mem)
+        assert_equiv(m_b, m_a, 1, [15, 10, 0], mem)
+    }
+}
+
+test "wave_h2_opus_audit_regressions" {
+    // 1. Blocker #1: Dynamic-index, Select-selected, and Phi-selected local slot stores
+    //    (both straight-line GVN forwarding AND inside a loop with an opaque call for LICM!)
+    {
+        let ll = """
+define internal void @opaque_ping(ptr %out) noinline {
+entry:
+  %v = load i64, ptr %out, align 8
+  %v2 = add i64 %v, 1
+  store i64 %v2, ptr %out, align 8
+  ret void
+}
+
+define hidden i64 @dyn_idx_slot_store(i64 %idx) {
+entry:
+  %a = alloca [4 x i64], align 8
+  store i64 1, ptr %a, align 8
+  %i = and i64 %idx, 3
+  %p = getelementptr inbounds i64, ptr %a, i64 %i
+  store i64 2, ptr %p, align 8
+  %r = load i64, ptr %a, align 8
+  ret i64 %r
+}
+
+define hidden i64 @select_slot_store(i64 %flag) {
+entry:
+  %a = alloca i64, align 8
+  %b = alloca i64, align 8
+  store i64 1, ptr %a, align 8
+  store i64 9, ptr %b, align 8
+  %c = icmp ne i64 %flag, 0
+  %p = select i1 %c, ptr %a, ptr %b
+  store i64 2, ptr %p, align 8
+  %r = load i64, ptr %a, align 8
+  ret i64 %r
+}
+
+define hidden i64 @phi_slot_store(i64 %flag) {
+entry:
+  %a = alloca i64, align 8
+  %b = alloca i64, align 8
+  store i64 1, ptr %a, align 8
+  store i64 9, ptr %b, align 8
+  %c = icmp ne i64 %flag, 0
+  br i1 %c, label %t_blk, label %f_blk
+t_blk:
+  br label %join
+f_blk:
+  br label %join
+join:
+  %p = phi ptr [ %a, %t_blk ], [ %b, %f_blk ]
+  store i64 2, ptr %p, align 8
+  %r = load i64, ptr %a, align 8
+  ret i64 %r
+}
+
+define hidden i64 @loop_dyn_slot_with_call(ptr %ext, i64 %n) {
+entry:
+  %a = alloca [4 x i64], align 8
+  store i64 10, ptr %a, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %exit
+body:
+  %cur = load i64, ptr %a, align 8
+  call void @opaque_ping(ptr %ext)
+  %slot_i = and i64 %i, 3
+  %p = getelementptr inbounds i64, ptr %a, i64 %slot_i
+  %wval = add i64 %cur, 5
+  store i64 %wval, ptr %p, align 8
+  %acc2 = add i64 %acc, %cur
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        for fi in 0..m_a.funcs.len() {
+            assert func_verify_detail(m_a.funcs[fi]) == ""
+            assert func_verify_ssa(m_a.funcs[fi]) == ""
+        }
+        // dyn_idx_slot_store: idx=0 MUST return 2, idx=1 MUST return 1!
+        assert_equiv(m_b, m_a, 1, [0], [])
+        assert_equiv(m_b, m_a, 1, [1], [])
+        assert_equiv(m_b, m_a, 1, [4], [])
+        // select_slot_store: flag=1 MUST return 2, flag=0 MUST return 1!
+        assert_equiv(m_b, m_a, 2, [1], [])
+        assert_equiv(m_b, m_a, 2, [0], [])
+        // phi_slot_store: flag=1 MUST return 2, flag=0 MUST return 1!
+        assert_equiv(m_b, m_a, 3, [1], [])
+        assert_equiv(m_b, m_a, 3, [0], [])
+        // loop_dyn_slot_with_call: n=3 sees a[0]=10 on iter 0, then 15 on iters 1..2 -> sum 40!
+        let mem: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+        assert_equiv(m_b, m_a, 4, [0, 0], mem)
+        assert_equiv(m_b, m_a, 4, [0, 1], mem)
+        assert_equiv(m_b, m_a, 4, [0, 3], mem)
+    }
+
+    // 2. Item #3: Jump-threading with TWO promoted exit-block values; verify directly after run_jump_threading!
+    {
+        let ll = """
+define hidden i64 @jt_two_promoted_exit_vals(i64 %x, i64 %lim, ptr %p) {
+entry:
+  %gt = icmp ugt i64 %x, %lim
+  br i1 %gt, label %err_path, label %ok_path
+err_path:
+  store i64 99, ptr %p, align 8
+  br label %join
+ok_path:
+  %lv = load i64, ptr %p, align 8
+  br label %join
+join:
+  %ph = phi i8 [ 1, %err_path ], [ 0, %ok_path ]
+  %val_p = phi i64 [ 0, %err_path ], [ %lv, %ok_path ]
+  %c = trunc i8 %ph to i1
+  %tag64 = select i1 %c, i64 1, i64 0
+  %code1 = select i1 %c, i64 10, i64 0
+  %code2 = select i1 %c, i64 25, i64 3
+  %tag8 = trunc i64 %tag64 to i8
+  switch i8 %tag8, label %exit_err [
+    i8 0, label %ok_cont
+  ]
+exit_err:
+  %sum_e = add i64 %code1, %code2
+  ret i64 %sum_e
+ok_cont:
+  %v = add i64 %val_p, 7
+  ret i64 %v
+}
+"""
+        let m_dir = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let st = opt_stats_new()
+        let f_dir = std.mem.replace(mut m_dir.funcs[0], func_new(""))
+        let threaded = run_jump_threading(mut f_dir, mut st)
+        assert threaded
+        assert func_verify_detail(f_dir) == ""
+        assert func_verify_ssa(f_dir) == ""
+        m_dir.funcs[0] = f_dir
+
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        assert func_verify_detail(m_a.funcs[0]) == ""
+        assert func_verify_ssa(m_a.funcs[0]) == ""
+        assert count_op(m_a.funcs[0], Op.Select) == 0
+        assert count_op(m_a.funcs[0], Op.Switch) == 0
+        let mem: Vec<u8> = [5, 0, 0, 0, 0, 0, 0, 0]
+        assert_equiv(m_b, m_a, 0, [5, 10, 0], mem)
+        assert_equiv(m_b, m_a, 0, [15, 10, 0], mem)
+    }
+
+    // 3. Item #4: Contradictory dead path on general Op.Sub must preserve `lbound <= ubound`!
+    {
+        let ll = """
+define hidden i64 @sub_contradictory_dead_path(i64 %a, i64 %b) {
+entry:
+  %za = icmp eq i64 %a, 0
+  br i1 %za, label %b1, label %done
+b1:
+  %zb = icmp eq i64 %b, 0
+  br i1 %zb, label %b2, label %done
+b2:
+  %lt = icmp ult i64 %b, %a
+  br i1 %lt, label %dead_sub, label %done
+dead_sub:
+  %d = sub i64 %a, %b
+  %d2 = sub i64 %d, 1
+  ret i64 %d2
+done:
+  ret i64 42
+}
+"""
+        let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m_a, 3)
+        assert func_verify_detail(m_a.funcs[0]) == ""
+        assert func_verify_ssa(m_a.funcs[0]) == ""
+        assert_equiv(m_b, m_a, 0, [0, 0], [])
+        assert_equiv(m_b, m_a, 0, [3, 1], [])
+    }
+
+    // 4. Item #5a: Replaceable linkages (`linkonce_odr` / `weak_odr`) MUST NOT get `desc_ro_nocap_mask`!
+    {
+        let ll = """
+define linkonce_odr void @ro_linkonce(ptr %desc) noinline {
+entry:
+  %p = load ptr, ptr %desc, align 8
+  store i32 1, ptr %p, align 4
+  ret void
+}
+
+define weak_odr void @ro_weak(ptr %desc) noinline {
+entry:
+  %p = load ptr, ptr %desc, align 8
+  store i32 2, ptr %p, align 4
+  ret void
+}
+
+define hidden i64 @caller_replaceable(ptr %buf, i64 %n) {
+entry:
+  %s = alloca { ptr, i64 }, align 8
+  store ptr %buf, ptr %s, align 8
+  %sl = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 %n, ptr %sl, align 8
+  call void @ro_linkonce(ptr %s)
+  %r1 = load i64, ptr %sl, align 8
+  call void @ro_weak(ptr %s)
+  %r2 = load i64, ptr %sl, align 8
+  %sum = add i64 %r1, %r2
+  ret i64 %sum
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        for si in 0..m.sigs.len() {
+            if m.sigs[si].name == "ro_linkonce" || m.sigs[si].name == "ro_weak" {
+                assert m.sigs[si].desc_ro_nocap_mask == 0
+            }
+        }
+        // Both reloads MUST be retained!
+        assert count_op(m.funcs[2], Op.Load) == 2
+    }
+}
+
 

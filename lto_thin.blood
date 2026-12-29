@@ -95,6 +95,7 @@ priv struct LtoFnInfo {
     reads_mem: bool
     writes_mem: bool
     effects: u32
+    desc_ro_nocap_mask: u64
     is_leaf: bool
     noncold_calls: u32
     cost: OptFuncCost
@@ -176,6 +177,9 @@ priv fn lto_clone_sig(s: Sig) -> Sig {
         is_alwaysinline: s.is_alwaysinline,
         is_inlinehint: s.is_inlinehint,
         is_noinline: s.is_noinline,
+        arg_readonly_mask: s.arg_readonly_mask,
+        arg_nocapture_mask: s.arg_nocapture_mask,
+        desc_ro_nocap_mask: s.desc_ro_nocap_mask,
     }
 }
 
@@ -987,6 +991,9 @@ priv fn lto_propagate_summaries_to_sigs(
                 }
                 if !info.is_weak {
                     modules[uid].sigs[si].effects = modules[uid].sigs[si].effects & info.effects
+                    if info.linkage != Linkage.LinkonceOdr && info.linkage != Linkage.Appending {
+                        modules[uid].sigs[si].desc_ro_nocap_mask = modules[uid].sigs[si].desc_ro_nocap_mask | info.desc_ro_nocap_mask
+                    }
                 }
             }
         }
@@ -1530,6 +1537,7 @@ priv fn lto_thin_compile_to_units(
                 reads_mem: true,
                 writes_mem: true,
                 effects: sig_eff,
+                desc_ro_nocap_mask: 0,
                 is_leaf: false,
                 noncold_calls: 0,
                 cost: opt_func_cost_empty(),
@@ -1830,6 +1838,28 @@ priv fn lto_thin_compile_to_units(
     // ------------------------------------------------------------------------
     // 4. Conservative Bottom-Up GlobalSummary Propagation over SCC DAG
     // ------------------------------------------------------------------------
+    // Precompute per-module `sig -> target gfn` and initial external `desc_ro_nocap_mask` ONCE
+    // (O(total sigs) instead of O(F * S) inside the SCC loop!).
+    let mod_sig_target: Vec<Vec<u32>> = Vec.with_capacity(modules.len())
+    let mod_sig_desc_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
+    for uid in 0..modules.len() {
+        let nsigs = modules[uid].sigs.len()
+        let tgts: Vec<u32> = Vec.with_capacity(nsigs)
+        let masks: Vec<u64> = Vec.with_capacity(nsigs)
+        for si in 0..nsigs {
+            let csig = modules[uid].sigs[si]
+            let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, csig.name)
+            tgts.push(tgt)
+            if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                masks.push(0)
+            } else {
+                masks.push(csig.desc_ro_nocap_mask | (csig.arg_readonly_mask & csig.arg_nocapture_mask))
+            }
+        }
+        mod_sig_target.push(move tgts)
+        mod_sig_desc_masks.push(move masks)
+    }
+
     for sid in 0..sccs.len() {
         let mems = sccs[sid]
         let scc_eff: u32 = 0
@@ -1868,19 +1898,45 @@ priv fn lto_thin_compile_to_units(
             fns[gid].effects = merged_eff
             fns[gid].reads_mem = (merged_eff & EFF_READS_MEM) != 0
             fns[gid].writes_mem = (merged_eff & EFF_WRITES_MEM) != 0
-            // Infer is_noreturn conservatively for non-weak singleton non-recursive SCCs.
-            if !fns[gid].is_noreturn && !fns[gid].in_recursive_scc && mems.len() == 1 {
+            // Infer is_noreturn and shallow-descriptor desc_ro_nocap_mask conservatively
+            // for non-replaceable singleton non-recursive SCCs.
+            if !fns[gid].in_recursive_scc && mems.len() == 1 {
                 let uid = fns[gid].uid.to_u64()
                 let fi = fns[gid].fi.to_u64()
-                if !lto_func_can_return(
-                    modules[uid],
-                    modules[uid].funcs[fi],
-                    uid,
-                    priv_fn_maps.view_of(),
-                    pub_fn_map,
-                    fns.view_of(),
-                ) {
-                    fns[gid].is_noreturn = true
+                if !fns[gid].is_noreturn {
+                    if !lto_func_can_return(
+                        modules[uid],
+                        modules[uid].funcs[fi],
+                        uid,
+                        priv_fn_maps.view_of(),
+                        pub_fn_map,
+                        fns.view_of(),
+                    ) {
+                        fns[gid].is_noreturn = true
+                    }
+                }
+                if fns[gid].linkage != Linkage.LinkonceOdr && fns[gid].linkage != Linkage.Appending {
+                    // Refresh only the callee sigs actually called by `f` in O(|f|) time!
+                    let f_ref = modules[uid].funcs[fi]
+                    let n_ops = f_ref.ops.len()
+                    let nsigs = mod_sig_target[uid].len()
+                    for ii in 0..n_ops {
+                        if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Call {
+                            let csid = f_ref.arg0[ii].to_u64()
+                            if csid < nsigs {
+                                let tgt = mod_sig_target[uid][csid]
+                                if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                                    let tinfo = fns[tgt.to_u64()]
+                                    if !tinfo.is_weak && tinfo.linkage != Linkage.LinkonceOdr && tinfo.linkage != Linkage.Appending {
+                                        mod_sig_desc_masks[uid][csid] = tinfo.desc_ro_nocap_mask
+                                    } else {
+                                        mod_sig_desc_masks[uid][csid] = 0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    fns[gid].desc_ro_nocap_mask = opt_analyze_func_desc_ro_nocap(f_ref, mod_sig_desc_masks[uid].view_of())
                 }
             }
         }

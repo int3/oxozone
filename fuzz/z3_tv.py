@@ -78,6 +78,7 @@ class Inst:
     elem_bits: Optional[int] = None
     shuf_mask: Optional[List[Optional[int]]] = None
     is_v128_f32: bool = False
+    call_target: Optional[str] = None
     raw: str = ""
 
 
@@ -286,6 +287,11 @@ def parse_inst_rhs(vid: Optional[int], ty: str, rhs: str) -> Inst:
         )
     if rhs.startswith("call ") or rhs.startswith("tail_call ") or rhs.startswith("indirect_call "):
         op = rhs.split()[0]
+        cm = re.match(r"^call\s+@([^\s(]+)\((.*)\)$", rhs)
+        if cm:
+            cname = cm.group(1)
+            cargs = [int(x) for x in VID_RE.findall(cm.group(2))]
+            return Inst(vid=vid, ty=ty, op=op, args=cargs, call_target=cname, raw=orig_rhs)
         return Inst(vid=vid, ty=ty, op=op, raw=orig_rhs)
     if rhs.startswith("atomic_rmw.") or rhs.startswith("cmpxchg ") or rhs.startswith("fence "):
         op = rhs.split(".")[0].split()[0]
@@ -3260,6 +3266,110 @@ def save_repro(repro_dir: str, name: str, ll_src: str, res: TvResult, before: Fu
     return ll_path
 
 
+def inline_simple_calls_for_tv(func: FuncIR, mod_funcs: Dict[str, FuncIR], depth: int = 0) -> FuncIR:
+    """
+    Expand direct calls to single-block, slot-free intra-module helpers (e.g. `noinline`
+    descriptor-reading / descriptor-writing helpers) into exact flat OzoIR loads/stores
+    so Z3 can formally verify inter-procedural descriptor forwarding & catch hidden writes!
+    """
+    if depth >= 2:
+        return func
+    has_inlinable = False
+    for blk in func.blocks.values():
+        for inst in blk.insts:
+            if inst.op == "call" and inst.call_target and inst.call_target != func.name and inst.call_target in mod_funcs:
+                callee = mod_funcs[inst.call_target]
+                if len(callee.blocks) == 1 and len(callee.slots) == 0 and len(callee.ret_tys) <= 1:
+                    has_inlinable = True
+                    break
+        if has_inlinable:
+            break
+    if not has_inlinable:
+        return func
+
+    next_vid = (max(func.inst_by_vid.keys()) + 1) if func.inst_by_vid else 0
+    val_remap: Dict[int, int] = {}
+    new_blocks: Dict[int, Block] = {}
+    new_inst_by_vid: Dict[int, Inst] = {}
+
+    def remap_inst(src: Inst, vmap: Dict[int, int], force_reg0: bool = False) -> Inst:
+        ni = dataclasses.replace(
+            src,
+            args=[vmap.get(a, a) for a in src.args],
+            phi_in=[(pb, vmap.get(pv, pv)) for (pb, pv) in src.phi_in],
+            targets=list(src.targets),
+            switch_cases=list(src.switch_cases),
+            vconst_words=list(src.vconst_words) if src.vconst_words is not None else None,
+            shuf_mask=list(src.shuf_mask) if src.shuf_mask is not None else None,
+            reg=0 if (force_reg0 and src.reg is not None) else src.reg,
+        )
+        return ni
+
+    for bid, blk in func.blocks.items():
+        nb_insts: List[Inst] = []
+        for inst in blk.insts:
+            if (
+                inst.op == "call"
+                and inst.call_target
+                and inst.call_target != func.name
+                and inst.call_target in mod_funcs
+            ):
+                callee = mod_funcs[inst.call_target]
+                if len(callee.blocks) == 1 and len(callee.slots) == 0 and len(callee.ret_tys) <= 1:
+                    cblk = next(iter(callee.blocks.values()))
+                    cmap: Dict[int, int] = {}
+                    call_args = [val_remap.get(a, a) for a in inst.args]
+                    ret_vid: Optional[int] = None
+                    for cinst in cblk.insts:
+                        if cinst.op == "param":
+                            pi = cinst.param_idx if cinst.param_idx is not None else 0
+                            if pi < len(call_args) and cinst.vid is not None:
+                                cmap[cinst.vid] = call_args[pi]
+                            continue
+                        if cinst.op == "ret":
+                            if cinst.args:
+                                ret_vid = cmap.get(cinst.args[0], cinst.args[0])
+                            break
+                        cloned = remap_inst(cinst, cmap, force_reg0=True)
+                        if cinst.vid is not None:
+                            nv = next_vid
+                            next_vid += 1
+                            cloned.vid = nv
+                            cmap[cinst.vid] = nv
+                            new_inst_by_vid[nv] = cloned
+                        nb_insts.append(cloned)
+                    if inst.vid is not None and ret_vid is not None:
+                        val_remap[inst.vid] = ret_vid
+                    continue
+            ri = remap_inst(inst, val_remap)
+            if ri.vid is not None:
+                new_inst_by_vid[ri.vid] = ri
+            nb_insts.append(ri)
+        new_blocks[bid] = Block(
+            blk_id=blk.blk_id, insts=nb_insts, is_loop_hdr=blk.is_loop_hdr, is_cold=blk.is_cold
+        )
+
+    # Second pass in case a forward reference (e.g. loop Phi) referenced a remapped call result
+    if val_remap:
+        for blk in new_blocks.values():
+            for inst in blk.insts:
+                inst.args = [val_remap.get(a, a) for a in inst.args]
+                inst.phi_in = [(pb, val_remap.get(pv, pv)) for (pb, pv) in inst.phi_in]
+
+    out = FuncIR(
+        name=func.name,
+        param_tys=list(func.param_tys),
+        ret_tys=list(func.ret_tys),
+        is_vararg=func.is_vararg,
+        has_loops_flag=func.has_loops_flag,
+        slots=dict(func.slots),
+        blocks=new_blocks,
+        inst_by_vid=new_inst_by_vid,
+        raw_text=func.raw_text,
+    )
+    return inline_simple_calls_for_tv(out, mod_funcs, depth + 1)
+
+
 def validate_ll_file(
     ll_path: str,
     oxozone: str,
@@ -3280,10 +3390,12 @@ def validate_ll_file(
             results.append(TvResult(fname, "UNSUPPORTED_OP", detail="removed by optimizer"))
             continue
         af = after_map[fname]
-        res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
+        bf_in = inline_simple_calls_for_tv(bf, before_map)
+        af_in = inline_simple_calls_for_tv(af, after_map)
+        res = verify_function_pair(bf_in, af_in, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
         results.append(res)
         if res.status == "COUNTEREXAMPLE":
-            saved = save_repro(repro_dir, fname, ll_src, res, bf, af)
+            saved = save_repro(repro_dir, fname, ll_src, res, bf_in, af_in)
             print(f"  [COUNTEREXAMPLE] @{fname}: {res.detail} (saved -> {saved})", flush=True)
         elif verbose or res.status in ("ERROR", "TIMEOUT"):
             print(f"  [{res.status}] @{fname} ({res.elapsed_ms:.1f}ms) {res.detail}", flush=True)
@@ -3293,6 +3405,229 @@ def validate_ll_file(
 # ============================================================================
 # 5b. Adversarial Vector Proof Corpus (12 Functions) & Bounded Loop Corpus (6 Functions)
 # ============================================================================
+
+# ============================================================================
+# 5c. Wave H2 Observable-Trap Relational Bounds & Descriptor-RO Proof Corpus
+# ============================================================================
+# Every trap path returns a distinct observable sentinel (instead of UB unreachable)
+# so any unsound bounds-check elimination produces a real Z3 SAT counterexample!
+
+BOUNDS_CORPUS: Dict[str, str] = {
+    # 1. zstd hash-table pattern: bits in [10,20], size = 1 << (bits & 63), mask = size - 1, (h & mask) < size
+    "bounds_zstd_hash_mask": """
+define i64 @bounds_zstd_hash_mask(i64 %bits, i64 %h) {
+entry:
+  %lo = icmp ult i64 %bits, 10
+  %hi = icmp ugt i64 %bits, 20
+  %bad = or i1 %lo, %hi
+  br i1 %bad, label %bail, label %ok
+bail:
+  ret i64 1
+ok:
+  %sh = and i64 %bits, 63
+  %sz = shl i64 1, %sh
+  %mask = sub i64 %sz, 1
+  %idx = and i64 %h, %mask
+  %oob = icmp uge i64 %idx, %sz
+  br i1 %oob, label %trap, label %done
+trap:
+  ret i64 999001
+done:
+  %r = add i64 %idx, %sz
+  ret i64 %r
+}
+""",
+    # 2. zstd source-limit pattern: len >= 8, limit = len - 8, ip <= limit => ip, ip+4, ip+7 < len; ip+8 retained!
+    "bounds_zstd_src_limit_obs": """
+define i64 @bounds_zstd_src_limit_obs(i64 %len, i64 %ip) {
+entry:
+  %short = icmp ult i64 %len, 8
+  br i1 %short, label %bail, label %ok_len
+bail:
+  ret i64 0
+ok_len:
+  %lim = sub i64 %len, 8
+  %in_l = icmp ule i64 %ip, %lim
+  br i1 %in_l, label %c0, label %bail
+c0:
+  %oob0 = icmp uge i64 %ip, %len
+  br i1 %oob0, label %t0, label %c4
+t0:
+  ret i64 999010
+c4:
+  %ov4 = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %ip, i64 4)
+  %ip4 = extractvalue { i64, i1 } %ov4, 0
+  %of4 = extractvalue { i64, i1 } %ov4, 1
+  br i1 %of4, label %t4a, label %c4b
+t4a:
+  ret i64 999011
+c4b:
+  %oob4 = icmp uge i64 %ip4, %len
+  br i1 %oob4, label %t4b, label %c7
+t4b:
+  ret i64 999012
+c7:
+  %ip7 = add i64 %ip, 7
+  %oob7 = icmp uge i64 %ip7, %len
+  br i1 %oob7, label %t7, label %c8
+t7:
+  ret i64 999013
+c8:
+  %ip8 = add i64 %ip, 8
+  %oob8 = icmp uge i64 %ip8, %len
+  br i1 %oob8, label %t8, label %done
+t8:
+  ret i64 999014
+done:
+  %s = add i64 %ip4, %ip7
+  %s2 = add i64 %s, %ip8
+  ret i64 %s2
+}
+""",
+    # 3. Transitive relational chain: x < y && y <= z => x < z (plus x != z)
+    "bounds_transitive_chain": """
+define i64 @bounds_transitive_chain(i64 %x, i64 %y, i64 %z) {
+entry:
+  %c1 = icmp ult i64 %x, %y
+  br i1 %c1, label %b1, label %bail
+b1:
+  %c2 = icmp ule i64 %y, %z
+  br i1 %c2, label %b2, label %bail
+b2:
+  %oob = icmp uge i64 %x, %z
+  br i1 %oob, label %trap1, label %b3
+trap1:
+  ret i64 999020
+b3:
+  %eq = icmp eq i64 %x, %z
+  br i1 %eq, label %trap2, label %ok
+trap2:
+  ret i64 999021
+ok:
+  %d = sub i64 %z, %x
+  ret i64 %d
+bail:
+  ret i64 0
+}
+""",
+    # 4. Bitwise And & LShr upper bounds: (a & m) <= m and (a >> s) <= a
+    "bounds_and_lshr_le": """
+define i64 @bounds_and_lshr_le(i64 %a, i64 %m, i64 %s) {
+entry:
+  %x = and i64 %a, %m
+  %bad1 = icmp ugt i64 %x, %m
+  br i1 %bad1, label %t1, label %b1
+t1:
+  ret i64 999030
+b1:
+  %sh = and i64 %s, 63
+  %y = lshr i64 %a, %sh
+  %bad2 = icmp ugt i64 %y, %a
+  br i1 %bad2, label %t2, label %ok
+t2:
+  ret i64 999031
+ok:
+  %r = add i64 %x, %y
+  ret i64 %r
+}
+""",
+    # 5. Bounded loop-IV monotonicity: i = phi(start, i+1) guarded by i < len => i >= start & i < len
+    "bounds_loop_iv_mono": """
+define i64 @bounds_loop_iv_mono(i64 %start, i64 %len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %inext, %ok ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %ok ]
+  %more = icmp ult i64 %i, %len
+  br i1 %more, label %body, label %exit
+body:
+  %bad1 = icmp ult i64 %i, %start
+  br i1 %bad1, label %trap1, label %chk2
+trap1:
+  ret i64 999040
+chk2:
+  %bad2 = icmp uge i64 %i, %len
+  br i1 %bad2, label %trap2, label %ok
+trap2:
+  ret i64 999041
+ok:
+  %acc2 = add i64 %acc, %i
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
+    # 6. Descriptor-RO forwarding across noinline helper (callee loads ptr/len and writes *ptr = 42!)
+    "bounds_desc_ro_forwarding": """
+define internal void @tv_desc_ro_leaf(ptr %desc) noinline {
+entry:
+  %p = load ptr, ptr %desc, align 8
+  %lp = getelementptr inbounds i8, ptr %desc, i64 8
+  %len = load i64, ptr %lp, align 8
+  %v = add i64 %len, 42
+  store i64 %v, ptr %p, align 8
+  ret void
+}
+
+define i64 @bounds_desc_ro_forwarding(ptr %buf, i64 %bits, i64 %h) {
+entry:
+  %sh = and i64 %bits, 63
+  %sz = shl i64 1, %sh
+  %mask = sub i64 %sz, 1
+  %slot = alloca { ptr, i64 }, align 8
+  store ptr %buf, ptr %slot, align 8
+  %sl = getelementptr inbounds i8, ptr %slot, i64 8
+  store i64 %sz, ptr %sl, align 8
+  call void @tv_desc_ro_leaf(ptr %slot)
+  %idx = and i64 %h, %mask
+  %tlen = load i64, ptr %sl, align 8
+  %oob = icmp uge i64 %idx, %tlen
+  br i1 %oob, label %trap, label %ok
+trap:
+  ret i64 999050
+ok:
+  %r = add i64 %idx, %tlen
+  ret i64 %r
+}
+""",
+    # 7. Unsafe patterns that MUST keep their checks intact (Z3 proves exact preservation!)
+    "bounds_unsafe_must_retain": """
+define i64 @bounds_unsafe_must_retain(i64 %a, i64 %b, i64 %len, i64 %ip) {
+entry:
+  %lim = sub i64 %len, 8
+  %c1 = icmp ule i64 %ip, %lim
+  br i1 %c1, label %k1, label %s1
+k1:
+  %oob1 = icmp uge i64 %ip, %len
+  br i1 %oob1, label %trap1, label %s1
+trap1:
+  ret i64 999060
+s1:
+  %s2 = icmp slt i64 %a, %b
+  br i1 %s2, label %k2, label %s3
+k2:
+  %u2 = icmp uge i64 %a, %b
+  br i1 %u2, label %trap2, label %s3
+trap2:
+  ret i64 999061
+s3:
+  %t_a = trunc i64 %a to i32
+  %t_b = trunc i64 %b to i32
+  %u3 = icmp ult i64 %a, %b
+  br i1 %u3, label %k3, label %done
+k3:
+  %oob3 = icmp uge i32 %t_a, %t_b
+  br i1 %oob3, label %trap3, label %done
+trap3:
+  ret i64 999062
+done:
+  %r = xor i64 %a, %b
+  ret i64 %r
+}
+""",
+}
 
 VECTOR_CORPUS: Dict[str, str] = {
     # 1. Blood full-mask fold: icmp -> zext -> or -> trunc -> sext -> select (<16 x i8>)
@@ -4048,13 +4383,298 @@ bb3:
 }
 """,
         ),
+        # --- Wave H2 Bounds & Descriptor negative mutation tests (8) ---
+        # 1. Missing len >= k guard before sub(len, 8)
+        (
+            "bounds_missing_len_ge_k",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = const 8
+  %v3: i64 = sub %v0, %v2
+  %v4: bool = icmp.ule %v1, %v3
+  cond_br %v4, bb1, bb3
+bb1:
+  %v5: bool = icmp.uge %v1, %v0
+  cond_br %v5, bb2, bb3
+bb2:
+  %v6: i64 = const 999
+  ret %v6
+bb3:
+  ret %v1
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  ret %v1
+}
+""",
+        ),
+        # 2. Off-by-one < vs <= (ip <= len - 8 does NOT prove ip + 8 < len!)
+        (
+            "bounds_lt_vs_le",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = const 8
+  %v3: bool = icmp.ult %v0, %v2
+  cond_br %v3, bb4, bb1
+bb1:
+  %v4: i64 = sub %v0, %v2
+  %v5: bool = icmp.ule %v1, %v4
+  cond_br %v5, bb2, bb4
+bb2:
+  %v6: i64 = add %v1, %v2
+  %v7: bool = icmp.uge %v6, %v0
+  cond_br %v7, bb3, bb4
+bb3:
+  %v8: i64 = const 999
+  ret %v8
+bb4:
+  ret %v1
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  ret %v1
+}
+""",
+        ),
+        # 3. Signed vs unsigned confusion (x <s y does NOT imply x <u y!)
+        (
+            "bounds_signed_unsigned_confusion",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: bool = icmp.slt %v0, %v1
+  cond_br %v2, bb1, bb3
+bb1:
+  %v3: bool = icmp.uge %v0, %v1
+  cond_br %v3, bb2, bb3
+bb2:
+  %v4: i64 = const 999
+  ret %v4
+bb3:
+  ret %v0
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  ret %v0
+}
+""",
+        ),
+        # 4. Wrapped affine add (ip < len does NOT prove ip + 2 <= len when ip = UMAX - 1!)
+        (
+            "bounds_wrapped_affine_add",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: bool = icmp.ult %v0, %v1
+  cond_br %v2, bb1, bb3
+bb1:
+  %v3: i64 = const 2
+  %v4: i64 = add %v0, %v3
+  %v5: bool = icmp.ugt %v4, %v1
+  cond_br %v5, bb2, bb3
+bb2:
+  %v6: i64 = const 999
+  ret %v6
+bb3:
+  ret %v0
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  ret %v0
+}
+""",
+        ),
+        # 5. Sibling-subtree fact leak (x < y in true branch leaked into false branch!)
+        (
+            "bounds_sibling_subtree_leak",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: bool = icmp.ult %v0, %v1
+  cond_br %v2, bb1, bb2
+bb1:
+  %v3: i64 = const 1
+  ret %v3
+bb2:
+  %v4: bool = icmp.ult %v0, %v1
+  cond_br %v4, bb3, bb4
+bb3:
+  %v5: i64 = const 2
+  ret %v5
+bb4:
+  %v6: i64 = const 999
+  ret %v6
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: bool = icmp.ult %v0, %v1
+  cond_br %v2, bb1, bb2
+bb1:
+  %v3: i64 = const 1
+  ret %v3
+bb2:
+  %v5: i64 = const 2
+  ret %v5
+}
+""",
+        ),
+        # 6. Bad loop Phi propagation (step +2 under i < len can wrap to 0 < start!)
+        (
+            "bounds_bad_loop_phi_prop",
+            """func global loops @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = const 2
+  br bb1
+bb1 [loop_hdr]:
+  %v3: i64 = phi [bb0: %v0], [bb3: %v7]
+  %v4: bool = icmp.ult %v3, %v1
+  cond_br %v4, bb2, bb4
+bb2:
+  %v5: bool = icmp.ult %v3, %v0
+  cond_br %v5, bb5, bb3
+bb3:
+  %v7: i64 = add %v3, %v2
+  br bb1
+bb4:
+  ret %v3
+bb5:
+  %v8: i64 = const 999
+  ret %v8
+}
+""",
+            """func global loops @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = const 2
+  br bb1
+bb1 [loop_hdr]:
+  %v3: i64 = phi [bb0: %v0], [bb3: %v7]
+  %v4: bool = icmp.ult %v3, %v1
+  cond_br %v4, bb2, bb4
+bb2:
+  br bb3
+bb3:
+  %v7: i64 = add %v3, %v2
+  br bb1
+bb4:
+  ret %v3
+}
+""",
+        ),
+        # 7. Hidden descriptor write in callee (unsound forwarding across mutating call!)
+        (
+            "bounds_hidden_desc_write_in_callee",
+            """func internal @dirty_helper(ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = const 8
+  %v2: ptr = ptr_add %v0, %v1
+  %v3: i64 = const 999
+  store [%v2], %v3 align=8 reg=0
+  ret
+}
+func global @t(ptr, i64) -> i64 {
+  slot s0: size=16 align=8 reg=1
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = param #1
+  %v2: ptr = slot_addr s0
+  store [%v2], %v0 align=8 reg=1
+  %v3: i64 = const 8
+  %v4: ptr = ptr_add %v2, %v3
+  store [%v4], %v1 align=8 reg=1
+  call @dirty_helper(%v2)
+  %v5: i64 = load [%v4] align=8 reg=1
+  ret %v5
+}
+""",
+            """func internal @dirty_helper(ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = const 8
+  %v2: ptr = ptr_add %v0, %v1
+  %v3: i64 = const 999
+  store [%v2], %v3 align=8 reg=0
+  ret
+}
+func global @t(ptr, i64) -> i64 {
+  slot s0: size=16 align=8 reg=1
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = param #1
+  %v2: ptr = slot_addr s0
+  store [%v2], %v0 align=8 reg=1
+  %v3: i64 = const 8
+  %v4: ptr = ptr_add %v2, %v3
+  store [%v4], %v1 align=8 reg=1
+  call @dirty_helper(%v2)
+  ret %v1
+}
+""",
+        ),
+        # 8. High-bit trunc unsoundness (x <u y in i64 does NOT prove trunc(x) <u trunc(y) in i32!)
+        (
+            "bounds_high_bit_trunc",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: bool = icmp.ult %v0, %v1
+  cond_br %v2, bb1, bb3
+bb1:
+  %v3: i32 = trunc %v0
+  %v4: i32 = trunc %v1
+  %v5: bool = icmp.uge %v3, %v4
+  cond_br %v5, bb2, bb3
+bb2:
+  %v6: i64 = const 999
+  ret %v6
+bb3:
+  ret %v0
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  ret %v0
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
     print(f"=== Running negative mutation self-tests (expect COUNTEREXAMPLE on all {total}) ===", flush=True)
     for name, b_txt, a_txt in cases:
-        bf = parse_func_dumps(b_txt)["t"]
-        af = parse_func_dumps(a_txt)["t"]
+        b_map = parse_func_dumps(b_txt)
+        a_map = parse_func_dumps(a_txt)
+        bf = inline_simple_calls_for_tv(b_map["t"], b_map)
+        af = inline_simple_calls_for_tv(a_map["t"], a_map)
         res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
         ok = res.status == "COUNTEREXAMPLE"
         if ok:
@@ -4094,6 +4714,7 @@ def main() -> int:
 
     cat_results: Dict[str, List[TvResult]] = {
         "scalar_adversarial": [],
+        "bounds_relational": [],
         "vector_adversarial": [],
         "bounded_loops": [],
         "random_scalar_dags": [],
@@ -4120,8 +4741,9 @@ def main() -> int:
                     print(f"  [ERROR] {cat} @{name}: {e}", flush=True)
                     cat_results[cat].append(TvResult(name, "ERROR", detail=str(e)))
 
-        # 1. Built-in scalar, vector, and bounded-loop corpora
+        # 1. Built-in scalar, relational bounds, vector, and bounded-loop corpora
         run_dict_corpus("scalar_adversarial", "scalar adversarial corpus", BUILTIN_CORPUS)
+        run_dict_corpus("bounds_relational", "observable-trap bounds & descriptor corpus", BOUNDS_CORPUS)
         run_dict_corpus("vector_adversarial", "vector adversarial corpus", VECTOR_CORPUS)
         run_dict_corpus("bounded_loops", f"bounded loop corpus (K={args.unroll_k})", LOOP_CORPUS)
 

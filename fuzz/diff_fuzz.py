@@ -1046,6 +1046,14 @@ join_{idx}:
     sroa_h16 = rng.randint(0, 65535)
     sroa_w32 = rng.randint(0, 0x7FFFFFFF)
 
+    # ---- 6. Wave H2 Relational Bounds & Descriptor-RO vs Descriptor-RW Call Shapes ----
+    h2_k_safe = rng.choice([1, 3, 4, 6, 7])
+    h2_k_edge = rng.choice([8, 9, 12])
+    h2_bits_pick = rng.choice([0, 1, 10, 63])
+    h2_len_pick = rng.choice([0, 1, 7, 8, 9, 64, -1])
+    h2_ip_pick = rng.choice([0, 1, 7, 8, 56, -9, -1])
+    h2_rw_mut = rng.randint(17, 4095)
+
     # ---- 5. Out-of-order basic blocks (forward SSA references, strictly dominated) ----
     # Build a diamond + nested diamond + loop where textual block order is shuffled
     ooo_k = [rng.randint(1, 0xFFFF) for _ in range(10)]
@@ -1500,6 +1508,188 @@ entry:
 {chr(10).join(blk for _, blk in ooo_blocks)}
 }}
 
+; 6. Wave H2 Relational Bounds & Descriptor-RO vs Descriptor-RW Call Shapes
+define internal void @h2_fuzz_desc_ro(ptr %desc) noinline {{
+entry:
+  %p = load ptr, ptr %desc, align 8
+  %lp = getelementptr inbounds i8, ptr %desc, i64 8
+  %len = load i64, ptr %lp, align 8
+  %old = load i64, ptr %p, align 8
+  %nv = xor i64 %old, %len
+  store i64 %nv, ptr %p, align 8
+  ret void
+}}
+
+define internal void @h2_fuzz_desc_rw(ptr %desc) noinline {{
+entry:
+  %lp = getelementptr inbounds i8, ptr %desc, i64 8
+  store i64 {h2_rw_mut}, ptr %lp, align 8
+  ret void
+}}
+
+define internal i64 @h2_fuzz_src_bounds(i64 %len, i64 %ip) noinline {{
+entry:
+  %short = icmp ult i64 %len, 8
+  br i1 %short, label %bail, label %ok_len
+bail:
+  ret i64 101
+ok_len:
+  %lim = sub i64 %len, 8
+  %in_lim = icmp ule i64 %ip, %lim
+  br i1 %in_lim, label %chk_safe, label %bail2
+bail2:
+  ret i64 102
+chk_safe:
+  %p_safe = add i64 %ip, {h2_k_safe}
+  %oob_s = icmp uge i64 %p_safe, %len
+  br i1 %oob_s, label %trap_s, label %chk_edge
+trap_s:
+  ret i64 999111
+chk_edge:
+  %p_edge = add i64 %ip, {h2_k_edge}
+  %oob_e = icmp uge i64 %p_edge, %len
+  br i1 %oob_e, label %trap_e, label %done
+trap_e:
+  ret i64 888222
+done:
+  %r = xor i64 %p_safe, %p_edge
+  ret i64 %r
+}}
+
+define internal i64 @h2_fuzz_hash_and_desc(i64 %bits, i64 %h) noinline {{
+entry:
+  %cell = alloca i64, align 8
+  store i64 %h, ptr %cell, align 8
+  %sh = and i64 %bits, 63
+  %sz = shl i64 1, %sh
+  %mask = sub i64 %sz, 1
+  %desc_ro = alloca {{ ptr, i64 }}, align 8
+  store ptr %cell, ptr %desc_ro, align 8
+  %ro_l = getelementptr inbounds i8, ptr %desc_ro, i64 8
+  store i64 %sz, ptr %ro_l, align 8
+  call void @h2_fuzz_desc_ro(ptr %desc_ro)
+  %idx = and i64 %h, %mask
+  %tlen = load i64, ptr %ro_l, align 8
+  %oob = icmp uge i64 %idx, %tlen
+  br i1 %oob, label %trap_h, label %after_ro
+trap_h:
+  ret i64 777333
+after_ro:
+  %desc_rw = alloca {{ ptr, i64 }}, align 8
+  store ptr %cell, ptr %desc_rw, align 8
+  %rw_l = getelementptr inbounds i8, ptr %desc_rw, i64 8
+  store i64 %sz, ptr %rw_l, align 8
+  call void @h2_fuzz_desc_rw(ptr %desc_rw)
+  %mut_len = load i64, ptr %rw_l, align 8
+  %cval = load i64, ptr %cell, align 8
+  %a0 = xor i64 %idx, %tlen
+  %a1 = add i64 %a0, %mut_len
+  %a2 = xor i64 %a1, %cval
+  ret i64 %a2
+}}
+
+define internal void @h2_fuzz_opaque_bump(ptr %p) noinline {{
+entry:
+  %v = load i64, ptr %p, align 8
+  %nv = add i64 %v, 1
+  store i64 %nv, ptr %p, align 8
+  ret void
+}}
+
+define internal i64 @h2_fuzz_slot_alias_shapes(i64 %x) noinline {{
+entry:
+  ; (a) Dynamic-index store to local array slot + reload of element 0
+  %arr = alloca [4 x i64], align 8
+  store i64 111, ptr %arr, align 8
+  %a1 = getelementptr inbounds i64, ptr %arr, i64 1
+  store i64 222, ptr %a1, align 8
+  %idx = and i64 %x, 3
+  %dp = getelementptr inbounds i64, ptr %arr, i64 %idx
+  store i64 333, ptr %dp, align 8
+  %r_dyn = load i64, ptr %arr, align 8
+
+  ; (b) Select-selected local slot store + reload
+  %sa = alloca i64, align 8
+  %sb = alloca i64, align 8
+  store i64 444, ptr %sa, align 8
+  store i64 555, ptr %sb, align 8
+  %c_sel = icmp eq i64 %idx, 0
+  %sp = select i1 %c_sel, ptr %sa, ptr %sb
+  store i64 666, ptr %sp, align 8
+  %r_sel = load i64, ptr %sa, align 8
+
+  ; (c) Phi-selected local slot store + reload
+  %pa = alloca i64, align 8
+  %pb = alloca i64, align 8
+  store i64 777, ptr %pa, align 8
+  store i64 888, ptr %pb, align 8
+  %c_phi = icmp ule i64 %idx, 1
+  br i1 %c_phi, label %phi_l, label %phi_r
+phi_l:
+  br label %phi_j
+phi_r:
+  br label %phi_j
+phi_j:
+  %pp = phi ptr [ %pa, %phi_l ], [ %pb, %phi_r ]
+  store i64 999, ptr %pp, align 8
+  %r_phi = load i64, ptr %pa, align 8
+
+  ; (d) Loop with opaque call + dynamic-index store to local array slot (LICM alias check!)
+  %ext = alloca i64, align 8
+  store i64 0, ptr %ext, align 8
+  %larr = alloca [4 x i64], align 8
+  store i64 10, ptr %larr, align 8
+  br label %lhdr
+lhdr:
+  %li = phi i64 [ 0, %phi_j ], [ %li_next, %lbody ]
+  %lacc = phi i64 [ 0, %phi_j ], [ %lacc_next, %lbody ]
+  %lmore = icmp ult i64 %li, 4
+  br i1 %lmore, label %lbody, label %lexit
+lbody:
+  %cur0 = load i64, ptr %larr, align 8
+  call void @h2_fuzz_opaque_bump(ptr %ext)
+  %lidx = and i64 %li, 3
+  %lp = getelementptr inbounds i64, ptr %larr, i64 %lidx
+  %wval = add i64 %cur0, 7
+  store i64 %wval, ptr %lp, align 8
+  %lacc_next = add i64 %lacc, %cur0
+  %li_next = add i64 %li, 1
+  br label %lhdr
+lexit:
+  %ev = load i64, ptr %ext, align 8
+  %t0 = xor i64 %r_dyn, %r_sel
+  %t1 = add i64 %t0, %r_phi
+  %t2 = xor i64 %t1, %lacc
+  %t3 = add i64 %t2, %ev
+  ret i64 %t3
+}}
+
+define internal i64 @test_rel_bounds_and_desc(i64 %x) noinline {{
+entry:
+  %s0 = call i64 @h2_fuzz_src_bounds(i64 {h2_len_pick}, i64 {h2_ip_pick})
+  %s1 = call i64 @h2_fuzz_src_bounds(i64 8, i64 0)
+  %s2 = call i64 @h2_fuzz_src_bounds(i64 9, i64 1)
+  %s3 = call i64 @h2_fuzz_src_bounds(i64 -1, i64 -9)
+  %s4 = call i64 @h2_fuzz_src_bounds(i64 7, i64 0)
+  %h0 = call i64 @h2_fuzz_hash_and_desc(i64 {h2_bits_pick}, i64 %x)
+  %h1 = call i64 @h2_fuzz_hash_and_desc(i64 0, i64 %x)
+  %h2 = call i64 @h2_fuzz_hash_and_desc(i64 63, i64 %x)
+  %al0 = call i64 @h2_fuzz_slot_alias_shapes(i64 0)
+  %al1 = call i64 @h2_fuzz_slot_alias_shapes(i64 1)
+  %al2 = call i64 @h2_fuzz_slot_alias_shapes(i64 %x)
+  %m0 = xor i64 %s0, %s1
+  %m1 = add i64 %m0, %s2
+  %m2 = xor i64 %m1, %s3
+  %m3 = add i64 %m2, %s4
+  %m4 = xor i64 %m3, %h0
+  %m5 = add i64 %m4, %h1
+  %m6 = xor i64 %m5, %h2
+  %m7 = add i64 %m6, %al0
+  %m8 = xor i64 %m7, %al1
+  %m9 = add i64 %m8, %al2
+  ret i64 %m9
+}}
+
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
@@ -1513,7 +1703,10 @@ entry:
   call void @poison_stack(i8 85)
   %r4a = call i64 @test_mixed_width_sroa(i64 %r3a)
   call void @poison_stack(i8 85)
-  %r5a = call i64 @test_ooo_blocks(i64 %r4a)
+  %r5a_raw = call i64 @test_ooo_blocks(i64 %r4a)
+  call void @poison_stack(i8 85)
+  %r6a = call i64 @test_rel_bounds_and_desc(i64 %r5a_raw)
+  %r5a = xor i64 %r5a_raw, %r6a
 
   ; Pass B: 0xAA stack poisoning before every test function
   call void @poison_stack(i8 -86)
@@ -1525,7 +1718,10 @@ entry:
   call void @poison_stack(i8 -86)
   %r4b = call i64 @test_mixed_width_sroa(i64 %r3b)
   call void @poison_stack(i8 -86)
-  %r5b = call i64 @test_ooo_blocks(i64 %r4b)
+  %r5b_raw = call i64 @test_ooo_blocks(i64 %r4b)
+  call void @poison_stack(i8 -86)
+  %r6b = call i64 @test_rel_bounds_and_desc(i64 %r5b_raw)
+  %r5b = xor i64 %r5b_raw, %r6b
 
   %d1 = xor i64 %r1a, %r1b
   %d2 = xor i64 %r2a, %r2b
