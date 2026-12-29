@@ -1,0 +1,807 @@
+/// In-process parallel batch compilation (Phase F1) and single merged `MH_OBJECT`
+/// + direct `/usr/bin/ld` pipeline (Phase F2).
+namespace oxozone
+
+/// Configuration for `oxozone --batch`.
+pub struct BatchConfig {
+    pub inputs: Vec<str>
+    pub manifest_path: str
+    pub out_path: str
+    pub merged_obj_path: str
+    pub emit_objs_dir: str
+    pub opt_level: u8
+    pub jobs: u64
+    pub time: bool
+    pub run_atom_gc: bool
+    pub deploy_ver: str
+    pub extra_link_args: Vec<str>
+    pub use_clang_ld: bool
+}
+
+/// Error returned when `MANIFEST.txt` contains an unrecognized or unsupported line.
+pub struct ManifestError {
+    pub path: str
+    pub line: u64
+    pub message: str
+}
+
+/// Parsed representation of Blood's `MANIFEST.txt`.
+pub struct ParsedManifest {
+    pub ll_paths: Vec<str>
+    pub deploy_ver: str
+    pub native_srcs: Vec<str>
+    pub cflags: Vec<str>
+    pub native_cflags: Vec<str>
+}
+
+/// Construct a default `BatchConfig` (`-O3`, auto CPU jobs, no atom GC).
+pub fn batch_config_default() -> BatchConfig {
+    BatchConfig {
+        inputs: [],
+        manifest_path: "",
+        out_path: "",
+        merged_obj_path: "",
+        emit_objs_dir: "",
+        opt_level: 3,
+        jobs: 0,
+        time: false,
+        run_atom_gc: false,
+        deploy_ver: "",
+        extra_link_args: [],
+        use_clang_ld: false,
+    }
+}
+
+priv struct BatchJob {
+    uid: u32
+    path: str
+    emit_obj_path: str
+    file_size: u64
+}
+
+priv enum BatchJobOutcome {
+    Compiled(u32, CompiledUnit)
+    Emitted(u32)
+    Failed(u32, str)
+}
+
+priv fn batch_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn batch_is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn batch_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn batch_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && batch_is_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !batch_is_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn batch_join_base(base_dir: str, rel: str) -> str {
+    if base_dir.is_empty() || rel.starts_with("/") {
+        return rel.clone()
+    }
+    std.path.join(base_dir, rel)
+}
+
+priv fn batch_is_native_input(p: str) -> bool {
+    p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx")
+        || p.ends_with(".m") || p.ends_with(".mm") || p.ends_with(".s") || p.ends_with(".S")
+        || p.ends_with(".o") || p.ends_with(".a") || p.ends_with(".dylib") || p.ends_with(".tbd")
+}
+
+priv fn batch_needs_clang_driver(p: str) -> bool {
+    p.ends_with(".c") || p.ends_with(".cc") || p.ends_with(".cpp") || p.ends_with(".cxx")
+        || p.ends_with(".m") || p.ends_with(".mm") || p.ends_with(".s") || p.ends_with(".S")
+}
+
+priv fn batch_path_stem(ll_path: str) -> str {
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..ll_path.len() {
+        if ll_path.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+    }
+    let fname = if found { ll_path[(last_slash + 1)..ll_path.len()] } else { ll_path }
+    if fname.ends_with(".ll") { fname[0..(fname.len() - 3)].clone() } else { fname.clone() }
+}
+
+/// Precompute collision-free `.o` paths inside `dir` for every shard `0..ll_paths.len()`.
+/// Keeps `<stem>.o` when the stem is unique (case-insensitively, safe for APFS);
+/// disambiguates collisions with `<uid>_<stem>.o` (and guarantees uniqueness).
+priv fn batch_compute_emit_obj_paths(dir: str, ll_paths: [str]) -> Vec<str> {
+    let n = ll_paths.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    if dir.is_empty() {
+        for _ in 0..n {
+            out.push("")
+        }
+        return out
+    }
+
+    let stems: Vec<str> = Vec.with_capacity(n)
+    let lower_counts: Map<str, u32> = Map.new()
+    for i in 0..n {
+        let stem = batch_path_stem(ll_paths[i])
+        let lower = batch_ascii_lower(stem)
+        let prev = lower_counts.lookup(lower) ?? 0
+        lower_counts.insert(move lower, prev + 1)
+        stems.push(move stem)
+    }
+
+    let used_lower: Set<str> = Set.new()
+    for i in 0..n {
+        let stem = stems[i]
+        let lower = batch_ascii_lower(stem)
+        let cnt = lower_counts.lookup(lower) ?? 1
+        let candidate = if cnt == 1 && !used_lower.contains(lower) {
+            stem.clone()
+        } else {
+            let dis = "${i}_${stem}"
+            let dis_low = batch_ascii_lower(dis)
+            if !used_lower.contains(dis_low) {
+                dis
+            } else {
+                "u${i}_${stem}"
+            }
+        }
+        let _ = used_lower.insert(batch_ascii_lower(candidate))
+        out.push(std.path.join(dir, "${candidate}.o"))
+    }
+    out
+}
+
+priv fn batch_parse_cflags_deploy_ver(rest: str) -> Option<str> from {} {
+    let toks = batch_split_ws(rest)
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.starts_with("--target=") {
+            let triple = t[9..t.len()].clone()
+            if ld_parse_arm64_macos_target(triple) is .Some(v) {
+                return .Some(v)
+            }
+        } else if t == "-target" && i + 1 < toks.len() {
+            i += 1
+            if ld_parse_arm64_macos_target(toks[i]) is .Some(v) {
+                return .Some(v)
+            }
+        } else if t.starts_with("-mmacosx-version-min=") {
+            let raw_ver = t[21..t.len()].clone()
+            if ld_normalize_macos_ver(raw_ver) is .Some(v) {
+                return .Some(v)
+            }
+        } else if t.starts_with("-mmacos-version-min=") {
+            let raw_ver = t[20..t.len()].clone()
+            if ld_normalize_macos_ver(raw_ver) is .Some(v) {
+                return .Some(v)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extract the path portion from a manifest file entry line (`<path> <size> <sha>` or `<path>`),
+/// preserving any spaces inside `<path>` when `<size>` and `<sha>` are present at the end.
+priv fn batch_extract_manifest_entry_path(line: str) -> str {
+    // Scan from the right for two trailing non-whitespace tokens where the second-to-last is digits (<size>).
+    let n = line.len()
+    let end1 = n
+    while end1 > 0 && batch_is_ws(line.byte(end1 - 1)) { end1 -= 1 }
+    let start1 = end1
+    while start1 > 0 && !batch_is_ws(line.byte(start1 - 1)) { start1 -= 1 }
+
+    let end2 = start1
+    while end2 > 0 && batch_is_ws(line.byte(end2 - 1)) { end2 -= 1 }
+    let start2 = end2
+    while start2 > 0 && !batch_is_ws(line.byte(start2 - 1)) { start2 -= 1 }
+
+    if start2 > 0 && end2 > start2 {
+        let size_tok = line[start2..end2].clone()
+        if batch_is_ascii_digits(size_tok) {
+            let path_end = start2
+            while path_end > 0 && batch_is_ws(line.byte(path_end - 1)) { path_end -= 1 }
+            if path_end > 0 {
+                return line[0..path_end].clone()
+            }
+        }
+    }
+    line.clone()
+}
+
+/// Parse a `native-src:` / `native-srcs:` / `c-src:` value into one or more paths,
+/// preserving a path with spaces when it ends with a recognized native suffix and isn't a space-separated list.
+priv fn batch_parse_native_src_list(rest: str, base_dir: str) -> Vec<str> {
+    let trimmed = rest.trim()
+    let out: Vec<str> = []
+    if trimmed.is_empty() { return out }
+    let toks = batch_split_ws(trimmed)
+    if toks.len() <= 1 {
+        out.push(batch_join_base(base_dir, trimmed))
+        return out
+    }
+    // If every whitespace token looks like a native input file, treat as a list of files;
+    // otherwise treat the trimmed value as a single path (e.g. containing spaces).
+    let all_native = true
+    for i in 0..toks.len() {
+        if !batch_is_native_input(toks[i]) {
+            all_native = false
+            break
+        }
+    }
+    if all_native {
+        for i in 0..toks.len() {
+            out.push(batch_join_base(base_dir, toks[i]))
+        }
+    } else {
+        out.push(batch_join_base(base_dir, trimmed))
+    }
+    out
+}
+
+/// Parse Blood's `MANIFEST.txt` into full structured fields (`ll_paths`, `deploy_ver`,
+/// `native_srcs`, `cflags`, `native_cflags`), failing with `ManifestError` on unrecognized lines.
+pub fn batch_parse_manifest_full(
+    manifest_path: str,
+) -> ParsedManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ManifestError } {
+    let src = std.sys.Fs.read_text(manifest_path)?
+    let parent_opt: Option<str> = try { .Some(std.path.parent(manifest_path)?) } catch { NotFound { .. } => .None }
+    let base_dir = parent_opt ?? ""
+
+    let ll_paths: Vec<str> = []
+    let native_srcs: Vec<str> = []
+    let cflags: Vec<str> = []
+    let native_cflags: Vec<str> = []
+    let deploy_ver = ""
+
+    let lines = src.lines()
+    for li in 0..lines.len() {
+        let line_no = li + 1
+        let line = lines[li].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("schema:") || line.starts_with("entry:") || line.starts_with("target:")
+            || line.starts_with("cc:") || line.starts_with("cc-path:")
+        {
+            continue
+        }
+        if line.starts_with("native-cflags:") {
+            let rest = line[14..line.len()].clone()
+            let toks = batch_split_ws(rest)
+            for ti in 0..toks.len() {
+                native_cflags.push(toks[ti].clone())
+            }
+            if deploy_ver.is_empty() {
+                if batch_parse_cflags_deploy_ver(rest) is .Some(v) {
+                    deploy_ver = v
+                }
+            }
+            continue
+        }
+        if line.starts_with("cflags:") {
+            let rest = line[7..line.len()].clone()
+            let toks = batch_split_ws(rest)
+            for ti in 0..toks.len() {
+                cflags.push(toks[ti].clone())
+            }
+            if batch_parse_cflags_deploy_ver(rest) is .Some(v) {
+                deploy_ver = v
+            }
+            continue
+        }
+        if line.starts_with("native-src:") {
+            let paths = batch_parse_native_src_list(line[11..line.len()].clone(), base_dir)
+            for pi in 0..paths.len() {
+                native_srcs.push(paths[pi].clone())
+            }
+            continue
+        }
+        if line.starts_with("native-srcs:") {
+            let paths = batch_parse_native_src_list(line[12..line.len()].clone(), base_dir)
+            for pi in 0..paths.len() {
+                native_srcs.push(paths[pi].clone())
+            }
+            continue
+        }
+        if line.starts_with("c-src:") {
+            let paths = batch_parse_native_src_list(line[6..line.len()].clone(), base_dir)
+            for pi in 0..paths.len() {
+                native_srcs.push(paths[pi].clone())
+            }
+            continue
+        }
+
+        let entry_path = batch_extract_manifest_entry_path(line)
+        if entry_path.ends_with(".ll") {
+            ll_paths.push(batch_join_base(base_dir, entry_path))
+        } else if batch_is_native_input(entry_path) {
+            native_srcs.push(batch_join_base(base_dir, entry_path))
+        } else if entry_path.ends_with(".bc") {
+            fail ManifestError {
+                path: manifest_path.clone(),
+                line: line_no,
+                message: "unsupported bitcode input '${entry_path}' (expected textual .ll IR)",
+            }
+        } else {
+            fail ManifestError {
+                path: manifest_path.clone(),
+                line: line_no,
+                message: "unrecognized manifest line: ${line}",
+            }
+        }
+    }
+
+    ParsedManifest {
+        ll_paths: ll_paths,
+        deploy_ver: deploy_ver,
+        native_srcs: native_srcs,
+        cflags: cflags,
+        native_cflags: native_cflags,
+    }
+}
+
+/// Parse Blood's `MANIFEST.txt` into `(ll_paths, deploy_ver, native_srcs)`,
+/// resolving relative paths against the manifest's parent directory.
+pub fn batch_parse_manifest(
+    manifest_path: str,
+) -> (Vec<str>, str, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ManifestError } {
+    let pm = batch_parse_manifest_full(manifest_path)?
+    (pm.ll_paths, pm.deploy_ver, pm.native_srcs)
+}
+
+priv fn batch_compile_one(
+    job: BatchJob,
+    opt_level: u8,
+    need_unit: bool,
+) -> BatchJobOutcome needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text(job.path) catch {
+        std.sys.IoError { .. } => {
+            return BatchJobOutcome.Failed(job.uid, "oxozone: failed to read ${job.path}")
+        }
+        std.Malformed { .. } => {
+            return BatchJobOutcome.Failed(job.uid, "oxozone: invalid UTF-8 in ${job.path}")
+        }
+    }
+
+    let m = parse_llvm_ir(src) catch {
+        ParseError { message, line, col } => {
+            return BatchJobOutcome.Failed(job.uid, "oxozone: ${job.path}:${line}:${col}: parse error: ${message}")
+        }
+    }
+
+    if opt_level > 0 {
+        optimize_module(mut m, opt_level)
+    }
+
+    let cu = compile_module_to_compiled_unit(m, job.uid, job.path)
+
+    if !job.emit_obj_path.is_empty() {
+        let obj_bytes = compiled_unit_to_macho_bytes(cu)
+        std.sys.Fs.write_atomic(job.emit_obj_path, obj_bytes.view_of()) catch {
+            std.sys.IoError { .. } => {
+                return BatchJobOutcome.Failed(job.uid, "oxozone: failed to write ${job.emit_obj_path}")
+            }
+        }
+        if !need_unit {
+            return BatchJobOutcome.Emitted(job.uid)
+        }
+    }
+
+    BatchJobOutcome.Compiled(job.uid, move cu)
+}
+
+priv fn batch_extra_args_need_mixed_native(extra_args: [str]) -> bool {
+    let i: u64 = 0
+    while i < extra_args.len() {
+        let a = extra_args[i]
+        if a == "-l" {
+            if i + 1 < extra_args.len() {
+                i += 1
+                if !ld_is_darwin_system_lib(extra_args[i]) {
+                    return true
+                }
+            }
+        } else if a.starts_with("-l") && a.len() > 2 {
+            let lib = a[2..a.len()]
+            if !ld_is_darwin_system_lib(lib) {
+                return true
+            }
+        } else if a.starts_with("-Wl,") || a == "-framework" || a == "-weak_framework"
+            || a == "-weak_library" || a == "-dynamiclib" || a == "-shared"
+            || a == "-bundle" || a == "-filelist"
+        {
+            return true
+        } else if batch_is_native_input(a) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn batch_append_native_cflags(mut link_args: Vec<str>, flags: [str]) {
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "-c" || f == "-S" || f == "-E" || f == "-emit-llvm" {
+            i += 1
+            continue
+        }
+        if f == "-o" || f == "-target" {
+            // Skip `-o <val>` / `-target <val>` (driver sets output and target explicitly).
+            i += 2
+            continue
+        }
+        if f.starts_with("-o") || f.starts_with("--target=") {
+            i += 1
+            continue
+        }
+        link_args.push(f.clone())
+        i += 1
+    }
+}
+
+priv fn batch_fmt_ms(ns: u64) -> str {
+    let tenths = (ns + 50_000) / 100_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}ms"
+}
+
+/// Run the in-process parallel batch compilation pipeline (F1/F2):
+/// - Parallel LPT-scheduled parse + opt + codegen via `Tasks` (`for_n_bounded`)
+/// - Strict deterministic `unit_id` re-ordering (byte-exact across `jobs = 1..N`)
+/// - Output modes: `--emit-objs <dir>` (F1), `--merged-obj <out.o>` (F2), and `-o <out_exe>` (F2 + direct `ld`)
+pub fn batch_run(cfg: BatchConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+
+    let ll_paths: Vec<str> = []
+    let native_srcs: Vec<str> = []
+    let manifest_cflags: Vec<str> = []
+    let manifest_native_cflags: Vec<str> = []
+    let deploy_ver = cfg.deploy_ver.clone()
+
+    if !cfg.manifest_path.is_empty() {
+        let pm = batch_parse_manifest_full(cfg.manifest_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("oxozone: failed to read manifest ${cfg.manifest_path}")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("oxozone: invalid UTF-8 in manifest ${cfg.manifest_path}")
+                return 1
+            }
+            ManifestError { path, line, message } => {
+                std.sys.Stdio.eprintln("oxozone: ${path}:${line}: ${message}")
+                return 1
+            }
+        }
+        for i in 0..pm.ll_paths.len() {
+            ll_paths.push(pm.ll_paths[i].clone())
+        }
+        for i in 0..pm.native_srcs.len() {
+            native_srcs.push(pm.native_srcs[i].clone())
+        }
+        for i in 0..pm.cflags.len() {
+            manifest_cflags.push(pm.cflags[i].clone())
+        }
+        for i in 0..pm.native_cflags.len() {
+            manifest_native_cflags.push(pm.native_cflags[i].clone())
+        }
+        if deploy_ver.is_empty() && !pm.deploy_ver.is_empty() {
+            deploy_ver = pm.deploy_ver
+        }
+    }
+
+    for i in 0..cfg.inputs.len() {
+        let p = cfg.inputs[i]
+        if p.ends_with(".ll") {
+            ll_paths.push(p.clone())
+        } else if batch_is_native_input(p) {
+            native_srcs.push(p.clone())
+        } else {
+            ll_paths.push(p.clone())
+        }
+    }
+
+    if deploy_ver.is_empty() {
+        deploy_ver = "15.0.0"
+    }
+
+    if ll_paths.is_empty() {
+        std.sys.Stdio.eprintln("oxozone: --batch requires at least one .ll input or --manifest")
+        return 1
+    }
+
+    let eff_out_path = cfg.out_path.clone()
+    if cfg.emit_objs_dir.is_empty() && cfg.merged_obj_path.is_empty() && eff_out_path.is_empty() {
+        eff_out_path = "a.out"
+    }
+
+    if !cfg.emit_objs_dir.is_empty() {
+        std.sys.Fs.make_dir_all(cfg.emit_objs_dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("oxozone: failed to create directory ${cfg.emit_objs_dir}")
+                return 1
+            }
+        }
+    }
+
+    let n_shards = ll_paths.len()
+    let emit_obj_paths = batch_compute_emit_obj_paths(cfg.emit_objs_dir, ll_paths.view_of())
+
+    let req_jobs = if cfg.jobs == 0 {
+        std.tasks.Tasks.width()
+    } else {
+        cfg.jobs
+    }
+    let workers = if req_jobs == 0 {
+        1
+    } else if req_jobs > n_shards {
+        n_shards
+    } else {
+        req_jobs
+    }
+
+    // Build jobs tagged with their original deterministic `uid` (0..n_shards).
+    let jobs_list: Vec<BatchJob> = Vec.with_capacity(n_shards)
+    for uid in 0..n_shards {
+        let sz = if workers > 1 && n_shards > 1 {
+            let st = std.sys.Fs.stat(ll_paths[uid]) catch {
+                std.sys.IoError { .. } => {
+                    jobs_list.push(BatchJob {
+                        uid: uid.to_u32(),
+                        path: ll_paths[uid].clone(),
+                        emit_obj_path: emit_obj_paths[uid].clone(),
+                        file_size: 0,
+                    })
+                    continue
+                }
+            }
+            st.len
+        } else {
+            0
+        }
+        jobs_list.push(BatchJob {
+            uid: uid.to_u32(),
+            path: ll_paths[uid].clone(),
+            emit_obj_path: emit_obj_paths[uid].clone(),
+            file_size: sz,
+        })
+    }
+
+    // LPT scheduling: dispatch largest shards first so worker 0 starts on the critical-path shard at t = 0.
+    if workers > 1 && n_shards > 1 {
+        jobs_list.sort_by { a, b =>
+            if a.file_size > b.file_size {
+                .Less
+            } else if a.file_size < b.file_size {
+                .Greater
+            } else if a.uid < b.uid {
+                .Less
+            } else if a.uid > b.uid {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    let need_units = !cfg.merged_obj_path.is_empty() || !eff_out_path.is_empty()
+    let opt_level = cfg.opt_level
+
+    let outcomes: Vec<BatchJobOutcome> = if workers <= 1 {
+        let out: Vec<BatchJobOutcome> = Vec.with_capacity(n_shards)
+        for slot in 0..n_shards {
+            out.push(batch_compile_one(jobs_list[slot], opt_level, need_units))
+        }
+        out
+    } else {
+        assert workers > 0
+        std.tasks.for_n_bounded(n_shards, workers) { slot =>
+            batch_compile_one(jobs_list[slot], opt_level, need_units)
+        }
+    }
+    let t1 = std.perf.now_ns()
+
+    // Check for any worker error (report in deterministic lowest-uid order).
+    let had_err = false
+    let first_err_uid: u32 = INVALID_ID
+    let first_err_msg = ""
+    for i in 0..outcomes.len() {
+        match outcomes[i] {
+            BatchJobOutcome.Failed(uid, msg) => {
+                if !had_err || uid < first_err_uid {
+                    had_err = true
+                    first_err_uid = uid
+                    first_err_msg = msg.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    if had_err {
+        std.sys.Stdio.eprintln(first_err_msg)
+        return 1
+    }
+
+    // Pure F1 mode (`--emit-objs` only).
+    if !need_units {
+        if cfg.time {
+            let c_str = batch_fmt_ms(t1 - t0)
+            std.sys.Stdio.eprintln("oxozone-batch-time: shards=${n_shards} jobs=${workers} parse+opt+codegen=${c_str} total=${c_str}")
+        }
+        return 0
+    }
+
+    // Scatter & gather strictly by original `unit_id` (0..n_shards) for 100% deterministic merging.
+    let slots: Vec<Option<CompiledUnit>> = Vec.with_capacity(n_shards)
+    for _ in 0..n_shards {
+        slots.push(.None)
+    }
+    for i in 0..outcomes.len() {
+        let item = std.mem.replace(mut outcomes[i], BatchJobOutcome.Emitted(0))
+        match item {
+            BatchJobOutcome.Compiled(uid, cu) => {
+                slots[uid.to_u64()] = .Some(move cu)
+            }
+            _ => {}
+        }
+    }
+    let units: Vec<CompiledUnit> = Vec.with_capacity(n_shards)
+    for uid in 0..n_shards {
+        let s = std.mem.replace(mut slots[uid], .None)
+        if s is .Some(cu) {
+            units.push(move cu)
+        } else {
+            std.sys.Stdio.eprintln("oxozone: internal batch error: missing compiled unit ${uid}")
+            return 1
+        }
+    }
+
+    // Select LinkEnvironment:
+    // - `--merged-obj` without `-o` -> Relocatable
+    // - native sources or external non-system link args -> MixedNative
+    // - `-o` with pure-Blood inputs -> ClosedExecutable
+    let has_external_link_inputs = !native_srcs.is_empty()
+        || batch_extra_args_need_mixed_native(cfg.extra_link_args.view_of())
+    let env = if eff_out_path.is_empty() {
+        LinkEnvironment.Relocatable
+    } else if has_external_link_inputs {
+        LinkEnvironment.MixedNative
+    } else {
+        LinkEnvironment.ClosedExecutable
+    }
+
+    let merged_bytes = merge_compiled_units_to_macho_checked(units.view_of(), cfg.run_atom_gc, env) catch {
+        CuMergeError { message, .. } => {
+            std.sys.Stdio.eprintln("oxozone: link error: ${message}")
+            return 1
+        }
+    }
+    units.clear()
+    let t2 = std.perf.now_ns()
+
+    let is_temp_obj = cfg.merged_obj_path.is_empty()
+    let obj_file = if !is_temp_obj {
+        cfg.merged_obj_path.clone()
+    } else {
+        "${eff_out_path}.merged.o"
+    }
+
+    std.sys.Fs.write_atomic(obj_file, merged_bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("oxozone: failed to write ${obj_file}")
+            return 1
+        }
+    }
+    merged_bytes.clear()
+    let t3 = std.perf.now_ns()
+
+    let m_str = batch_fmt_ms(t2 - t1)
+    let w_str = batch_fmt_ms(t3 - t2)
+    if eff_out_path.is_empty() {
+        if cfg.time {
+            let c_str = batch_fmt_ms(t1 - t0)
+            let tot_str = batch_fmt_ms(t3 - t0)
+            std.sys.Stdio.eprintln("oxozone-batch-time: shards=${n_shards} jobs=${workers} parse+opt+codegen=${c_str} merge=${m_str} write_o=${w_str} total=${tot_str}")
+        }
+        return 0
+    }
+
+    let has_c_src = false
+    for i in 0..native_srcs.len() {
+        if batch_needs_clang_driver(native_srcs[i]) {
+            has_c_src = true
+        }
+    }
+
+    let link_args: Vec<str> = []
+    if has_c_src {
+        if !manifest_native_cflags.is_empty() {
+            batch_append_native_cflags(mut link_args, manifest_native_cflags.view_of())
+        } else if !manifest_cflags.is_empty() {
+            batch_append_native_cflags(mut link_args, manifest_cflags.view_of())
+        } else {
+            link_args.push("-O${cfg.opt_level}")
+        }
+    }
+    link_args.push("-o")
+    link_args.push(eff_out_path.clone())
+    link_args.push("--target=arm64-apple-macosx${deploy_ver}")
+    link_args.push(obj_file.clone())
+    for i in 0..native_srcs.len() {
+        link_args.push(native_srcs[i].clone())
+    }
+    for i in 0..cfg.extra_link_args.len() {
+        link_args.push(cfg.extra_link_args[i].clone())
+    }
+
+    let link_rc = if cfg.use_clang_ld || has_c_src {
+        delegate_to_clang(link_args.view_of())
+    } else {
+        match try_direct_ld_link(link_args.view_of()) {
+            .Some(rc) => rc
+            .None => delegate_to_clang(link_args.view_of())
+        }
+    }
+
+    if is_temp_obj {
+        let rm_ok = try {
+            std.sys.Fs.remove(obj_file)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !rm_ok {
+            std.sys.Stdio.eprintln("oxozone: warning: failed to remove temporary object ${obj_file}")
+        }
+    }
+    let t4 = std.perf.now_ns()
+
+    if cfg.time {
+        let c_str = batch_fmt_ms(t1 - t0)
+        let l_str = batch_fmt_ms(t4 - t3)
+        let tot_str = batch_fmt_ms(t4 - t0)
+        std.sys.Stdio.eprintln("oxozone-batch-time: shards=${n_shards} jobs=${workers} parse+opt+codegen=${c_str} merge=${m_str} write_o=${w_str} ld=${l_str} total=${tot_str}")
+    }
+
+    link_rc
+}

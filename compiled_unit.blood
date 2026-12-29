@@ -110,6 +110,15 @@ pub struct CuFixup {
     pub addend: i64
 }
 
+/// Error returned when merging `CompiledUnit`s encounters a link-time violation
+/// (such as duplicate `SymBinding.Strong` definitions across units).
+pub struct CuMergeError {
+    pub sym_name: str
+    pub unit_a: u32
+    pub unit_b: u32
+    pub message: str
+}
+
 /// Immutable (once sealed) atom-granular native compilation unit.
 /// `buffers` has one flat byte buffer per `AtomKind` index `0..11`.
 pub struct CompiledUnit {
@@ -118,8 +127,10 @@ pub struct CompiledUnit {
     pub buffers: Vec<Vec<u8>>
     pub atoms: Vec<CuAtom>
     pub syms: Vec<CuSymDef>
+    pub sym_map: Map<str, u32>
     pub fixups: Vec<CuFixup>
     pub init_syms: Vec<u32>
+    pub extra_roots: Vec<u32>
 }
 
 priv const CU_ATOM_KIND_COUNT: u64 = 11
@@ -204,8 +215,10 @@ pub fn compiled_unit_new(unit_id: u32, name: str) -> CompiledUnit {
         buffers: buffers,
         atoms: [],
         syms: [],
+        sym_map: Map.new(),
         fixups: [],
         init_syms: [],
+        extra_roots: [],
     }
 }
 
@@ -217,27 +230,24 @@ pub fn cu_intern_sym(
     binding: SymBinding,
     vis: SymVis,
 ) -> u32 {
-    let nlen = name.len()
-    let i: u64 = 0
-    while i < cu.syms.len() {
-        if cu.syms[i].name.len() == nlen && cu.syms[i].name == name {
-            // Upgrade placeholder import/undef metadata when a concrete declaration arrives.
-            let incoming_is_concrete = !(kind is .Import) && !(vis is .Undef)
-            let existing_is_placeholder = !cu.syms[i].is_defined
-                && (cu.syms[i].kind is .Import || cu.syms[i].vis is .Undef)
-            if incoming_is_concrete && existing_is_placeholder {
-                cu.syms[i].kind = kind
-                cu.syms[i].binding = binding
-                cu.syms[i].vis = vis
-                cu.syms[i].stable_id = cu_compute_stable_id(cu.unit_id, name, binding, vis)
-            }
-            return i.to_u32()
+    if cu.sym_map.lookup(name) is .Some(existing) {
+        let i = existing.to_u64()
+        // Upgrade placeholder import/undef metadata when a concrete declaration arrives.
+        let incoming_is_concrete = !(kind is .Import) && !(vis is .Undef)
+        let existing_is_placeholder = !cu.syms[i].is_defined
+            && (cu.syms[i].kind is .Import || cu.syms[i].vis is .Undef)
+        if incoming_is_concrete && existing_is_placeholder {
+            cu.syms[i].kind = kind
+            cu.syms[i].binding = binding
+            cu.syms[i].vis = vis
+            cu.syms[i].stable_id = cu_compute_stable_id(cu.unit_id, name, binding, vis)
         }
-        i += 1
+        return existing
     }
 
     let idx = cu.syms.len().to_u32()
     let sid = cu_compute_stable_id(cu.unit_id, name, binding, vis)
+    cu.sym_map.insert(name.clone(), idx)
     cu.syms.push(CuSymDef {
         name: name.clone(),
         stable_id: sid,
@@ -332,6 +342,12 @@ pub fn cu_add_fixup(
 pub fn cu_add_init(mut cu: CompiledUnit, sym_idx: u32) {
     assert sym_idx.to_u64() < cu.syms.len()
     cu.init_syms.push(sym_idx)
+}
+
+/// Register an explicit GC root symbol (e.g. from `@llvm.used` / `@llvm.compiler.used`).
+pub fn cu_add_root_sym(mut cu: CompiledUnit, sym_idx: u32) {
+    assert sym_idx.to_u64() < cu.syms.len()
+    cu.extra_roots.push(sym_idx)
 }
 
 /// Map a Mach-O `RelocKind` onto its corresponding semantic `FixupKind`.
@@ -501,7 +517,7 @@ priv fn cu_merge_impl(
     single: Option<view CompiledUnit>,
     run_atom_gc: bool,
     env: LinkEnvironment,
-) -> Vec<u8> {
+) -> Vec<u8> fails { CuMergeError } {
     let n_units = cu_unit_count(units, single)
 
     // 1. Assign dense global atom IDs (ga = unit_atom_base[u] + a).
@@ -569,6 +585,16 @@ priv fn cu_merge_impl(
                 }
                 if nonlocal_map.lookup(mangled) is .Some(existing) {
                     let ei = existing.to_u64()
+                    let incoming_strong = rank > 0 && (sym.binding is .Strong)
+                    let existing_strong = gsyms[ei].has_def && (gsyms[ei].binding is .Strong)
+                    if incoming_strong && existing_strong {
+                        fail CuMergeError {
+                            sym_name: gsyms[ei].emit_name.clone(),
+                            unit_a: gsyms[ei].win_unit,
+                            unit_b: u.to_u32(),
+                            message: "duplicate strong symbol '${gsyms[ei].emit_name}' defined in units ${gsyms[ei].win_unit} and ${u}",
+                        }
+                    }
                     // Higher precedence overrides (Strong > OdrMergeable > Weak/Interposable > Undef/AvailableExternally).
                     // Equal precedence keeps the first defining unit deterministically (prevailing ODR winner).
                     if rank > gsyms[ei].win_rank {
@@ -714,6 +740,19 @@ priv fn cu_merge_impl(
                     }
                 }
             }
+            // Seed roots from extra_roots (`@llvm.used` / `@llvm.compiler.used`).
+            for ri in 0..cu.extra_roots.len() {
+                let s_idx = cu.extra_roots[ri].to_u64()
+                let gs = sym_to_global[u][s_idx].to_u64()
+                if gsyms[gs].has_def && gsyms[gs].win_ga != INVALID_ID {
+                    let tga = gsyms[gs].win_ga
+                    let tgau = tga.to_u64()
+                    if !atom_discarded[tgau] && !atom_alive[tgau] {
+                        atom_alive[tgau] = true
+                        worklist.push(tga)
+                    }
+                }
+            }
         }
 
         // Seed roots from `_main` (and externally visible exported symbols when not closed-world).
@@ -789,8 +828,7 @@ priv fn cu_merge_impl(
                 if atom.file_size > 0 {
                     let start = atom.buf_off.to_u64()
                     let end = start + atom.file_size.to_u64()
-                    let slice_bytes = cu.buffers[kidx].slice(start, end)
-                    let _ = mach_sec_append(mut obj, sec, slice_bytes)
+                    let _ = mach_sec_append_slice(mut obj, sec, cu.buffers[kidx].view_of()[start..end])
                 }
                 if atom.mem_size > atom.file_size.to_u64() {
                     let _ = mach_sec_reserve_zero(mut obj, sec, atom.mem_size - atom.file_size.to_u64())
@@ -907,7 +945,22 @@ priv fn cu_infer_default_env(units: [CompiledUnit]) -> LinkEnvironment {
 /// Emit a single `CompiledUnit` as a 64-bit ARM64 Mach-O `MH_OBJECT` byte stream.
 pub fn compiled_unit_to_macho_bytes(cu: CompiledUnit) -> Vec<u8> {
     let empty: Vec<CompiledUnit> = []
-    cu_merge_impl(empty.view_of(), .Some(cu), false, .Relocatable)
+    cu_merge_impl(empty.view_of(), .Some(cu), false, .Relocatable) catch {
+        CuMergeError { .. } => {
+            assert false
+            []
+        }
+    }
+}
+
+/// Merge one or more `CompiledUnit`s into a single 64-bit ARM64 Mach-O `MH_OBJECT`,
+/// failing with `CuMergeError` if duplicate `SymBinding.Strong` definitions exist.
+pub fn merge_compiled_units_to_macho_checked(
+    units: [CompiledUnit],
+    run_atom_gc: bool,
+    env: LinkEnvironment,
+) -> Vec<u8> fails { CuMergeError } {
+    cu_merge_impl(units, .None, run_atom_gc, env)?
 }
 
 /// Merge one or more `CompiledUnit`s into a single 64-bit ARM64 Mach-O `MH_OBJECT`
@@ -917,12 +970,22 @@ pub fn merge_compiled_units_to_macho_env(
     run_atom_gc: bool,
     env: LinkEnvironment,
 ) -> Vec<u8> {
-    cu_merge_impl(units, .None, run_atom_gc, env)
+    cu_merge_impl(units, .None, run_atom_gc, env) catch {
+        CuMergeError { .. } => {
+            assert false
+            []
+        }
+    }
 }
 
 /// Merge one or more `CompiledUnit`s into a single 64-bit ARM64 Mach-O `MH_OBJECT`
 /// (Sink A: permanent fallback & golden oracle).
 pub fn merge_compiled_units_to_macho(units: [CompiledUnit], run_atom_gc: bool) -> Vec<u8> {
     let env = cu_infer_default_env(units)
-    cu_merge_impl(units, .None, run_atom_gc, env)
+    cu_merge_impl(units, .None, run_atom_gc, env) catch {
+        CuMergeError { .. } => {
+            assert false
+            []
+        }
+    }
 }

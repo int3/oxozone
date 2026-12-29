@@ -1,0 +1,646 @@
+/// Unit and native integration tests for Phase F1 + F2 batch compilation (`batch.blood`).
+namespace oxozone
+
+priv fn bt_exec_exit_code(exe_path: str) -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return 255
+        }
+    }
+    match out.status {
+        std.sys.Exit.Code(c) => c
+        _ => 255
+    }
+}
+
+priv fn bt_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bt_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => { assert false }
+    }
+}
+
+priv fn bt_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn bt_rd_cstr(buf: [u8], off: u64) -> str {
+    let end = off
+    while end < buf.len() && buf[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(buf[off..end])
+}
+
+priv fn bt_macho_sym_names(obj_bytes: [u8]) -> Vec<str> {
+    let ncmds = bt_rd_u32_le(obj_bytes, 16).to_u64()
+    let cursor: u64 = 32
+    let symoff: u64 = 0
+    let nsyms: u64 = 0
+    let stroff: u64 = 0
+    let found = false
+    for _ in 0..ncmds {
+        let cmd = bt_rd_u32_le(obj_bytes, cursor)
+        let cmdsize = bt_rd_u32_le(obj_bytes, cursor + 4).to_u64()
+        if cmd == 0x02 {
+            symoff = bt_rd_u32_le(obj_bytes, cursor + 8).to_u64()
+            nsyms = bt_rd_u32_le(obj_bytes, cursor + 12).to_u64()
+            stroff = bt_rd_u32_le(obj_bytes, cursor + 16).to_u64()
+            found = true
+        }
+        cursor += cmdsize
+    }
+    assert found
+    let out: Vec<str> = Vec.with_capacity(nsyms)
+    for i in 0..nsyms {
+        let strx = bt_rd_u32_le(obj_bytes, symoff + i * 16).to_u64()
+        out.push(bt_rd_cstr(obj_bytes, stroff + strx))
+    }
+    out
+}
+
+priv fn bt_has_sym(names: [str], needle: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == needle { return true }
+    }
+    false
+}
+
+test "batch_parse_manifest_extracts_shards_ver_and_native_srcs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("ozo_manifest_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+        let mpath = std.path.join(td.path(), "MANIFEST.txt")
+        let manifest_txt = """
+schema: b2.seed.ir.v1
+entry: demo.main
+target: aarch64-apple-darwin
+cflags: -O3 -mcpu=apple-m1 --target=arm64-apple-macosx15.2
+native-cflags: -O2 -DFOO=1
+native-src: runtime/shim.c
+0000-a.ll 1234 deadbeef
+sub dir/0001-b.ll 5678 cafebabe
+0002-main.ll 9101 feedface
+extra/libfoo.dylib 100 0000
+"""
+        bt_write_text(mpath, manifest_txt)
+
+        let pm = batch_parse_manifest_full(mpath) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+            ManifestError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert pm.ll_paths.len() == 3
+        assert pm.ll_paths[0] == std.path.join(td.path(), "0000-a.ll")
+        assert pm.ll_paths[1] == std.path.join(td.path(), "sub dir/0001-b.ll")
+        assert pm.ll_paths[2] == std.path.join(td.path(), "0002-main.ll")
+        assert pm.deploy_ver == "15.2.0"
+        assert pm.native_srcs.len() == 2
+        assert pm.native_srcs[0] == std.path.join(td.path(), "runtime/shim.c")
+        assert pm.native_srcs[1] == std.path.join(td.path(), "extra/libfoo.dylib")
+        assert pm.native_cflags.len() == 2
+        assert pm.native_cflags[0] == "-O2"
+        assert pm.cflags.len() == 3
+
+        // Unrecognized line must fail with ManifestError
+        let bad_path = std.path.join(td.path(), "BAD_MANIFEST.txt")
+        bt_write_text(bad_path, "schema: b2.seed.ir.v1\nbogus-directive: xyz\n")
+        let got_err = try {
+            let _ = batch_parse_manifest(bad_path)?
+            false
+        } catch {
+            ManifestError { line, .. } => line == 2
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert got_err
+
+        // Bitcode .bc input must fail with ManifestError
+        let bc_path = std.path.join(td.path(), "BC_MANIFEST.txt")
+        bt_write_text(bc_path, "0000-mod.bc 100 deadbeef\n")
+        let got_bc_err = try {
+            let _ = batch_parse_manifest(bc_path)?
+            false
+        } catch {
+            ManifestError { .. } => true
+            std.sys.IoError { .. } => false
+            std.Malformed { .. } => false
+        }
+        assert got_bc_err
+    }
+}
+
+@target(os: "macos")
+test "batch_multishard_locals_odr_tls_and_ctors_native_exec" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_batch_exec_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+
+        let s0 = std.path.join(td.path(), "0000-a.ll")
+        let s1 = std.path.join(td.path(), "0001-b.ll")
+        let s2 = std.path.join(td.path(), "0002-main.ll")
+
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@.val = private unnamed_addr constant i64 10, align 8
+@tls_counter = hidden thread_local(initialexec) global i64 100, align 8
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @init_a, ptr null }]
+
+define internal void @init_a() {
+entry:
+  %v = load i64, ptr @tls_counter, align 8
+  %n = add i64 %v, 5
+  store i64 %n, ptr @tls_counter, align 8
+  ret void
+}
+
+define internal i64 @local_helper() noinline {
+entry:
+  ret i64 10
+}
+
+define linkonce_odr hidden i64 @odr_bonus() noinline {
+entry:
+  ret i64 7
+}
+
+define hidden i64 @shard_a_val() {
+entry:
+  %h = call i64 @local_helper()
+  %o = call i64 @odr_bonus()
+  %t = load i64, ptr @tls_counter, align 8
+  %g = load i64, ptr @.val, align 8
+  %s1 = add i64 %h, %o
+  %s2 = add i64 %s1, %t
+  %s3 = add i64 %s2, %g
+  ret i64 %s3
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@.val = private unnamed_addr constant i64 20, align 8
+@tls_zero = hidden thread_local(initialexec) global i64 0, align 8
+
+define internal i64 @local_helper() noinline {
+entry:
+  ret i64 20
+}
+
+define linkonce_odr hidden i64 @odr_bonus() noinline {
+entry:
+  ret i64 999
+}
+
+define hidden i64 @shard_b_val() {
+entry:
+  store i64 3, ptr @tls_zero, align 8
+  %z = load i64, ptr @tls_zero, align 8
+  %h = call i64 @local_helper()
+  %o = call i64 @odr_bonus()
+  %g = load i64, ptr @.val, align 8
+  %s1 = add i64 %z, %h
+  %s2 = add i64 %s1, %o
+  %s3 = add i64 %s2, %g
+  ret i64 %s3
+}
+"""
+        let ir2 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @shard_a_val()
+declare hidden i64 @shard_b_val()
+
+define hidden i64 @dead_unused_fn() {
+entry:
+  ret i64 12345
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @shard_a_val()
+  %b = call i64 @shard_b_val()
+  %sum = add i64 %a, %b
+  %res = sub i64 %sum, 140
+  %r32 = trunc i64 %res to i32
+  ret i32 %r32
+}
+"""
+        bt_write_text(s0, ir0)
+        bt_write_text(s1, ir1)
+        bt_write_text(s2, ir2)
+
+        // Link without atom GC
+        let exe1 = std.path.join(td.path(), "prog_no_gc")
+        let cfg1 = batch_config_default()
+        cfg1.inputs.push(s0.clone())
+        cfg1.inputs.push(s1.clone())
+        cfg1.inputs.push(s2.clone())
+        cfg1.out_path = exe1.clone()
+        cfg1.jobs = 4
+        cfg1.run_atom_gc = false
+        let rc1 = batch_run(cfg1)
+        assert rc1 == 0
+        assert bt_exec_exit_code(exe1) == 42
+
+        // Link with atom GC enabled
+        let exe2 = std.path.join(td.path(), "prog_with_gc")
+        let cfg2 = batch_config_default()
+        cfg2.inputs.push(s0)
+        cfg2.inputs.push(s1)
+        cfg2.inputs.push(s2)
+        cfg2.out_path = exe2.clone()
+        cfg2.jobs = 4
+        cfg2.run_atom_gc = true
+        let rc2 = batch_run(cfg2)
+        assert rc2 == 0
+        assert bt_exec_exit_code(exe2) == 42
+    }
+}
+
+@target(os: "macos")
+test "batch_determinism_1_vs_4_workers_byte_exact" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_batch_det_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+
+        // Generate 6 shards of varying sizes so LPT scheduling reorders them vs manifest order.
+        let manifest = std.bytes.Bytes.new()
+        manifest.push_str("schema: b2.seed.ir.v1\n")
+        manifest.push_str("cflags: -O3 --target=arm64-apple-macosx15.0\n")
+
+        for k in 0..6u64 {
+            let fname = "000${k}-shard_${k}.ll"
+            let fpath = std.path.join(td.path(), fname)
+            let ir = std.bytes.Bytes.new()
+            ir.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n")
+            ir.push_str("@.priv_k = private unnamed_addr constant i64 ${k + 1}, align 8\n")
+            ir.push_str("@tls_k_${k} = hidden thread_local(initialexec) global i64 ${k + 10}, align 8\n")
+            ir.push_str("define internal i64 @helper_priv(i64 %x) noinline {\nentry:\n  %v = load i64, ptr @.priv_k, align 8\n  %r = add i64 %x, %v\n  ret i64 %r\n}\n")
+            ir.push_str("define linkonce_odr hidden i64 @shared_odr(i64 %x) noinline {\nentry:\n  %r = add i64 %x, 3\n  ret i64 %r\n}\n")
+            // Pad shards differently so file sizes vary noticeably
+            let reps = (k % 3) * 4 + 1
+            for r in 0..reps {
+                ir.push_str("define internal i64 @pad_${k}_${r}(i64 %a) noinline {\nentry:\n  %b = add i64 %a, ${r + 1}\n  %c = mul i64 %b, 3\n  ret i64 %c\n}\n")
+            }
+            ir.push_str("define hidden i64 @fn_${k}(i64 %x) {\nentry:\n  %a = call i64 @helper_priv(i64 %x)\n  %b = call i64 @shared_odr(i64 %a)\n  %t = load i64, ptr @tls_k_${k}, align 8\n  %c = add i64 %b, %t\n  ret i64 %c\n}\n")
+            let ir_str = ir.to_str() catch {
+                std.Malformed { .. } => {
+                    assert false
+                    return
+                }
+            }
+            bt_write_text(fpath, ir_str)
+            manifest.push_str("${fname} ${ir_str.len()} 0000\n")
+        }
+
+        let mpath = std.path.join(td.path(), "MANIFEST.txt")
+        let m_str = manifest.to_str() catch {
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+        }
+        bt_write_text(mpath, m_str)
+
+        let obj1 = std.path.join(td.path(), "merged_j1.o")
+        let cfg1 = batch_config_default()
+        cfg1.manifest_path = mpath.clone()
+        cfg1.merged_obj_path = obj1.clone()
+        cfg1.jobs = 1
+        assert batch_run(cfg1) == 0
+
+        let obj4 = std.path.join(td.path(), "merged_j4.o")
+        let cfg4 = batch_config_default()
+        cfg4.manifest_path = mpath.clone()
+        cfg4.merged_obj_path = obj4.clone()
+        cfg4.jobs = 4
+        assert batch_run(cfg4) == 0
+
+        let b1 = std.sys.Fs.read(obj1) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let b4 = std.sys.Fs.read(obj4) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert b1.len() > 0
+        assert bt_bytes_equal(b1.view_of(), b4.view_of())
+
+        // Also test F1 --emit-objs mode with 4 workers
+        let objs_dir = std.path.join(td.path(), "objs")
+        let cfg_f1 = batch_config_default()
+        cfg_f1.manifest_path = mpath
+        cfg_f1.emit_objs_dir = objs_dir.clone()
+        cfg_f1.jobs = 4
+        assert batch_run(cfg_f1) == 0
+        for k in 0..6u64 {
+            let op = std.path.join(objs_dir, "000${k}-shard_${k}.o")
+            let exists = std.sys.Fs.exists(op) catch { std.sys.IoError { .. } => false }
+            assert exists
+        }
+    }
+}
+
+@target(os: "macos")
+test "batch_emit_objs_disambiguates_basename_and_case_collisions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_emit_col_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+        let d0 = std.path.join(td.path(), "sub_a")
+        let d1 = std.path.join(td.path(), "sub_b")
+        let d2 = std.path.join(td.path(), "sub_c")
+        std.sys.Fs.make_dir_all(d0) catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.Fs.make_dir_all(d1) catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.Fs.make_dir_all(d2) catch { std.sys.IoError { .. } => { assert false } }
+
+        let f0 = std.path.join(d0, "shard.ll")
+        let f1 = std.path.join(d1, "shard.ll")
+        let f2 = std.path.join(d2, "SHARD.ll")
+        let f3 = std.path.join(d0, "unique.ll")
+        bt_write_text(f0, "define hidden i64 @f0() {\nentry:\n  ret i64 1\n}\n")
+        bt_write_text(f1, "define hidden i64 @f1() {\nentry:\n  ret i64 2\n}\n")
+        bt_write_text(f2, "define hidden i64 @f2() {\nentry:\n  ret i64 3\n}\n")
+        bt_write_text(f3, "define hidden i64 @f3() {\nentry:\n  ret i64 4\n}\n")
+
+        let objs_dir = std.path.join(td.path(), "objs")
+        let cfg = batch_config_default()
+        cfg.inputs.push(f0)
+        cfg.inputs.push(f1)
+        cfg.inputs.push(f2)
+        cfg.inputs.push(f3)
+        cfg.emit_objs_dir = objs_dir.clone()
+        cfg.jobs = 4
+        assert batch_run(cfg) == 0
+
+        let p0 = std.path.join(objs_dir, "0_shard.o")
+        let p1 = std.path.join(objs_dir, "1_shard.o")
+        let p2 = std.path.join(objs_dir, "2_SHARD.o")
+        let p3 = std.path.join(objs_dir, "unique.o")
+        assert (std.sys.Fs.exists(p0) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(p1) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(p2) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(p3) catch { std.sys.IoError { .. } => false })
+
+        // Verify each disambiguated .o contains its own distinct function symbol
+        let b0 = std.sys.Fs.read(p0) catch { std.sys.IoError { .. } => { assert false; return } }
+        let b1 = std.sys.Fs.read(p1) catch { std.sys.IoError { .. } => { assert false; return } }
+        let b2 = std.sys.Fs.read(p2) catch { std.sys.IoError { .. } => { assert false; return } }
+        assert bt_has_sym(bt_macho_sym_names(b0.view_of()).view_of(), "_f0")
+        assert bt_has_sym(bt_macho_sym_names(b1.view_of()).view_of(), "_f1")
+        assert bt_has_sym(bt_macho_sym_names(b2.view_of()).view_of(), "_f2")
+    }
+}
+
+test "batch_duplicate_strong_symbol_fails_cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m0 = parse_llvm_ir("define hidden i64 @dup_sym() {\nentry:\n  ret i64 1\n}\n") catch {
+            ParseError { .. } => { assert false; return }
+        }
+        let m1 = parse_llvm_ir("define hidden i64 @dup_sym() {\nentry:\n  ret i64 2\n}\n") catch {
+            ParseError { .. } => { assert false; return }
+        }
+        let units: Vec<CompiledUnit> = []
+        units.push(compile_module_to_compiled_unit(m0, 0, "u0"))
+        units.push(compile_module_to_compiled_unit(m1, 1, "u1"))
+        let got_dup = try {
+            let _ = merge_compiled_units_to_macho_checked(units.view_of(), false, .Relocatable)?
+            false
+        } catch {
+            CuMergeError { sym_name, unit_a, unit_b, .. } => {
+                sym_name == "dup_sym" && unit_a == 0 && unit_b == 1
+            }
+        }
+        assert got_dup
+
+        // End-to-end batch_run also returns exit code 1 cleanly without trapping
+        let td = std.r#test.TempDir.with_prefix("ozo_dup_strong_") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+        let s0 = std.path.join(td.path(), "a.ll")
+        let s1 = std.path.join(td.path(), "b.ll")
+        bt_write_text(s0, "define hidden i64 @dup_sym() {\nentry:\n  ret i64 1\n}\n")
+        bt_write_text(s1, "define hidden i64 @dup_sym() {\nentry:\n  ret i64 2\n}\n")
+        let cfg = batch_config_default()
+        cfg.inputs.push(s0)
+        cfg.inputs.push(s1)
+        cfg.merged_obj_path = std.path.join(td.path(), "out.o")
+        cfg.jobs = 2
+        assert batch_run(cfg) == 1
+    }
+}
+
+@target(os: "macos")
+test "batch_tls_pointer_relocation_native_exec" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_tls_reloc_") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+        let s0 = std.path.join(td.path(), "0000-tls.ll")
+        let s1 = std.path.join(td.path(), "0001-main.ll")
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@target_val = hidden constant i64 42, align 8
+@tls_ptr = hidden thread_local(initialexec) global ptr @target_val, align 8
+
+define hidden i64 @read_tls_ptr() {
+entry:
+  %p = load ptr, ptr @tls_ptr, align 8
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @read_tls_ptr()
+
+define i32 @main() {
+entry:
+  %v = call i64 @read_tls_ptr()
+  %r = trunc i64 %v to i32
+  ret i32 %r
+}
+"""
+        bt_write_text(s0, ir0)
+        bt_write_text(s1, ir1)
+
+        let exe = std.path.join(td.path(), "tls_reloc_exe")
+        let cfg = batch_config_default()
+        cfg.inputs.push(s0)
+        cfg.inputs.push(s1)
+        cfg.out_path = exe.clone()
+        cfg.jobs = 2
+        cfg.run_atom_gc = true
+        assert batch_run(cfg) == 0
+        assert bt_exec_exit_code(exe) == 42
+    }
+}
+
+test "batch_llvm_used_survives_atom_gc" {
+    let ir = """
+target triple = "arm64-apple-macosx15.0.0"
+
+@llvm.used = appending global [1 x ptr] [ptr @kept_by_used], section "llvm.metadata"
+
+define internal i64 @kept_by_used() {
+entry:
+  ret i64 7
+}
+
+define internal i64 @dropped_dead() {
+entry:
+  ret i64 9
+}
+
+define i32 @main() {
+entry:
+  ret i32 0
+}
+"""
+    let m = parse_llvm_ir(ir) catch {
+        ParseError { .. } => { assert false; return }
+    }
+    let units: Vec<CompiledUnit> = []
+    units.push(compile_module_to_compiled_unit(m, 0, "used_test"))
+    let obj = merge_compiled_units_to_macho_checked(units.view_of(), true, .ClosedExecutable) catch {
+        CuMergeError { .. } => { assert false; return }
+    }
+    let names = bt_macho_sym_names(obj.view_of())
+    assert bt_has_sym(names.view_of(), "_main")
+    assert bt_has_sym(names.view_of(), "_kept_by_used")
+    assert !bt_has_sym(names.view_of(), "_dropped_dead")
+}
+
+@target(os: "macos")
+test "batch_indirect_call_with_sret_native_exec" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_sret_icall_") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer {
+            std.r#test.TempDir.close(move td) catch { std.sys.IoError { .. } => () }
+        }
+        let s0 = std.path.join(td.path(), "0000-callee.ll")
+        let s1 = std.path.join(td.path(), "0001-main.ll")
+        let ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+%Triple = type { i64, i64, i64 }
+
+define hidden void @make_triple(ptr sret(%Triple) %out, i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  %p0 = getelementptr inbounds %Triple, ptr %out, i64 0, i32 0
+  store i64 %a, ptr %p0, align 8
+  %p1 = getelementptr inbounds %Triple, ptr %out, i64 0, i32 1
+  store i64 %b, ptr %p1, align 8
+  %p2 = getelementptr inbounds %Triple, ptr %out, i64 0, i32 2
+  store i64 %c, ptr %p2, align 8
+  ret void
+}
+
+define hidden ptr @get_fn_ptr() noinline {
+entry:
+  ret ptr @make_triple
+}
+"""
+        let ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+%Triple = type { i64, i64, i64 }
+
+declare hidden ptr @get_fn_ptr()
+
+define i32 @main() {
+entry:
+  %buf = alloca %Triple, align 8
+  %fp = call ptr @get_fn_ptr()
+  call void %fp(ptr sret(%Triple) %buf, i64 10, i64 12, i64 20)
+  %p0 = getelementptr inbounds %Triple, ptr %buf, i64 0, i32 0
+  %v0 = load i64, ptr %p0, align 8
+  %p1 = getelementptr inbounds %Triple, ptr %buf, i64 0, i32 1
+  %v1 = load i64, ptr %p1, align 8
+  %p2 = getelementptr inbounds %Triple, ptr %buf, i64 0, i32 2
+  %v2 = load i64, ptr %p2, align 8
+  %s1 = add i64 %v0, %v1
+  %s2 = add i64 %s1, %v2
+  %r = trunc i64 %s2 to i32
+  ret i32 %r
+}
+"""
+        bt_write_text(s0, ir0)
+        bt_write_text(s1, ir1)
+
+        let exe = std.path.join(td.path(), "sret_icall_exe")
+        let cfg = batch_config_default()
+        cfg.inputs.push(s0)
+        cfg.inputs.push(s1)
+        cfg.out_path = exe.clone()
+        cfg.jobs = 2
+        assert batch_run(cfg) == 0
+        assert bt_exec_exit_code(exe) == 42
+    }
+}

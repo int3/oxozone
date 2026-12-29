@@ -286,6 +286,16 @@ priv fn linkage_to_symvis(l: Linkage) -> SymVis {
     }
 }
 
+priv fn linkage_to_symbinding(l: Linkage) -> SymBinding {
+    match l {
+        Linkage.Internal => SymBinding.Local
+        Linkage.Hidden | Linkage.Global => SymBinding.Strong
+        Linkage.WeakOdr | Linkage.LinkonceOdr => SymBinding.OdrMergeable
+        Linkage.AvailableExternally => SymBinding.AvailableExternally
+        Linkage.Appending => SymBinding.Local
+    }
+}
+
 // ============================================================================
 // Safe Addressing & Immediate Helpers (Never Overflow AArch64 Immediate Ranges!)
 // ============================================================================
@@ -8543,9 +8553,9 @@ priv fn compile_func(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str
 // Module-Level Mach-O Compilation Entry Point
 // ============================================================================
 
-/// Compile an entire OzoIR `Module` into a linkable 64-bit ARM64 Mach-O `.o` byte buffer.
-pub fn compile_module_to_macho(m: Module) -> Vec<u8> {
-    let obj = mach_obj_new()
+/// Compile an entire OzoIR `Module` into an atom-granular `CompiledUnit`.
+pub fn compile_module_to_compiled_unit(m: Module, unit_id: u32, name: str) -> CompiledUnit {
+    let cu = compiled_unit_new(unit_id, name)
 
     // 1. Classify local-defined symbols (for direct ADRP+ADD vs GOT_LOAD) and TLS symbols.
     let local_syms: Set<str> = Set.new()
@@ -8555,7 +8565,7 @@ pub fn compile_module_to_macho(m: Module) -> Vec<u8> {
         if g.is_tls {
             let _ = tls_syms.insert(g.name.clone())
         }
-        if g.is_extern || g.name == "llvm.global_ctors" || g.linkage == Linkage.Appending || g.linkage == Linkage.AvailableExternally {
+        if g.is_extern || g.name == "llvm.global_ctors" || g.name == "llvm.used" || g.name == "llvm.compiler.used" || g.linkage == Linkage.Appending || g.linkage == Linkage.AvailableExternally {
             continue
         }
         if !g.is_tls && (g.linkage == Linkage.Internal || g.linkage == Linkage.Hidden) {
@@ -8569,23 +8579,63 @@ pub fn compile_module_to_macho(m: Module) -> Vec<u8> {
         }
     }
 
-    // 2. Emit all globals into their Mach-O sections.
+    // 2. Emit all module globals as atoms + semantic fixups.
+    let empty_bytes: Vec<u8> = []
+    let tlv_desc_zeros: Vec<u8> = Vec.filled(24, 0)
     for gi in 0..m.globals.len() {
         let g = m.globals[gi]
-        if g.name == "llvm.global_ctors" || g.linkage == Linkage.Appending {
+        if g.name == "llvm.global_ctors" || g.name == "llvm.used" || g.name == "llvm.compiler.used" || g.linkage == Linkage.Appending {
             continue
         }
         if g.is_extern || g.linkage == Linkage.AvailableExternally {
             continue
         }
         let vis = linkage_to_symvis(g.linkage)
+        let binding = linkage_to_symbinding(g.linkage)
         let ap2 = align_to_pow2(g.align)
 
         if g.is_tls {
-            let is_zero = g.is_zeroinit || all_bytes_zero(g.init_bytes.view_of())
-            let init_data: Vec<u8> = if is_zero { [] } else { g.init_bytes.clone() }
-            let sz = if g.size > init_data.len() { g.size } else { init_data.len() }
-            let _ = mach_add_tlv(mut obj, g.name, vis, init_data, sz, ap2)
+            let is_zero = g.init_relocs.is_empty() && (g.is_zeroinit || all_bytes_zero(g.init_bytes.view_of()))
+            let init_slice = if is_zero { empty_bytes.view_of() } else { g.init_bytes.view_of() }
+            let sz = if g.size > init_slice.len() { g.size } else { init_slice.len() }
+            let back_kind = if !is_zero { AtomKind.TlvInit } else { AtomKind.TlvZero }
+
+            // Backing symbol uses raw Mach-O name `<mangled>$tlv$init` (strip-prefix marker `\x01`).
+            let mangled = mach_mangle_name(g.name)
+            let back_name_buf = std.bytes.Bytes.with_capacity(mangled.len() + 10)
+            back_name_buf.push_byte(1)
+            back_name_buf.push_str(mangled)
+            back_name_buf.push_str("$$tlv$$init")
+            let back_name = std.text.from_utf8_lossy(back_name_buf.view_of())
+            let back_sym = cu_intern_sym(mut cu, back_name, .Tlv, .Local, .Local)
+            let back_atom = cu_add_atom(mut cu, back_kind, init_slice, sz, ap2, back_sym, false)
+            cu_define_sym(mut cu, back_sym, back_atom, 0, sz.to_u32())
+
+            // Emit any relocations inside TLS initializer data onto the `TlvInit` backing atom.
+            for ri in 0..g.init_relocs.len() {
+                let rel = g.init_relocs[ri]
+                match rel.kind {
+                    GlobalRelocKind.Unsigned64 => {
+                        let target_sym = cu_intern_sym(mut cu, rel.sym, .Import, .Strong, .Undef)
+                        cu_add_fixup(mut cu, back_atom, rel.offset, .Abs64, target_sym, INVALID_ID, rel.addend)
+                    }
+                    GlobalRelocKind.Subtractor32 => {
+                        let plus_sym = cu_intern_sym(mut cu, rel.sym, .Import, .Strong, .Undef)
+                        let minus_sym = cu_intern_sym(mut cu, rel.minus_sym, .Import, .Strong, .Undef)
+                        cu_add_fixup(mut cu, back_atom, rel.offset, .Delta32, plus_sym, minus_sym, rel.addend)
+                    }
+                }
+            }
+
+            // External runtime thunk `__tlv_bootstrap` (C name `_tlv_bootstrap`).
+            let boot_sym = cu_intern_sym(mut cu, "_tlv_bootstrap", .Import, .Strong, .Undef)
+
+            // 24-byte TLV descriptor in `__DATA,__thread_vars`: { thunk, key(0), offset(&backing) }.
+            let desc_sym = cu_intern_sym(mut cu, g.name, .Tlv, binding, vis)
+            let desc_atom = cu_add_atom(mut cu, .TlvVars, tlv_desc_zeros.view_of(), 24, 3, desc_sym, false)
+            cu_define_sym(mut cu, desc_sym, desc_atom, 0, 24)
+            cu_add_fixup(mut cu, desc_atom, 0, .Abs64, boot_sym, INVALID_ID, 0)
+            cu_add_fixup(mut cu, desc_atom, 16, .TlvTemplateOff64, back_sym, INVALID_ID, 0)
             continue
         }
 
@@ -8597,87 +8647,95 @@ pub fn compile_module_to_macho(m: Module) -> Vec<u8> {
             false
         }
         let is_blame = g.section == "__TEXT,__blood_blame" || g.section.contains("__blood_blame")
-        let sec = if is_blame {
-            MachSecKind.BloodBlame
+        let atom_kind = if is_blame {
+            AtomKind.Blame
         } else if !g.is_const && g.init_relocs.is_empty() && (g.is_zeroinit || all_bytes_zero(g.init_bytes.view_of())) {
-            MachSecKind.Bss
+            AtomKind.ZeroFill
         } else if g.is_const {
-            if has_ptr_reloc { MachSecKind.DataConst } else { MachSecKind.Const }
+            if has_ptr_reloc { AtomKind.RoPtrs } else { AtomKind.RoBytes }
         } else {
-            MachSecKind.Data
+            AtomKind.WritableData
         }
 
-        let off = mach_sec_align(mut obj, sec, ap2)
-        if sec == MachSecKind.Bss {
-            let _ = mach_sec_reserve_zero(mut obj, .Bss, g.size)
-        } else {
-            // Copy init_bytes and apply any Subtractor32 in-place addends before appending
-            let bytes = g.init_bytes.clone()
-            if g.size > bytes.len() {
-                bytes.resize_u8(g.size, 0)
-            }
-            for ri in 0..g.init_relocs.len() {
-                let rel = g.init_relocs[ri]
-                if rel.kind == GlobalRelocKind.Subtractor32 && rel.addend != 0 {
-                    let ro = rel.offset.to_u64()
-                    if ro + 4 <= bytes.len() {
-                        let cur = bytes[ro].to_u32()
-                            | (bytes[ro + 1].to_u32() << 8)
-                            | (bytes[ro + 2].to_u32() << 16)
-                            | (bytes[ro + 3].to_u32() << 24)
-                        let nxt = ((cur.to_i64() + rel.addend) & 0xFFFF_FFFF).to_u32()
-                        bytes.put_u32_le(ro, nxt)
-                    }
-                }
-            }
-            let _ = mach_sec_append(mut obj, sec, bytes)
-        }
-        let _ = mach_add_sym(mut obj, g.name, vis, sec, off)
+        let gsym = cu_intern_sym(mut cu, g.name, .Data, binding, vis)
+        let atom_bytes = if atom_kind is .ZeroFill { empty_bytes.view_of() } else { g.init_bytes.view_of() }
+        let mem_sz = if g.size > atom_bytes.len() { g.size } else { atom_bytes.len() }
+        // Do NOT pre-apply `Delta32`/`Abs64` addends here; `cu_merge_impl` applies `fix.addend` once.
+        let atom_idx = cu_add_atom(mut cu, atom_kind, atom_bytes, mem_sz, ap2, gsym, false)
+        cu_define_sym(mut cu, gsym, atom_idx, 0, mem_sz.to_u32())
 
-        // Emit global relocations
         for ri in 0..g.init_relocs.len() {
             let rel = g.init_relocs[ri]
-            let rel_off = (off + rel.offset.to_u64()).to_u32()
             match rel.kind {
                 GlobalRelocKind.Unsigned64 => {
-                    let sym_idx = mach_add_undef(mut obj, rel.sym)
-                    mach_add_reloc(mut obj, sec, rel_off, sym_idx, .Unsigned64, rel.addend.to_i32())
+                    let target_sym = cu_intern_sym(mut cu, rel.sym, .Import, .Strong, .Undef)
+                    cu_add_fixup(mut cu, atom_idx, rel.offset, .Abs64, target_sym, INVALID_ID, rel.addend)
                 }
                 GlobalRelocKind.Subtractor32 => {
-                    let plus_sym = mach_add_undef(mut obj, rel.sym)
-                    let minus_sym = mach_add_undef(mut obj, rel.minus_sym)
-                    mach_add_subtractor_reloc(mut obj, sec, rel_off, plus_sym, minus_sym)
+                    let plus_sym = cu_intern_sym(mut cu, rel.sym, .Import, .Strong, .Undef)
+                    let minus_sym = cu_intern_sym(mut cu, rel.minus_sym, .Import, .Strong, .Undef)
+                    cu_add_fixup(mut cu, atom_idx, rel.offset, .Delta32, plus_sym, minus_sym, rel.addend)
                 }
             }
         }
     }
 
-    // 3. Emit @llvm.global_ctors -> __DATA,__mod_init_func
-    let ctors = module_ctor_syms(m)
-    for ci in 0..ctors.len() {
-        let off = mach_sec_align(mut obj, .ModInitFunc, 3)
-        let _ = mach_sec_reserve_zero(mut obj, .ModInitFunc, 8)
-        let csym = mach_add_undef(mut obj, ctors[ci])
-        mach_add_reloc(mut obj, .ModInitFunc, off.to_u32(), csym, .Unsigned64, 0)
-    }
-
-    // 4. Emit all defined functions into __TEXT,__text
+    // 3. Emit all defined functions as `Code` atoms.
     for fi in 0..m.funcs.len() {
         let f = m.funcs[fi]
         if f.linkage == Linkage.AvailableExternally {
             continue
         }
         let align_p2: u32 = if f.has_loops { 6 } else { 4 }
-        let fn_off = mach_sec_align(mut obj, .Text, align_p2)
         let (code, relocs) = compile_func(m, f, local_syms, tls_syms)
-        let _ = mach_sec_append(mut obj, .Text, code)
-        let _ = mach_add_sym(mut obj, f.name, linkage_to_symvis(f.linkage), .Text, fn_off)
+        let vis = linkage_to_symvis(f.linkage)
+        let binding = linkage_to_symbinding(f.linkage)
+        let is_root = f.name == "main" || f.name == "_main" || mach_mangle_name(f.name) == "_main"
+        let fsym = cu_intern_sym(mut cu, f.name, .Func, binding, vis)
+        let fn_atom = cu_add_atom(mut cu, .Code, code.view_of(), code.len(), align_p2, fsym, is_root)
+        cu_define_sym(mut cu, fsym, fn_atom, 0, code.len().to_u32())
         for ri in 0..relocs.len() {
             let r = relocs[ri]
-            let sym_idx = mach_add_undef(mut obj, r.sym_name)
-            mach_add_reloc(mut obj, .Text, fn_off.to_u32() + r.offset, sym_idx, r.kind, r.addend)
+            let target_sym = cu_intern_sym(mut cu, r.sym_name, .Import, .Strong, .Undef)
+            let fk = cu_reloc_kind_to_fixup(r.kind)
+            cu_add_fixup(mut cu, fn_atom, r.offset, fk, target_sym, INVALID_ID, r.addend.to_i64())
         }
     }
 
-    mach_emit(obj)
+    // 4. Register `@llvm.global_ctors` -> `cu.init_syms` (and mark local ctor atoms as roots).
+    let ctors = module_ctor_syms(m)
+    for ci in 0..ctors.len() {
+        let csym = cu_intern_sym(mut cu, ctors[ci], .Import, .Strong, .Undef)
+        cu_add_init(mut cu, csym)
+        let csi = csym.to_u64()
+        if cu.syms[csi].is_defined && cu.syms[csi].atom_idx != INVALID_ID {
+            cu.atoms[cu.syms[csi].atom_idx.to_u64()].is_root = true
+        }
+    }
+
+    // 5. Register `@llvm.used` / `@llvm.compiler.used` entries as GC roots.
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        if g.name == "llvm.used" || g.name == "llvm.compiler.used" {
+            for ri in 0..g.init_relocs.len() {
+                let rel = g.init_relocs[ri]
+                if rel.kind == GlobalRelocKind.Unsigned64 && !rel.sym.is_empty() {
+                    let rsym = cu_intern_sym(mut cu, rel.sym, .Import, .Strong, .Undef)
+                    cu_add_root_sym(mut cu, rsym)
+                    let rsi = rsym.to_u64()
+                    if cu.syms[rsi].is_defined && cu.syms[rsi].atom_idx != INVALID_ID {
+                        cu.atoms[cu.syms[rsi].atom_idx.to_u64()].is_root = true
+                    }
+                }
+            }
+        }
+    }
+
+    cu
+}
+
+/// Compile an entire OzoIR `Module` into a linkable 64-bit ARM64 Mach-O `.o` byte buffer.
+pub fn compile_module_to_macho(m: Module) -> Vec<u8> {
+    let cu = compile_module_to_compiled_unit(m, 0, m.source_name)
+    compiled_unit_to_macho_bytes(cu)
 }
