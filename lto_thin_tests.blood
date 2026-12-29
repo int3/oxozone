@@ -981,7 +981,7 @@ entry:
         let cs = std.sys.command("codesign")
         cs.args.push("--verify")
         cs.args.push("--strict")
-        cs.args.push(exe_path)
+        cs.args.push(exe_path.clone())
         let cs_out = std.sys.Process.run_status(cs) catch {
             std.sys.IoError { .. } => {
                 assert false
@@ -1271,4 +1271,225 @@ ${spec_fn}
         assert ltot_exec_exit_code(exe) == 42
     }
 }
+
+@target(os: "macos")
+test "wave_i1_thinlto_direct_exe_cross_shard_contracts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("ozo_i1_thinlto_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Shard 0: high-pressure caller holding 6 GPRs + 4 V128 vectors across cross-shard
+        // CC_LEAF_NARROW and CC_PRESERVE_MOST calls, plus indirect call to an address-taken helper.
+        let s0 = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @s1_narrow_leaf(i64, i64)
+declare hidden i64 @s1_cold_slow(i64)
+declare hidden i64 @s1_addr_taken(i64)
+declare hidden i64 @s2_std_clobber(i64)
+
+@v_init = hidden constant [8 x i64] [
+  i64 11, i64 22, i64 33, i64 44,
+  i64 55, i64 66, i64 77, i64 88
+], align 16
+
+@s0_fn_tbl = internal constant [1 x ptr] [ptr @s1_addr_taken], align 8
+
+define hidden i64 @s0_hot_caller(i64 %trig, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) noinline {
+entry:
+  %p0 = getelementptr inbounds <2 x i64>, ptr @v_init, i64 0
+  %p1 = getelementptr inbounds <2 x i64>, ptr @v_init, i64 1
+  %p2 = getelementptr inbounds <2 x i64>, ptr @v_init, i64 2
+  %p3 = getelementptr inbounds <2 x i64>, ptr @v_init, i64 3
+  %v0 = load <2 x i64>, ptr %p0, align 16
+  %v1 = load <2 x i64>, ptr %p1, align 16
+  %v2 = load <2 x i64>, ptr %p2, align 16
+  %v3 = load <2 x i64>, ptr %p3, align 16
+  %g0 = add i64 %a, 1
+  %g1 = add i64 %b, 2
+  %g2 = add i64 %c, 3
+  %g3 = add i64 %d, 4
+  %g4 = add i64 %e, 5
+  %g5 = xor i64 %a, %d
+
+  %r_leaf = call i64 @s1_narrow_leaf(i64 %a, i64 %b)
+  %cond = icmp ne i64 %trig, 0
+  br i1 %cond, label %cold_path, label %merge
+cold_path:
+  %r_cold = call i64 @s1_cold_slow(i64 %r_leaf)
+  br label %merge
+merge:
+  %mval = phi i64 [ %r_leaf, %entry ], [ %r_cold, %cold_path ]
+  %w0 = add <2 x i64> %v0, %v1
+  %w1 = add <2 x i64> %v2, %v3
+  %w2 = add <2 x i64> %w0, %w1
+  %l0 = extractelement <2 x i64> %w2, i32 0
+  %l1 = extractelement <2 x i64> %w2, i32 1
+  %s0 = add i64 %g0, %g1
+  %s1 = add i64 %g2, %g3
+  %s2 = add i64 %g4, %g5
+  %tot0 = add i64 %s0, %s1
+  %tot1 = add i64 %tot0, %s2
+  %tot2 = add i64 %tot1, %mval
+  %tot3 = add i64 %tot2, %l0
+  %tot4 = add i64 %tot3, %l1
+  ret i64 %tot4
+}
+
+define i32 @main() {
+entry:
+  %r0 = call i64 @s0_hot_caller(i64 0, i64 3, i64 4, i64 5, i64 6, i64 7)
+  %r1 = call i64 @s0_hot_caller(i64 1, i64 3, i64 4, i64 5, i64 6, i64 7)
+  %fp = load ptr, ptr @s0_fn_tbl, align 8
+  %r2 = call i64 %fp(i64 10)
+  %s = add i64 %r0, %r1
+  %t = add i64 %s, %r2
+  ; Expected:
+  ; v0+v1+v2+v3 = <11+33+55+77, 22+44+66+88> = <176, 220> -> l0+l1 = 396
+  ; g0..g5 = 4 + 6 + 8 + 10 + 12 + (3^6=5) = 45
+  ; s1_narrow_leaf(3, 4) = (3 + 4) * 3 + 1 = 22
+  ; s1_cold_slow(22) -> tail-calls s2_std_clobber(22 + 2 = 24) = 24 * 2 + 1 = 49
+  ; r0 = 45 + 22 + 396 = 463
+  ; r1 = 45 + 49 + 396 = 490
+  ; r2 = s1_addr_taken(10) = 17
+  ; total = 463 + 490 + 17 = 970; 970 & 255 = 202!
+  %res = and i64 %t, 255
+  %exit = trunc i64 %res to i32
+  ret i32 %exit
+}
+"""
+        // Shard 1: defines CC_LEAF_NARROW helper, CC_PRESERVE_MOST cold helper (tail-calling CC_STANDARD!),
+        // and address-taken helper (MUST stay CC_STANDARD!).
+        let s1 = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @s2_std_clobber(i64)
+
+define hidden i64 @s1_narrow_leaf(i64 %a, i64 %b) noinline {
+entry:
+  %sum = add i64 %a, %b
+  %m = mul i64 %sum, 3
+  %r = add i64 %m, 1
+  ret i64 %r
+}
+
+define hidden i64 @s1_cold_slow(i64 %x) cold noinline {
+entry:
+  %y = add i64 %x, 2
+  %r = tail call i64 @s2_std_clobber(i64 %y)
+  ret i64 %r
+}
+
+define hidden i64 @s1_addr_taken(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 7
+  ret i64 %r
+}
+"""
+        // Shard 2: defines s2_std_clobber (address-taken via table so guaranteed CC_STANDARD!)
+        let s2 = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+@s2_keep = hidden constant [1 x ptr] [ptr @s2_std_clobber], align 8
+
+define hidden i64 @s2_std_clobber(i64 %x) noinline {
+entry:
+  %a0 = add i64 %x, 1
+  %a1 = add i64 %x, 2
+  %a2 = add i64 %x, 3
+  %a3 = add i64 %x, 4
+  %a4 = add i64 %x, 5
+  %a5 = add i64 %x, 6
+  %a6 = add i64 %x, 7
+  %a7 = add i64 %x, 8
+  %a8 = add i64 %x, 9
+  %a9 = add i64 %x, 10
+  %a10 = add i64 %x, 11
+  %a11 = add i64 %x, 12
+  %s0 = add i64 %a0, %a1
+  %s1 = add i64 %a2, %a3
+  %s2 = add i64 %a4, %a5
+  %s3 = add i64 %a6, %a7
+  %s4 = add i64 %a8, %a9
+  %s5 = add i64 %a10, %a11
+  %t0 = sub i64 %s0, %s1
+  %t1 = sub i64 %s2, %s3
+  %t2 = sub i64 %s4, %s5
+  %z = add i64 %t0, %t1
+  %z2 = add i64 %z, %t2
+  ; z2 = (-4) + (-4) + (-4) = -12; add 12 to cancel -> 0, then return x*2 + 1!
+  %z0 = add i64 %z2, 12
+  %m = mul i64 %x, 2
+  %r = add i64 %m, 1
+  %out = add i64 %r, %z0
+  ret i64 %out
+}
+"""
+        let p0 = std.path.join(td.path(), "s0.ll")
+        let p1 = std.path.join(td.path(), "s1.ll")
+        let p2 = std.path.join(td.path(), "s2.ll")
+        let exe_path = std.path.join(td.path(), "i1_direct_exe")
+        ltot_write_text(p0, s0)
+        ltot_write_text(p1, s1)
+        ltot_write_text(p2, s2)
+
+        // First verify via programmatic API that contracts were planned across shards & verified!
+        let mods: Vec<Module> = [ltot_parse_ir_or_fail(s0), ltot_parse_ir_or_fail(s1), ltot_parse_ir_or_fail(s2)]
+        let paths: Vec<str> = [p0.clone(), p1.clone(), p2.clone()]
+        let empty_emit: Vec<str> = []
+        let (_obj, stats) = lto_thin_compile_modules_with_opts(
+            mut mods,
+            paths.view_of(),
+            empty_emit.view_of(),
+            .ClosedExecutable,
+            3,
+            2,
+            true,
+            CompileOpts { verify_alloc: true, stress_regs: 0 },
+        ) catch {
+            LtoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert stats.cc_leaf_narrow_fns >= 1
+        assert stats.cc_preserve_most_fns >= 1
+
+        // Now run full end-to-end ThinLTO --direct-exe with --verify-alloc, codesign --verify --strict, and exec!
+        let cfg = batch_config_default()
+        cfg.opt_level = 3
+        cfg.jobs = 2
+        cfg.lto_thin = true
+        cfg.direct_exe = true
+        cfg.verify_alloc = true
+        cfg.out_path = exe_path.clone()
+        cfg.inputs = [p0, p1, p2]
+        let rc = batch_run(cfg)
+        assert rc == 0
+
+        let cs = std.sys.command("codesign")
+        cs.args.push("--verify")
+        cs.args.push("--strict")
+        cs.args.push(exe_path.clone())
+        let cs_out = std.sys.Process.run_status(cs) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert cs_out.status is .Code(0)
+        assert ltot_exec_exit_code(exe_path) == 202
+    }
+}
+
 

@@ -706,11 +706,14 @@ priv struct Interval {
     cls: u8
     ty: Ty
     crosses_call: bool
+    crosses_std_call: bool
+    crosses_contract_call: bool
     remat_fallback: bool
     remat_cost: u8
     hint_reg: u8 // 255 = no hint
     weight: u64
     call_cross_weight: u64
+    std_call_cross_weight: u64
 }
 
 @derive(Copy, Eq)
@@ -756,6 +759,10 @@ priv struct FuncAlloc {
     used_callee_fprs: Vec<u8>
     callee_gpr_sp_off: Vec<i64>
     callee_fpr_sp_off: Vec<i64>
+    extra_save_gprs: Vec<u8>       // Wave I1 contract-preserved subset of X9..X15
+    extra_save_qs: Vec<u8>         // Wave I1 contract-preserved subset of Q16..Q27 (full 128-bit Q!)
+    extra_save_gpr_sp_off: Vec<i64>
+    extra_save_q_sp_off: Vec<i64>
     call_save_sp_off: i64         // SP offset of shared per-call caller-save scratch area
     call_save_idx: Vec<u32>       // empty if no call saves; else len n (INVALID_ID if none at idx)
     call_save_gpr_mask: Vec<u32>  // bit r (0..=15) => save/restore Xr
@@ -1312,6 +1319,26 @@ priv fn inst_clobbers_caller_regs_returning(m: Module, f: Func, blk: u32, idx: u
     true
 }
 
+/// True iff instruction `idx` is a direct call whose callee obeys a Wave I1 register-preservation contract
+/// (`CC_PRESERVE_MOST` or `CC_LEAF_NARROW`, preserving `X9..X15` and `Q16..Q27`).
+priv fn call_is_contracted(m: Module, f: Func, idx: u64) -> bool {
+    let op = f.ops[idx]
+    if (op != Op.Call && op != Op.TailCall) || is_inline_llvm_call(m, f.arg0[idx]) {
+        return false
+    }
+    let sid = f.arg0[idx].to_u64()
+    sid < m.sigs.len() && m.sigs[sid].cc_contract != CC_STANDARD
+}
+
+/// True iff instruction `idx` in `blk` is a returning clobbering call that clobbers the
+/// Wave I1 contract-preserved set (`X9..X15` and `Q16..Q27`) — i.e. any non-contracted returning call.
+priv fn inst_clobbers_contract_regs_returning(m: Module, f: Func, blk: u32, idx: u64, tls_syms: Set<str>) -> bool {
+    if !inst_clobbers_caller_regs_returning(m, f, blk, idx, tls_syms) {
+        return false
+    }
+    !call_is_contracted(m, f, idx)
+}
+
 /// True iff returning clobbering call `idx` in block `bi` is marked cold (block or callee).
 priv fn is_cold_call_site(m: Module, f: Func, bi: u64, idx: u64) -> bool {
     if f.blocks[bi].is_cold { return true }
@@ -1336,36 +1363,57 @@ priv fn popcount_u32(v_in: u32) -> u64 {
     c
 }
 
+/// Call-save split cost of placing interval `iv` (class `cls`) into physical register `r`.
+/// - `X19..X28` (GPR) and `D8..D15` (non-V128 FPR): 0 (AAPCS64 callee-saved).
+/// - `X9..X15` (GPR) and `Q16..Q27` (scalar FPR OR `V128`!): `std_call_cross_weight * 2`
+///   (0 if `iv` only crosses Wave I1 contracted calls!).
+/// - `X0..X8` (GPR) and `V0..V7` / `V8..V15` V128: `call_cross_weight * 2`.
+priv fn interval_reg_split_cost(iv: Interval, cls: u8, r: u8) -> u64 {
+    if !iv.crosses_call { return 0 }
+    if cls == CLASS_GPR {
+        if r >= 19 && r <= 28 { return 0 }
+        if r >= 9 && r <= 15 { return iv.std_call_cross_weight * 2 }
+        return iv.call_cross_weight * 2
+    }
+    if r >= 8 && r <= 15 && iv.ty != Ty.V128 { return 0 }
+    if r >= 16 && r <= 27 { return iv.std_call_cross_weight * 2 }
+    iv.call_cross_weight * 2
+}
+
 priv fn interval_callee_benefit(iv: Interval) -> u64 {
-    if !iv.crosses_call || iv.ty == Ty.V128 { return 0 }
+    if !iv.crosses_std_call || iv.ty == Ty.V128 { return 0 }
     if iv.remat_fallback {
         if iv.remat_cost <= 1 { return 0 }
         let rc: u64 = if iv.remat_cost > 3 { 3 } else { iv.remat_cost.to_u64() }
         let eff_w = (iv.weight * rc) / 2
-        let split_c = iv.call_cross_weight * 2
+        let split_c = iv.std_call_cross_weight * 2
         return if split_c < eff_w { split_c } else { eff_w }
     }
-    let split_c = iv.call_cross_weight * 2
+    let split_c = iv.std_call_cross_weight * 2
     if split_c < iv.weight { split_c } else { iv.weight }
 }
 
-priv fn interval_evict_cost(a: Interval, is_caller_reg: bool) -> u64 {
+priv fn interval_evict_cost_for_reg(a: Interval, cls: u8, r: u8) -> u64 {
+    let sc = interval_reg_split_cost(a, cls, r)
     if a.remat_fallback {
         if a.remat_cost <= 1 { return 0 }
         let rc: u64 = if a.remat_cost > 3 { 3 } else { a.remat_cost.to_u64() }
         let base_w = (a.weight * rc) / 2
-        if is_caller_reg && a.crosses_call {
-            let sc = a.call_cross_weight * 2
+        if sc > 0 {
             return if base_w > sc { base_w - sc } else { 1 }
         }
         return if base_w > 0 { base_w } else { 1 }
     }
-    if is_caller_reg && a.crosses_call {
-        let sc = a.call_cross_weight * 2
+    if sc > 0 {
         if a.weight > sc { a.weight - sc } else { 1 }
     } else {
         a.weight
     }
+}
+
+priv fn interval_evict_cost(a: Interval, is_caller_reg: bool) -> u64 {
+    let r: u8 = if is_caller_reg { 0 } else if a.cls == CLASS_GPR { 19 } else { 8 }
+    interval_evict_cost_for_reg(a, a.cls, r)
 }
 
 /// Check if an FCmp predicate maps to a single AArch64 branch condition code.
@@ -1664,6 +1712,14 @@ priv fn is_real_sibling_tail_call(
     let caller_sig = m.sigs[f.sig_id.to_u64()]
     let callee_sig = m.sigs[sid]
     if caller_sig.is_vararg || callee_sig.is_vararg {
+        return false
+    }
+    // Wave I1: CC_LEAF_NARROW never emits sibling tail calls, and CC_PRESERVE_MOST
+    // never sibling-tail-calls an uncontracted/mismatched callee (which would clobber X9..X15/Q16..Q27!).
+    if f.cc_contract == CC_LEAF_NARROW {
+        return false
+    }
+    if f.cc_contract != CC_STANDARD && callee_sig.cc_contract != f.cc_contract {
         return false
     }
     let cname = callee_sig.name
@@ -3393,11 +3449,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
     }
 
-    // 4b. Exact bitset backward liveness sweep for `val_crosses_call` and `val_call_cross_weight`!
-    // Only values actually in the live bitset right AFTER a returning clobbering call are marked
-    // `crosses_call = true` — cold `noreturn` trap calls NEVER poison hot caller-saved registers!
+    // 4b. Exact bitset backward liveness sweep for `val_crosses_call`, `val_crosses_std_call`,
+    // `val_crosses_contract_call`, and their exact loop-weighted crossing weights!
+    // Only values actually in the live bitset right AFTER a returning clobbering call are marked;
+    // cold `noreturn` trap calls NEVER poison hot caller-saved registers!
     let val_crosses_call: Vec<bool> = Vec.filled(n, false)
+    let val_crosses_std_call: Vec<bool> = Vec.filled(n, false)
+    let val_crosses_contract_call: Vec<bool> = Vec.filled(n, false)
     let val_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
+    let val_std_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let cur_live: Vec<u64> = Vec.filled(nwords, 0)
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
@@ -3430,6 +3490,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             }
             // Mark every value live right AFTER this returning clobbering call!
             if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+                let is_cc = call_is_contracted(m, f, idx)
                 let call_w: u64 = if is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx) {
                     1
                 } else {
@@ -3443,6 +3504,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         if v < n {
                             val_crosses_call[v] = true
                             val_call_cross_weight[v] += call_w
+                            if is_cc {
+                                val_crosses_contract_call[v] = true
+                            } else {
+                                val_crosses_std_call[v] = true
+                                val_std_call_cross_weight[v] += call_w
+                            }
                         }
                         bits = bits & (bits - 1)
                     }
@@ -3913,11 +3980,14 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             cls: cls
             ty: ty
             crosses_call: val_crosses_call[idx]
+            crosses_std_call: val_crosses_std_call[idx]
+            crosses_contract_call: val_crosses_contract_call[idx]
             remat_fallback: remat_fallback[idx]
             remat_cost: remat_cost[idx]
             hint_reg: reg_hints[idx]
             weight: w
             call_cross_weight: val_call_cross_weight[idx]
+            std_call_cross_weight: val_std_call_cross_weight[idx]
         }
         if cls == CLASS_GPR {
             gpr_ivs.push(iv)
@@ -3948,6 +4018,27 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let gpr_active: Vec<Interval> = []
     let gpr_inactive: Vec<Interval> = []
     let (gpr_caller_order, gpr_split_order, gpr_callee_order, allowed_gpr_mask) = build_gpr_pool(opts.stress_regs)
+    // Wave I1: `CC_LEAF_NARROW` callee masks out `X9..X15` from its allocatable GPR pool
+    // (respecting `--stress-regs`: only if >= 2 caller GPRs and >= 4 total GPRs remain;
+    // otherwise falls back to saving/restoring any used `X9..X15` cleanly in Step 8!).
+    if f.cc_contract == CC_LEAF_NARROW {
+        let narrow_caller: Vec<u8> = []
+        let narrow_split: Vec<u8> = []
+        let narrow_mask: u32 = allowed_gpr_mask & (~CONTRACT_PRESERVED_GPR_MASK)
+        for k in 0..gpr_caller_order.len() {
+            let r = gpr_caller_order[k]
+            if r < 9 || r > 15 { narrow_caller.push(r) }
+        }
+        for k in 0..gpr_split_order.len() {
+            let r = gpr_split_order[k]
+            if r < 9 || r > 15 { narrow_split.push(r) }
+        }
+        if narrow_caller.len() >= 2 && (narrow_caller.len() + gpr_callee_order.len()) >= 4 {
+            gpr_caller_order = narrow_caller
+            gpr_split_order = narrow_split
+            allowed_gpr_mask = narrow_mask
+        }
+    }
     let n_gpr_caller = gpr_caller_order.len()
     let n_gpr_callee = gpr_callee_order.len()
     let n_gpr_total = n_gpr_caller + n_gpr_callee
@@ -3956,6 +4047,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let iv = gpr_ivs[i]
         let iid = iv.inst.to_u64()
         let cur_pos_s = iv.start
+        let contract_only = !iv.crosses_std_call && iv.crosses_contract_call
 
         // Transition active -> handled / inactive (in-place compaction, 0 heap allocs!)
         let active_mask: u32 = 0
@@ -4033,8 +4125,17 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             if hr == 255 { continue }
             if (allowed_gpr_mask & (1u32 << hr.to_u32())) == 0 { continue }
             if (blocked_mask & (1u32 << hr.to_u32())) != 0 { continue }
-            if iv.crosses_call {
+            if iv.crosses_std_call {
                 if hr >= 19 && hr <= 28 {
+                    chosen = hr
+                    break
+                }
+            } else if contract_only {
+                if hr >= 9 && hr <= 15 {
+                    chosen = hr
+                    break
+                }
+                if hr >= 19 && hr <= 28 && (used_callee_gpr_mask & (1u32 << hr.to_u32())) != 0 {
                     chosen = hr
                     break
                 }
@@ -4054,6 +4155,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             for k in 0..n_gpr_caller {
                 let r = gpr_caller_order[k]
                 if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                    chosen = r
+                    break
+                }
+            }
+        } else if chosen == 255 && contract_only {
+            // Wave I1: contract-only values allocate directly into X9..X15 with ZERO call-save & ZERO callee-save!
+            for k in 0..n_gpr_caller {
+                let r = gpr_caller_order[k]
+                if r >= 9 && r <= 15 && (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
                 }
@@ -4084,41 +4194,48 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             // Cheap or non-loop rematerializable value falls back directly to LOC_REMAT (0 spill traffic!)
             locs[iid] = loc_remat(iv.inst)
         } else {
-            let iv_eff_weight = interval_evict_cost(iv, false)
-            let split_cost = iv.call_cross_weight * 2
-            let can_split_call = !has_returns_twice && iv.crosses_call && split_cost < iv_eff_weight
+            let iv_eff_weight = interval_evict_cost_for_reg(iv, CLASS_GPR, 19)
+            let split_cost_hi = iv.std_call_cross_weight * 2
+            let split_cost_lo = iv.call_cross_weight * 2
+            let can_split_hi = !has_returns_twice && iv.crosses_std_call && split_cost_hi < iv_eff_weight
+            let can_split_lo = !has_returns_twice && iv.crosses_call && split_cost_lo < iv_eff_weight
             // Check if a free caller-saved GPR exists for cold-call splitting (prefer Phi/copy hint in X9..X15, else X9..X15, X8, X7..X0)
             let free_split_r: u8 = 255
-            if can_split_call {
-                for ci in 0u64..3 {
-                    let hr = cand_regs[ci]
-                    if hr >= 9 && hr <= 15 && (allowed_gpr_mask & (1u32 << hr.to_u32())) != 0 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
-                        free_split_r = hr
-                        break
+            if can_split_hi || can_split_lo {
+                if can_split_hi {
+                    for ci in 0u64..3 {
+                        let hr = cand_regs[ci]
+                        if hr >= 9 && hr <= 15 && (allowed_gpr_mask & (1u32 << hr.to_u32())) != 0 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
+                            free_split_r = hr
+                            break
+                        }
                     }
                 }
                 if free_split_r == 255 {
                     for k in 0..n_gpr_caller {
                         let r = gpr_split_order[k]
-                        if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                        if (blocked_mask & (1u32 << r.to_u32())) != 0 { continue }
+                        let ok_r = if r >= 9 && r <= 15 { can_split_hi } else { can_split_lo }
+                        if ok_r {
                             free_split_r = r
                             break
                         }
                     }
                 }
             }
+            let free_split_cost: u64 = if free_split_r != 255 {
+                interval_reg_split_cost(iv, CLASS_GPR, free_split_r)
+            } else {
+                std.u64.MAX
+            }
 
             // Loop-depth weighted eviction across legal GPRs (handling BOTH active & conflicting inactive!)
-            // When `can_split_call && free_split_r != 255`, only search callee-saved eviction to see if
-            // evicting a cheap callee-saved occupant beats `split_cost` (otherwise take `free_split_r` with 0 evictions!).
             let best_r: u8 = 255
             let best_all_remat = false
             let best_weight: u64 = iv_eff_weight
             let best_end: u32 = iv.end
             let iv_depth = max_loop_depth[iid]
-            let n_legal: u64 = if !iv.crosses_call {
-                n_gpr_total
-            } else if can_split_call && free_split_r == 255 {
+            let n_legal: u64 = if !iv.crosses_call || contract_only || ((can_split_hi || can_split_lo) && free_split_r == 255) {
                 n_gpr_total
             } else {
                 n_gpr_callee
@@ -4131,7 +4248,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 } else {
                     gpr_split_order[li - n_gpr_callee]
                 }
-                let is_caller_r = r <= 15
+                let iv_sc = interval_reg_split_cost(iv, CLASS_GPR, r)
+                if iv_sc > 0 && (has_returns_twice || iv_sc >= iv_eff_weight) { continue }
                 let total_w: u64 = 0
                 let all_remat = true
                 let cnt: u32 = 0
@@ -4140,7 +4258,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 for ai in 0..gpr_active.len() {
                     let a = gpr_active[ai]
                     if locs[a.inst.to_u64()].reg == r {
-                        total_w += interval_evict_cost(a, is_caller_r)
+                        total_w += interval_evict_cost_for_reg(a, CLASS_GPR, r)
                         if !(a.remat_fallback && a.remat_cost <= 1) {
                             all_remat = false
                             let ad = max_loop_depth[a.inst.to_u64()]
@@ -4153,7 +4271,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 for ii in 0..gpr_inactive.len() {
                     let a = gpr_inactive[ii]
                     if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
-                        total_w += interval_evict_cost(a, is_caller_r)
+                        total_w += interval_evict_cost_for_reg(a, CLASS_GPR, r)
                         if !(a.remat_fallback && a.remat_cost <= 1) {
                             all_remat = false
                             let ad = max_loop_depth[a.inst.to_u64()]
@@ -4166,11 +4284,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if cnt == 0 { continue }
                 // Never allow a depth-0 value to evict a hot loop value!
                 if !all_remat && iv_depth == 0 && max_occ_d > 0 { continue }
-                let eff_cost = (if all_remat { 0u64 } else { total_w }) + (if iv.crosses_call && is_caller_r { split_cost } else { 0 })
-                let eff_all_remat = all_remat && !(iv.crosses_call && is_caller_r)
+                let eff_cost = (if all_remat { 0u64 } else { total_w }) + iv_sc
+                let eff_all_remat = all_remat && iv_sc == 0
                 let can_evict = eff_all_remat
                     || eff_cost < iv_eff_weight
-                    || (!(iv.crosses_call && is_caller_r) && cnt == 1 && eff_cost == iv_eff_weight && max_e > iv.end)
+                    || (iv_sc == 0 && cnt == 1 && eff_cost == iv_eff_weight && max_e > iv.end)
                 if !can_evict { continue }
                 let better = if best_r == 255 {
                     true
@@ -4188,7 +4306,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     best_end = max_e
                 }
             }
-            if free_split_r != 255 && (best_r == 255 || (!best_all_remat && split_cost <= best_weight)) {
+            if free_split_r != 255 && (best_r == 255 || (!best_all_remat && free_split_cost <= best_weight)) {
                 // Allocate free caller-saved GPR with zero evictions!
                 locs[iid] = loc_reg(free_split_r)
                 gpr_active.push(iv)
@@ -4245,8 +4363,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     }
 
     // FPR linear scan:
-    // Caller-saved: V0..V7, V16..V27 (20 regs)
+    // Caller-saved: V0..V7, V16..V27 (20 regs; masked to V0..V7 in `CC_LEAF_NARROW` callees!)
     // Callee-saved: V8..V15 (8 regs; ONLY lower 64 bits preserved by AAPCS64 -> F32/F64 ONLY, never V128!)
+    // Wave I1: `Q16..Q27` (12 full 128-bit Q regs) are preserved across contracted calls — even for `V128`!
     fpr_ivs.sort_by { a, b =>
         if a.start < b.start { .Less } else if a.start > b.start { .Greater }
         else {
@@ -4258,14 +4377,29 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     }
     let fpr_active: Vec<Interval> = []
     let fpr_inactive: Vec<Interval> = []
-    let fpr_caller_order: [u8; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
-    let fpr_split_order: [u8; 20] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 7, 6, 5, 4, 3, 2, 1, 0]
+    let allowed_fpr_mask: u32 = if f.cc_contract == CC_LEAF_NARROW { 0x0000_FFFF } else { 0x0FFF_FFFF }
+    let fpr_caller_order: Vec<u8> = []
+    let fpr_split_order: Vec<u8> = []
+    for r in 0u8..8 { fpr_caller_order.push(r) }
+    if (allowed_fpr_mask & CONTRACT_PRESERVED_FPR_MASK) != 0 {
+        for r in 16u8..28 {
+            fpr_caller_order.push(r)
+            fpr_split_order.push(r)
+        }
+    }
+    let fr_dn: u8 = 8
+    while fr_dn > 0 {
+        fr_dn -= 1
+        fpr_split_order.push(fr_dn)
+    }
+    let n_fpr_caller = fpr_caller_order.len()
     let fpr_callee_order: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
 
     for i in 0..fpr_ivs.len() {
         let iv = fpr_ivs[i]
         let iid = iv.inst.to_u64()
         let cur_pos_s = iv.start
+        let contract_only = !iv.crosses_std_call && iv.crosses_contract_call
 
         let active_mask: u32 = 0
         let awi: u64 = 0
@@ -4302,11 +4436,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let _ = fpr_inactive.pop() catch { NotFound => iv }
         }
 
-        let split_cost = iv.call_cross_weight * 2
-        let can_split_call = !has_returns_twice && iv.crosses_call && split_cost < iv.weight
+        let has_q16_pool = (allowed_fpr_mask & CONTRACT_PRESERVED_FPR_MASK) != 0
+        let split_cost_hi = iv.std_call_cross_weight * 2
+        let split_cost_lo = iv.call_cross_weight * 2
+        let can_split_hi = has_q16_pool && !has_returns_twice && iv.crosses_std_call && split_cost_hi < iv.weight
+        let can_split_lo = !has_returns_twice && iv.crosses_call && split_cost_lo < iv.weight
 
-        // V128 crossing a HOT call (not profitable to split) MUST spill (or remat if cheap MOVI VConst!)
-        if iv.crosses_call && iv.ty == Ty.V128 && !can_split_call {
+        // V128 crossing a HOT standard call (not profitable to split) MUST spill (or remat if cheap MOVI VConst!).
+        // V128 crossing ONLY Wave I1 contracted calls allocates straight into Q16..Q27 with ZERO spills!
+        if iv.ty == Ty.V128 && iv.crosses_call && !(contract_only && has_q16_pool) && !can_split_hi && !can_split_lo {
             if iv.remat_fallback {
                 locs[iid] = loc_remat(iv.inst)
             } else {
@@ -4351,10 +4489,20 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         for ci in 0u64..6 {
             let hr = cand_regs[ci]
             if hr == 255 || hr >= 28 { continue }
+            if (allowed_fpr_mask & (1u32 << hr.to_u32())) == 0 { continue }
             if (blocked_mask & (1u32 << hr.to_u32())) != 0 { continue }
             let is_callee = hr >= 8 && hr <= 15
-            if iv.crosses_call {
+            if iv.crosses_std_call {
                 if is_callee && iv.ty != Ty.V128 {
+                    chosen = hr
+                    break
+                }
+            } else if contract_only {
+                if hr >= 16 && hr <= 27 {
+                    chosen = hr
+                    break
+                }
+                if is_callee && iv.ty != Ty.V128 && (used_callee_fpr_mask & (1u32 << hr.to_u32())) != 0 {
                     chosen = hr
                     break
                 }
@@ -4371,8 +4519,16 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
 
         if chosen == 255 && !iv.crosses_call {
-            for k in 0u64..20 {
+            for k in 0..n_fpr_caller {
                 let r = fpr_caller_order[k]
+                if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                    chosen = r
+                    break
+                }
+            }
+        } else if chosen == 255 && contract_only && has_q16_pool {
+            // Wave I1: contract-only FPR / V128 values allocate directly into Q16..Q27 with ZERO saves/spills!
+            for r in 16u8..28 {
                 if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
@@ -4400,23 +4556,32 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             locs[iid] = loc_remat(iv.inst)
         } else {
             let free_split_r: u8 = 255
-            if can_split_call {
-                for ci in 0u64..3 {
-                    let hr = cand_regs[ci]
-                    if hr >= 16 && hr <= 27 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
-                        free_split_r = hr
-                        break
+            if can_split_hi || can_split_lo {
+                if can_split_hi {
+                    for ci in 0u64..3 {
+                        let hr = cand_regs[ci]
+                        if hr >= 16 && hr <= 27 && (allowed_fpr_mask & (1u32 << hr.to_u32())) != 0 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
+                            free_split_r = hr
+                            break
+                        }
                     }
                 }
                 if free_split_r == 255 {
-                    for k in 0u64..20 {
+                    for k in 0..n_fpr_caller {
                         let r = fpr_split_order[k]
-                        if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                        if (blocked_mask & (1u32 << r.to_u32())) != 0 { continue }
+                        let ok_r = if r >= 16 && r <= 27 { can_split_hi } else { can_split_lo }
+                        if ok_r {
                             free_split_r = r
                             break
                         }
                     }
                 }
+            }
+            let free_split_cost: u64 = if free_split_r != 255 {
+                interval_reg_split_cost(iv, CLASS_FPR, free_split_r)
+            } else {
+                std.u64.MAX
             }
 
             // Loop-depth weighted FPR eviction across legal FPRs (active + conflicting inactive)
@@ -4425,17 +4590,17 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let best_end: u32 = iv.end
             let iv_depth = max_loop_depth[iid]
             let n_legal: u64 = if !iv.crosses_call {
-                if iv.ty == Ty.V128 { 20 } else { 28 }
+                if iv.ty == Ty.V128 { n_fpr_caller } else { n_fpr_caller + 8 }
             } else if iv.ty == Ty.V128 {
-                if can_split_call && free_split_r == 255 { 20 } else { 0 }
-            } else if can_split_call && free_split_r == 255 {
-                28
+                if (contract_only && has_q16_pool) || ((can_split_hi || can_split_lo) && free_split_r == 255) { n_fpr_caller } else { 0 }
+            } else if contract_only || ((can_split_hi || can_split_lo) && free_split_r == 255) {
+                n_fpr_caller + 8
             } else {
                 8
             }
             for li in 0..n_legal {
                 let r: u8 = if !iv.crosses_call {
-                    if li < 20 { fpr_caller_order[li] } else { fpr_callee_order[li - 20] }
+                    if li < n_fpr_caller { fpr_caller_order[li] } else { fpr_callee_order[li - n_fpr_caller] }
                 } else if iv.ty == Ty.V128 {
                     fpr_split_order[li]
                 } else if li < 8 {
@@ -4443,7 +4608,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 } else {
                     fpr_split_order[li - 8]
                 }
-                let is_caller_r = r < 8 || r >= 16
+                let iv_sc = interval_reg_split_cost(iv, CLASS_FPR, r)
+                if iv_sc > 0 && (has_returns_twice || iv_sc >= iv.weight) { continue }
                 let total_w: u64 = 0
                 let cnt: u32 = 0
                 let max_e: u32 = 0
@@ -4451,7 +4617,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 for ai in 0..fpr_active.len() {
                     let a = fpr_active[ai]
                     if locs[a.inst.to_u64()].reg == r {
-                        total_w += interval_evict_cost(a, is_caller_r)
+                        total_w += interval_evict_cost_for_reg(a, CLASS_FPR, r)
                         let ad = max_loop_depth[a.inst.to_u64()]
                         if ad > max_occ_d { max_occ_d = ad }
                         cnt += 1
@@ -4461,7 +4627,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 for ii in 0..fpr_inactive.len() {
                     let a = fpr_inactive[ii]
                     if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
-                        total_w += interval_evict_cost(a, is_caller_r)
+                        total_w += interval_evict_cost_for_reg(a, CLASS_FPR, r)
                         let ad = max_loop_depth[a.inst.to_u64()]
                         if ad > max_occ_d { max_occ_d = ad }
                         cnt += 1
@@ -4470,9 +4636,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 }
                 if cnt == 0 { continue }
                 if iv_depth == 0 && max_occ_d > 0 { continue }
-                let eff_cost = total_w + (if iv.crosses_call && is_caller_r { split_cost } else { 0 })
+                let eff_cost = total_w + iv_sc
                 let can_evict = eff_cost < iv.weight
-                    || (!(iv.crosses_call && is_caller_r) && cnt == 1 && eff_cost == iv.weight && max_e > iv.end)
+                    || (iv_sc == 0 && cnt == 1 && eff_cost == iv.weight && max_e > iv.end)
                 if !can_evict { continue }
                 if best_r == 255 || eff_cost < best_weight || (eff_cost == best_weight && max_e > best_end) {
                     best_r = r
@@ -4480,7 +4646,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     best_end = max_e
                 }
             }
-            if free_split_r != 255 && (best_r == 255 || split_cost <= best_weight) {
+            if free_split_r != 255 && (best_r == 255 || free_split_cost <= best_weight) {
                 locs[iid] = loc_reg(free_split_r)
                 fpr_active.push(iv)
             } else if best_r != 255 {
@@ -4607,7 +4773,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let in_loop_uses: Vec<u32> = Vec.filled(n, 0)
         let in_loop_hot_uses: Vec<u32> = Vec.filled(n, 0)
         let in_loop_hot_call: Vec<bool> = Vec.filled(n, false)
+        let in_loop_hot_contract_call: Vec<bool> = Vec.filled(n, false)
         let in_loop_cold_call: Vec<bool> = Vec.filled(n, false)
+        let in_loop_cold_contract_call: Vec<bool> = Vec.filled(n, false)
         let cur_reg: Vec<u8> = Vec.filled(n, 255)
         let is_promoted: Vec<bool> = Vec.filled(n, false)
         let is_evacuated: Vec<bool> = Vec.filled(n, false)
@@ -4723,7 +4891,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             in_loop_uses[v] = 0
                             in_loop_hot_uses[v] = 0
                             in_loop_hot_call[v] = false
+                            in_loop_hot_contract_call[v] = false
                             in_loop_cold_call[v] = false
+                            in_loop_cold_contract_call[v] = false
                             cur_reg[v] = if locs[v].kind == LOC_REG { locs[v].reg } else { 255 }
                             is_promoted[v] = false
                             is_evacuated[v] = false
@@ -4743,7 +4913,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             in_loop_uses[idx] = 0
                             in_loop_hot_uses[idx] = 0
                             in_loop_hot_call[idx] = false
+                            in_loop_hot_contract_call[idx] = false
                             in_loop_cold_call[idx] = false
+                            in_loop_cold_contract_call[idx] = false
                             cur_reg[idx] = if locs[idx].kind == LOC_REG { locs[idx].reg } else { 255 }
                             is_promoted[idx] = false
                             is_evacuated[idx] = false
@@ -4763,7 +4935,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     in_loop_uses[pv] = 0
                                     in_loop_hot_uses[pv] = 0
                                     in_loop_hot_call[pv] = false
+                                    in_loop_hot_contract_call[pv] = false
                                     in_loop_cold_call[pv] = false
+                                    in_loop_cold_contract_call[pv] = false
                                     cur_reg[pv] = if locs[pv].kind == LOC_REG { locs[pv].reg } else { 255 }
                                     is_promoted[pv] = false
                                     is_evacuated[pv] = false
@@ -4793,7 +4967,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     in_loop_uses[ru] = 0
                                     in_loop_hot_uses[ru] = 0
                                     in_loop_hot_call[ru] = false
+                                    in_loop_hot_contract_call[ru] = false
                                     in_loop_cold_call[ru] = false
+                                    in_loop_cold_contract_call[ru] = false
                                     cur_reg[ru] = if locs[ru].kind == LOC_REG { locs[ru].reg } else { 255 }
                                     is_promoted[ru] = false
                                     is_evacuated[ru] = false
@@ -4825,13 +5001,18 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                         if !sib_tail_call[cidx] && inst_clobbers_caller_regs_returning(m, f, b_id, cidx, tls_syms) {
                             let is_cold_c = is_cold_blk[bu] || is_cold_call_site(m, f, bu, cidx)
+                            let is_cc = call_is_contracted(m, f, cidx)
                             for w in 0..nwords {
                                 let bits = cur_live[w]
                                 while bits != 0 {
                                     let tz = bits.trailing_zeros()
                                     let lv = (w << 6) + tz
                                     if lv < n && val_mark[lv] == v_stamp {
-                                        if is_cold_c { in_loop_cold_call[lv] = true } else { in_loop_hot_call[lv] = true }
+                                        if is_cold_c {
+                                            if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
+                                        } else {
+                                            if is_cc { in_loop_hot_contract_call[lv] = true } else { in_loop_hot_call[lv] = true }
+                                        }
                                     }
                                     bits = bits & (bits - 1)
                                 }
@@ -4927,9 +5108,26 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let cand_r_list: Vec<u8> = []
                 if in_loop_hot_call[v] {
                     for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                } else if in_loop_hot_contract_call[v] {
+                    // Wave I1: X9..X15 are zero-cost across hot contracted calls (no std calls in L)!
+                    for k in 0..n_gpr_caller {
+                        let r = gpr_caller_order[k]
+                        if r >= 9 && r <= 15 { cand_r_list.push(r) }
+                    }
+                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
                 } else if in_loop_cold_call[v] {
                     for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
                     for k in 0..n_gpr_caller { cand_r_list.push(gpr_split_order[k]) }
+                } else if in_loop_cold_contract_call[v] {
+                    for k in 0..n_gpr_caller {
+                        let r = gpr_caller_order[k]
+                        if r >= 9 && r <= 15 { cand_r_list.push(r) }
+                    }
+                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                    for k in 0..n_gpr_caller {
+                        let r = gpr_split_order[k]
+                        if r < 9 { cand_r_list.push(r) }
+                    }
                 } else {
                     for k in 0..n_gpr_caller { cand_r_list.push(gpr_caller_order[k]) }
                     for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
@@ -4941,8 +5139,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
 
                 for rki in 0..cand_r_list.len() {
                     let r = cand_r_list[rki]
+                    let cold_split_extra: u64 = if in_loop_cold_call[v] && r <= 15 {
+                        2u64
+                    } else if in_loop_cold_contract_call[v] && r < 9 {
+                        2u64
+                    } else {
+                        0u64
+                    }
                     let extra_cost: u64 = (if r >= 19 && r <= 28 && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 { 4u64 } else { 0 })
-                        + (if in_loop_cold_call[v] && r <= 15 { 2u64 } else { 0 })
+                        + cold_split_extra
 
                     // Count conflicting GPR occupants currently assigned `r` inside L
                     let conf_cnt: u32 = 0
@@ -5145,6 +5350,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                 }
                 if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+                    let is_cc = call_is_contracted(m, f, idx)
                     let gmask: u32 = 0
                     let fmask: u32 = 0
                     let vmask: u32 = 0
@@ -5171,12 +5377,16 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     let ty = f.tys[v]
                                     let cls = ty_class(ty)
                                     if cls == CLASS_GPR && r <= 15 {
-                                        gmask = gmask | (1u32 << r.to_u32())
+                                        if !(is_cc && r >= 9 && r <= 15) {
+                                            gmask = gmask | (1u32 << r.to_u32())
+                                        }
                                     } else if cls == CLASS_FPR && (r < 8 || r >= 16) {
-                                        if ty == Ty.V128 {
-                                            vmask = vmask | (1u32 << r.to_u32())
-                                        } else {
-                                            fmask = fmask | (1u32 << r.to_u32())
+                                        if !(is_cc && r >= 16 && r <= 27) {
+                                            if ty == Ty.V128 {
+                                                vmask = vmask | (1u32 << r.to_u32())
+                                            } else {
+                                                fmask = fmask | (1u32 << r.to_u32())
+                                            }
                                         }
                                     }
                                 }
@@ -5355,7 +5565,92 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         sp_cursor += 16
     }
 
-    // 8c. Callee-saved GPRs and FPRs (8-byte slots, 16-byte aligned blocks)
+    // 8c. Wave I1 contract extra saves (`Q16..Q27` 16B full Q regs + `X9..X15` 8B GPRs)
+    //     followed by standard AAPCS64 callee-saved GPRs (`X19..X28`) and FPRs (`D8..D15`).
+    let extra_save_gpr_mask: u32 = 0
+    let extra_save_q_mask: u32 = 0
+    if f.cc_contract != CC_STANDARD {
+        let has_ret_std_call = false
+        let has_indirect_call = false
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri]
+            let b = f.blocks[bi.to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if fused_skip[idx] { continue }
+                if f.ops[idx] == Op.IndirectCall {
+                    has_indirect_call = true
+                }
+                if !sib_tail_call[idx] && inst_clobbers_contract_regs_returning(m, f, bi, idx, tls_syms) {
+                    has_ret_std_call = true
+                }
+            }
+        }
+        if has_ret_std_call {
+            extra_save_gpr_mask = CONTRACT_PRESERVED_GPR_MASK
+            extra_save_q_mask = CONTRACT_PRESERVED_FPR_MASK
+        } else {
+            if has_indirect_call {
+                extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << 9u32)
+            }
+            for v in 0..n {
+                if locs[v].kind == LOC_REG {
+                    let cls = ty_class(f.tys[v])
+                    let r = locs[v].reg
+                    if cls == CLASS_GPR && r >= 9 && r <= 15 {
+                        extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << r.to_u32())
+                    } else if cls == CLASS_FPR && r >= 16 && r <= 27 {
+                        extra_save_q_mask = extra_save_q_mask | (1u32 << r.to_u32())
+                    }
+                }
+            }
+            for ok in 0..region_ovr_val.len() {
+                let oloc = region_ovr_loc[ok]
+                if oloc.kind == LOC_REG {
+                    let v = region_ovr_val[ok].to_u64()
+                    let cls = ty_class(f.tys[v])
+                    let r = oloc.reg
+                    if cls == CLASS_GPR && r >= 9 && r <= 15 {
+                        extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << r.to_u32())
+                    } else if cls == CLASS_FPR && r >= 16 && r <= 27 {
+                        extra_save_q_mask = extra_save_q_mask | (1u32 << r.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    let extra_save_qs: Vec<u8> = []
+    for r in 16u8..28 {
+        if (extra_save_q_mask & (1u32 << r.to_u32())) != 0 {
+            extra_save_qs.push(r)
+        }
+    }
+    let extra_save_gprs: Vec<u8> = []
+    for r in 9u8..16 {
+        if (extra_save_gpr_mask & (1u32 << r.to_u32())) != 0 {
+            extra_save_gprs.push(r)
+        }
+    }
+
+    let extra_save_q_sp_off: Vec<i64> = []
+    if !extra_save_qs.is_empty() {
+        sp_cursor = align_up_u64(sp_cursor, 16)
+        for _i in 0..extra_save_qs.len() {
+            extra_save_q_sp_off.push(sp_cursor.to_i64())
+            sp_cursor += 16
+        }
+    }
+    let extra_save_gpr_sp_off: Vec<i64> = []
+    if !extra_save_gprs.is_empty() {
+        sp_cursor = align_up_u64(sp_cursor, 16)
+        for _i in 0..extra_save_gprs.len() {
+            extra_save_gpr_sp_off.push(sp_cursor.to_i64())
+            sp_cursor += 8
+        }
+    }
+
+    // Callee-saved GPRs and FPRs (8-byte slots, 16-byte aligned blocks)
     sp_cursor = align_up_u64(sp_cursor, 16)
     let callee_gpr_sp_off: Vec<i64> = []
     for _i in 0..used_callee_gprs.len() {
@@ -5402,6 +5697,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         used_callee_fprs: used_callee_fprs
         callee_gpr_sp_off: callee_gpr_sp_off
         callee_fpr_sp_off: callee_fpr_sp_off
+        extra_save_gprs: extra_save_gprs
+        extra_save_qs: extra_save_qs
+        extra_save_gpr_sp_off: extra_save_gpr_sp_off
+        extra_save_q_sp_off: extra_save_q_sp_off
         call_save_sp_off: call_save_sp_off
         call_save_idx: call_save_idx
         call_save_gpr_mask: call_save_gpr_mask
@@ -6121,6 +6420,18 @@ priv fn verify_val_loc(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, max_cs_byt
                 return .Err("val %v${val} spill [${s0}, ${e0}) overlaps callee_fpr slot [${cf_s}, ${cf_s + 8})")
             }
         }
+        for ei in 0..alloc.extra_save_gpr_sp_off.len() {
+            let eg_s = alloc.extra_save_gpr_sp_off[ei]
+            if s0 < eg_s + 8 && eg_s < e0 {
+                return .Err("val %v${val} spill [${s0}, ${e0}) overlaps extra_save_gpr slot [${eg_s}, ${eg_s + 8})")
+            }
+        }
+        for qi in 0..alloc.extra_save_q_sp_off.len() {
+            let eq_s = alloc.extra_save_q_sp_off[qi]
+            if s0 < eq_s + 16 && eq_s < e0 {
+                return .Err("val %v${val} spill [${s0}, ${e0}) overlaps extra_save_q slot [${eq_s}, ${eq_s + 16})")
+            }
+        }
         if alloc.save_fp_lr {
             let fp_s = alloc.fp_lr_sp_off.to_i64()
             if s0 < fp_s + 16 && fp_s < e0 {
@@ -6297,6 +6608,49 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         }
         saved_fpr_mask = saved_fpr_mask | (1u32 << r.to_u32())
     }
+    let extra_saved_gpr_mask: u32 = 0
+    for i in 0..alloc.extra_save_gprs.len() {
+        let r = alloc.extra_save_gprs[i]
+        if r < 9 || r > 15 {
+            return .Err("extra_save_gprs contains non-contract GPR x${r}")
+        }
+        extra_saved_gpr_mask = extra_saved_gpr_mask | (1u32 << r.to_u32())
+    }
+    let extra_saved_q_mask: u32 = 0
+    for i in 0..alloc.extra_save_qs.len() {
+        let r = alloc.extra_save_qs[i]
+        if r < 16 || r > 27 {
+            return .Err("extra_save_qs contains non-contract Q reg q${r}")
+        }
+        extra_saved_q_mask = extra_saved_q_mask | (1u32 << r.to_u32())
+    }
+    if f.cc_contract != CC_STANDARD {
+        for ri in 0..alloc.rpo.len() {
+            let bi = alloc.rpo[ri]
+            let b = f.blocks[bi.to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if alloc.fused_skip[idx] { continue }
+                if alloc.sib_tail_call[idx] {
+                    if f.cc_contract == CC_LEAF_NARROW {
+                        return .Err("CC_LEAF_NARROW function illegally emits sibling tail call at %v${idx}")
+                    }
+                    let sid = f.arg0[idx].to_u64()
+                    if sid >= m.sigs.len() || m.sigs[sid].cc_contract != f.cc_contract {
+                        return .Err("contracted function illegally sibling-tail-calls incompatible callee at %v${idx}")
+                    }
+                } else if inst_clobbers_contract_regs_returning(m, f, bi, idx, tls_syms) {
+                    if (extra_saved_gpr_mask & CONTRACT_PRESERVED_GPR_MASK) != CONTRACT_PRESERVED_GPR_MASK {
+                        return .Err("contracted func with returning std call %v${idx} missing full X9..X15 extra_save_gprs")
+                    }
+                    if (extra_saved_q_mask & CONTRACT_PRESERVED_FPR_MASK) != CONTRACT_PRESERVED_FPR_MASK {
+                        return .Err("contracted func with returning std call %v${idx} missing full Q16..Q27 extra_save_qs")
+                    }
+                }
+            }
+        }
+    }
 
     let has_non_remat: Vec<bool> = Vec.filled(n, false)
     for v in 0..n {
@@ -6318,6 +6672,17 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     return .Err("global val %v${v} uses unsaved callee FPR v${loc.reg}")
                 }
             }
+            if f.cc_contract != CC_STANDARD {
+                if cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
+                    if (extra_saved_gpr_mask & (1u32 << loc.reg.to_u32())) == 0 {
+                        return .Err("contracted global val %v${v} uses unsaved contract GPR x${loc.reg}")
+                    }
+                } else if cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
+                    if (extra_saved_q_mask & (1u32 << loc.reg.to_u32())) == 0 {
+                        return .Err("contracted global val %v${v} uses unsaved contract Q reg q${loc.reg}")
+                    }
+                }
+            }
         }
     }
     for k in 0..alloc.region_ovr_val.len() {
@@ -6337,6 +6702,17 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             } else if cls == CLASS_FPR && loc.reg >= 8 && loc.reg <= 15 {
                 if (saved_fpr_mask & (1u32 << loc.reg.to_u32())) == 0 {
                     return .Err("region override val %v${v} uses unsaved callee FPR v${loc.reg}")
+                }
+            }
+            if f.cc_contract != CC_STANDARD {
+                if cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
+                    if (extra_saved_gpr_mask & (1u32 << loc.reg.to_u32())) == 0 {
+                        return .Err("contracted region override val %v${v} uses unsaved contract GPR x${loc.reg}")
+                    }
+                } else if cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
+                    if (extra_saved_q_mask & (1u32 << loc.reg.to_u32())) == 0 {
+                        return .Err("contracted region override val %v${v} uses unsaved contract Q reg q${loc.reg}")
+                    }
                 }
             }
         }
@@ -6560,8 +6936,10 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 }
             }
 
-            // Check #4: Returning clobbering call must save every live caller-saved register (and V128 in Q8..Q15!)
+            // Check #4: Returning clobbering call must save every live clobbered register
+            // (exact per-callsite clobber mask: excludes X9..X15 & Q16..Q27 for Wave I1 contracted calls!).
             if !alloc.sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi_u32, idx, tls_syms) {
+                let is_cc = call_is_contracted(m, f, idx)
                 let gmask: u32 = 0
                 let fmask: u32 = 0
                 let vmask: u32 = 0
@@ -6572,6 +6950,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     vmask = alloc.call_save_v128_mask[ci]
                 }
                 for r in 0u64..16 {
+                    if is_cc && r >= 9 && r <= 15 { continue }
                     let lv = gpr_owner[r]
                     if lv != INVALID_ID && (gmask & (1u32 << r.to_u32())) == 0 {
                         return .Err("bb${bi_u32} call %v${idx}: live caller GPR x${r} (%v${lv}) missing from call_save_gpr_mask")
@@ -6580,6 +6959,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 for r in 0u64..32 {
                     let lv = fpr_owner[r]
                     if lv == INVALID_ID { continue }
+                    if is_cc && r >= 16 && r <= 27 { continue }
                     let rbit = 1u32 << r.to_u32()
                     if f.tys[lv.to_u64()] == Ty.V128 {
                         if (vmask & rbit) == 0 {
@@ -7023,12 +7403,25 @@ priv fn emit_prologue(mut cb: CodeBuf, alloc: FuncAlloc) {
     }
 
     // Opus Fix #5: for leaf frames with callee-save offsets > 504, anchor SCRATCH0 at the first callee save
-    // so all paired STP/STR offsets stay in [0, 144] <= 504 (never overflows imm7 for ANY leaf frame size!).
+    // so all paired STP/STR offsets stay in [0, 400] <= 504 (never overflows imm7 for ANY leaf frame size!).
     let ng = alloc.used_callee_gprs.len()
     let nf = alloc.used_callee_fprs.len()
+    let neg = alloc.extra_save_gprs.len()
+    let neq = alloc.extra_save_qs.len()
+    let any_saved = ng > 0 || nf > 0 || neg > 0 || neq > 0
     let max_leaf_callee_off: i64 = 0
     let min_leaf_callee_off: i64 = std.i64.MAX
-    if !alloc.save_fp_lr && (ng > 0 || nf > 0) {
+    if !alloc.save_fp_lr && any_saved {
+        for i in 0..neq {
+            let o = alloc.extra_save_q_sp_off[i]
+            if o > max_leaf_callee_off { max_leaf_callee_off = o }
+            if o < min_leaf_callee_off { min_leaf_callee_off = o }
+        }
+        for i in 0..neg {
+            let o = alloc.extra_save_gpr_sp_off[i]
+            if o > max_leaf_callee_off { max_leaf_callee_off = o }
+            if o < min_leaf_callee_off { min_leaf_callee_off = o }
+        }
         for i in 0..ng {
             let o = alloc.callee_gpr_sp_off[i]
             if o > max_leaf_callee_off { max_leaf_callee_off = o }
@@ -7040,9 +7433,79 @@ priv fn emit_prologue(mut cb: CodeBuf, alloc: FuncAlloc) {
             if o < min_leaf_callee_off { min_leaf_callee_off = o }
         }
     }
-    let use_scratch_rel_callee = !alloc.save_fp_lr && (ng > 0 || nf > 0) && max_leaf_callee_off > 504
+    let use_scratch_rel_callee = !alloc.save_fp_lr && any_saved && max_leaf_callee_off > 504
     if use_scratch_rel_callee {
         emit_add_signed_imm(mut cb, SCRATCH0, SP, min_leaf_callee_off, SCRATCH1)
+    }
+
+    // Wave I1: Save contract-preserved full 128-bit Q regs (`Q16..Q27`) via paired `STP Q` / `STR Q`!
+    let qi: u64 = 0
+    while qi < neq {
+        let r0 = alloc.extra_save_qs[qi]
+        let off0 = alloc.extra_save_q_sp_off[qi]
+        if qi + 1 < neq {
+            let r1 = alloc.extra_save_qs[qi + 1]
+            let off1 = alloc.extra_save_q_sp_off[qi + 1]
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_stp_q_off(mut cb, r0, r1, FP, rel_fp.to_i16())
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_stp_q_off(mut cb, r0, r1, SCRATCH0, rel_s.to_i16())
+            } else if off0 >= 0 && off0 <= 1008 && (off0 % 16) == 0 {
+                emit_stp_q_off(mut cb, r0, r1, SP, off0.to_i16())
+            } else {
+                emit_store_mem(mut cb, Ty.V128, r0, SP, off0, SCRATCH0)
+                emit_store_mem(mut cb, Ty.V128, r1, SP, off1, SCRATCH0)
+            }
+            qi += 2
+        } else {
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_store_mem(mut cb, Ty.V128, r0, FP, rel_fp, SCRATCH0)
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_store_mem(mut cb, Ty.V128, r0, SCRATCH0, rel_s, SCRATCH1)
+            } else {
+                emit_store_mem(mut cb, Ty.V128, r0, SP, off0, SCRATCH0)
+            }
+            qi += 1
+        }
+    }
+
+    // Wave I1: Save contract-preserved GPRs (`X9..X15`) in pairs where possible!
+    let egi: u64 = 0
+    while egi < neg {
+        let r0 = alloc.extra_save_gprs[egi]
+        let off0 = alloc.extra_save_gpr_sp_off[egi]
+        if egi + 1 < neg {
+            let r1 = alloc.extra_save_gprs[egi + 1]
+            let off1 = alloc.extra_save_gpr_sp_off[egi + 1]
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_stp_off(mut cb, r0, r1, FP, rel_fp.to_i16())
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_stp_off(mut cb, r0, r1, SCRATCH0, rel_s.to_i16())
+            } else if off0 >= 0 && off0 <= 504 && (off0 % 8) == 0 {
+                emit_stp_off(mut cb, r0, r1, SP, off0.to_i16())
+            } else {
+                emit_store_mem(mut cb, Ty.I64, r0, SP, off0, SCRATCH0)
+                emit_store_mem(mut cb, Ty.I64, r1, SP, off1, SCRATCH0)
+            }
+            egi += 2
+        } else {
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_store_mem(mut cb, Ty.I64, r0, FP, rel_fp, SCRATCH0)
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_store_mem(mut cb, Ty.I64, r0, SCRATCH0, rel_s, SCRATCH1)
+            } else {
+                emit_store_mem(mut cb, Ty.I64, r0, SP, off0, SCRATCH0)
+            }
+            egi += 1
+        }
     }
 
     // Save callee-saved GPRs in pairs where possible
@@ -7134,9 +7597,22 @@ priv fn emit_epilogue_restore(mut cb: CodeBuf, alloc: FuncAlloc) {
     let use_fp_rel_callee = alloc.save_fp_lr && alloc.fp_lr_sp_off > 504
     let ng = alloc.used_callee_gprs.len()
     let nf = alloc.used_callee_fprs.len()
+    let neg = alloc.extra_save_gprs.len()
+    let neq = alloc.extra_save_qs.len()
+    let any_saved = ng > 0 || nf > 0 || neg > 0 || neq > 0
     let max_leaf_callee_off: i64 = 0
     let min_leaf_callee_off: i64 = std.i64.MAX
-    if !alloc.save_fp_lr && (ng > 0 || nf > 0) {
+    if !alloc.save_fp_lr && any_saved {
+        for i in 0..neq {
+            let o = alloc.extra_save_q_sp_off[i]
+            if o > max_leaf_callee_off { max_leaf_callee_off = o }
+            if o < min_leaf_callee_off { min_leaf_callee_off = o }
+        }
+        for i in 0..neg {
+            let o = alloc.extra_save_gpr_sp_off[i]
+            if o > max_leaf_callee_off { max_leaf_callee_off = o }
+            if o < min_leaf_callee_off { min_leaf_callee_off = o }
+        }
         for i in 0..ng {
             let o = alloc.callee_gpr_sp_off[i]
             if o > max_leaf_callee_off { max_leaf_callee_off = o }
@@ -7148,9 +7624,79 @@ priv fn emit_epilogue_restore(mut cb: CodeBuf, alloc: FuncAlloc) {
             if o < min_leaf_callee_off { min_leaf_callee_off = o }
         }
     }
-    let use_scratch_rel_callee = !alloc.save_fp_lr && (ng > 0 || nf > 0) && max_leaf_callee_off > 504
+    let use_scratch_rel_callee = !alloc.save_fp_lr && any_saved && max_leaf_callee_off > 504
     if use_scratch_rel_callee {
         emit_add_signed_imm(mut cb, SCRATCH0, SP, min_leaf_callee_off, SCRATCH1)
+    }
+
+    // Wave I1: Restore contract-preserved full 128-bit Q regs (`Q16..Q27`)
+    let qi: u64 = 0
+    while qi < neq {
+        let r0 = alloc.extra_save_qs[qi]
+        let off0 = alloc.extra_save_q_sp_off[qi]
+        if qi + 1 < neq {
+            let r1 = alloc.extra_save_qs[qi + 1]
+            let off1 = alloc.extra_save_q_sp_off[qi + 1]
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_ldp_q_off(mut cb, r0, r1, FP, rel_fp.to_i16())
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_ldp_q_off(mut cb, r0, r1, SCRATCH0, rel_s.to_i16())
+            } else if off0 >= 0 && off0 <= 1008 && (off0 % 16) == 0 {
+                emit_ldp_q_off(mut cb, r0, r1, SP, off0.to_i16())
+            } else {
+                emit_load_mem(mut cb, Ty.V128, r0, SP, off0, SCRATCH0)
+                emit_load_mem(mut cb, Ty.V128, r1, SP, off1, SCRATCH0)
+            }
+            qi += 2
+        } else {
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_load_mem(mut cb, Ty.V128, r0, FP, rel_fp, SCRATCH0)
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_load_mem(mut cb, Ty.V128, r0, SCRATCH0, rel_s, SCRATCH1)
+            } else {
+                emit_load_mem(mut cb, Ty.V128, r0, SP, off0, SCRATCH0)
+            }
+            qi += 1
+        }
+    }
+
+    // Wave I1: Restore contract-preserved GPRs (`X9..X15`)
+    let egi: u64 = 0
+    while egi < neg {
+        let r0 = alloc.extra_save_gprs[egi]
+        let off0 = alloc.extra_save_gpr_sp_off[egi]
+        if egi + 1 < neg {
+            let r1 = alloc.extra_save_gprs[egi + 1]
+            let off1 = alloc.extra_save_gpr_sp_off[egi + 1]
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_ldp_off(mut cb, r0, r1, FP, rel_fp.to_i16())
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_ldp_off(mut cb, r0, r1, SCRATCH0, rel_s.to_i16())
+            } else if off0 >= 0 && off0 <= 504 && (off0 % 8) == 0 {
+                emit_ldp_off(mut cb, r0, r1, SP, off0.to_i16())
+            } else {
+                emit_load_mem(mut cb, Ty.I64, r0, SP, off0, SCRATCH0)
+                emit_load_mem(mut cb, Ty.I64, r1, SP, off1, SCRATCH0)
+            }
+            egi += 2
+        } else {
+            if use_fp_rel_callee {
+                let rel_fp = off0 - alloc.fp_lr_sp_off.to_i64()
+                emit_load_mem(mut cb, Ty.I64, r0, FP, rel_fp, SCRATCH0)
+            } else if use_scratch_rel_callee {
+                let rel_s = off0 - min_leaf_callee_off
+                emit_load_mem(mut cb, Ty.I64, r0, SCRATCH0, rel_s, SCRATCH1)
+            } else {
+                emit_load_mem(mut cb, Ty.I64, r0, SP, off0, SCRATCH0)
+            }
+            egi += 1
+        }
     }
 
     // Restore callee-saved FPRs
@@ -12038,7 +12584,7 @@ priv fn emit_block(
 }
 
 priv enum EmitBodyResult {
-    Ok(Vec<u8>, Vec<PendingReloc>)
+    Ok(Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>)
     ShortBranchOverflow
     CondBranchOverflow
 }
@@ -12188,6 +12734,7 @@ priv fn emit_func_body_relaxed(
 
     // Emit & patch all relative jump tables (out-of-line at end of function on 64B cache-line boundary
     // so data tables never pollute hot icache or conflict with executing code on Apple Silicon!)
+    let jt_data_ranges: Vec<(u64, u64)> = []
     if !ec.jump_tables.is_empty() {
         let has_ool = for jti in 0..ec.jump_tables.len() {
             if ec.jump_tables[jti].inline_table_off == 0 { break true }
@@ -12224,6 +12771,7 @@ priv fn emit_func_body_relaxed(
                 }
                 toff
             }
+            jt_data_ranges.push((tbl_off, tbl_off + jt.targets.len() * 4))
             if jt.inline_table_off != 0 {
                 for ti in 0..jt.targets.len() {
                     let tgt_id = jt.targets[ti]
@@ -12240,7 +12788,7 @@ priv fn emit_func_body_relaxed(
         }
     }
 
-    EmitBodyResult.Ok(std.bytes.Bytes.into_vec(move ec.cb.bytes), ec.relocs)
+    EmitBodyResult.Ok(std.bytes.Bytes.into_vec(move ec.cb.bytes), ec.relocs, jt_data_ranges)
 }
 
 /// Convenience wrapper for emitting a function body with uniform short+cond branch relaxation mode.
@@ -12253,15 +12801,831 @@ priv fn emit_func_body(
     use_long_cond_br: bool,
 ) -> Option<(Vec<u8>, Vec<PendingReloc>)> {
     match emit_func_body_relaxed(m, f, mut alloc, local_syms, tls_syms, use_long_cond_br, use_long_cond_br) {
-        EmitBodyResult.Ok(code, relocs) => .Some((code, relocs))
+        EmitBodyResult.Ok(code, relocs, _jt) => .Some((code, relocs))
         _ => .None
     }
+}
+
+// ============================================================================
+// Wave I1: Standalone Zero-Trust AArch64 Machine-Code Contract Verifier
+// ============================================================================
+
+priv fn cc_read_u32_le(code: [u8], off: u64) -> u32 {
+    code[off].to_u32()
+        | (code[off + 1].to_u32() << 8)
+        | (code[off + 2].to_u32() << 16)
+        | (code[off + 3].to_u32() << 24)
+}
+
+priv fn cc_sext(val: u32, bits: u32) -> i64 {
+    let shift = 64u64 - bits.to_u64()
+    ((val.to_u64() << shift).to_i64()) >> shift.to_i64()
+}
+
+priv fn cc_in_ranges(off: u64, ranges: [(u64, u64)]) -> bool {
+    for i in 0..ranges.len() {
+        let (s, e) = ranges[i]
+        if off >= s && off < e {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode a 32-bit AArch64 instruction into `(gpr_write_mask, fpr_write_mask, kind)`:
+/// - `kind == 0`: normal instruction
+/// - `kind == 1`: `RET`
+/// - `kind == 2`: `BL imm26`
+/// - `kind == 3`: `BLR Xn`
+/// - `kind == 4`: `B imm26`
+/// - `kind == 5`: `BRK` / `HLT`
+/// - `kind == 6`: `BR Xn`
+priv fn cc_decode_insn(insn: u32) -> (u32, u32, u8) {
+    let op0 = (insn >> 25) & 0xF
+    // 1. Data Processing — Immediate (`op0 == 0b1000 | 0b1001`)
+    if (op0 & 0xE) == 0x8 {
+        let rd = insn & 31
+        let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+        return (gmask, 0, 0)
+    }
+    // 2. Branches, Exception Generating & System (`op0 == 0b1010 | 0b1011`)
+    if (op0 & 0xE) == 0xA {
+        if (insn & 0xFC00_0000) == 0x1400_0000 { return (0, 0, 4) } // B imm26
+        if (insn & 0xFC00_0000) == 0x9400_0000 { return (0, 0, 2) } // BL imm26
+        if (insn & 0xFFFF_FC1F) == 0xD65F_0000 { return (0, 0, 1) } // RET
+        if (insn & 0xFFFF_FC1F) == 0xD63F_0000 { return (0, 0, 3) } // BLR
+        if (insn & 0xFFFF_FC1F) == 0xD61F_0000 { return (0, 0, 6) } // BR Xn
+        if (insn & 0xFFE0_001F) == 0xD420_0000 || (insn & 0xFFE0_001F) == 0xD440_0000 {
+            return (0, 0, 5) // BRK / HLT
+        }
+        if (insn & 0xFFF0_0000) == 0xD530_0000 {
+            let rd = insn & 31
+            let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+            return (gmask, 0, 0) // MRS
+        }
+        return (0, 0, 0)
+    }
+    // 3. Data Processing — Register (`op0 == 0b0101 | 0b1101`)
+    if (op0 & 0x7) == 0x5 {
+        // CCMP / CCMN write flags only (no GPR write)
+        if (insn & 0x3FE0_0400) == 0x3A40_0000 {
+            return (0, 0, 0)
+        }
+        let rd = insn & 31
+        let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+        return (gmask, 0, 0)
+    }
+    // 4. Loads and Stores (`(op0 & 0b0101) == 0b0100`)
+    if (op0 & 0x5) == 0x4 {
+        // 4a. Load/Store Pair (`STP` / `LDP` for GPR & FP/SIMD)
+        if (insn & 0x3A00_0000) == 0x2800_0000 {
+            let is_fp = ((insn >> 26) & 1) != 0
+            let is_load = ((insn >> 22) & 1) != 0
+            let mode = (insn >> 23) & 3
+            let rt1 = insn & 31
+            let rn = (insn >> 5) & 31
+            let rt2 = (insn >> 10) & 31
+            let gmask: u32 = 0
+            let fmask: u32 = 0
+            if is_load {
+                if is_fp {
+                    fmask = fmask | (1u32 << rt1) | (1u32 << rt2)
+                } else {
+                    if rt1 < 31 { gmask = gmask | (1u32 << rt1) }
+                    if rt2 < 31 { gmask = gmask | (1u32 << rt2) }
+                }
+            }
+            if (mode == 1 || mode == 3) && rn < 31 {
+                gmask = gmask | (1u32 << rn)
+            }
+            return (gmask, fmask, 0)
+        }
+        // 4b. Load Register Literal
+        if (insn & 0x3B00_0000) == 0x1800_0000 {
+            let is_fp = ((insn >> 26) & 1) != 0
+            let rt = insn & 31
+            if is_fp {
+                return (0, 1u32 << rt, 0)
+            }
+            let gmask: u32 = if rt < 31 { 1u32 << rt } else { 0 }
+            return (gmask, 0, 0)
+        }
+        // 4c. Load/Store Exclusive, Load-Acquire / Store-Release, CAS / CASP
+        if (insn & 0x3F00_0000) == 0x0800_0000 {
+            // CASP (`0 | sz | 001000 | 0 | L | 1 | Rs | o0 | 11111 | Rn | Rt`) writes BOTH Rs and Rs+1!
+            if (insn & 0xBFA0_7C00) == 0x0820_7C00 {
+                let rs = (insn >> 16) & 31
+                let rs1 = (rs + 1) & 31
+                let gmask: u32 = 0
+                if rs < 31 { gmask = gmask | (1u32 << rs) }
+                if rs1 < 31 { gmask = gmask | (1u32 << rs1) }
+                return (gmask, 0, 0)
+            }
+            let o2 = (insn >> 23) & 1
+            let l_bit = (insn >> 22) & 1
+            let o1 = (insn >> 21) & 1
+            let rt = insn & 31
+            let rt2 = (insn >> 10) & 31
+            let rs = (insn >> 16) & 31
+            let gmask: u32 = 0
+            if o2 == 1 && o1 == 1 {
+                // CAS writes Rs
+                if rs < 31 { gmask = gmask | (1u32 << rs) }
+            } else if l_bit == 1 {
+                if rt < 31 { gmask = gmask | (1u32 << rt) }
+                if o1 == 1 && rt2 < 31 { gmask = gmask | (1u32 << rt2) }
+            } else if o2 == 0 {
+                // STXR / STLXR writes status Rs
+                if rs < 31 { gmask = gmask | (1u32 << rs) }
+            }
+            return (gmask, 0, 0)
+        }
+        // 4d. Load/Store Register (unsigned imm12, unscaled LDUR/STUR, pre/post, reg-off, LSE atomics)
+        if (insn & 0x3A00_0000) == 0x3800_0000 {
+            let is_fp = ((insn >> 26) & 1) != 0
+            let size = (insn >> 30) & 3
+            let opc = (insn >> 22) & 3
+            let rt = insn & 31
+            let rn = (insn >> 5) & 31
+            // LSE atomic (`LDADD`/`SWP`/etc.): bit24=0, bit21=1, bit11..10=00, !is_fp
+            if !is_fp && (insn & 0x3B20_0C00) == 0x3820_0000 {
+                let gmask: u32 = if rt < 31 { 1u32 << rt } else { 0 }
+                return (gmask, 0, 0)
+            }
+            let is_load = if is_fp {
+                (opc & 1) == 1
+            } else {
+                opc >= 1 && !(size == 3 && opc == 2)
+            }
+            let gmask: u32 = 0
+            let fmask: u32 = 0
+            if is_load {
+                if is_fp {
+                    fmask = fmask | (1u32 << rt)
+                } else if rt < 31 {
+                    gmask = gmask | (1u32 << rt)
+                }
+            }
+            // Pre/post-index writeback (bit24=0, bit21=0, bit10=1)
+            if (insn & 0x3B20_0400) == 0x3800_0400 && rn < 31 {
+                gmask = gmask | (1u32 << rn)
+            }
+            return (gmask, fmask, 0)
+        }
+        // 4e. Advanced SIMD Load/Store structures (LD1..LD4 / ST1..ST4 single & multiple, incl. post-index)
+        if (insn & 0x3E00_0000) == 0x0C00_0000 {
+            let rt = insn & 31
+            let rn = (insn >> 5) & 31
+            let gmask: u32 = if ((insn >> 23) & 1) == 1 && rn < 31 { 1u32 << rn } else { 0 }
+            let fmask: u32 = 0
+            if ((insn >> 22) & 1) == 1 {
+                // Conservatively mark all 1..4 possible destination vector regs (Rt + 0..3) mod 32
+                for k in 0u32..4 {
+                    fmask = fmask | (1u32 << ((rt + k) & 31))
+                }
+            }
+            return (gmask, fmask, 0)
+        }
+        return (0, 0, 0)
+    }
+    // 5. Data Processing — Scalar FP and Advanced SIMD (`op0 == 0b0111 | 0b1111`)
+    if (op0 & 0x7) == 0x7 {
+        // FCMP / FCMPE / FCCMP / FCCMPE write flags only
+        if (insn & 0x5F20_3C00) == 0x1E20_2000 || (insn & 0x5F20_0C00) == 0x1E20_0400 {
+            return (0, 0, 0)
+        }
+        // Conversion between FP and fixed-point (`bit21 == 0`: FCVTZS/FCVTZU -> GPR, SCVTF/UCVTF -> FP)
+        if (insn & 0x5F20_0000) == 0x1E00_0000 {
+            let opcode = (insn >> 16) & 7
+            let rd = insn & 31
+            if opcode == 0 || opcode == 1 {
+                let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+                return (gmask, 0, 0)
+            }
+            return (0, 1u32 << rd, 0)
+        }
+        // Conversion between FP and Integer / FMOV GPR<->FP (`bit21 == 1`)
+        if (insn & 0x5F20_FC00) == 0x1E20_0000 {
+            let opcode = (insn >> 16) & 7
+            let rd = insn & 31
+            if opcode == 2 || opcode == 3 || opcode == 7 {
+                return (0, 1u32 << rd, 0)
+            }
+            let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+            return (gmask, 0, 0)
+        }
+        // UMOV / SMOV (SIMD lane -> GPR)
+        if (insn & 0xBFE0_EC00) == 0x0E00_2C00 {
+            let rd = insn & 31
+            let gmask: u32 = if rd < 31 { 1u32 << rd } else { 0 }
+            return (gmask, 0, 0)
+        }
+        let vd = insn & 31
+        return (0, 1u32 << vd, 0)
+    }
+    (0, 0, 0)
+}
+
+priv struct CcFrameTrack {
+    sp_delta: i64     // cumulative SP change tracked from start of prologue or epilogue
+    fp_valid: bool    // true once FP has been related to SP (`MOV FP, SP` / `ADD FP, SP, #imm` / `MOV SP, FP`)
+    fp_sp_delta: i64  // FP value expressed on the same `sp_delta` coordinate axis
+    x16_base: u8      // 0 = unknown, 1 = SP-axis (normalized via sp_delta), 2 = FP-relative
+    x16_off: i64
+    x16_const_ok: bool
+    x16_const: u64
+    x17_const_ok: bool
+    x17_const: u64
+}
+
+priv fn cc_track_new() -> CcFrameTrack {
+    CcFrameTrack {
+        sp_delta: 0,
+        fp_valid: false,
+        fp_sp_delta: 0,
+        x16_base: 0,
+        x16_off: 0,
+        x16_const_ok: false,
+        x16_const: 0,
+        x17_const_ok: false,
+        x17_const: 0,
+    }
+}
+
+priv fn cc_resolve_base(tr: CcFrameTrack, rn: u8) -> (u8, i64) {
+    if rn == SP { return (1, tr.sp_delta) }
+    if rn == FP {
+        if tr.fp_valid { return (1, tr.fp_sp_delta) }
+        return (2, 0)
+    }
+    if rn == SCRATCH0 && tr.x16_base != 0 {
+        if tr.x16_base == 2 && tr.fp_valid {
+            return (1, tr.fp_sp_delta + tr.x16_off)
+        }
+        return (tr.x16_base, tr.x16_off)
+    }
+    (0, 0)
+}
+
+/// Update `SP`/`FP`/`X16`/`X17` address-base tracker for prologue/epilogue address computations.
+/// Normalizes all `SP`-based offsets onto a single `sp_delta` axis!
+/// Returns `true` if `insn` was a recognized scratch/SP/FP setup instruction.
+priv fn cc_track_step_addr(mut tr: CcFrameTrack, insn: u32) -> bool {
+    // MOVZ / MOVN / MOVK X16 or X17 (64-bit)
+    if (insn & 0x9F80_0000) == 0x9280_0000 {
+        let opc = (insn >> 29) & 3
+        let hw = ((insn >> 21) & 3).to_u64() * 16
+        let imm16 = ((insn >> 5) & 0xFFFF).to_u64()
+        let rd = (insn & 31).to_u8()
+        if rd == SCRATCH0 || rd == SCRATCH1 {
+            let cur = if rd == SCRATCH0 { tr.x16_const } else { tr.x17_const }
+            let next: u64 = if opc == 2 {
+                imm16 << hw // MOVZ
+            } else if opc == 0 {
+                ~(imm16 << hw) // MOVN
+            } else if opc == 3 {
+                (cur & (~(0xFFFFu64 << hw))) | (imm16 << hw) // MOVK
+            } else {
+                return false
+            }
+            if rd == SCRATCH0 {
+                tr.x16_const_ok = true
+                tr.x16_const = next
+                tr.x16_base = 0
+            } else {
+                tr.x17_const_ok = true
+                tr.x17_const = next
+            }
+            return true
+        }
+    }
+    // ADD / SUB imm64 (bit31=1, bit29=0, bits28..24=10001)
+    if (insn & 0xBF80_0000) == 0x9100_0000 {
+        let is_sub = ((insn >> 30) & 1) != 0
+        let sh = ((insn >> 22) & 1) != 0
+        let imm12 = ((insn >> 10) & 0xFFF).to_i64()
+        let delta: i64 = if sh { imm12 << 12 } else { imm12 }
+        let sdelta: i64 = if is_sub { -delta } else { delta }
+        let rn = ((insn >> 5) & 31).to_u8()
+        let rd = (insn & 31).to_u8()
+        if rd == SP && rn == SP {
+            tr.sp_delta += sdelta
+            return true
+        }
+        if rd == SP && rn == FP && sdelta == 0 {
+            // `MOV SP, FP` in large-frame epilogue: relates FP directly to current sp_delta!
+            tr.fp_valid = true
+            tr.fp_sp_delta = tr.sp_delta
+            return true
+        }
+        if rd == FP && rn == SP {
+            // `MOV FP, SP` or `ADD FP, SP, #fp_lr_sp_off` in prologue
+            tr.fp_valid = true
+            tr.fp_sp_delta = tr.sp_delta + sdelta
+            return true
+        }
+        if rd == SCRATCH0 {
+            let (bk, bo) = cc_resolve_base(tr, rn)
+            if bk != 0 {
+                tr.x16_base = bk
+                tr.x16_off = bo + sdelta
+                tr.x16_const_ok = false
+                return true
+            }
+        }
+    }
+    // ADD / SUB extended register (SP-based, bit31=1, bit29=0, bits28..21=01011001)
+    if (insn & 0xBFE0_0000) == 0x8B20_0000 {
+        let is_sub = ((insn >> 30) & 1) != 0
+        let rn = ((insn >> 5) & 31).to_u8()
+        let rm = ((insn >> 16) & 31).to_u8()
+        let rd = (insn & 31).to_u8()
+        if rd == SP && rn == SP && (rm == SCRATCH0 || rm == SCRATCH1) {
+            if rm == SCRATCH0 && tr.x16_const_ok {
+                let d = tr.x16_const.to_i64()
+                tr.sp_delta += if is_sub { -d } else { d }
+            } else if rm == SCRATCH1 && tr.x17_const_ok {
+                let d = tr.x17_const.to_i64()
+                tr.sp_delta += if is_sub { -d } else { d }
+            }
+            return true
+        }
+        if rd == SCRATCH0 && (rn == SP || rn == FP) && rm == SCRATCH1 && tr.x17_const_ok {
+            let (bk, bo) = cc_resolve_base(tr, rn)
+            if bk != 0 {
+                let d = tr.x17_const.to_i64()
+                tr.x16_base = bk
+                tr.x16_off = if is_sub { bo - d } else { bo + d }
+                tr.x16_const_ok = false
+                return true
+            }
+        }
+    }
+    // ADD / SUB shifted register (non-SP, FP-based)
+    if (insn & 0xBFE0_0000) == 0x8B00_0000 {
+        let is_sub = ((insn >> 30) & 1) != 0
+        let rn = ((insn >> 5) & 31).to_u8()
+        let rm = ((insn >> 16) & 31).to_u8()
+        let rd = (insn & 31).to_u8()
+        if rd == SCRATCH0 && rn == FP && rm == SCRATCH1 && tr.x17_const_ok {
+            let (bk, bo) = cc_resolve_base(tr, FP)
+            let d = tr.x17_const.to_i64()
+            tr.x16_base = bk
+            tr.x16_off = if is_sub { bo - d } else { bo + d }
+            tr.x16_const_ok = false
+            return true
+        }
+    }
+    false
+}
+
+/// Record a prologue save (`want_load == false`) or epilogue restore (`want_load == true`)
+/// of 64-bit GPR (`X9..X15`) or full 128-bit `Q` (`Q16..Q27`) or standard callee/FP-LR reg.
+/// Updates `tr.sp_delta` for pre/post-index `(FP, LR)` push/pop.
+/// Returns `(ok, gpr_mask, q_mask)`.
+priv fn cc_record_save_or_restore(
+    mut tr: CcFrameTrack,
+    insn: u32,
+    want_load: bool,
+    gpr_mask_in: u32,
+    mut gpr_base: Vec<u8>,
+    mut gpr_off: Vec<i64>,
+    q_mask_in: u32,
+    mut q_base: Vec<u8>,
+    mut q_off: Vec<i64>,
+) -> (bool, u32, u32) {
+    let gpr_mask = gpr_mask_in
+    let q_mask = q_mask_in
+    // 1. STP / LDP (`(insn & 0x3A00_0000) == 0x2800_0000`)
+    if (insn & 0x3A00_0000) == 0x2800_0000 {
+        let is_fp = ((insn >> 26) & 1) != 0
+        let is_load = ((insn >> 22) & 1) != 0
+        if is_load != want_load { return (false, gpr_mask, q_mask) }
+        let opc = (insn >> 30) & 3
+        let mode = (insn >> 23) & 3
+        let rt1 = (insn & 31).to_u8()
+        let rn = ((insn >> 5) & 31).to_u8()
+        let rt2 = ((insn >> 10) & 31).to_u8()
+        let imm7 = cc_sext((insn >> 15) & 0x7F, 7)
+        // Allow FP/LR pre-index/post-index/offset save/restore (tracking SP writeback!)
+        if !is_fp && opc == 2 && rt1 == FP && rt2 == LR && rn == SP && (mode == 1 || mode == 2 || mode == 3) {
+            if mode == 1 || mode == 3 {
+                tr.sp_delta += imm7 * 8
+            }
+            return (true, gpr_mask, q_mask)
+        }
+        if mode != 2 { return (false, gpr_mask, q_mask) }
+        let (bk, bo) = cc_resolve_base(tr, rn)
+        if bk == 0 { return (false, gpr_mask, q_mask) }
+        if !is_fp && opc == 2 {
+            // 64-bit GPR pair
+            let off0 = bo + imm7 * 8
+            let off1 = off0 + 8
+            let ok1 = (rt1 >= 9 && rt1 <= 15) || (rt1 >= 19 && rt1 <= 28) || rt1 == FP || rt1 == LR
+            let ok2 = (rt2 >= 9 && rt2 <= 15) || (rt2 >= 19 && rt2 <= 28) || rt2 == FP || rt2 == LR
+            if !ok1 || !ok2 { return (false, gpr_mask, q_mask) }
+            if rt1 >= 9 && rt1 <= 15 {
+                let k = (rt1 - 9).to_u64()
+                gpr_mask = gpr_mask | (1u32 << rt1.to_u32())
+                gpr_base[k] = bk
+                gpr_off[k] = off0
+            }
+            if rt2 >= 9 && rt2 <= 15 {
+                let k = (rt2 - 9).to_u64()
+                gpr_mask = gpr_mask | (1u32 << rt2.to_u32())
+                gpr_base[k] = bk
+                gpr_off[k] = off1
+            }
+            return (true, gpr_mask, q_mask)
+        }
+        if is_fp && opc == 1 {
+            // 64-bit D pair (standard callee-saved D8..D15 only — NOT valid for Q16..Q27!)
+            if rt1 >= 8 && rt1 <= 15 && rt2 >= 8 && rt2 <= 15 {
+                return (true, gpr_mask, q_mask)
+            }
+            return (false, gpr_mask, q_mask)
+        }
+        if is_fp && opc == 2 {
+            // Full 128-bit Q pair (`STP Q` / `LDP Q`)!
+            if rt1 < 16 || rt1 > 27 || rt2 < 16 || rt2 > 27 {
+                return (false, gpr_mask, q_mask)
+            }
+            let off0 = bo + imm7 * 16
+            let off1 = off0 + 16
+            let k1 = (rt1 - 16).to_u64()
+            q_mask = q_mask | (1u32 << rt1.to_u32())
+            q_base[k1] = bk
+            q_off[k1] = off0
+            let k2 = (rt2 - 16).to_u64()
+            q_mask = q_mask | (1u32 << rt2.to_u32())
+            q_base[k2] = bk
+            q_off[k2] = off1
+            return (true, gpr_mask, q_mask)
+        }
+        return (false, gpr_mask, q_mask)
+    }
+    // 2. Single STR / LDR unsigned offset (`(insn & 0x3B00_0000) == 0x3900_0000`) or STUR / LDUR (`(insn & 0x3B20_0C00) == 0x3800_0000`)
+    let is_uimm = (insn & 0x3B00_0000) == 0x3900_0000
+    let is_unsc = (insn & 0x3B20_0C00) == 0x3800_0000
+    if is_uimm || is_unsc {
+        let is_fp = ((insn >> 26) & 1) != 0
+        let size = (insn >> 30) & 3
+        let opc = (insn >> 22) & 3
+        let rt = (insn & 31).to_u8()
+        let rn = ((insn >> 5) & 31).to_u8()
+        let (bk, bo) = cc_resolve_base(tr, rn)
+        if bk == 0 { return (false, gpr_mask, q_mask) }
+        // 64-bit GPR STR/LDR
+        if !is_fp && size == 3 && (opc == 0 || opc == 1) {
+            let is_load = opc == 1
+            if is_load != want_load { return (false, gpr_mask, q_mask) }
+            let ok = (rt >= 9 && rt <= 15) || (rt >= 19 && rt <= 28) || rt == FP || rt == LR
+            if !ok { return (false, gpr_mask, q_mask) }
+            let off = if is_uimm { bo + (((insn >> 10) & 0xFFF).to_i64()) * 8 } else { bo + cc_sext((insn >> 12) & 0x1FF, 9) }
+            if rt >= 9 && rt <= 15 {
+                let k = (rt - 9).to_u64()
+                gpr_mask = gpr_mask | (1u32 << rt.to_u32())
+                gpr_base[k] = bk
+                gpr_off[k] = off
+            }
+            return (true, gpr_mask, q_mask)
+        }
+        // 64-bit D8..D15 STR/LDR
+        if is_fp && size == 3 && (opc == 0 || opc == 1) {
+            let is_load = opc == 1
+            if is_load != want_load { return (false, gpr_mask, q_mask) }
+            if rt >= 8 && rt <= 15 { return (true, gpr_mask, q_mask) }
+            return (false, gpr_mask, q_mask)
+        }
+        // Full 128-bit Q STR/LDR (`size == 0`, `opc == 2` store / `opc == 3` load)!
+        if is_fp && size == 0 && (opc == 2 || opc == 3) {
+            let is_load = opc == 3
+            if is_load != want_load { return (false, gpr_mask, q_mask) }
+            if rt < 16 || rt > 27 { return (false, gpr_mask, q_mask) }
+            let off = if is_uimm { bo + (((insn >> 10) & 0xFFF).to_i64()) * 16 } else { bo + cc_sext((insn >> 12) & 0x1FF, 9) }
+            let k = (rt - 16).to_u64()
+            q_mask = q_mask | (1u32 << rt.to_u32())
+            q_base[k] = bk
+            q_off[k] = off
+            return (true, gpr_mask, q_mask)
+        }
+    }
+    (false, gpr_mask, q_mask)
+}
+
+/// Standalone zero-trust machine-code verifier for Wave I1 calling convention contracts.
+/// Decodes every emitted 32-bit AArch64 instruction of a contracted function (`f.cc_contract != CC_STANDARD`)
+/// and verifies register preservation (`X9..X15` + full 128-bit `Q16..Q27`), exact prologue/epilogue slot
+/// matching before every `RET`, and call/tail-call legality.
+pub fn verify_cc_contract_machine_code_with_ranges(
+    m: Module,
+    f: Func,
+    code: [u8],
+    relocs: [PendingReloc],
+    data_ranges: [(u64, u64)],
+) -> Result<(), str> {
+    if f.cc_contract == CC_STANDARD {
+        return .Ok(())
+    }
+    if (code.len() & 3) != 0 {
+        return .Err("verify_cc_contract: unaligned code length ${code.len()}")
+    }
+    let n_insns = code.len() / 4
+    if n_insns == 0 {
+        return .Ok(())
+    }
+
+    // Index relocations by byte offset for O(1) lookup at `BL` / `B`.
+    let reloc_by_off: Map<u32, str> = Map.new()
+    for ri in 0..relocs.len() {
+        if relocs[ri].kind == .Branch26 {
+            reloc_by_off.insert(relocs[ri].offset, relocs[ri].sym_name.clone())
+        }
+    }
+    // Index sigs by name for O(1) `is_noreturn` / `cc_contract` lookup.
+    let sig_noreturn: Map<str, bool> = Map.new()
+    let sig_cc: Map<str, u8> = Map.new()
+    for si in 0..m.sigs.len() {
+        let s = m.sigs[si]
+        sig_noreturn.insert(s.name.clone(), s.is_noreturn)
+        sig_cc.insert(s.name.clone(), s.cc_contract)
+    }
+
+    // 1. Parse prologue saves from instruction 0 forward while instructions belong to the prologue.
+    let p_track = cc_track_new()
+    let p_gpr_mask: u32 = 0
+    let p_gpr_base: Vec<u8> = Vec.filled(7, 0)
+    let p_gpr_off: Vec<i64> = Vec.filled(7, 0)
+    let p_q_mask: u32 = 0
+    let p_q_base: Vec<u8> = Vec.filled(12, 0)
+    let p_q_off: Vec<i64> = Vec.filled(12, 0)
+
+    let p_end: u64 = 0
+    while p_end < n_insns {
+        let off = p_end * 4
+        if cc_in_ranges(off, data_ranges) { break }
+        let insn = cc_read_u32_le(code, off)
+        if cc_track_step_addr(mut p_track, insn) {
+            p_end += 1
+            continue
+        }
+        let (ok, ngm, nqm) = cc_record_save_or_restore(
+            mut p_track,
+            insn,
+            false,
+            p_gpr_mask,
+            mut p_gpr_base,
+            mut p_gpr_off,
+            p_q_mask,
+            mut p_q_base,
+            mut p_q_off,
+        )
+        if ok {
+            p_gpr_mask = ngm
+            p_q_mask = nqm
+            p_end += 1
+            continue
+        }
+        break
+    }
+
+    // 2. Decode EVERY instruction in the function to collect:
+    //    - all written GPRs in X9..X15 and FPRs in V16..V27
+    //    - all returning non-contracted BL/BLR calls
+    //    - all RET and external B tail-call sites
+    let written_gpr: u32 = 0
+    let written_fpr: u32 = 0
+    let has_ret_std_call = false
+    let exit_sites: Vec<u64> = [] // instruction indices of every RET and contracted tail-call B
+
+    for ii in 0..n_insns {
+        let off = ii * 4
+        if cc_in_ranges(off, data_ranges) { continue }
+        let insn = cc_read_u32_le(code, off)
+        let (gmask, fmask, kind) = cc_decode_insn(insn)
+        written_gpr = written_gpr | gmask
+        written_fpr = written_fpr | fmask
+
+        if kind == 1 {
+            // RET
+            exit_sites.push(ii)
+        } else if kind == 2 {
+            // BL imm26
+            let next_is_brk = if ii + 1 < n_insns && !cc_in_ranges((ii + 1) * 4, data_ranges) {
+                let (_, _, nk) = cc_decode_insn(cc_read_u32_le(code, (ii + 1) * 4))
+                nk == 5
+            } else {
+                false
+            }
+            let callee_sym = reloc_by_off.lookup(off.to_u32()) ?? ""
+            let is_nr = next_is_brk || (sig_noreturn.lookup(callee_sym) ?? false)
+            if !is_nr {
+                if f.cc_contract == CC_LEAF_NARROW {
+                    return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal returning BL to ${callee_sym}")
+                }
+                let callee_cc = sig_cc.lookup(callee_sym) ?? CC_STANDARD
+                if callee_cc == CC_STANDARD {
+                    has_ret_std_call = true
+                }
+            }
+        } else if kind == 3 {
+            // BLR Xn
+            let next_is_brk = if ii + 1 < n_insns && !cc_in_ranges((ii + 1) * 4, data_ranges) {
+                let (_, _, nk) = cc_decode_insn(cc_read_u32_le(code, (ii + 1) * 4))
+                nk == 5
+            } else {
+                false
+            }
+            if !next_is_brk {
+                if f.cc_contract == CC_LEAF_NARROW {
+                    return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal returning BLR")
+                }
+                has_ret_std_call = true
+            }
+        } else if kind == 4 {
+            // B imm26 — check whether internal branch or external tail call!
+            let is_ext_reloc = reloc_by_off.contains(off.to_u32())
+            let delta_words = cc_sext(insn & 0x03FF_FFFF, 26)
+            let tgt_i64 = ii.to_i64() + delta_words
+            let is_oob = tgt_i64 < 0 || tgt_i64 >= n_insns.to_i64()
+            if is_ext_reloc || is_oob {
+                let callee_sym = reloc_by_off.lookup(off.to_u32()) ?? ""
+                if f.cc_contract == CC_LEAF_NARROW {
+                    return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal external tail-call B to ${callee_sym}")
+                }
+                let callee_cc = sig_cc.lookup(callee_sym) ?? CC_STANDARD
+                if callee_cc != f.cc_contract {
+                    return .Err("CC_PRESERVE_MOST @${f.name} at +0x${off}: illegal tail-call B to incompatible callee ${callee_sym} (cc=${callee_cc})")
+                }
+                exit_sites.push(ii)
+            }
+        } else if kind == 6 {
+            // BR Xn: allow ONLY inside Oxozone's exact 4-insn jump-table dispatch
+            // (`ADR X17, #tbl; LDRSW X16, [X17, X16, LSL #2]; ADD X17, X17, X16; BR X17`)
+            // whose ADR target lands in a recorded jump-table data range!
+            let jt_ok = false
+            let exp_br_x17: u32 = 0xD61F_0000 | (SCRATCH1.to_u32() << 5)
+            let exp_ldrsw_jt: u32 = 0xB8A0_6800 | (SCRATCH0.to_u32() << 16) | (1u32 << 12) | (SCRATCH1.to_u32() << 5) | SCRATCH0.to_u32()
+            let exp_add_jt: u32 = 0x8B00_0000 | (SCRATCH0.to_u32() << 16) | (SCRATCH1.to_u32() << 5) | SCRATCH1.to_u32()
+            if insn == exp_br_x17 && ii >= 3 && !data_ranges.is_empty() {
+                let adr_off = (ii - 3) * 4
+                let w0 = cc_read_u32_le(code, adr_off)
+                let w1 = cc_read_u32_le(code, (ii - 2) * 4)
+                let w2 = cc_read_u32_le(code, (ii - 1) * 4)
+                let is_adr_x17 = (w0 & 0x9F00_001F) == (0x1000_0000 | SCRATCH1.to_u32())
+                if is_adr_x17 && w1 == exp_ldrsw_jt && w2 == exp_add_jt {
+                    let immlo = (w0 >> 29) & 3
+                    let immhi = (w0 >> 5) & 0x7FFFF
+                    let imm21 = (immhi << 2) | immlo
+                    let tbl_tgt = adr_off.to_i64() + cc_sext(imm21, 21)
+                    if tbl_tgt >= 0 && cc_in_ranges(tbl_tgt.to_u64(), data_ranges) {
+                        jt_ok = true
+                    }
+                }
+            }
+            if !jt_ok {
+                return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${off}: unrecognized indirect BR outside jump-table dispatch")
+            }
+        }
+    }
+
+    let req_gpr_mask: u32 = (written_gpr & CONTRACT_PRESERVED_GPR_MASK)
+        | (if has_ret_std_call { CONTRACT_PRESERVED_GPR_MASK } else { 0 })
+    let req_q_mask: u32 = (written_fpr & CONTRACT_PRESERVED_FPR_MASK)
+        | (if has_ret_std_call { CONTRACT_PRESERVED_FPR_MASK } else { 0 })
+
+    // 3. Verify prologue saves cover EVERY required GPR in X9..X15 and EVERY required Q in Q16..Q27!
+    let miss_g = req_gpr_mask & (~p_gpr_mask)
+    if miss_g != 0 {
+        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing save for GPR mask 0x${miss_g} (req=0x${req_gpr_mask}, saved=0x${p_gpr_mask})")
+    }
+    let miss_q = req_q_mask & (~p_q_mask)
+    if miss_q != 0 {
+        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing 128-bit Q save for mask 0x${miss_q} (req=0x${req_q_mask}, saved=0x${p_q_mask})")
+    }
+
+    // 4. Verify EVERY exit (`RET` or contracted tail-call `B`) restores every required register
+    //    from the EXACT SAME canonical `(base, off)` slot saved by the prologue!
+    if req_gpr_mask != 0 || req_q_mask != 0 {
+        let dummy_gb: Vec<u8> = Vec.filled(7, 0)
+        let dummy_go: Vec<i64> = Vec.filled(7, 0)
+        let dummy_qb: Vec<u8> = Vec.filled(12, 0)
+        let dummy_qo: Vec<i64> = Vec.filled(12, 0)
+        for ei in 0..exit_sites.len() {
+            let exit_ii = exit_sites[ei]
+            // Scan backwards to find the start of the contiguous epilogue sequence
+            let epi_start = exit_ii
+            while epi_start > 0 {
+                let prev = epi_start - 1
+                let poff = prev * 4
+                if cc_in_ranges(poff, data_ranges) { break }
+                let pinsn = cc_read_u32_le(code, poff)
+                let probe_tr = CcFrameTrack {
+                    sp_delta: 0, fp_valid: false, fp_sp_delta: 0,
+                    x16_base: 1, x16_off: 0, x16_const_ok: true, x16_const: 0, x17_const_ok: true, x17_const: 0
+                }
+                let is_addr = cc_track_step_addr(mut probe_tr, pinsn)
+                let (is_ld, _, _) = cc_record_save_or_restore(
+                    mut probe_tr, pinsn, true, 0, mut dummy_gb, mut dummy_go, 0, mut dummy_qb, mut dummy_qo,
+                )
+                if is_addr || is_ld {
+                    epi_start = prev
+                } else {
+                    break
+                }
+            }
+
+            // Replay epilogue forward from `epi_start` to `exit_ii` with exact SP-delta & FP tracking!
+            let e_track = cc_track_new()
+            let e_gpr_mask: u32 = 0
+            let e_gpr_base: Vec<u8> = Vec.filled(7, 0)
+            let e_gpr_off: Vec<i64> = Vec.filled(7, 0)
+            let e_q_mask: u32 = 0
+            let e_q_base: Vec<u8> = Vec.filled(12, 0)
+            let e_q_off: Vec<i64> = Vec.filled(12, 0)
+            for k in epi_start..exit_ii {
+                let koff = k * 4
+                if cc_in_ranges(koff, data_ranges) { continue }
+                let kinsn = cc_read_u32_le(code, koff)
+                if cc_track_step_addr(mut e_track, kinsn) {
+                    continue
+                }
+                let (_ok, ngm, nqm) = cc_record_save_or_restore(
+                    mut e_track, kinsn, true, e_gpr_mask, mut e_gpr_base, mut e_gpr_off, e_q_mask, mut e_q_base, mut e_q_off,
+                )
+                e_gpr_mask = ngm
+                e_q_mask = nqm
+            }
+
+            // Normalize every epilogue slot onto entry-SP coordinates (at exit, SP == entry SP,
+            // so epilogue coordinate `e_track.sp_delta` corresponds to entry-SP `0`!).
+            let epi_end_sp = e_track.sp_delta
+            for k in 0u64..7 {
+                if e_gpr_base[k] == 1 {
+                    e_gpr_off[k] = e_gpr_off[k] - epi_end_sp
+                } else if e_gpr_base[k] == 2 && e_track.fp_valid {
+                    e_gpr_base[k] = 1
+                    e_gpr_off[k] = (e_track.fp_sp_delta - epi_end_sp) + e_gpr_off[k]
+                }
+            }
+            for k in 0u64..12 {
+                if e_q_base[k] == 1 {
+                    e_q_off[k] = e_q_off[k] - epi_end_sp
+                } else if e_q_base[k] == 2 && e_track.fp_valid {
+                    e_q_base[k] = 1
+                    e_q_off[k] = (e_track.fp_sp_delta - epi_end_sp) + e_q_off[k]
+                }
+            }
+
+            let e_miss_g = req_gpr_mask & (~e_gpr_mask)
+            if e_miss_g != 0 {
+                return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing GPR restore mask 0x${e_miss_g}")
+            }
+            let e_miss_q = req_q_mask & (~e_q_mask)
+            if e_miss_q != 0 {
+                return .Err("contract cc=${f.cc_contract} @${f.name} exit +0x${exit_ii * 4}: epilogue missing 128-bit Q restore mask 0x${e_miss_q}")
+            }
+            for r in 9u8..16 {
+                let bit = 1u32 << r.to_u32()
+                if (req_gpr_mask & bit) != 0 {
+                    let k = (r - 9).to_u64()
+                    if e_gpr_base[k] != p_gpr_base[k] || e_gpr_off[k] != p_gpr_off[k] {
+                        return .Err("contract @${f.name} exit +0x${exit_ii * 4}: x${r} slot mismatch (save=${p_gpr_base[k]}:${p_gpr_off[k]} vs restore=${e_gpr_base[k]}:${e_gpr_off[k]})")
+                    }
+                }
+            }
+            for r in 16u8..28 {
+                let bit = 1u32 << r.to_u32()
+                if (req_q_mask & bit) != 0 {
+                    let k = (r - 16).to_u64()
+                    if e_q_base[k] != p_q_base[k] || e_q_off[k] != p_q_off[k] {
+                        return .Err("contract @${f.name} exit +0x${exit_ii * 4}: q${r} slot mismatch (save=${p_q_base[k]}:${p_q_off[k]} vs restore=${e_q_base[k]}:${e_q_off[k]})")
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(())
+}
+
+/// Public standalone entry point for unit tests & tools: verifies emitted machine code against `f.cc_contract`.
+pub fn verify_cc_contract_machine_code(m: Module, f: Func, code: [u8], relocs: [PendingReloc]) -> Result<(), str> {
+    let empty_ranges: Vec<(u64, u64)> = []
+    verify_cc_contract_machine_code_with_ranges(m, f, code, relocs, empty_ranges.view_of())
 }
 
 /// Compile a single OzoIR `Func` into AArch64 machine code bytes and pending Mach-O relocations.
 /// Uses zero-overhead short branches on the fast path, proactively relaxing `TBZ`/`TBNZ` (>4k insts)
 /// or `B.cond`/`CBZ`/`CBNZ`/`ADR` (>120k insts), and automatically re-emitting on any unexpected overflow.
 priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str>, opts: CompileOpts) -> Result<(Vec<u8>, Vec<PendingReloc>), str> {
+    // Unconditional contract consistency check (even when `f.cc_contract == CC_STANDARD` or `!verify_alloc`):
+    if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        let sig_cc = m.sigs[f.sig_id.to_u64()].cc_contract
+        if sig_cc != f.cc_contract {
+            return .Err("cc_contract mismatch in @${f.name}: Func.cc_contract=${f.cc_contract} != Sig.cc_contract=${sig_cc}")
+        }
+    }
     let alloc = allocate_func_with_opts(m, f, local_syms, tls_syms, opts)
     if opts.verify_alloc {
         if verify_alloc(m, f, alloc) is .Err(msg) {
@@ -12275,7 +13639,14 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
     }
     for _attempt in 0..3 {
         match emit_func_body_relaxed(m, f, mut alloc, local_syms, tls_syms, relax_short, relax_cond) {
-            EmitBodyResult.Ok(code, relocs) => return .Ok((code, relocs))
+            EmitBodyResult.Ok(code, relocs, jt_ranges) => {
+                if opts.verify_alloc && f.cc_contract != CC_STANDARD {
+                    if verify_cc_contract_machine_code_with_ranges(m, f, code.view_of(), relocs.view_of(), jt_ranges.view_of()) is .Err(msg) {
+                        return .Err("verify_cc_contract_machine_code failed in @${f.name}: ${msg}")
+                    }
+                }
+                return .Ok((code, relocs))
+            }
             EmitBodyResult.ShortBranchOverflow => {
                 assert !relax_short
                 relax_short = true

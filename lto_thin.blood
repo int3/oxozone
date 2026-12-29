@@ -30,6 +30,8 @@ pub struct LtoStats {
     pub planned_clone_inlines: u64
     pub imported_callees: u64
     pub inlined_cross_shard: u64
+    pub cc_leaf_narrow_fns: u64
+    pub cc_preserve_most_fns: u64
     pub parse_ns: u64
     pub plan_ns: u64
     pub opt_codegen_ns: u64
@@ -48,6 +50,8 @@ pub fn lto_stats_new() -> LtoStats {
         planned_clone_inlines: 0,
         imported_callees: 0,
         inlined_cross_shard: 0,
+        cc_leaf_narrow_fns: 0,
+        cc_preserve_most_fns: 0,
         parse_ns: 0,
         plan_ns: 0,
         opt_codegen_ns: 0,
@@ -107,6 +111,7 @@ priv struct LtoFnInfo {
     sole_caller_gfn: u32
     sole_call_inst: u32
     sole_call_is_cold: bool
+    cc_contract: u8
 }
 
 priv struct LtoGlobInfo {
@@ -180,6 +185,7 @@ priv fn lto_clone_sig(s: Sig) -> Sig {
         arg_readonly_mask: s.arg_readonly_mask,
         arg_nocapture_mask: s.arg_nocapture_mask,
         desc_ro_nocap_mask: s.desc_ro_nocap_mask,
+        cc_contract: s.cc_contract,
     }
 }
 
@@ -196,6 +202,7 @@ priv fn lto_clone_func(f: Func) -> Func {
         has_loops: f.has_loops,
         is_fastcc: f.is_fastcc,
         effects: f.effects,
+        cc_contract: f.cc_contract,
         slots: f.slots.clone(),
         blocks: f.blocks.clone(),
         ops: f.ops.clone(),
@@ -1557,6 +1564,7 @@ priv fn lto_thin_compile_to_units(
                 sole_caller_gfn: INVALID_ID,
                 sole_call_inst: INVALID_ID,
                 sole_call_is_cold: false,
+                cc_contract: CC_STANDARD,
             })
         }
 
@@ -2672,6 +2680,189 @@ priv fn lto_thin_compile_to_units(
     }
 
     // ------------------------------------------------------------------------
+    // 6.5. Wave I1 — Fail-Closed Whole-Program Calling Convention Contract Planner
+    // ------------------------------------------------------------------------
+    // Assign pre-codegen register-preservation contracts (`CC_LEAF_NARROW` / `CC_PRESERVE_MOST`)
+    // deterministically BEFORE Step 7 promotions & Phase 2 parallel codegen so all shards
+    // compile 100% in parallel and agree on every caller/callee ABI contract!
+    if opt_level >= 1 {
+        let is_closed_world = env is .ClosedExecutable
+        let all_tls_raw: Set<str> = Set.new()
+        for uid in 0..n_shards {
+            let m = modules[uid]
+            for gi in 0..m.globals.len() {
+                if m.globals[gi].is_tls {
+                    let _ = all_tls_raw.insert(m.globals[gi].name.clone())
+                }
+            }
+        }
+
+        // Fail-closed scan across ALL shards for address-taken functions + exact hot/cold direct callsites.
+        let addr_taken_gfn = Vec.filled<bool>(num_gfns, false)
+        let direct_calls_live = Vec.filled<u32>(num_gfns, 0)
+        let cold_calls_live = Vec.filled<u32>(num_gfns, 0)
+        let hot_fn_cold_site = Vec.filled<bool>(num_gfns, false)
+
+        for gid in 0..num_gfns {
+            if fns[gid].noncall_refs > 0 || fns[gid].must_emit {
+                addr_taken_gfn[gid] = true
+            }
+        }
+        // Double-check every global initializer relocation across every shard (even special globals).
+        for uid in 0..n_shards {
+            let m = modules[uid]
+            for gi in 0..m.globals.len() {
+                let g = m.globals[gi]
+                for ri in 0..g.init_relocs.len() {
+                    let rel = g.init_relocs[ri]
+                    if !rel.sym.is_empty() {
+                        let ft = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, rel.sym)
+                        if ft != INVALID_ID {
+                            addr_taken_gfn[ft.to_u64()] = true
+                        }
+                    }
+                    if !rel.minus_sym.is_empty() {
+                        let ft = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, rel.minus_sym)
+                        if ft != INVALID_ID {
+                            addr_taken_gfn[ft.to_u64()] = true
+                        }
+                    }
+                }
+            }
+        }
+        // Scan all live function bodies (post-Phase-1.5!) for GlobalAddr/TlsAddr and direct callsites.
+        for gid in 0..num_gfns {
+            if !fns[gid].live {
+                continue
+            }
+            let uid = fns[gid].uid.to_u64()
+            let fi = fns[gid].fi.to_u64()
+            let m = modules[uid]
+            let f = m.funcs[fi]
+            let cold_blks = fn_cold_blks[gid]
+            let nsigs = m.sigs.len()
+            let caller_is_cold = fns[gid].is_cold
+            for idx in 0..f.ops.len() {
+                if (f.flags[idx] & INST_DEAD) != 0 {
+                    continue
+                }
+                let op = f.ops[idx]
+                if op == Op.GlobalAddr || op == Op.TlsAddr {
+                    let si = f.arg0[idx].to_u64()
+                    if si < f.sym_names.len() {
+                        let ft = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, f.sym_names[si])
+                        if ft != INVALID_ID {
+                            addr_taken_gfn[ft.to_u64()] = true
+                        }
+                    }
+                } else if op == Op.Call || op == Op.TailCall {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid < nsigs {
+                        let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, m.sigs[sid].name)
+                        if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                            let ti = tgt.to_u64()
+                            direct_calls_live[ti] += 1
+                            let bi = f.inst_block[idx].to_u64()
+                            let blk_cold = bi < cold_blks.len() && cold_blks[bi]
+                            if caller_is_cold || blk_cold {
+                                cold_calls_live[ti] += 1
+                                if !caller_is_cold && blk_cold {
+                                    hot_fn_cold_site[ti] = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Must-check C: Track every caller that has ANY approved ThinLTO inline edge
+        // (MOVE, CLONE, or SPECIALIZE) so it is NEVER marked `CC_LEAF_NARROW` (which skips
+        // Phase 2 inlining and could otherwise orphan a MoveInline callee!).
+        let has_approved_inline_caller = Vec.filled<bool>(num_gfns, false)
+        for dst_uid in 0..n_shards {
+            let app_l = shard_approved_list[dst_uid]
+            for ai in 0..app_l.len() {
+                let (cg, _dg, _ek) = app_l[ai]
+                if cg.to_u64() < num_gfns {
+                    has_approved_inline_caller[cg.to_u64()] = true
+                }
+            }
+        }
+
+        // Assign contracts deterministically to eligible live prevailing definitions.
+        let any_contract_assigned = false
+        for gid in 0..num_gfns {
+            let info = fns[gid]
+            if !info.live || !info.prevailing {
+                continue
+            }
+            if addr_taken_gfn[gid] || info.is_weak || info.is_vararg || info.is_noreturn || info.has_frame_addr {
+                continue
+            }
+            if opt_is_forbidden_contract_name(info.name) {
+                continue
+            }
+            let linkage_ok = if is_closed_world {
+                info.linkage == Linkage.Internal || info.linkage == Linkage.Hidden || info.linkage == Linkage.Global
+            } else {
+                info.linkage == Linkage.Internal
+            }
+            if !linkage_ok {
+                continue
+            }
+            if direct_calls_live[gid] == 0 {
+                continue
+            }
+            let uid = info.uid.to_u64()
+            let fi = info.fi.to_u64()
+            let (live_ops, has_ret_clobber, has_unsafe, has_heavy) = opt_func_contract_analysis(
+                modules[uid],
+                modules[uid].funcs[fi],
+                all_tls_raw,
+            )
+            if has_unsafe {
+                continue
+            }
+            let all_cold = direct_calls_live[gid] > 0 && cold_calls_live[gid] == direct_calls_live[gid]
+            let cc: u8 = if !info.is_cold && !has_approved_inline_caller[gid] && !has_ret_clobber && !has_heavy && live_ops <= 80 && direct_calls_live[gid] >= 1 {
+                CC_LEAF_NARROW
+            } else if (info.is_cold || all_cold) && (direct_calls_live[gid] >= 2 || hot_fn_cold_site[gid] || (info.is_cold && direct_calls_live[gid] >= 1)) {
+                CC_PRESERVE_MOST
+            } else {
+                CC_STANDARD
+            }
+            if cc != CC_STANDARD {
+                fns[gid].cc_contract = cc
+                modules[uid].funcs[fi].cc_contract = cc
+                any_contract_assigned = true
+                if cc == CC_LEAF_NARROW {
+                    stats.cc_leaf_narrow_fns += 1
+                } else {
+                    stats.cc_preserve_most_fns += 1
+                }
+            }
+        }
+
+        // Propagate planned contracts onto EVERY caller shard's matching `Sig` BEFORE Step 7 promotions/imports!
+        if any_contract_assigned {
+            for uid in 0..n_shards {
+                let nsigs = modules[uid].sigs.len()
+                for si in 0..nsigs {
+                    let sname = modules[uid].sigs[si].name
+                    let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, sname)
+                    if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                        let cc = fns[tgt.to_u64()].cc_contract
+                        if cc != CC_STANDARD {
+                            modules[uid].sigs[si].cc_contract = cc
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // 7. Execute Private Symbol Promotions & Build Cloned Import Bundles
     // ------------------------------------------------------------------------
     let glob_promos: Vec<Map<str, str>> = Vec.with_capacity(n_shards)
@@ -2938,6 +3129,59 @@ priv fn lto_thin_compile_to_units(
         })
     }
 
+    // Wave I1 cross-shard contract consistency gate BEFORE Phase 2 parallel codegen:
+    // Verify EVERY shard's `Sig.cc_contract` matches the defining `Func.cc_contract` (including
+    // promoted privates & cloned import bundles) so cross-shard ABI disagreement is impossible!
+    let final_pub_cc: Map<str, u8> = Map.new()
+    let final_priv_cc: Vec<Map<str, u8>> = Vec.with_capacity(n_shards)
+    for slot in 0..n_shards {
+        let pm: Map<str, u8> = Map.new()
+        let wm = work_items[slot].m
+        for fi in 0..wm.funcs.len() {
+            let f = wm.funcs[fi]
+            if f.linkage == Linkage.AvailableExternally { continue }
+            let mn = mach_mangle_name(f.name)
+            if f.sig_id != INVALID_ID && f.sig_id.to_u64() < wm.sigs.len() {
+                let scc = wm.sigs[f.sig_id.to_u64()].cc_contract
+                if scc != f.cc_contract {
+                    fail LtoError {
+                        message: "oxozone: ThinLTO contract inconsistency in ${work_items[slot].path} @${f.name}: Func.cc=${f.cc_contract} != Sig.cc=${scc}",
+                    }
+                }
+            }
+            if f.linkage == Linkage.Internal {
+                pm.insert(mn, f.cc_contract)
+            } else {
+                final_pub_cc.insert(mn, f.cc_contract)
+            }
+        }
+        final_priv_cc.push(move pm)
+    }
+    for slot in 0..n_shards {
+        let wm = work_items[slot].m
+        for si in 0..wm.sigs.len() {
+            let s = wm.sigs[si]
+            let mn = mach_mangle_name(s.name)
+            if final_priv_cc[slot].lookup(mn) is .Some(def_cc) {
+                if s.cc_contract != def_cc {
+                    fail LtoError {
+                        message: "oxozone: ThinLTO internal Sig contract mismatch in ${work_items[slot].path} @${s.name}: Sig.cc=${s.cc_contract} != def.cc=${def_cc}",
+                    }
+                }
+            } else if final_pub_cc.lookup(mn) is .Some(def_cc) {
+                if s.cc_contract != def_cc {
+                    fail LtoError {
+                        message: "oxozone: ThinLTO cross-shard Sig contract mismatch in ${work_items[slot].path} @${s.name}: Sig.cc=${s.cc_contract} != def.cc=${def_cc}",
+                    }
+                }
+            } else if s.cc_contract != CC_STANDARD {
+                fail LtoError {
+                    message: "oxozone: ThinLTO external Sig @${s.name} in ${work_items[slot].path} has non-standard cc=${s.cc_contract}",
+                }
+            }
+        }
+    }
+
     let t_plan1 = std.perf.now_ns()
     stats.plan_ns = t_plan1 - t_plan0
 
@@ -3160,7 +3404,7 @@ pub fn lto_thin_batch_run(
                     let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
                     let d_str = lto_fmt_ms(t_d1 - t_d0)
                     let tot_str = lto_fmt_ms(t_d1 - t0)
-                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
+                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
                 }
                 return 0
             }

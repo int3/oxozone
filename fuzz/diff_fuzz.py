@@ -1986,6 +1986,11 @@ def gen_thinlto_shards(seed: int) -> Dict[str, str]:
 
     seed_val = rng.randint(1000, 9999999)
 
+    # Seeded Wave I1 contract stress constants (8 x i64 for 4 x V128 + leaf/cold multipliers)
+    i1_v = [rng.randint(-(1 << 60), (1 << 60)) for _ in range(8)]
+    i1_k1 = rng.randint(3, 97) | 1
+    i1_k2 = rng.randint(11, 999)
+
     # Shared header for all shards
     hdr = f"""target datalayout = "{DATA_LAYOUT}"
 target triple = "{TARGET_TRIPLE}"
@@ -2033,6 +2038,68 @@ declare hidden i64 @check_tls_main(i64)
 declare hidden ptr @tls_worker_thread(ptr)
 declare hidden i64 @tiny_tls_bump(i64)
 declare hidden i64 @read_int_tls()
+declare hidden i64 @i1_narrow_leaf(i64, i64)
+declare hidden i64 @i1_cold_slow(i64)
+declare hidden i64 @i1_cold_site_only(i64)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+@i1_vec_seed = hidden constant [8 x i64] [
+  i64 {i1_v[0]}, i64 {i1_v[1]}, i64 {i1_v[2]}, i64 {i1_v[3]},
+  i64 {i1_v[4]}, i64 {i1_v[5]}, i64 {i1_v[6]}, i64 {i1_v[7]}
+], align 16
+
+; Stack poison helper (0x55 / 0xAA) to catch any uninitialized spill/save slot under Wave I1!
+define internal i64 @i1_poison_stack(i8 %pat) noinline {{
+entry:
+  %buf = alloca [512 x i8], align 16
+  call void @llvm.memset.p0.i64(ptr align 16 %buf, i8 %pat, i64 512, i1 false)
+  %b0 = load volatile i8, ptr %buf, align 1
+  %r = zext i8 %b0 to i64
+  ret i64 %r
+}}
+
+; High-pressure caller holding 6+ live GPRs (X9..X15) + 4 live V128 vectors (Q16..Q27)
+; across cross-shard CC_LEAF_NARROW and CC_PRESERVE_MOST calls!
+define hidden i64 @i1_contract_caller(i64 %trig, i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) noinline {{
+entry:
+  %p0 = getelementptr inbounds <2 x i64>, ptr @i1_vec_seed, i64 0
+  %p1 = getelementptr inbounds <2 x i64>, ptr @i1_vec_seed, i64 1
+  %p2 = getelementptr inbounds <2 x i64>, ptr @i1_vec_seed, i64 2
+  %p3 = getelementptr inbounds <2 x i64>, ptr @i1_vec_seed, i64 3
+  %v0 = load <2 x i64>, ptr %p0, align 16
+  %v1 = load <2 x i64>, ptr %p1, align 16
+  %v2 = load <2 x i64>, ptr %p2, align 16
+  %v3 = load <2 x i64>, ptr %p3, align 16
+  %g0 = add i64 %a, 13
+  %g1 = add i64 %b, 29
+  %g2 = add i64 %c, 47
+  %g3 = add i64 %d, 61
+  %g4 = add i64 %e, 79
+  %g5 = xor i64 %a, %e
+  %rl = call i64 @i1_narrow_leaf(i64 %a, i64 %b)
+  %cond = icmp ne i64 %trig, 0
+  br i1 %cond, label %cold_b, label %join
+cold_b:
+  %rc0 = call i64 @i1_cold_slow(i64 %rl)
+  %rc1 = call i64 @i1_cold_site_only(i64 %rc0)
+  br label %join
+join:
+  %acc = phi i64 [ %rl, %entry ], [ %rc1, %cold_b ]
+  %w0 = add <2 x i64> %v0, %v1
+  %w1 = xor <2 x i64> %v2, %v3
+  %w2 = add <2 x i64> %w0, %w1
+  %l0 = extractelement <2 x i64> %w2, i32 0
+  %l1 = extractelement <2 x i64> %w2, i32 1
+  %s0 = add i64 %g0, %g1
+  %s1 = add i64 %g2, %g3
+  %s2 = add i64 %g4, %g5
+  %t0 = add i64 %s0, %s1
+  %t1 = add i64 %t0, %s2
+  %t2 = xor i64 %t1, %acc
+  %t3 = add i64 %t2, %l0
+  %out = xor i64 %t3, %l1
+  ret i64 %out
+}}
 
 @g_ctor_acc = hidden global i64 0, align 8
 @g_arr_s0 = hidden constant [4 x i64] [i64 101, i64 202, i64 303, i64 404], align 8
@@ -2157,6 +2224,13 @@ entry:
   %r_tls0 = xor i64 %r_tls_main, %r_thr
   %r_tls = xor i64 %r_tls0, %r_itls
 
+  ; Wave I1 dual-poisoned (0x55 / 0xAA) cross-shard contract stress check (fast + slow paths)!
+  %pz55 = call i64 @i1_poison_stack(i8 85)
+  %i1_fast = call i64 @i1_contract_caller(i64 0, i64 %s1, i64 %s2, i64 %s3, i64 %r_ae, i64 %pz55)
+  %pzAA = call i64 @i1_poison_stack(i8 -86)
+  %i1_slow = call i64 @i1_contract_caller(i64 1, i64 %s1, i64 %s2, i64 %s3, i64 %r_ae, i64 %pzAA)
+  %i1_mix = xor i64 %i1_fast, %i1_slow
+
   ; Global ctors accumulator
   %ctors = load i64, ptr @g_ctor_acc, align 8
 
@@ -2169,7 +2243,8 @@ entry:
   %a5 = xor i64 %a4, %r_ftab
   %a6 = xor i64 %a5, %ident_val
   %a7 = xor i64 %a6, %r_tls
-  %tot = add i64 %a7, %same_i64
+  %a8 = xor i64 %a7, %i1_mix
+  %tot = add i64 %a8, %same_i64
 
   %pr = call i32 (ptr, ...) @printf(ptr @.fmt, i64 %r0, i64 %s1, i64 %s2, i64 %s3, i64 %same_i64, i64 %r_tls, i64 %tot)
   %rc64 = and i64 %tot, 127
@@ -2198,6 +2273,26 @@ entry:
 declare hidden i64 @scc3_b(i64, i64)
 declare hidden i64 @scc2_q(i64, i64)
 declare hidden i64 @tiny_clone_a(i64)
+declare hidden i64 @i1_std_clobber(i64)
+
+; Wave I1 CC_LEAF_NARROW candidate (small noinline leaf across shards!)
+define hidden i64 @i1_narrow_leaf(i64 %a, i64 %b) noinline {{
+entry:
+  %t0 = add i64 %a, %b
+  %t1 = mul i64 %t0, {i1_k1}
+  %t2 = xor i64 %t1, {i1_k2}
+  %t3 = lshr i64 %t2, 3
+  %r = add i64 %t2, %t3
+  ret i64 %r
+}}
+
+; Wave I1 CC_PRESERVE_MOST candidate (cold helper tail-calling CC_STANDARD callee!)
+define hidden i64 @i1_cold_slow(i64 %x) cold noinline {{
+entry:
+  %y = add i64 %x, {i1_k2}
+  %r = tail call i64 @i1_std_clobber(i64 %y)
+  ret i64 %r
+}}
 
 define internal void @ctor_s1() {{
 entry:
@@ -2362,6 +2457,16 @@ declare hidden i64 @scc3_c(i64, i64)
 declare hidden i64 @scc2_p(i64, i64)
 declare hidden i64 @tiny_clone_b(i64)
 declare hidden i64 @touch_tls_init(i64)
+declare hidden i64 @i1_std_clobber(i64)
+
+; Wave I1 CC_PRESERVE_MOST candidate via all-cold callsites (not explicitly marked cold!)
+define hidden i64 @i1_cold_site_only(i64 %x) noinline {{
+entry:
+  %y = xor i64 %x, {i1_k1}
+  %r = call i64 @i1_std_clobber(i64 %y)
+  %out = add i64 %r, 19
+  ret i64 %out
+}}
 
 define internal void @ctor_s2() {{
 entry:
@@ -2499,6 +2604,34 @@ entry:
 @llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 65535, ptr @ctor_s3, ptr null }}]
 
 declare hidden i64 @scc3_a(i64, i64)
+
+@i1_std_keep = hidden constant [1 x ptr] [ptr @i1_std_clobber], align 8
+
+; Address-taken CC_STANDARD helper that heavily uses X9..X15 & Q16..Q27!
+define hidden i64 @i1_std_clobber(i64 %x) noinline {{
+entry:
+  %a0 = add i64 %x, 11
+  %a1 = mul i64 %a0, 3
+  %a2 = xor i64 %a1, 77
+  %a3 = add i64 %a2, %x
+  %a4 = mul i64 %a3, 5
+  %a5 = xor i64 %a4, %a0
+  %a6 = add i64 %a5, %a1
+  %a7 = xor i64 %a6, %a2
+  %a8 = add i64 %a7, %a3
+  %a9 = xor i64 %a8, %a4
+  %v0 = insertelement <2 x i64> undef, i64 %a0, i32 0
+  %v1 = insertelement <2 x i64> %v0, i64 %a1, i32 1
+  %v2 = insertelement <2 x i64> undef, i64 %a2, i32 0
+  %v3 = insertelement <2 x i64> %v2, i64 %a3, i32 1
+  %v4 = add <2 x i64> %v1, %v3
+  %v5 = xor <2 x i64> %v4, %v1
+  %l0 = extractelement <2 x i64> %v5, i32 0
+  %l1 = extractelement <2 x i64> %v5, i32 1
+  %t0 = xor i64 %a9, %l0
+  %out = add i64 %t0, %l1
+  ret i64 %out
+}}
 
 define internal void @ctor_s3() {{
 entry:
@@ -3018,6 +3151,24 @@ def run_thinlto_seed(
         e_b = run_exe(cand_b_exe, timeout)
         if e_b.timed_out or e_b.returncode != e_ora.returncode or e_b.stdout != e_ora.stdout:
             return fail("parity_lto_thin", _format_diff("oxozone --lto thin --direct-exe", e_ora, e_b))
+
+        # Candidate C: oxozone --batch -O3 --verify-alloc --stress-regs 6 --lto thin --direct-exe
+        cand_c_exe = os.path.join(td, "thin_prog_s6")
+        r_c = run_cmd(
+            [oxozone, "--batch", "-O3", "--verify-alloc", "--stress-regs", "6", "--lto", "thin", "--direct-exe", "--jobs", "4"]
+            + extra_thin_flags
+            + shard_paths
+            + ["-o", cand_c_exe],
+            timeout,
+        )
+        if not r_c.ok:
+            return fail("oxozone_lto_thin_s6", _format_cmd_err("oxozone --lto thin --stress-regs 6 --direct-exe", r_c))
+        r_cs_c = verify_codesign(cand_c_exe, timeout)
+        if not r_cs_c.ok:
+            return fail("codesign_lto_thin_s6", _format_cmd_err("codesign --verify --strict (lto thin s6)", r_cs_c))
+        e_c = run_exe(cand_c_exe, timeout)
+        if e_c.timed_out or e_c.returncode != e_ora.returncode or e_c.stdout != e_ora.stdout:
+            return fail("parity_lto_thin_s6", _format_diff("oxozone --lto thin --stress-regs 6 --direct-exe", e_ora, e_c))
 
         if not keep_temp:
             shutil.rmtree(td, ignore_errors=True)
