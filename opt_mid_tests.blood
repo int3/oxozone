@@ -1556,6 +1556,194 @@ test "regression #7: INT_MIN / -1 and overshift do not trap in optimizer and are
     assert run_interp(m_after, 0, [1], []).ret_vals[0] == 99
 }
 
+test "selfhost bug #1: vector V128 Trunc/SExt/ZExt are NEVER identity-folded or lane-collided in GVN" {
+    let m = module_new()
+    let sig = sig_new("vec_casts")
+    sig.param_tys.push(Ty.V128)
+    sig.ret_tys.push(Ty.V128)
+    m.sigs.push(sig)
+
+    let f = func_new("vec_casts")
+    f.sig_id = 0
+    let b0 = func_add_block(mut f)
+    let p0 = func_emit(mut f, b0, Op.Param, Ty.V128, 0, INVALID_ID)
+    // trunc <8 x i16> -> <8 x i8> (aux = 16 | (8 << 8))
+    let t1 = func_emit_aux(mut f, b0, Op.Trunc, Ty.V128, p0, INVALID_ID, 16 | (8 << 8))
+    // sext <16 x i1> -> <16 x i8> (aux = 1 | (8 << 8))
+    let s1 = func_emit_aux(mut f, b0, Op.SExt, Ty.V128, t1, INVALID_ID, 1 | (8 << 8))
+    // trunc <8 x i32> -> <8 x i16> (different aux from t1; must NOT collide in GVN!)
+    let t2 = func_emit_aux(mut f, b0, Op.Trunc, Ty.V128, p0, INVALID_ID, 32 | (16 << 8))
+    let combined = func_emit_aux(mut f, b0, Op.Xor, Ty.V128, s1, t2, 8)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, combined, 1)
+    m.funcs.push(f)
+
+    optimize_module(mut m, 3)
+    assert func_verify_ssa(m.funcs[0]) == ""
+    // Both distinct Truncs and the SExt must survive!
+    assert count_op(m.funcs[0], Op.Trunc) == 2
+    assert count_op(m.funcs[0], Op.SExt) == 1
+}
+
+priv fn build_licm_ovf_extract_module() -> Module {
+    let m = module_new()
+    let sig = sig_new("licm_ovf")
+    sig.param_tys.push(Ty.I64)
+    sig.param_tys.push(Ty.I64)
+    sig.ret_tys.push(Ty.I64)
+    m.sigs.push(sig)
+
+    let f = func_new("licm_ovf")
+    f.sig_id = 0
+    f.has_loops = true
+
+    let b0 = func_add_block(mut f)
+    let p_a = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_n = func_emit(mut f, b0, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c0 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID)
+    let c1 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID)
+    let c7 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 7), INVALID_ID)
+    let _ = func_emit(mut f, b0, Op.Br, Ty.Void, 1, INVALID_ID)
+    f.blocks[0].succ0 = 1
+
+    // Loop header computes loop-invariant UAddOvf(p_a, 7) + ExtractResult(..., 1)!
+    let b1 = func_add_block(mut f)
+    let pax_i = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0)
+    f.aux_pool.push(1)
+    f.aux_pool.push(0)
+    let phi_i = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_i)
+
+    let pax_s = f.aux_pool.len().to_u32()
+    f.aux_pool.push(0)
+    f.aux_pool.push(c0)
+    f.aux_pool.push(1)
+    f.aux_pool.push(0)
+    let phi_s = func_emit_aux(mut f, b1, Op.Phi, Ty.I64, 2, INVALID_ID, pax_s)
+
+    let iax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(p_a)
+    f.aux_pool.push(c7)
+    let ovf_val = func_emit_aux(mut f, b1, Op.Intr, Ty.I64, arch_intr_to_u32(ArchIntr.UAddOvf), 2, iax)
+    let ovf_flag = func_emit(mut f, b1, Op.ExtractResult, Ty.Bool, ovf_val, 1)
+    let flag_i64 = func_emit(mut f, b1, Op.ZExt, Ty.I64, ovf_flag, INVALID_ID)
+    let step_v = func_emit(mut f, b1, Op.Add, Ty.I64, ovf_val, flag_i64)
+    let ns = func_emit(mut f, b1, Op.Add, Ty.I64, phi_s, step_v)
+    let ni = func_emit(mut f, b1, Op.Add, Ty.I64, phi_i, c1)
+    f.aux_pool[pax_i.to_u64() + 3] = ni
+    f.aux_pool[pax_s.to_u64() + 3] = ns
+    let cmp = func_emit_aux(mut f, b1, Op.ICmp, Ty.Bool, ni, p_n, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f, b1, Op.CondBr, Ty.Void, cmp, 1, 2)
+    f.blocks[1].succ0 = 1
+    f.blocks[1].succ1 = 2
+
+    let b2 = func_add_block(mut f)
+    let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, ns, 1)
+
+    m.funcs.push(f)
+    m
+}
+
+test "selfhost bug #2: LICM hoists UAddOvf and ExtractResult atomically together in preheader" {
+    let m_before = build_licm_ovf_extract_module()
+    let m_after = build_licm_ovf_extract_module()
+    let stats = optimize_module_with_stats(mut m_after, 3)
+
+    assert stats.insts_hoisted >= 2
+    assert func_verify_ssa(m_after.funcs[0]) == ""
+    // Both Intr and ExtractResult must now be in Block 0 (preheader), strictly adjacent!
+    let f_opt = m_after.funcs[0]
+    let b0 = f_opt.blocks[0]
+    let b0_intr: u64 = 0
+    let b0_er: u64 = 0
+    for idx in b0.inst_start.to_u64()..(b0.inst_start.to_u64() + b0.inst_len.to_u64()) {
+        if f_opt.ops[idx] == Op.Intr { b0_intr += 1 }
+        if f_opt.ops[idx] == Op.ExtractResult { b0_er += 1 }
+    }
+    assert b0_intr == 1
+    assert b0_er == 1
+
+    assert_equiv(m_before, m_after, 0, [10, 4], [])
+    assert_equiv(m_before, m_after, 0, [0xffff_ffff_ffff_fffe, 3], [])
+    assert run_interp(m_after, 0, [10, 4], []).ret_vals[0] == 68
+    // 0xffff_ffff_ffff_fffe + 7 = 5 with overflow flag 1 -> (5 + 1) * 3 = 18
+    assert run_interp(m_after, 0, [0xffff_ffff_ffff_fffe, 3], []).ret_vals[0] == 18
+}
+
+test "selfhost 69-shard corpus: optimize -O3 and strictly verify ALL shards with ExtractResult adjacency" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/oxozone-selfhost"
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            return
+        }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Failed to list ${dir}")
+                assert false
+                Vec.new<std.sys.DirEntry>()
+            }
+        }
+        let ll_files: Vec<str> = []
+        for i in 0..entries.len() {
+            if entries[i].name.ends_with(".ll") {
+                ll_files.push(entries[i].name.clone())
+            }
+        }
+        ll_files.sort()
+        assert ll_files.len() == 69
+
+        let total_ms: u64 = 0
+        let before = CorpusCounts { funcs: 0, slots: 0, loads: 0, stores: 0, blocks: 0, insts: 0 }
+        let after = CorpusCounts { funcs: 0, slots: 0, loads: 0, stores: 0, blocks: 0, insts: 0 }
+        let fail_cnt: u64 = 0
+
+        for i in 0..ll_files.len() {
+            let full = "${dir}/${ll_files[i]}"
+            let txt = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("IO error reading ${full}")
+                    assert false
+                    ""
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("UTF-8 error reading ${full}")
+                    assert false
+                    ""
+                }
+            }
+            let m = parse_llvm_ir(txt) catch {
+                ParseError { .. } => {
+                    std.sys.Stdio.eprintln("Parse error in ${full}")
+                    assert false
+                    module_new()
+                }
+            }
+            count_module(m, mut before)
+            let t = std.time.Timer.start()
+            optimize_module(mut m, 3)
+            total_ms += t.elapsed_ms()
+            count_module(m, mut after)
+
+            for fi in 0..m.funcs.len() {
+                let f = m.funcs[fi]
+                let err = func_verify_ssa(f)
+                if !err.is_empty() {
+                    std.sys.Stdio.eprintln("SELFHOST VERIFY FAIL [${ll_files[i]}] @${f.name}: ${err}")
+                    fail_cnt += 1
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("=== Selfhost 69-Shard -O3 Benchmark (${before.funcs} funcs) ===")
+        std.sys.Stdio.eprintln("Opt time:   ${total_ms} ms")
+        std.sys.Stdio.eprintln("Allocas:    ${before.slots} -> ${after.slots}")
+        std.sys.Stdio.eprintln("Loads:      ${before.loads} -> ${after.loads}")
+        std.sys.Stdio.eprintln("Stores:     ${before.stores} -> ${after.stores}")
+        std.sys.Stdio.eprintln("Blocks:     ${before.blocks} -> ${after.blocks}")
+        std.sys.Stdio.eprintln("Insts:      ${before.insts} -> ${after.insts}")
+        assert fail_cnt == 0
+    }
+}
+
 // ============================================================================
 // Full 33-Shard Real Blood Corpus Stress Test & Benchmark
 // ============================================================================

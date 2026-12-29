@@ -3092,6 +3092,27 @@ priv fn run_sccp(m: Module, mut f: Func, mut stats: OptStats) -> bool {
         }
     }
 
+    // Guard: never rewrite a multi-result producer to Op.Const if any reachable ExtractResult of it did not fold!
+    let has_unfolded_er = Vec.filled<u8>(n, 0)
+    for bi in 0..nb {
+        if blk_exec[bi] == 0 {
+            continue
+        }
+        let blk = f.blocks[bi]
+        let start = blk.inst_start.to_u64()
+        let end = start + blk.inst_len.to_u64()
+        for idx in start..end {
+            if f.ops[idx] == Op.ExtractResult {
+                if !(ty_is_int_scalar(f.tys[idx]) && lat_st[idx] == LAT_CONST) {
+                    let prod = f.arg0[idx].to_u64()
+                    if prod < n {
+                        has_unfolded_er[prod] = 1
+                    }
+                }
+            }
+        }
+    }
+
     // Apply discovered constants and unreachable branches/blocks!
     // Never rewrite Op.Phi to Op.Const in-place (would violate Phi-at-top before remaining Phis);
     // instead emit a fresh Op.Const in Block 0 after Params, forward via val_fwd, and mark Phi dead.
@@ -3155,7 +3176,7 @@ priv fn run_sccp(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                 f.flags[idx] = f.flags[idx] | INST_DEAD
                 stats.insts_folded += 1
                 changed = true
-            } else if op != Op.Const && op != Op.Param && ty_is_int_scalar(f.tys[idx]) && lat_st[idx] == LAT_CONST {
+            } else if op != Op.Const && op != Op.Param && ty_is_int_scalar(f.tys[idx]) && lat_st[idx] == LAT_CONST && has_unfolded_er[idx] == 0 {
                 if inst_is_pure_non_trapping(m, f, idx) || op == Op.ExtractResult || op == Op.UDiv || op == Op.SDiv || op == Op.URem || op == Op.SRem {
                     let cidx = func_add_const(mut f, mask_val(lat_val[idx], f.tys[idx]))
                     f.ops[idx] = Op.Const
@@ -4332,10 +4353,14 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
         }
         Op.Trunc | Op.ZExt | Op.SExt | Op.Bitcast | Op.PtrToInt | Op.IntToPtr => {
             let src_ty = f.tys[a0.to_u64()]
+            // NEVER fold vector Trunc/ZExt/SExt/Bitcast as identity: <16 x i8>, <16 x i1>,
+            // <8 x i16>, <8 x i8> all share Ty.V128 (and Ty.V256) with lane widths in `aux`!
             if src_ty == ty {
-                return a0
+                if (op == Op.Bitcast && ty_is_scalar_mem(ty)) || ty_is_int_scalar(ty) {
+                    return a0
+                }
             }
-            if f.ops[a0.to_u64()] == Op.Const {
+            if f.ops[a0.to_u64()] == Op.Const && ty_is_int_or_ptr(src_ty) && ty_is_int_or_ptr(ty) {
                 let v = f.consts[f.arg0[a0.to_u64()].to_u64()]
                 if eval_int_cast(op, src_ty, ty, v) is .Some(res) {
                     let ci = func_add_const(mut f, res)
@@ -4346,9 +4371,9 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     return idx.to_u32()
                 }
             }
-            // Cast chains: Trunc(ZExt(x)) or Trunc(SExt(x)) -> x if dst_ty == ty(x)
+            // Scalar-only cast chains: Trunc(ZExt(x)) or Trunc(SExt(x)) -> x if dst_ty == ty(x)
             let src_op = f.ops[a0.to_u64()]
-            if op == Op.Trunc && (src_op == Op.ZExt || src_op == Op.SExt) {
+            if op == Op.Trunc && (src_op == Op.ZExt || src_op == Op.SExt) && ty_is_int_scalar(ty) && ty_is_int_scalar(src_ty) {
                 let inner = f.arg0[a0.to_u64()]
                 if f.tys[inner.to_u64()] == ty {
                     return inner
@@ -5161,6 +5186,18 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
             }
 
             // 2. Find loop-invariant hoistable instructions (fixpoint within loop `lp`)
+            // Precompute count of ExtractResult users per producer so multi-result producers
+            // (e.g. Intr.UAddOvf, pure Calls) are ALWAYS hoisted together with all their
+            // consecutive ExtractResult users and NEVER detached across blocks!
+            let er_total_cnt = Vec.filled<u32>(n, 0)
+            for i in 0..n {
+                if f.ops[i] == Op.ExtractResult {
+                    let prod = f.arg0[i].to_u64()
+                    if prod < n {
+                        er_total_cnt[prod] += 1
+                    }
+                }
+            }
             let hoisted_flag = Vec.filled<u8>(n, 0)
             let hoist_list: Vec<u32> = []
             let uses_buf: Vec<u32> = []
@@ -5226,22 +5263,36 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats) -> bool {
                         }
                         let hoisted_now = false
                         if legal {
-                            uses_buf.clear()
-                            opt_collect_inst_uses(f, idx, mut uses_buf)
-                            let all_inv = for u in 0..uses_buf.len() {
-                                let uid = uses_buf[u].to_u64()
-                                let ublk = f.inst_block[uid].to_u64()
-                                if in_loop[ublk] != 0 && hoisted_flag[uid] == 0 {
-                                    break false
-                                }
-                            } else {
-                                true
+                            // If `idx` has ExtractResult users, verify ALL of them immediately follow `idx`
+                            // in the same block so they can be hoisted atomically right after `idx`.
+                            let adj_er_cnt: u32 = 0
+                            let er_end = idx + 1
+                            while er_end < end && f.ops[er_end] == Op.ExtractResult && f.arg0[er_end] == idx.to_u32() {
+                                adj_er_cnt += 1
+                                er_end += 1
                             }
-                            if all_inv {
-                                hoisted_flag[idx] = 1
-                                hoist_list.push(idx.to_u32())
-                                found_more = true
-                                hoisted_now = true
+                            if adj_er_cnt == er_total_cnt[idx] {
+                                uses_buf.clear()
+                                opt_collect_inst_uses(f, idx, mut uses_buf)
+                                let all_inv = for u in 0..uses_buf.len() {
+                                    let uid = uses_buf[u].to_u64()
+                                    let ublk = f.inst_block[uid].to_u64()
+                                    if in_loop[ublk] != 0 && hoisted_flag[uid] == 0 {
+                                        break false
+                                    }
+                                } else {
+                                    true
+                                }
+                                if all_inv {
+                                    hoisted_flag[idx] = 1
+                                    hoist_list.push(idx.to_u32())
+                                    for er_i in (idx + 1)..er_end {
+                                        hoisted_flag[er_i] = 1
+                                        hoist_list.push(er_i.to_u32())
+                                    }
+                                    found_more = true
+                                    hoisted_now = true
+                                }
                             }
                         }
                         if is_hdr && !hoisted_now {
@@ -5784,6 +5835,18 @@ pub fn func_verify_ssa(f: Func) -> str {
             } else {
                 if op != Op.Param {
                     seen_non_phi = true
+                }
+                if op == Op.ExtractResult {
+                    let prod = f.arg0[idx].to_u64()
+                    let prod_blk = f.inst_block[prod]
+                    if prod_blk != b || prod >= idx {
+                        return "inst ${idx} extract_result in bb${bi} detached from producer %v${prod} in bb${prod_blk}"
+                    }
+                    for mid in (prod + 1)..idx {
+                        if f.ops[mid] != Op.ExtractResult || f.arg0[mid] != prod.to_u32() {
+                            return "inst ${idx} extract_result in bb${bi} not immediately adjacent to producer %v${prod} (separated by %v${mid})"
+                        }
+                    }
                 }
                 uses_buf.clear()
                 opt_collect_inst_uses(f, idx, mut uses_buf)
