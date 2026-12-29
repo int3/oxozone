@@ -88,6 +88,7 @@ priv struct LtoFnInfo {
     is_noreturn: bool
     is_noinline: bool
     is_alwaysinline: bool
+    is_inlinehint: bool
     is_vararg: bool
     is_weak: bool
     has_frame_addr: bool
@@ -96,6 +97,7 @@ priv struct LtoFnInfo {
     effects: u32
     is_leaf: bool
     noncold_calls: u32
+    cost: OptFuncCost
     direct_call_sites: u32
     distinct_callers: u32
     noncall_refs: u32
@@ -122,7 +124,9 @@ priv struct LtoCallEdge {
     callee_gfn: u32
     inst_idx: u32
     call_is_cold: bool
+    is_spec: bool
     tier: u8
+    score: i64
 }
 
 priv struct LtoImportBundle {
@@ -146,6 +150,7 @@ priv struct LtoPhase2Work {
     imported_flags: Vec<u8>
     no_clone_flags: Vec<u8>
     rec_flags: Vec<u8>
+    approved_edges: Map<u64, u8>
     out_unit: Option<CompiledUnit>
     out_inlines: u64
     out_err: str
@@ -169,6 +174,7 @@ priv fn lto_clone_sig(s: Sig) -> Sig {
         is_cold: s.is_cold,
         is_noreturn: s.is_noreturn,
         is_alwaysinline: s.is_alwaysinline,
+        is_inlinehint: s.is_inlinehint,
         is_noinline: s.is_noinline,
     }
 }
@@ -376,9 +382,24 @@ priv fn lto_resolve_glob(
 }
 
 priv fn lto_func_alloca_bytes(f: Func) -> u64 {
+    let nslots = f.slots.len()
+    if nslots == 0 {
+        return 0
+    }
+    let live = Vec.filled<bool>(nslots, false)
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.SlotAddr {
+            let sid = f.arg0[i].to_u64()
+            if sid < nslots {
+                live[sid] = true
+            }
+        }
+    }
     let total: u64 = 0
-    for si in 0..f.slots.len() {
-        total += f.slots[si].size.to_u64()
+    for si in 0..nslots {
+        if live[si] {
+            total += f.slots[si].size.to_u64()
+        }
     }
     total
 }
@@ -1319,6 +1340,7 @@ priv fn lto_phase2_one(
             work.imported_flags.view_of(),
             work.no_clone_flags.view_of(),
             work.rec_flags.view_of(),
+            work.approved_edges,
         )
         work.out_inlines = cross_inlines
     }
@@ -1469,6 +1491,7 @@ priv fn lto_thin_compile_to_units(
             let sig_nr = false
             let sig_noinl = false
             let sig_always = false
+            let sig_hint = false
             let sig_vararg = false
             let sig_eff = f.effects
             if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
@@ -1477,6 +1500,7 @@ priv fn lto_thin_compile_to_units(
                 sig_nr = s.is_noreturn
                 sig_noinl = s.is_noinline
                 sig_always = s.is_alwaysinline
+                sig_hint = s.is_inlinehint
                 sig_vararg = s.is_vararg
                 sig_eff = s.effects
             }
@@ -1499,6 +1523,7 @@ priv fn lto_thin_compile_to_units(
                 is_noreturn: sig_nr,
                 is_noinline: sig_noinl,
                 is_alwaysinline: sig_always,
+                is_inlinehint: sig_hint,
                 is_vararg: sig_vararg,
                 is_weak: is_weak,
                 has_frame_addr: lto_func_has_frame_addr(f),
@@ -1507,6 +1532,7 @@ priv fn lto_thin_compile_to_units(
                 effects: sig_eff,
                 is_leaf: false,
                 noncold_calls: 0,
+                cost: opt_func_cost_empty(),
                 direct_call_sites: 0,
                 distinct_callers: 0,
                 noncall_refs: 0,
@@ -1863,6 +1889,55 @@ priv fn lto_thin_compile_to_units(
     // Propagate GlobalSummary onto all Sig declarations across all modules before Phase 1.5!
     lto_propagate_summaries_to_sigs(mut modules, priv_fn_maps.view_of(), pub_fn_map, fns.view_of())
 
+    // Compute accurate machine-level cost summaries & cold-site flags ONCE across all live functions
+    // (now that `is_noreturn`/`is_cold`/`effects` have been propagated onto every module's Sigs!).
+    let has_tiny_wrapper_caller = Vec.filled<bool>(num_gfns, false)
+    let fn_cold_blks: Vec<Vec<bool>> = Vec.with_capacity(num_gfns)
+    for gid in 0..num_gfns {
+        if !fns[gid].live {
+            fn_cold_blks.push([])
+            continue
+        }
+        let uid = fns[gid].uid.to_u64()
+        let fi = fns[gid].fi.to_u64()
+        let m = modules[uid]
+        let f = m.funcs[fi]
+        let cb = opt_compute_cold_blocks(m, f)
+        fns[gid].cost = opt_compute_func_cost_with_cold(m, f, cb.view_of())
+        fn_cold_blks.push(move cb)
+    }
+    for gid in 0..num_gfns {
+        if !fns[gid].live {
+            continue
+        }
+        let uid = fns[gid].uid.to_u64()
+        let fi = fns[gid].fi.to_u64()
+        let m = modules[uid]
+        let f = m.funcs[fi]
+        let is_wrap = fns[gid].cost.is_tiny_wrapper
+        let cold_blks = fn_cold_blks[gid]
+        let nsigs = m.sigs.len()
+        for idx in 0..f.ops.len() {
+            let op = f.ops[idx]
+            if op == Op.Call || op == Op.TailCall {
+                let sid = f.arg0[idx].to_u64()
+                if sid < nsigs {
+                    let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, m.sigs[sid].name)
+                    if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+                        let ti = tgt.to_u64()
+                        if is_wrap {
+                            has_tiny_wrapper_caller[ti] = true
+                        }
+                        if fns[ti].direct_call_sites == 1 && fns[ti].sole_caller_gfn == gid.to_u32() && fns[ti].sole_call_inst == idx.to_u32() {
+                            let bi = f.inst_block[idx].to_u64()
+                            fns[ti].sole_call_is_cold = bi < cold_blks.len() && cold_blks[bi]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // 5. Phase 1.5: Pre-Optimize Small Cross-Shard Candidate Helpers ONCE
     // ------------------------------------------------------------------------
@@ -1880,9 +1955,17 @@ priv fn lto_thin_compile_to_units(
             if info.cross_shard_calls == 0 {
                 continue
             }
-            // Pre-optimize cross-shard multi-caller candidates (<= 260 raw ops so un-SROA'd Blood
-            // helpers shrink to <= 65 ops) AND cross-shard single-use MoveInline candidates (<= 800 raw ops).
-            let is_cand = info.inst_count <= 260 || (info.direct_call_sites == 1 && info.noncall_refs == 0 && !info.must_emit && info.inst_count <= 800)
+            // Pre-optimize:
+            // - Cross-shard multi-caller candidates (<= 280 raw ops, or alwaysinline <= 700 raw ops)
+            // - Cross-shard single-use MoveInline candidates (<= 800 raw ops)
+            // - Cross-shard specialization-tier templates (alwaysinline/inlinehint <= 5000 raw ops,
+            //   <= 4 distinct callers, called by a tiny wrapper) so post-SROA eff_ops is exact!
+            let is_spec_cand = (info.is_alwaysinline || info.is_inlinehint)
+                && info.distinct_callers <= 4 && has_tiny_wrapper_caller[gid] && info.inst_count <= 5000
+            let is_cand = info.inst_count <= 280
+                || (info.is_alwaysinline && info.inst_count <= 700)
+                || (info.direct_call_sites == 1 && info.noncall_refs == 0 && !info.must_emit && info.inst_count <= 800)
+                || is_spec_cand
             if is_cand {
                 preopt_lists[info.uid.to_u64()].push(info.fi)
                 preopt_gfns.push(gid.to_u32())
@@ -1913,7 +1996,7 @@ priv fn lto_thin_compile_to_units(
                 }
             }
 
-            // Refresh accurate post-SROA inst_count, alloca_bytes, is_leaf, and preoptimized flags!
+            // Refresh accurate post-SROA inst_count, alloca_bytes, cost, is_leaf, and preoptimized flags!
             for k in 0..preopt_gfns.len() {
                 let gid = preopt_gfns[k].to_u64()
                 let uid = fns[gid].uid.to_u64()
@@ -1922,6 +2005,9 @@ priv fn lto_thin_compile_to_units(
                 fns[gid].preoptimized = true
                 fns[gid].inst_count = f.ops.len().to_u32()
                 fns[gid].alloca_bytes = lto_func_alloca_bytes(f)
+                let cb_new = opt_compute_cold_blocks(modules[uid], f)
+                fns[gid].cost = opt_compute_func_cost_with_cold(modules[uid], f, cb_new.view_of())
+                fn_cold_blks[gid] = move cb_new
                 let (_eff, loc_leaf, loc_ncc) = lto_func_local_effects(
                     modules[uid],
                     f,
@@ -1962,31 +2048,38 @@ priv fn lto_thin_compile_to_units(
     let eff_alloca = Vec.filled<u64>(num_gfns, 0)
     let added_alloca = Vec.filled<u64>(num_gfns, 0)
     let move_added = Vec.filled<u64>(num_gfns, 0)
+    let caller_total_added = Vec.filled<u64>(num_gfns, 0)
+    let caller_specialized = Vec.filled<bool>(num_gfns, false)
     let no_clone_export = Vec.filled<bool>(num_gfns, false)
     let move_target_of = Vec.filled<u32>(num_gfns, INVALID_ID) // callee_gfn -> caller_gfn
     let move_children: Vec<Vec<u32>> = Vec.with_capacity(num_gfns)
     let same_shard_move = Vec.filled<u8>(num_gfns, 0)
-    let total_live_insts: u64 = 0
+    let total_live_eff_ops: u64 = 0
 
     for i in 0..num_gfns {
         move_children.push([])
         if fns[i].live {
-            eff_size[i] = fns[i].inst_count.to_u64()
+            let eops = fns[i].cost.eff_ops.to_u64()
+            eff_size[i] = eops
             eff_alloca[i] = fns[i].alloca_bytes
-            total_live_insts += fns[i].inst_count.to_u64()
+            total_live_eff_ops += eops
         }
     }
 
-    // Per-destination-shard import tracking (deduplicated per (dst_uid, callee_gfn)).
+    // Per-destination-shard import & binding edge tracking (deterministic insertion order).
     let shard_import_list: Vec<Vec<u32>> = Vec.with_capacity(n_shards)
     let shard_import_is_move: Vec<Map<u32, bool>> = Vec.with_capacity(n_shards)
+    let shard_approved_list: Vec<Vec<(u32, u32, u8)>> = Vec.with_capacity(n_shards)
+    let shard_approved_map: Vec<Map<u64, u8>> = Vec.with_capacity(n_shards)
     for _ in 0..n_shards {
         shard_import_list.push([])
         shard_import_is_move.push(Map.new())
+        shard_approved_list.push([])
+        shard_approved_map.push(Map.new())
     }
 
     if opt_level >= 2 {
-        // 6a. MoveInline FIRST — bottom-up over SCC DAG!
+        // 6a. MoveInline FIRST — bottom-up over SCC DAG with machine-cost pressure guards!
         for sid in 0..sccs.len() {
             let mems = sccs[sid]
             if mems.len() != 1 {
@@ -2013,30 +2106,92 @@ priv fn lto_thin_compile_to_units(
             if !pinfo.live || pinfo.is_cold || pinfo.scc_id == cinfo.scc_id {
                 continue
             }
-            let c_sz = eff_size[ci]
-            if c_sz > 400 {
+            // Do not MoveInline into a cross-shard specialization template (e.g. brotli.decode_fast_loop):
+            // doing so would mark `no_clone_export[pi] = true` and block §6b from specializing it into
+            // its tiny wrappers (`decode_fast_utf8`/`ctx`/`uni`); §6c will pull its helpers cleanly!
+            let caller_is_spec_template = (pinfo.is_alwaysinline || pinfo.is_inlinehint)
+                && pinfo.cross_shard_calls > 0 && pinfo.distinct_callers <= 4 && has_tiny_wrapper_caller[pi]
+            if caller_is_spec_template {
                 continue
             }
-            // Stack safety cap: never move-inline an alloca-heavy callee or exceed 512 B cumulative into a recursive SCC!
-            if pinfo.in_recursive_scc && (eff_alloca[ci] > 256 || added_alloca[pi] + eff_alloca[ci] > 512) {
-                continue
-            }
-            // Accumulated caller size caps (Astra & Fable):
-            let orig_caller_sz = pinfo.inst_count.to_u64()
-            if orig_caller_sz > 3000 {
-                if move_added[pi] + c_sz > 400 || eff_size[pi] + c_sz > 16000 {
+            // Do not MoveInline a tiny specialization wrapper (e.g. alt_next_pair2_exact calling alwaysinline
+            // alt_next_pair) into its dispatcher caller: let the wrapper specialize cleanly into its own
+            // tight, low-spill loop instead of merging 3 sibling specializations into one bloated frame!
+            if cinfo.cost.is_tiny_wrapper && !pinfo.cost.is_tiny_wrapper {
+                let c_calls_spec_tmpl = for ei in 0..adj[ci].len() {
+                    let tinfo = fns[adj[ci][ei].to_u64()]
+                    if (tinfo.is_alwaysinline || tinfo.is_inlinehint) && tinfo.cost.eff_ops > 60 && tinfo.cost.eff_ops <= 1200 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if c_calls_spec_tmpl {
                     continue
                 }
-            } else {
-                if eff_size[pi] + c_sz > 2500 {
-                    continue
-                }
             }
-            // Re-locate the sole call site in caller (in case Phase 1.5 pre-optimized caller and renumbered insts).
             let dst_uid = pinfo.uid.to_u64()
             let src_uid = cinfo.uid.to_u64()
             let caller_m_ref = modules[dst_uid]
             let caller_f_ref = caller_m_ref.funcs[pinfo.fi.to_u64()]
+            let c_sz = eff_size[ci]
+            let c_cost = cinfo.cost
+            let p_cost = pinfo.cost
+            let init_caller_eff = p_cost.eff_ops.to_u64()
+
+            // G3b MoveInline profitability gate:
+            // - Tiny wrapper (caller <= 60 eff_ops, <= 2 calls, !loops) with callee <= 1200 ops, OR
+            // - callee <= 120 ops && hot_returning_calls <= 1, OR
+            // - callee has 0 hot returning calls && <= 250 ops && alloca_bytes <= 256.
+            // NEVER MoveInline >= 2 hot returning calls into a non-wrapper looped caller (bsqlite fill_range_buf2!).
+            let is_wrap_move = p_cost.is_tiny_wrapper && c_sz <= 1200
+            if !is_wrap_move {
+                if c_cost.hot_returning_calls >= 2 && init_caller_eff > 80 && caller_f_ref.has_loops {
+                    continue
+                }
+                let callee_has_loops = modules[src_uid].funcs[cinfo.fi.to_u64()].has_loops
+                if caller_f_ref.has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1 {
+                    continue
+                }
+                let ok_small_1 = c_sz <= 120 && c_cost.hot_returning_calls <= 1
+                let ok_zero_call = c_cost.hot_returning_calls == 0 && c_sz <= 250 && eff_alloca[ci] <= 256
+                if !ok_small_1 && !ok_zero_call {
+                    continue
+                }
+            }
+
+            // Stack safety cap: never move-inline an alloca-heavy callee or exceed 512 B cumulative into a recursive SCC!
+            if pinfo.in_recursive_scc && (eff_alloca[ci] > 256 || added_alloca[pi] + eff_alloca[ci] > 512) {
+                continue
+            }
+
+            // G3b tiered caller-growth cap for MoveInline:
+            let mv_leaf = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || cinfo.is_alwaysinline
+            if is_wrap_move {
+                if caller_total_added[pi] + c_sz > 1600 {
+                    continue
+                }
+            } else if init_caller_eff >= 6000 {
+                // Huge caller: 0-call leaves (<= 24 ops) ONLY, <= 2% growth!
+                let cap = opt_caller_growth_cap(init_caller_eff, false, false, true)
+                if c_cost.hot_returning_calls > 0 || c_sz > 24 || caller_total_added[pi] + c_sz > cap {
+                    continue
+                }
+            } else if init_caller_eff >= 2000 {
+                // Large caller: <= 8% growth, forbid hot returning calls!
+                let cap = opt_caller_growth_cap(init_caller_eff, false, false, true)
+                if c_cost.hot_returning_calls > 0 || caller_total_added[pi] + c_sz > cap {
+                    continue
+                }
+            } else {
+                let base_cap = opt_caller_growth_cap(init_caller_eff, false, false, mv_leaf)
+                let mv_cap: u64 = if init_caller_eff < 500 && base_cap < 250 { 250 } else { base_cap }
+                if caller_total_added[pi] + c_sz > mv_cap {
+                    continue
+                }
+            }
+
+            // Re-locate the sole call site in caller (in case Phase 1.5 pre-optimized caller and renumbered insts).
             let cur_call_idx: u64 = INVALID_ID.to_u64()
             let cur_call_cnt: u32 = 0
             for idx in 0..caller_f_ref.ops.len() {
@@ -2055,8 +2210,12 @@ priv fn lto_thin_compile_to_units(
             if cur_call_cnt != 1 || cur_call_idx >= caller_f_ref.ops.len() {
                 continue
             }
-            if lto_block_is_cold(caller_f_ref, caller_f_ref.inst_block[cur_call_idx].to_u64()) {
-                continue
+            let caller_cold = fn_cold_blks[pi]
+            let cbi = caller_f_ref.inst_block[cur_call_idx].to_u64()
+            if cbi < caller_cold.len() && caller_cold[cbi] {
+                if !(c_sz <= 6 && c_cost.is_pure_leaf) {
+                    continue
+                }
             }
             if !lto_callsite_abi_compatible(
                 caller_m_ref,
@@ -2090,6 +2249,10 @@ priv fn lto_thin_compile_to_units(
             eff_alloca[pi] += eff_alloca[ci]
             added_alloca[pi] += eff_alloca[ci]
             move_added[pi] += c_sz
+            caller_total_added[pi] += c_sz
+            if is_wrap_move {
+                caller_specialized[pi] = true
+            }
             if c_sz > 65 {
                 no_clone_export[pi] = true
             }
@@ -2099,6 +2262,22 @@ priv fn lto_thin_compile_to_units(
                 move_children[pi].push(move_children[ci][k])
             }
             stats.planned_move_inlines += 1
+
+            // Record binding MoveInline edge for (caller_gfn, c_gfn) and transitive move_children!
+            let ek_main: u8 = if is_wrap_move && c_sz > 250 { LTO_EDGE_SPECIALIZE } else { LTO_EDGE_MOVE }
+            let mkey = (caller_gfn.to_u64() << 32) | c_gfn.to_u64()
+            if !shard_approved_map[dst_uid].contains(mkey) {
+                shard_approved_list[dst_uid].push((caller_gfn, c_gfn, ek_main))
+                shard_approved_map[dst_uid].insert(mkey, ek_main)
+            }
+            for k in 0..move_children[ci].len() {
+                let kid = move_children[ci][k]
+                let kkey = (caller_gfn.to_u64() << 32) | kid.to_u64()
+                if !shard_approved_map[dst_uid].contains(kkey) {
+                    shard_approved_list[dst_uid].push((caller_gfn, kid, LTO_EDGE_MOVE))
+                    shard_approved_map[dst_uid].insert(kkey, LTO_EDGE_MOVE)
+                }
+            }
 
             if src_uid == dst_uid {
                 same_shard_move[ci] = 1
@@ -2122,11 +2301,10 @@ priv fn lto_thin_compile_to_units(
             }
         }
 
-        // 6b. CloneInline SECOND — small multi-caller cross-shard helpers with ~15% growth budget.
-        let pct_budget = (total_live_insts * 15) / 100
+        // 6b. CloneInline + Bounded Specialization Tier — 8% global growth budget, tiered caller caps!
+        let pct_budget = (total_live_eff_ops * 8) / 100
         let clone_budget: u64 = if pct_budget > 2000 { pct_budget } else { 2000 }
         let clone_used: u64 = 0
-        let caller_clone_added = Vec.filled<u64>(num_gfns, 0)
 
         let cand_edges: Vec<LtoCallEdge> = []
         for caller_gid in 0..num_gfns {
@@ -2137,6 +2315,9 @@ priv fn lto_thin_compile_to_units(
             let dst_uid = pinfo.uid.to_u64()
             let dst_m = modules[dst_uid]
             let pf = dst_m.funcs[pinfo.fi.to_u64()]
+            let p_cost = pinfo.cost
+            let init_caller_eff = p_cost.eff_ops.to_u64()
+            let caller_cold_blks = fn_cold_blks[caller_gid]
             let nsigs = dst_m.sigs.len()
             for idx in 0..pf.ops.len() {
                 let op = pf.ops[idx]
@@ -2165,28 +2346,59 @@ priv fn lto_thin_compile_to_units(
                 if pinfo.scc_id == cinfo.scc_id {
                     continue
                 }
-                let site_cold = lto_block_is_cold(pf, pf.inst_block[idx].to_u64())
-                if site_cold && !cinfo.is_alwaysinline {
-                    continue
-                }
-                let c_sz = cinfo.inst_count.to_u64()
-                if c_sz > 65 {
+                let c_cost = cinfo.cost
+                let c_sz = c_cost.eff_ops.to_u64()
+                let blk_i = pf.inst_block[idx].to_u64()
+                let site_cold = blk_i < caller_cold_blks.len() && caller_cold_blks[blk_i]
+                // G3a: NEVER inline into cold blocks unless callee is <= 6 pure 0-call leaf!
+                if site_cold && !(c_sz <= 6 && c_cost.is_pure_leaf) {
                     continue
                 }
                 if pinfo.in_recursive_scc && cinfo.alloca_bytes > 256 {
                     continue
                 }
-                // Classify tier (prevent multi-call cleanup dispatchers from cloning everywhere):
-                // 0 = tiny leaf <= 25, 1 = alwaysinline <= 65 (<= 2 noncold calls),
-                // 2 = small leaf <= 45 OR fast-path/1-slow-call <= 35,
-                // 3 = moderate <= 65 (<= 1 noncold call, loop caller)
-                let tier: u8 = if c_sz <= 25 && cinfo.is_leaf {
+
+                let (has_const_arg, has_const_br_arg, has_slot_arg) = opt_callsite_signals(pf, idx, c_cost.const_param_branch_mask)
+
+                // G3c: Bounded tiny-wrapper specialization tier (constant args or local enum/struct SlotAddr)!
+                let is_spec = p_cost.is_tiny_wrapper
+                    && (cinfo.is_alwaysinline || cinfo.is_inlinehint)
+                    && c_sz <= 1200
+                    && cinfo.distinct_callers <= 4
+                    && (has_const_arg || has_slot_arg)
+
+                let cf_has_loops = modules[cinfo.uid.to_u64()].funcs[cinfo.fi.to_u64()].has_loops
+                let is_tiny_always_fast = cinfo.is_alwaysinline && c_sz <= 16 && c_cost.hot_returning_calls <= 1
+                // Tier classification (0 = specialization or tiny 0-call/TLS/alwaysinline leaf,
+                // 1 = alwaysinline <= 140, 2 = small 0-call leaf / 2-call wrapper / fast-path-tail helper,
+                // 3 = loop-hot <= 85):
+                let tier: u8 = if is_spec {
                     0
-                } else if cinfo.is_alwaysinline && c_sz <= 65 && cinfo.noncold_calls <= 2 {
+                } else if (c_cost.hot_returning_calls == 0 && c_sz <= 24)
+                    || c_cost.is_tiny_tls_accessor
+                    || is_tiny_always_fast
+                {
+                    0
+                } else if cinfo.is_alwaysinline && (
+                    (c_sz <= 140 && c_cost.hot_returning_calls == 0)
+                    || (c_sz <= 260 && c_cost.hot_returning_calls == 0 && cinfo.distinct_callers <= 4 && (c_cost.has_sret || pf.has_loops))
+                    || (c_sz <= 60 && c_cost.hot_returning_calls <= 2)
+                    || (c_sz <= 140 && c_cost.non_tail_hot_calls <= 1 && c_cost.hot_returning_calls <= 2)
+                ) {
                     1
-                } else if (cinfo.is_leaf && c_sz <= 45) || (cinfo.noncold_calls <= 1 && c_sz <= 35) {
+                } else if pf.has_loops && cf_has_loops && c_cost.hot_returning_calls >= 1
+                    && !(cinfo.is_inlinehint && c_cost.has_sret && c_cost.hot_returning_calls == 1 && c_sz <= 65)
+                {
+                    // Never CloneInline a looped, call-bearing inner kernel (e.g. match_fwd_direct_wide)
+                    // into another looped outer function (drags tight loop into high-spill outer frame!).
+                    255
+                } else if (c_cost.hot_returning_calls == 0 && c_sz <= (if pf.has_loops { 115 } else { 65 }))
+                    || (c_cost.hot_returning_calls <= 1 && c_sz <= 40)
+                    || (c_cost.hot_returning_calls == 2 && c_sz <= 35)
+                    || (c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3 && c_sz <= (if pf.has_loops { 110 } else { 65 }))
+                {
                     2
-                } else if pf.has_loops && cinfo.noncold_calls <= 1 {
+                } else if pf.has_loops && c_cost.hot_returning_calls <= 1 && c_sz <= 85 {
                     3
                 } else {
                     255
@@ -2194,21 +2406,37 @@ priv fn lto_thin_compile_to_units(
                 if tier == 255 {
                     continue
                 }
+                // Enforce caller-size call-pressure rules early.
+                if !is_spec {
+                    if init_caller_eff >= 6000 && !((c_cost.hot_returning_calls == 0 && c_sz <= 24) || is_tiny_always_fast) {
+                        continue
+                    }
+                    if init_caller_eff >= 2000 && c_cost.hot_returning_calls > 0 && !is_tiny_always_fast && !c_cost.is_tiny_tls_accessor {
+                        continue
+                    }
+                }
+                let sc = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, pf.has_loops, cinfo.is_alwaysinline)
                 cand_edges.push(LtoCallEdge {
                     caller_gfn: caller_gid.to_u32(),
                     callee_gfn: c_gfn,
                     inst_idx: idx.to_u32(),
                     call_is_cold: site_cold,
+                    is_spec: is_spec,
                     tier: tier,
+                    score: sc,
                 })
             }
         }
 
-        // Deterministic priority sort: lowest tier first, then caller_gfn, then inst_idx.
+        // Deterministic priority sort: lowest tier first, then highest score, then caller_gfn, then inst_idx.
         cand_edges.sort_by { a, b =>
             if a.tier < b.tier {
                 .Less
             } else if a.tier > b.tier {
+                .Greater
+            } else if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
                 .Greater
             } else if a.caller_gfn < b.caller_gfn {
                 .Less
@@ -2229,27 +2457,20 @@ priv fn lto_thin_compile_to_units(
             let ci = e.callee_gfn.to_u64()
             let pinfo = fns[pi]
             let cinfo = fns[ci]
-            let c_sz = cinfo.inst_count.to_u64()
+            let c_sz = cinfo.cost.eff_ops.to_u64()
+            let init_caller_eff = pinfo.cost.eff_ops.to_u64()
 
-            let max_caller: u64 = if e.tier == 0 {
-                18000
-            } else if e.tier == 1 {
-                12000
-            } else if e.tier == 2 {
-                6000
-            } else {
-                4000
-            }
-            let max_per_caller_growth: u64 = if e.tier <= 1 { 4800 } else { 2400 }
-
-            if eff_size[pi] >= max_caller || caller_clone_added[pi] + c_sz > max_per_caller_growth {
+            let g_cost = opt_inline_growth_cost(cinfo.cost, cinfo.is_alwaysinline)
+            let is_leaf_or_always = cinfo.cost.hot_returning_calls == 0 || cinfo.cost.is_tiny_tls_accessor || cinfo.is_alwaysinline
+            let growth_cap = opt_caller_growth_cap(init_caller_eff, pinfo.cost.is_tiny_wrapper, e.is_spec || caller_specialized[pi], is_leaf_or_always)
+            if caller_total_added[pi] + g_cost > growth_cap {
                 continue
             }
             if pinfo.in_recursive_scc && (cinfo.alloca_bytes > 256 || added_alloca[pi] + cinfo.alloca_bytes > 512) {
                 continue
             }
-            // Tiny leaf / alwaysinline helpers still respect global clone budget (with tiny <= 20 prioritized first).
-            if clone_used + c_sz > clone_budget {
+            // Respect 8% global clone budget (tiny-wrapper specialization is already bounded by <= 4 callers).
+            if !e.is_spec && clone_used + g_cost > clone_budget {
                 continue
             }
 
@@ -2268,48 +2489,118 @@ priv fn lto_thin_compile_to_units(
                 continue
             }
 
-            clone_used += c_sz
+            // Track ordinary CloneInline budget separately from bounded tiny-wrapper specialization
+            // so 2 large specialization templates never starve normal CloneInline edges out of the floor!
+            if !e.is_spec {
+                clone_used += g_cost
+            }
             eff_size[pi] += c_sz
             eff_alloca[pi] += cinfo.alloca_bytes
             added_alloca[pi] += cinfo.alloca_bytes
-            caller_clone_added[pi] += c_sz
+            caller_total_added[pi] += g_cost
+            if e.is_spec {
+                caller_specialized[pi] = true
+                if c_sz > 65 {
+                    no_clone_export[pi] = true
+                }
+            }
             stats.planned_clone_inlines += 1
 
+            let ek: u8 = if e.is_spec { LTO_EDGE_SPECIALIZE } else { LTO_EDGE_CLONE }
+            let ekey = (e.caller_gfn.to_u64() << 32) | e.callee_gfn.to_u64()
+            if !shard_approved_map[dst_uid].contains(ekey) {
+                shard_approved_list[dst_uid].push((e.caller_gfn, e.callee_gfn, ek))
+                shard_approved_map[dst_uid].insert(ekey, ek)
+            }
             if !shard_import_is_move[dst_uid].contains(e.callee_gfn) {
                 shard_import_list[dst_uid].push(e.callee_gfn)
                 shard_import_is_move[dst_uid].insert(e.callee_gfn, false)
             }
         }
 
-        // 6c. 1-hop transitive tiny-leaf closure: if an imported callee C calls a tiny leaf L
-        // (e.g. tls_get, item_align, reg5, Eq_for_Op), also import L into dst_uid so Round 2
-        // inlines L right after C is spliced into the caller!
+        // 6c. Bound 1-hop transitive closure:
+        // For each approved edge `(caller_gfn, C) -> ek`, also import & approve for `caller_gfn` ONLY:
+        // - tiny 0-call leaves (<= 24 eff_ops) called by C, OR
+        // - for specialized wrappers (`ek == LTO_EDGE_SPECIALIZE`): `alwaysinline` (or 0-call `inlinehint`)
+        //   helpers (<= 220 eff_ops, <= 2 hot calls) called by C (e.g. brotli peek_bp/hlit_pool_bp/copy_match_fast!), OR
+        // - for `alwaysinline` C: `alwaysinline` sret leaves (<= 40 eff_ops, 0 hot calls, e.g. wrapping_sub in stop_at_32!).
         for dst_uid in 0..n_shards {
-            let base_len = shard_import_list[dst_uid].len()
-            for k in 0..base_len {
-                let c_gfn = shard_import_list[dst_uid][k]
+            let base_edges = shard_approved_list[dst_uid].len()
+            for k in 0..base_edges {
+                let (caller_gfn, c_gfn, ek) = shard_approved_list[dst_uid][k]
+                let cinfo = fns[c_gfn.to_u64()]
+                let c_uid = cinfo.uid.to_u64()
+                let cm_ref = modules[c_uid]
+                let cf_ref = cm_ref.funcs[cinfo.fi.to_u64()]
+                let pinfo = fns[caller_gfn.to_u64()]
+                let caller_large_or_huge = pinfo.cost.eff_ops >= 2000
                 let edges = adj[c_gfn.to_u64()]
                 for ei in 0..edges.len() {
                     let l_gfn = edges[ei]
                     let li = l_gfn.to_u64()
                     let linfo = fns[li]
-                    if !linfo.live || linfo.uid.to_u64() == dst_uid {
+                    if !linfo.live || linfo.scc_id == pinfo.scc_id {
                         continue
                     }
                     if linfo.is_weak || linfo.is_cold || linfo.is_noinline || linfo.is_vararg || linfo.has_frame_addr {
                         continue
                     }
-                    if !linfo.is_leaf || linfo.inst_count > 25 || no_clone_export[li] || linfo.in_recursive_scc {
+                    if no_clone_export[li] || linfo.in_recursive_scc {
                         continue
                     }
-                    if shard_import_is_move[dst_uid].contains(l_gfn) {
+                    let l_cost = linfo.cost
+                    let l_sz = l_cost.eff_ops.to_u64()
+                    let ok_tiny = (l_cost.hot_returning_calls == 0 && l_sz <= 24) || (!caller_large_or_huge && l_cost.is_tiny_tls_accessor)
+                    let ok_spec_helper = (ek == LTO_EDGE_SPECIALIZE || ek == LTO_EDGE_MOVE) && !caller_large_or_huge && (
+                        (l_cost.hot_returning_calls == 0 && l_sz <= 65)
+                        || (l_cost.non_tail_hot_calls == 0 && l_cost.hot_returning_calls <= 3 && l_sz <= 65)
+                        || (linfo.is_alwaysinline && l_sz <= (if ek == LTO_EDGE_SPECIALIZE { 320 } else { 220 }) && l_cost.hot_returning_calls <= 2)
+                        || (linfo.is_inlinehint && l_sz <= 120 && l_cost.hot_returning_calls <= 1)
+                    )
+                    let ok_sret_leaf = l_cost.has_sret && l_cost.hot_returning_calls == 0 && l_sz <= 45
+                    if !ok_tiny && !ok_spec_helper && !ok_sret_leaf {
                         continue
                     }
-                    if !lto_can_import_callee(modules.view_of(), fns.view_of(), priv_fn_maps.view_of(), priv_glob_maps.view_of(), l_gfn, dst_uid) {
+                    // Verify ABI compatibility on all actual callsites from `C` to `L` before approving!
+                    let l_uid = linfo.uid.to_u64()
+                    let lm_ref = modules[l_uid]
+                    let lf_ref = lm_ref.funcs[linfo.fi.to_u64()]
+                    let found_call = false
+                    let abi_ok = true
+                    let c_nsigs = cm_ref.sigs.len()
+                    for cidx_i in 0..cf_ref.ops.len() {
+                        let cop = cf_ref.ops[cidx_i]
+                        if cop == Op.Call || cop == Op.TailCall {
+                            let csid = cf_ref.arg0[cidx_i].to_u64()
+                            if csid < c_nsigs {
+                                let ctgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, c_uid, cm_ref.sigs[csid].name)
+                                if ctgt == l_gfn {
+                                    found_call = true
+                                    if !lto_callsite_abi_compatible(cm_ref, cf_ref, cidx_i, lm_ref, lf_ref) {
+                                        abi_ok = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !found_call || !abi_ok {
                         continue
                     }
-                    shard_import_list[dst_uid].push(l_gfn)
-                    shard_import_is_move[dst_uid].insert(l_gfn, false)
+                    if l_uid != dst_uid {
+                        if !lto_can_import_callee(modules.view_of(), fns.view_of(), priv_fn_maps.view_of(), priv_glob_maps.view_of(), l_gfn, dst_uid) {
+                            continue
+                        }
+                        if !shard_import_is_move[dst_uid].contains(l_gfn) {
+                            shard_import_list[dst_uid].push(l_gfn)
+                            shard_import_is_move[dst_uid].insert(l_gfn, false)
+                        }
+                    }
+                    let lkey = (caller_gfn.to_u64() << 32) | l_gfn.to_u64()
+                    if !shard_approved_map[dst_uid].contains(lkey) {
+                        shard_approved_list[dst_uid].push((caller_gfn, l_gfn, LTO_EDGE_CLONE))
+                        shard_approved_map[dst_uid].insert(lkey, LTO_EDGE_CLONE)
+                    }
                 }
             }
         }
@@ -2482,6 +2773,7 @@ priv fn lto_thin_compile_to_units(
         let no_clone_flags: Vec<u8> = []
         let rec_flags: Vec<u8> = []
         let kept_names: Set<str> = Set.new()
+        let gfn_to_local_fi: Map<u32, u32> = Map.new()
         let live_insts: u64 = 0
 
         for fi in 0..m.funcs.len() {
@@ -2502,6 +2794,8 @@ priv fn lto_thin_compile_to_units(
             }
             live_insts += f.ops.len()
             let _ = kept_names.insert(mach_mangle_name(f.name))
+            let local_fi = kept_funcs.len().to_u32()
+            gfn_to_local_fi.insert(gid, local_fi)
             kept_funcs.push(move f)
             preopt_flags.push(if fns[gi_u].preoptimized { 1 } else { 0 })
             move_flags.push(same_shard_move[gi_u])
@@ -2531,6 +2825,9 @@ priv fn lto_thin_compile_to_units(
                 continue
             }
             let _ = kept_names.insert(move bm)
+            let callee_gfn = b.callee_gfn
+            let local_fi = m.funcs.len().to_u32()
+            gfn_to_local_fi.insert(callee_gfn, local_fi)
             lto_inject_bundle(
                 mut m,
                 move b,
@@ -2541,6 +2838,19 @@ priv fn lto_thin_compile_to_units(
                 mut no_clone_flags,
                 mut rec_flags,
             )
+        }
+
+        // Translate global approved `(caller_gfn, callee_gfn) -> edge_kind` into local `(caller_fi << 32) | callee_fi`.
+        let local_approved_edges: Map<u64, u8> = Map.new()
+        let app_list = shard_approved_list[uid]
+        for ai in 0..app_list.len() {
+            let (cg, dg, ek) = app_list[ai]
+            if gfn_to_local_fi.lookup(cg) is .Some(l_caller) {
+                if gfn_to_local_fi.lookup(dg) is .Some(l_callee) {
+                    let lkey = (l_caller.to_u64() << 32) | l_callee.to_u64()
+                    local_approved_edges.insert(lkey, ek)
+                }
+            }
         }
 
         let p_str = if uid < paths.len() { paths[uid].clone() } else { "shard_${uid}.ll" }
@@ -2556,6 +2866,7 @@ priv fn lto_thin_compile_to_units(
             imported_flags: imp_flags,
             no_clone_flags: no_clone_flags,
             rec_flags: rec_flags,
+            approved_edges: local_approved_edges,
             out_unit: .None,
             out_inlines: 0,
             out_err: "",
