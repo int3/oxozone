@@ -2052,6 +2052,13 @@ priv struct PendingPhi {
     entries: Vec<PendingPhiEntry>
 }
 
+priv const PENDING_REF_BASE: u32 = 0xf000_0000
+
+priv struct PendingRef {
+    name: str
+    leaf_idx: u32
+}
+
 priv struct FuncCtx {
     f: Func
     func_idx: u32
@@ -2066,6 +2073,7 @@ priv struct FuncCtx {
     val_region: Map<u32, u16>      // InstId -> RegionId for pointers
     sym_map: Map<str, u32>         // sym name -> index in f.sym_names
     pending_phis: Vec<PendingPhi>
+    pending_refs: Vec<PendingRef>
 }
 
 priv fn fctx_new(name: str, func_idx: u32, sig_id: u32, hdr: FnHeader, has_prologue: bool) -> FuncCtx {
@@ -2089,6 +2097,7 @@ priv fn fctx_new(name: str, func_idx: u32, sig_id: u32, hdr: FnHeader, has_prolo
         val_region: Map.new()
         sym_map: Map.new()
         pending_phis: []
+        pending_refs: []
     }
 }
 
@@ -2319,7 +2328,23 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         if fc.vals.lookup(name) is .Some(v) {
             return val_clone(v)
         }
-        fail err_at(p, "undefined SSA value %${name}")
+        // Forward reference to an SSA value defined in a textually later dominating block
+        if !is_aggregate_ty(p, tid) {
+            let pid = PENDING_REF_BASE + fc.pending_refs.len().to_u32()
+            fc.pending_refs.push(PendingRef { name: name, leaf_idx: 0 })
+            return ValRep.Scalar(pid)
+        }
+        let leaves: Vec<ScalarLeaf> = []
+        if flatten_leaves(p, tid, 0, 8, mut leaves) {
+            let tup: Vec<u32> = []
+            for li in 0..leaves.len() {
+                let pid = PENDING_REF_BASE + fc.pending_refs.len().to_u32()
+                fc.pending_refs.push(PendingRef { name: name.clone(), leaf_idx: li.to_u32() })
+                tup.push(pid)
+            }
+            return ValRep.Tuple(tup)
+        }
+        fail err_at(p, "undefined large-aggregate SSA value %${name}")
     }
     // Global symbol `@sym`
     if c == 64 {
@@ -2926,6 +2951,19 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
     if is_tls_intr && !tls_sym_name.is_empty() {
         let sym_id = fctx_intern_sym(mut fc, tls_sym_name)
         let inst = func_emit(mut fc.f, blk, Op.TlsAddr, Ty.Ptr, sym_id, INVALID_ID)
+        parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
+        }
+        return
+    }
+
+    // Special-case @llvm.fptoui.sat.{i32,i64}.* and @llvm.fptosi.sat.{i32,i64}.* -> Op.FPToUI / Op.FPToSI
+    // (AArch64 FCVTZU / FCVTZS natively saturate out-of-range values and map NaN -> 0 for 32/64-bit ints)
+    if is_direct && arg_insts.len() == 1 && (callee_name.starts_with("llvm.fptoui.sat.i32.") || callee_name.starts_with("llvm.fptoui.sat.i64.") || callee_name.starts_with("llvm.fptosi.sat.i32.") || callee_name.starts_with("llvm.fptosi.sat.i64.")) {
+        let fop = if callee_name.starts_with("llvm.fptoui.sat.") { Op.FPToUI } else { Op.FPToSI }
+        let rty = llvm_ty_to_ozo(p, ret_tid)
+        let inst = func_emit(mut fc.f, blk, fop, rty, arg_insts[0], INVALID_ID)
         parse_trailing_meta(mut p, mut fc, inst, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
             fc.vals.insert(lhs.clone(), ValRep.Scalar(inst))
@@ -4314,6 +4352,164 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     fail err_at(p, "unsupported LLVM instruction `${op_txt}`")
 }
 
+priv fn patch_sentinel_id(id: u32, resolved: [u32]) -> u32 {
+    if id >= PENDING_REF_BASE && id != INVALID_ID {
+        let idx = (id - PENDING_REF_BASE).to_u64()
+        if idx < resolved.len() { resolved[idx] } else { id }
+    } else {
+        id
+    }
+}
+
+/// Resolve all forward-referenced SSA operands from non-dominator-ordered blocks.
+priv fn resolve_forward_refs(p: Parser, mut fc: FuncCtx) fails { ParseError } {
+    if fc.pending_refs.is_empty() {
+        return
+    }
+    let nrefs = fc.pending_refs.len()
+    let raw_resolved: Vec<u32> = Vec.with_capacity(nrefs)
+    for ri in 0..nrefs {
+        let pref = fc.pending_refs[ri]
+        let .Some(v) = fc.vals.lookup(pref.name) else {
+            fail err_at(p, "undefined SSA value %${pref.name}")
+        }
+        let target_id: u32 = match v {
+            ValRep.Scalar(id) => id
+            ValRep.Tuple(xs) => {
+                let li = pref.leaf_idx.to_u64()
+                if li < xs.len() { xs[li] } else { INVALID_ID }
+            }
+            ValRep.Slot(_, _) => INVALID_ID
+        }
+        if target_id == INVALID_ID {
+            fail err_at(p, "failed to resolve forward SSA value %${pref.name}")
+        }
+        raw_resolved.push(target_id)
+    }
+
+    // Follow any chained forward aliases (e.g. freeze/extractvalue of another forward ref)
+    let resolved: Vec<u32> = Vec.with_capacity(nrefs)
+    for ri in 0..nrefs {
+        let cur = raw_resolved[ri]
+        let hops: u32 = 0
+        while cur >= PENDING_REF_BASE && cur != INVALID_ID && hops < 32 {
+            let idx = (cur - PENDING_REF_BASE).to_u64()
+            if idx >= nrefs {
+                break
+            }
+            cur = raw_resolved[idx]
+            hops += 1
+        }
+        if cur >= PENDING_REF_BASE || cur == INVALID_ID {
+            let nm = fc.pending_refs[ri].name
+            fail err_at(p, "cyclic or unresolved forward SSA value %${nm}")
+        }
+        resolved.push(cur)
+    }
+
+    // Patch any ValRep entries in fc.vals that held sentinels (so resolve_phis sees real InstIds)
+    let keys = fc.vals.keys_view()
+    let patch_keys: Vec<str> = []
+    let patch_vals: Vec<ValRep> = []
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        if fc.vals.lookup(k) is .Some(v) {
+            match v {
+                ValRep.Scalar(id) => {
+                    if id >= PENDING_REF_BASE && id != INVALID_ID {
+                        patch_keys.push(k.clone())
+                        patch_vals.push(ValRep.Scalar(patch_sentinel_id(id, resolved.view_of())))
+                    }
+                }
+                ValRep.Tuple(xs) => {
+                    let any = false
+                    for xi in 0..xs.len() {
+                        if xs[xi] >= PENDING_REF_BASE && xs[xi] != INVALID_ID {
+                            any = true
+                        }
+                    }
+                    if any {
+                        let fixed: Vec<u32> = Vec.with_capacity(xs.len())
+                        for xi in 0..xs.len() {
+                            fixed.push(patch_sentinel_id(xs[xi], resolved.view_of()))
+                        }
+                        patch_keys.push(k.clone())
+                        patch_vals.push(ValRep.Tuple(fixed))
+                    }
+                }
+                ValRep.Slot(_, _) => {}
+            }
+        }
+    }
+    for pi in 0..patch_keys.len() {
+        fc.vals.insert(patch_keys[pi].clone(), val_clone(patch_vals[pi]))
+    }
+
+    // Patch ONLY true InstId operand positions per opcode (never Const/Slot/Block/Sig/Pred indices)
+    let n = fc.f.ops.len()
+    for i in 0..n {
+        let op = fc.f.ops[i]
+        match op {
+            Op.Add | Op.Sub | Op.Mul | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.ICmp | Op.FCmp | Op.PtrAdd | Op.AtomicRmw | Op.VExtract | Op.Store | Op.VShuffle => {
+                fc.f.arg0[i] = patch_sentinel_id(fc.f.arg0[i], resolved.view_of())
+                fc.f.arg1[i] = patch_sentinel_id(fc.f.arg1[i], resolved.view_of())
+            }
+            Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load | Op.ExtractResult | Op.CondBr | Op.Switch => {
+                fc.f.arg0[i] = patch_sentinel_id(fc.f.arg0[i], resolved.view_of())
+            }
+            Op.Select => {
+                fc.f.arg0[i] = patch_sentinel_id(fc.f.arg0[i], resolved.view_of())
+                fc.f.arg1[i] = patch_sentinel_id(fc.f.arg1[i], resolved.view_of())
+                fc.f.aux[i] = patch_sentinel_id(fc.f.aux[i], resolved.view_of())
+            }
+            Op.CmpXchg | Op.VInsert => {
+                fc.f.arg0[i] = patch_sentinel_id(fc.f.arg0[i], resolved.view_of())
+                fc.f.arg1[i] = patch_sentinel_id(fc.f.arg1[i], resolved.view_of())
+                let ax = fc.f.aux[i]
+                if ax != INVALID_ID && ax.to_u64() < fc.f.aux_pool.len() {
+                    fc.f.aux_pool[ax.to_u64()] = patch_sentinel_id(fc.f.aux_pool[ax.to_u64()], resolved.view_of())
+                }
+            }
+            Op.Intr | Op.Call | Op.TailCall => {
+                let cnt = fc.f.arg1[i]
+                let ax = fc.f.aux[i]
+                if cnt > 0 && ax != INVALID_ID {
+                    for k in 0..cnt.to_u64() {
+                        let pidx = ax.to_u64() + k
+                        fc.f.aux_pool[pidx] = patch_sentinel_id(fc.f.aux_pool[pidx], resolved.view_of())
+                    }
+                }
+            }
+            Op.IndirectCall => {
+                fc.f.arg0[i] = patch_sentinel_id(fc.f.arg0[i], resolved.view_of())
+                let cnt = fc.f.arg1[i]
+                let ax = fc.f.aux[i]
+                if ax != INVALID_ID {
+                    for k in 0..cnt.to_u64() {
+                        let pidx = ax.to_u64() + 1 + k
+                        fc.f.aux_pool[pidx] = patch_sentinel_id(fc.f.aux_pool[pidx], resolved.view_of())
+                    }
+                }
+            }
+            Op.Ret => {
+                let a0 = fc.f.arg0[i]
+                let a1 = fc.f.arg1[i]
+                if a0 != INVALID_ID {
+                    if a1 == INVALID_ID || a1 == 1 {
+                        fc.f.arg0[i] = patch_sentinel_id(a0, resolved.view_of())
+                    } else if a1 > 1 {
+                        for k in 0..a1.to_u64() {
+                            let pidx = a0.to_u64() + k
+                            fc.f.aux_pool[pidx] = patch_sentinel_id(fc.f.aux_pool[pidx], resolved.view_of())
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Resolve all pending Phi incoming operands after all blocks in the function are parsed.
 /// Block 0 holds Op.Param instructions (and Br 1); Block 1 holds hoisted phi constants (and Br 2).
 priv fn resolve_phis(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
@@ -4481,6 +4677,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
         }
         parse_inst(mut p, mut fc)?
     }
+
+    // Resolve forward SSA references (non-dominator-ordered blocks) BEFORE resolving Phis
+    resolve_forward_refs(p, mut fc)?
 
     // Patch all pending Phi nodes (and finalize prologue block if present)
     resolve_phis(mut p, mut fc)?
