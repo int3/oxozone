@@ -48,6 +48,6 @@ python3 bench/bench.py --oxozone ./oxozone --include-selfhost --runs 3
 
 ## Docs & Records
 
-- [Architecture & IR Specification](docs/spec.md)
+- [Architecture & IR Specification](docs/spec.md) · [Linking, ThinLTO & Pre-BIR Spec](docs/linking-lto-spec.md)
 - [Chronological Rung Record & Lessons](notes/README.md) · [Wave A–C Report](notes/rung3-report.md) · [Wave D Report](notes/rung4-report.md)
 - [Append-Only Benchmark Ledger](runs/index.jsonl)
