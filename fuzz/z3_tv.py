@@ -34,6 +34,7 @@ TY_BITS: Dict[str, int] = {
     "i32": 32,
     "i64": 64,
     "ptr": 64,
+    "v128": 128,
 }
 
 TY_BYTES: Dict[str, int] = {
@@ -43,6 +44,7 @@ TY_BYTES: Dict[str, int] = {
     "i32": 4,
     "i64": 8,
     "ptr": 8,
+    "v128": 16,
 }
 
 
@@ -57,7 +59,7 @@ class Slot:
 @dataclasses.dataclass
 class Inst:
     vid: Optional[int]          # None for void instructions
-    ty: str                     # "void", "bool", "i8", "i16", "i32", "i64", "ptr", ...
+    ty: str                     # "void", "bool", "i8", "i16", "i32", "i64", "ptr", "v128", ...
     op: str                     # e.g. "add", "icmp", "intr", "load", "cond_br", ...
     subop: Optional[str] = None # e.g. icmp pred ("slt") or intr name ("uadd_ovf")
     args: List[int] = dataclasses.field(default_factory=list)   # SSA vid operands
@@ -70,6 +72,12 @@ class Inst:
     targets: List[int] = dataclasses.field(default_factory=list)
     phi_in: List[Tuple[int, int]] = dataclasses.field(default_factory=list)  # [(blk, vid)]
     switch_cases: List[Tuple[int, int]] = dataclasses.field(default_factory=list)  # [(val, blk)]
+    vconst_words: Optional[List[int]] = None
+    vconst_lanes: Optional[int] = None
+    aux: Optional[int] = None
+    elem_bits: Optional[int] = None
+    shuf_mask: Optional[List[Optional[int]]] = None
+    is_v128_f32: bool = False
     raw: str = ""
 
 
@@ -92,6 +100,7 @@ class FuncIR:
     blocks: Dict[int, Block]
     inst_by_vid: Dict[int, Inst]
     raw_text: str
+    loop_last_defs: Dict[int, Tuple[str, List[Tuple[int, int]]]] = dataclasses.field(default_factory=dict)
 
 
 FUNC_HDR_RE = re.compile(
@@ -120,20 +129,25 @@ def parse_ret_tys(ret_str: Optional[str]) -> List[str]:
 
 
 def parse_inst_rhs(vid: Optional[int], ty: str, rhs: str) -> Inst:
-    rhs = rhs.strip()
+    orig_rhs = rhs.strip()
+    rhs = orig_rhs
+    is_v128_f32 = False
+    if rhs.endswith(" f32"):
+        is_v128_f32 = True
+        rhs = rhs[:-4].strip()
     if rhs == "unreachable":
-        return Inst(vid=vid, ty=ty, op="unreachable", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="unreachable", raw=orig_rhs)
     if rhs == "ret":
-        return Inst(vid=vid, ty=ty, op="ret", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="ret", raw=orig_rhs)
     if rhs.startswith("ret "):
         rest = rhs[4:].strip()
         vids = [int(m) for m in VID_RE.findall(rest)]
-        return Inst(vid=vid, ty=ty, op="ret", args=vids, raw=rhs)
+        return Inst(vid=vid, ty=ty, op="ret", args=vids, raw=orig_rhs)
     if rhs.startswith("br "):
         m = re.match(r"^br\s+bb(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse br: {rhs}")
-        return Inst(vid=vid, ty=ty, op="br", targets=[int(m.group(1))], raw=rhs)
+        return Inst(vid=vid, ty=ty, op="br", targets=[int(m.group(1))], raw=orig_rhs)
     if rhs.startswith("cond_br "):
         m = re.match(r"^cond_br\s+%v(\d+),\s+bb(\d+),\s+bb(\d+)$", rhs)
         if not m:
@@ -142,7 +156,7 @@ def parse_inst_rhs(vid: Optional[int], ty: str, rhs: str) -> Inst:
             vid=vid, ty=ty, op="cond_br",
             args=[int(m.group(1))],
             targets=[int(m.group(2)), int(m.group(3))],
-            raw=rhs,
+            raw=orig_rhs,
         )
     if rhs.startswith("switch "):
         m = re.match(r"^switch\s+%v(\d+),\s+default\s+bb(\d+)\s+\[(.*)\]$", rhs)
@@ -163,45 +177,57 @@ def parse_inst_rhs(vid: Optional[int], ty: str, rhs: str) -> Inst:
             args=[val_vid],
             targets=[def_blk],
             switch_cases=cases,
-            raw=rhs,
+            raw=orig_rhs,
         )
     if rhs.startswith("const "):
-        return Inst(vid=vid, ty=ty, op="const", const_val=int(rhs[6:].strip()), raw=rhs)
+        return Inst(vid=vid, ty=ty, op="const", const_val=int(rhs[6:].strip()), raw=orig_rhs)
     if rhs.startswith("fconst "):
-        return Inst(vid=vid, ty=ty, op="fconst", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="fconst", raw=orig_rhs)
     if rhs.startswith("vconst "):
-        return Inst(vid=vid, ty=ty, op="vconst", raw=rhs)
+        words = [int(h, 16) for h in re.findall(r"0x([0-9a-fA-F]+)", rhs)]
+        lm = re.search(r"\blanes=(\d+)\b", rhs)
+        lanes = int(lm.group(1)) if lm else None
+        return Inst(
+            vid=vid, ty=ty, op="vconst",
+            vconst_words=words if words else None,
+            vconst_lanes=lanes,
+            is_v128_f32=is_v128_f32,
+            raw=orig_rhs,
+        )
     if rhs.startswith("param "):
         m = re.match(r"^param\s+#(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse param: {rhs}")
-        return Inst(vid=vid, ty=ty, op="param", param_idx=int(m.group(1)), raw=rhs)
+        return Inst(vid=vid, ty=ty, op="param", param_idx=int(m.group(1)), raw=orig_rhs)
     if rhs.startswith("slot_addr "):
         m = re.match(r"^slot_addr\s+s(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse slot_addr: {rhs}")
-        return Inst(vid=vid, ty=ty, op="slot_addr", slot_id=int(m.group(1)), raw=rhs)
+        return Inst(vid=vid, ty=ty, op="slot_addr", slot_id=int(m.group(1)), raw=orig_rhs)
     if rhs.startswith("global_addr "):
-        return Inst(vid=vid, ty=ty, op="global_addr", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="global_addr", raw=orig_rhs)
     if rhs.startswith("tls_addr "):
-        return Inst(vid=vid, ty=ty, op="tls_addr", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="tls_addr", raw=orig_rhs)
     if rhs.startswith("icmp."):
-        m = re.match(r"^icmp\.([a-z]+)\s+%v(\d+),\s+%v(\d+)$", rhs)
+        m = re.match(r"^icmp\.([a-z]+)\s+%v(\d+),\s+%v(\d+)(?:\s+ax=(\d+))?$", rhs)
         if not m:
             raise ValueError(f"cannot parse icmp: {rhs}")
+        ax = int(m.group(4)) if m.group(4) is not None else None
+        eb = ((ax >> 8) & 0xFF) if ax is not None else None
         return Inst(
             vid=vid, ty=ty, op="icmp", subop=m.group(1),
-            args=[int(m.group(2)), int(m.group(3))], raw=rhs,
+            args=[int(m.group(2)), int(m.group(3))],
+            aux=ax, elem_bits=eb, is_v128_f32=is_v128_f32, raw=orig_rhs,
         )
     if rhs.startswith("fcmp."):
-        return Inst(vid=vid, ty=ty, op="fcmp", raw=rhs)
+        return Inst(vid=vid, ty=ty, op="fcmp", is_v128_f32=is_v128_f32, raw=orig_rhs)
     if rhs.startswith("load "):
         m = re.match(r"^load\s+\[%v(\d+)\]\s+align=(\d+)\s+reg=(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse load: {rhs}")
         return Inst(
             vid=vid, ty=ty, op="load",
-            args=[int(m.group(1))], align=int(m.group(2)), reg=int(m.group(3)), raw=rhs,
+            args=[int(m.group(1))], align=int(m.group(2)), reg=int(m.group(3)), raw=orig_rhs,
         )
     if rhs.startswith("store "):
         m = re.match(r"^store\s+\[%v(\d+)\],\s+%v(\d+)\s+align=(\d+)\s+reg=(\d+)$", rhs)
@@ -210,46 +236,75 @@ def parse_inst_rhs(vid: Optional[int], ty: str, rhs: str) -> Inst:
         return Inst(
             vid=vid, ty=ty, op="store",
             args=[int(m.group(1)), int(m.group(2))],
-            align=int(m.group(3)), reg=int(m.group(4)), raw=rhs,
+            align=int(m.group(3)), reg=int(m.group(4)), raw=orig_rhs,
         )
     if rhs.startswith("intr."):
         m = re.match(r"^intr\.([a-z0-9_]+)\((.*)\)$", rhs)
         if not m:
             raise ValueError(f"cannot parse intr: {rhs}")
         vids = [int(x) for x in VID_RE.findall(m.group(2))]
-        return Inst(vid=vid, ty=ty, op="intr", subop=m.group(1), args=vids, raw=rhs)
+        return Inst(vid=vid, ty=ty, op="intr", subop=m.group(1), args=vids, is_v128_f32=is_v128_f32, raw=orig_rhs)
     if rhs.startswith("extract_result "):
         m = re.match(r"^extract_result\s+%v(\d+),\s+#(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse extract_result: {rhs}")
         return Inst(
             vid=vid, ty=ty, op="extract_result",
-            args=[int(m.group(1))], extract_idx=int(m.group(2)), raw=rhs,
+            args=[int(m.group(1))], extract_idx=int(m.group(2)), raw=orig_rhs,
         )
     if rhs == "phi" or rhs.startswith("phi "):
         pairs = [(int(b), int(v)) for b, v in re.findall(r"\[bb(\d+):\s+%v(\d+)\]", rhs)]
-        return Inst(vid=vid, ty=ty, op="phi", phi_in=pairs, raw=rhs)
+        return Inst(vid=vid, ty=ty, op="phi", phi_in=pairs, raw=orig_rhs)
     if rhs.startswith("select "):
         m = re.match(r"^select\s+%v(\d+),\s+%v(\d+),\s+%v(\d+)$", rhs)
         if not m:
             raise ValueError(f"cannot parse select: {rhs}")
         return Inst(
             vid=vid, ty=ty, op="select",
-            args=[int(m.group(1)), int(m.group(2)), int(m.group(3))], raw=rhs,
+            args=[int(m.group(1)), int(m.group(2)), int(m.group(3))], raw=orig_rhs,
+        )
+    if rhs.startswith("vshuffle "):
+        m = re.match(r"^vshuffle\s+%v(\d+),\s+%v(\d+)(?:\s+eb=(\d+)\s+mask=\[(.*)\])?$", rhs)
+        if not m:
+            raise ValueError(f"cannot parse vshuffle: {rhs}")
+        eb = int(m.group(3)) if m.group(3) is not None else None
+        mask: Optional[List[Optional[int]]] = None
+        if m.group(4) is not None:
+            mask = []
+            inner = m.group(4).strip()
+            if inner:
+                for tok in inner.split(","):
+                    tok = tok.strip()
+                    if tok in ("undef", "poison"):
+                        mask.append(None)
+                    else:
+                        mask.append(int(tok))
+        return Inst(
+            vid=vid, ty=ty, op="vshuffle",
+            args=[int(m.group(1)), int(m.group(2))],
+            elem_bits=eb, shuf_mask=mask, is_v128_f32=is_v128_f32, raw=orig_rhs,
         )
     if rhs.startswith("call ") or rhs.startswith("tail_call ") or rhs.startswith("indirect_call "):
         op = rhs.split()[0]
-        return Inst(vid=vid, ty=ty, op=op, raw=rhs)
+        return Inst(vid=vid, ty=ty, op=op, raw=orig_rhs)
     if rhs.startswith("atomic_rmw.") or rhs.startswith("cmpxchg ") or rhs.startswith("fence "):
         op = rhs.split(".")[0].split()[0]
-        return Inst(vid=vid, ty=ty, op=op, raw=rhs)
+        return Inst(vid=vid, ty=ty, op=op, raw=orig_rhs)
 
     # Generic binary / unary / vector ops
     parts = rhs.split(None, 1)
     op = parts[0]
     rest = parts[1] if len(parts) > 1 else ""
     vids = [int(x) for x in VID_RE.findall(rest)]
-    return Inst(vid=vid, ty=ty, op=op, args=vids, raw=rhs)
+    ax_m = re.search(r"\bax=(\d+)\b", rest)
+    eb_m = re.search(r"\beb=(\d+)\b", rest)
+    return Inst(
+        vid=vid, ty=ty, op=op, args=vids,
+        aux=int(ax_m.group(1)) if ax_m else None,
+        elem_bits=int(eb_m.group(1)) if eb_m else None,
+        is_v128_f32=is_v128_f32,
+        raw=orig_rhs,
+    )
 
 
 def parse_func_dumps(text: str) -> Dict[str, FuncIR]:
@@ -425,6 +480,305 @@ def compute_dag_topo(func: FuncIR) -> Optional[Tuple[List[int], Dict[int, List[i
     return topo, preds
 
 
+def compute_dominators(reachable: Set[int], preds: Dict[int, List[int]]) -> Dict[int, Set[int]]:
+    dom: Dict[int, Set[int]] = {b: set(reachable) for b in reachable}
+    dom[0] = {0}
+    changed = True
+    ordered = sorted(reachable)
+    while changed:
+        changed = False
+        for b in ordered:
+            if b == 0:
+                continue
+            ps = [p for p in preds[b] if p in reachable]
+            if not ps:
+                continue
+            new_d = set(dom[ps[0]])
+            for p in ps[1:]:
+                new_d &= dom[p]
+            new_d.add(b)
+            if new_d != dom[b]:
+                dom[b] = new_d
+                changed = True
+    return dom
+
+
+def unroll_simple_loops(func: FuncIR, unroll_k: int) -> Optional[Tuple[FuncIR, bool]]:
+    """
+    Detects disjoint, single-entry, single-latch natural loops in `func` and
+    unrolls each loop for `unroll_k` iterations (copies 0..unroll_k) with a
+    synthetic `bound_exceeded` sentinel block on backedge overflow.
+    Returns (unrolled_func, did_unroll), or None if the CFG has nested/irreducible
+    or multi-latch loops.
+    """
+    if 0 not in func.blocks:
+        return None
+    reachable: Set[int] = set()
+    stack = [0]
+    while stack:
+        b = stack.pop()
+        if b in reachable or b not in func.blocks:
+            continue
+        reachable.add(b)
+        for s in block_succs(func.blocks[b]):
+            if s not in reachable and s in func.blocks:
+                stack.append(s)
+
+    preds: Dict[int, List[int]] = {b: [] for b in reachable}
+    for b in reachable:
+        for s in block_succs(func.blocks[b]):
+            if s in reachable:
+                preds[s].append(b)
+
+    dom = compute_dominators(reachable, preds)
+    backedges_by_hdr: Dict[int, List[int]] = {}
+    for u in reachable:
+        for s in block_succs(func.blocks[u]):
+            if s in reachable and s in dom[u]:
+                backedges_by_hdr.setdefault(s, []).append(u)
+
+    if not backedges_by_hdr:
+        # Check if truly acyclic (no irreducible cycles!)
+        if compute_dag_topo(func) is None:
+            return None
+        return func, False
+
+    # Each loop header must have a single latch and not be bb0
+    loops: List[Tuple[int, int, Set[int]]] = []  # (header, latch, body_blocks)
+    blk_to_loop: Dict[int, int] = {}
+    hdr_to_loop: Dict[int, int] = {}
+    for h in sorted(backedges_by_hdr.keys()):
+        latches = backedges_by_hdr[h]
+        if h == 0 or len(latches) != 1:
+            return None
+        latch = latches[0]
+        # Reverse DFS from latch stopping at h to collect natural loop body
+        body: Set[int] = {h, latch}
+        work = [latch] if latch != h else []
+        while work:
+            cur = work.pop()
+            for p in preds[cur]:
+                if p in reachable and p not in body:
+                    body.add(p)
+                    work.append(p)
+        # Single-entry check: no non-header block in body may have predecessor outside body
+        for b in body:
+            if b == h:
+                continue
+            for p in preds[b]:
+                if p not in body:
+                    return None
+        # Non-nested (disjoint) check
+        lidx = len(loops)
+        for b in body:
+            if b in blk_to_loop:
+                return None
+            blk_to_loop[b] = lidx
+        hdr_to_loop[h] = lidx
+        loops.append((h, latch, body))
+
+    # Verify CFG with all backedges removed is acyclic
+    backedge_set = {(latch, h) for h, latch, _ in loops}
+    indeg: Dict[int, int] = {b: 0 for b in reachable}
+    for b in reachable:
+        for s in block_succs(func.blocks[b]):
+            if s in reachable and (b, s) not in backedge_set:
+                indeg[s] += 1
+    ready = [b for b in sorted(reachable) if indeg[b] == 0]
+    visited_cnt = 0
+    while ready:
+        b = ready.pop(0)
+        visited_cnt += 1
+        for s in block_succs(func.blocks[b]):
+            if s in reachable and (b, s) not in backedge_set:
+                indeg[s] -= 1
+                if indeg[s] == 0:
+                    ready.append(s)
+    if visited_cnt != len(reachable):
+        return None
+
+    # Build unrolled DAG FuncIR
+    next_bid = (max(func.blocks.keys()) + 1) if func.blocks else 1
+    next_vid = (max(func.inst_by_vid.keys()) + 1) if func.inst_by_vid else 0
+
+    bound_blk_id = next_bid
+    next_bid += 1
+
+    blk_map: Dict[Tuple[int, int], int] = {}
+    vid_map: Dict[Tuple[int, int], int] = {}
+    def_blk_of_vid: Dict[int, int] = {}
+    def_loop_of_vid: Dict[int, int] = {}
+
+    for b in sorted(reachable):
+        for inst in func.blocks[b].insts:
+            if inst.vid is not None:
+                def_blk_of_vid[inst.vid] = b
+                if b in blk_to_loop:
+                    def_loop_of_vid[inst.vid] = blk_to_loop[b]
+
+    for lidx, (h, latch, body) in enumerate(loops):
+        for t in range(unroll_k + 1):
+            for b in sorted(body):
+                blk_map[(b, t)] = next_bid
+                next_bid += 1
+                for inst in func.blocks[b].insts:
+                    if inst.vid is not None:
+                        vid_map[(inst.vid, t)] = next_vid
+                        next_vid += 1
+
+    # Lazy allocation of loop_last_defs for non-Phi uses of loop-defined vids outside their defining loop
+    exit_vid_map: Dict[int, int] = {}
+    loop_last_defs: Dict[int, Tuple[str, List[Tuple[int, int]]]] = {}
+    new_inst_by_vid: Dict[int, Inst] = {}
+
+    def get_outside_vid(orig_v: int) -> int:
+        if orig_v not in def_loop_of_vid:
+            return orig_v
+        if orig_v not in exit_vid_map:
+            nonlocal next_vid
+            ev = next_vid
+            next_vid += 1
+            exit_vid_map[orig_v] = ev
+            orig_inst = func.inst_by_vid[orig_v]
+            u_blk = def_blk_of_vid[orig_v]
+            pairs = [(blk_map[(u_blk, t)], vid_map[(orig_v, t)]) for t in range(unroll_k + 1)]
+            loop_last_defs[ev] = (orig_inst.ty, pairs)
+            new_inst_by_vid[ev] = Inst(vid=ev, ty=orig_inst.ty, op="loop_last_def", raw=f"loop_last_def %v{orig_v}")
+        return exit_vid_map[orig_v]
+
+    def remap_val_in_loop(orig_v: int, cur_lidx: int, t: int) -> int:
+        if def_loop_of_vid.get(orig_v) == cur_lidx:
+            return vid_map[(orig_v, t)]
+        return get_outside_vid(orig_v)
+
+    def remap_target_outside(tgt: int) -> int:
+        if tgt in hdr_to_loop:
+            return blk_map[(tgt, 0)]
+        return tgt
+
+    def expand_incoming_phi_pair(pb: int, pv: int, cur_lidx: Optional[int]) -> List[Tuple[int, int]]:
+        if pb not in reachable:
+            return []
+        if pb in blk_to_loop:
+            plidx = blk_to_loop[pb]
+            assert plidx != cur_lidx
+            return [(blk_map[(pb, t)], remap_val_in_loop(pv, plidx, t)) for t in range(unroll_k + 1)]
+        return [(pb, get_outside_vid(pv))]
+
+    def clone_inst_with(inst: Inst, new_vid: Optional[int], new_args: List[int], new_targets: List[int],
+                        new_phi: List[Tuple[int, int]], new_sw: List[Tuple[int, int]]) -> Inst:
+        return Inst(
+            vid=new_vid,
+            ty=inst.ty,
+            op=inst.op,
+            subop=inst.subop,
+            args=new_args,
+            const_val=inst.const_val,
+            param_idx=inst.param_idx,
+            slot_id=inst.slot_id,
+            extract_idx=inst.extract_idx,
+            align=inst.align,
+            reg=inst.reg,
+            targets=new_targets,
+            phi_in=new_phi,
+            switch_cases=new_sw,
+            vconst_words=list(inst.vconst_words) if inst.vconst_words is not None else None,
+            vconst_lanes=inst.vconst_lanes,
+            aux=inst.aux,
+            elem_bits=inst.elem_bits,
+            shuf_mask=list(inst.shuf_mask) if inst.shuf_mask is not None else None,
+            is_v128_f32=inst.is_v128_f32,
+            raw=inst.raw,
+        )
+
+    new_blocks: Dict[int, Block] = {}
+
+    # 1. Emit non-loop reachable blocks
+    for b in sorted(reachable):
+        if b in blk_to_loop:
+            continue
+        orig_blk = func.blocks[b]
+        ninsts: List[Inst] = []
+        for inst in orig_blk.insts:
+            if inst.op == "phi":
+                nphi: List[Tuple[int, int]] = []
+                for pb, pv in inst.phi_in:
+                    nphi.extend(expand_incoming_phi_pair(pb, pv, None))
+                ni = clone_inst_with(inst, inst.vid, [], [], nphi, [])
+            else:
+                nargs = [get_outside_vid(v) for v in inst.args]
+                ntgts = [remap_target_outside(t) for t in inst.targets]
+                nsw = [(cv, remap_target_outside(tb)) for cv, tb in inst.switch_cases]
+                ni = clone_inst_with(inst, inst.vid, nargs, ntgts, [], nsw)
+            if ni.vid is not None:
+                new_inst_by_vid[ni.vid] = ni
+            ninsts.append(ni)
+        new_blocks[b] = Block(blk_id=b, insts=ninsts, is_loop_hdr=False, is_cold=orig_blk.is_cold)
+
+    # 2. Emit unrolled loop copies
+    for lidx, (h, latch, body) in enumerate(loops):
+        for t in range(unroll_k + 1):
+            for b in sorted(body):
+                orig_blk = func.blocks[b]
+                nbid = blk_map[(b, t)]
+                ninsts = []
+                for inst in orig_blk.insts:
+                    nvid = vid_map[(inst.vid, t)] if inst.vid is not None else None
+                    if inst.op == "phi":
+                        nphi = []
+                        if b == h:
+                            if t == 0:
+                                for pb, pv in inst.phi_in:
+                                    if pb not in body:
+                                        nphi.extend(expand_incoming_phi_pair(pb, pv, lidx))
+                            else:
+                                for pb, pv in inst.phi_in:
+                                    if pb == latch:
+                                        nphi.append((blk_map[(latch, t - 1)], remap_val_in_loop(pv, lidx, t - 1)))
+                        else:
+                            for pb, pv in inst.phi_in:
+                                if pb in body:
+                                    nphi.append((blk_map[(pb, t)], remap_val_in_loop(pv, lidx, t)))
+                        ni = clone_inst_with(inst, nvid, [], [], nphi, [])
+                    else:
+                        nargs = [remap_val_in_loop(v, lidx, t) for v in inst.args]
+
+                        def map_loop_tgt(tgt: int) -> int:
+                            if b == latch and tgt == h:
+                                return blk_map[(h, t + 1)] if t < unroll_k else bound_blk_id
+                            if tgt in body:
+                                return blk_map[(tgt, t)]
+                            return remap_target_outside(tgt)
+
+                        ntgts = [map_loop_tgt(tgt) for tgt in inst.targets]
+                        nsw = [(cv, map_loop_tgt(tb)) for cv, tb in inst.switch_cases]
+                        ni = clone_inst_with(inst, nvid, nargs, ntgts, [], nsw)
+                    if ni.vid is not None:
+                        new_inst_by_vid[ni.vid] = ni
+                    ninsts.append(ni)
+                new_blocks[nbid] = Block(blk_id=nbid, insts=ninsts, is_loop_hdr=False, is_cold=orig_blk.is_cold)
+
+    # 3. Emit synthetic bound_exceeded sentinel block
+    new_blocks[bound_blk_id] = Block(
+        blk_id=bound_blk_id,
+        insts=[Inst(vid=None, ty="void", op="bound_exceeded", raw="bound_exceeded")],
+    )
+
+    unrolled = FuncIR(
+        name=func.name,
+        param_tys=list(func.param_tys),
+        ret_tys=list(func.ret_tys),
+        is_vararg=func.is_vararg,
+        has_loops_flag=func.has_loops_flag,
+        slots=dict(func.slots),
+        blocks=new_blocks,
+        inst_by_vid=new_inst_by_vid,
+        raw_text=func.raw_text,
+        loop_last_defs=loop_last_defs,
+    )
+    return unrolled, True
+
+
 SUPPORTED_BINARY_OPS = {
     "add", "sub", "mul", "umulhi", "smulhi",
     "udiv", "sdiv", "urem", "srem",
@@ -439,6 +793,12 @@ SUPPORTED_UNARY_OPS = {
 SUPPORTED_PURE_INTRS = {
     "ctlz", "cttz", "ctpop", "bswap", "fshl", "fshr",
     "uadd_ovf", "sadd_ovf", "usub_ovf", "ssub_ovf", "umul_ovf", "smul_ovf",
+}
+
+SUPPORTED_VEC_INTRS = {
+    "vpack_trunc8", "vpack_trunc16", "vpack_trunc32",
+    "usub_sat_v16", "uadd_sat_v16",
+    "vreduce_add", "vreduce_or",
 }
 
 OVF_INTRS = {
@@ -473,12 +833,90 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
             if inst.ty != "void" and inst.ty not in TY_BITS:
                 return f"inst_ty:{inst.ty}({inst.op})", set(), set(), False, False
             op = inst.op
-            if op in ("const", "param", "slot_addr", "icmp", "select", "phi",
-                      "load", "store", "br", "cond_br", "switch", "ret", "unreachable"):
+            if op in ("const", "param", "slot_addr", "phi",
+                      "load", "store", "br", "cond_br", "switch", "ret",
+                      "unreachable", "bound_exceeded"):
                 if op in ("load", "store"):
                     uses_mem = True
-            elif op in SUPPORTED_BINARY_OPS or op in SUPPORTED_UNARY_OPS:
-                pass
+            elif op == "vconst":
+                if inst.ty != "v128" or not inst.vconst_words or len(inst.vconst_words) < 2:
+                    return f"vconst_missing_words:{inst.ty}", set(), set(), False, False
+            elif op == "vextract":
+                if len(inst.args) != 2 or func.inst_by_vid[inst.args[0]].ty != "v128":
+                    return "vextract_non_v128", set(), set(), False, False
+                eb = inst.elem_bits if inst.elem_bits is not None else TY_BITS[inst.ty]
+                if eb not in (1, 8, 16, 32, 64):
+                    return f"vextract_eb:{eb}", set(), set(), False, False
+            elif op == "vinsert":
+                if inst.ty != "v128" or len(inst.args) != 3 or func.inst_by_vid[inst.args[0]].ty != "v128":
+                    return "vinsert_non_v128", set(), set(), False, False
+                val_ty = func.inst_by_vid[inst.args[1]].ty
+                if val_ty not in TY_BITS or val_ty == "v128":
+                    return f"vinsert_val_ty:{val_ty}", set(), set(), False, False
+                eb = inst.elem_bits if inst.elem_bits is not None else TY_BITS[val_ty]
+                if eb not in (1, 8, 16, 32, 64):
+                    return f"vinsert_eb:{eb}", set(), set(), False, False
+            elif op == "vshuffle":
+                if (inst.ty != "v128" or len(inst.args) != 2
+                        or func.inst_by_vid[inst.args[0]].ty != "v128"
+                        or func.inst_by_vid[inst.args[1]].ty != "v128"):
+                    return "vshuffle_non_v128", set(), set(), False, False
+                if inst.elem_bits not in (1, 8, 16, 32, 64) or inst.shuf_mask is None:
+                    return f"vshuffle_meta:{inst.elem_bits}", set(), set(), False, False
+            elif op == "icmp":
+                if inst.ty == "v128":
+                    if inst.aux is None:
+                        return "vec_icmp_no_aux", set(), set(), False, False
+                    eb = (inst.aux >> 8) & 0xFF
+                    if eb not in (8, 16, 32, 64):
+                        return f"vec_icmp_eb:{eb}", set(), set(), False, False
+                    if func.inst_by_vid[inst.args[0]].ty != "v128" or func.inst_by_vid[inst.args[1]].ty != "v128":
+                        return "vec_icmp_arg_ty", set(), set(), False, False
+                elif inst.ty != "bool":
+                    return f"icmp_ty:{inst.ty}", set(), set(), False, False
+            elif op == "select":
+                cty = func.inst_by_vid[inst.args[0]].ty
+                if inst.ty == "v128":
+                    if cty not in ("bool", "v128"):
+                        return f"vec_select_cty:{cty}", set(), set(), False, False
+                elif cty != "bool":
+                    return f"select_cty:{cty}", set(), set(), False, False
+            elif op in SUPPORTED_BINARY_OPS:
+                if inst.ty == "v128":
+                    if op not in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr"):
+                        return f"vec_binop:{op}", set(), set(), False, False
+                    if op not in ("and", "or", "xor"):
+                        if inst.elem_bits not in (8, 16, 32, 64):
+                            return f"vec_binop_eb:{op}:{inst.elem_bits}", set(), set(), False, False
+            elif op in SUPPORTED_UNARY_OPS:
+                src_ty = func.inst_by_vid[inst.args[0]].ty
+                if inst.ty == "v128" or src_ty == "v128":
+                    if op == "bitcast":
+                        if inst.ty != "v128" or src_ty != "v128":
+                            return f"vec_bitcast:{src_ty}->{inst.ty}", set(), set(), False, False
+                    elif op in ("trunc", "zext", "sext"):
+                        if inst.ty != "v128" or src_ty != "v128" or inst.aux is None:
+                            return f"vec_cast:{op}:{src_ty}->{inst.ty}", set(), set(), False, False
+                        seb = inst.aux & 255
+                        deb = (inst.aux >> 8) & 255
+                        hi_flag = (inst.aux >> 16) & 1
+                        extra = inst.aux >> 17
+                        if extra != 0:
+                            return f"vec_cast_extra:{inst.aux}", set(), set(), False, False
+                        if op == "trunc":
+                            ok = (hi_flag == 0 and (
+                                (seb, deb) in ((16, 8), (32, 16), (64, 32))
+                                or (deb == 1 and seb in (8, 16, 32, 64))
+                            ))
+                        else:
+                            ok = (
+                                (hi_flag == 0 and seb == 1 and deb in (8, 16, 32, 64))
+                                or ((seb, deb) in ((8, 16), (16, 32), (32, 64)))
+                            )
+                        if not ok:
+                            return f"vec_cast_lanes:{op}:{seb}->{deb}:hi={hi_flag}", set(), set(), False, False
+                    else:
+                        return f"vec_unary:{op}", set(), set(), False, False
             elif op == "extract_result":
                 if inst.extract_idx not in (0, 1):
                     return f"extract_idx:{inst.extract_idx}", set(), set(), False, False
@@ -489,15 +927,33 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
                 sname = inst.subop or ""
                 if sname in SUPPORTED_PURE_INTRS or sname in ("assume", "lifetime_start", "lifetime_end"):
                     pass
+                elif sname in SUPPORTED_VEC_INTRS:
+                    if sname in ("vpack_trunc8", "vpack_trunc16", "vpack_trunc32", "usub_sat_v16", "uadd_sat_v16"):
+                        if (inst.ty != "v128" or len(inst.args) != 2
+                                or func.inst_by_vid[inst.args[0]].ty != "v128"
+                                or func.inst_by_vid[inst.args[1]].ty != "v128"):
+                            return f"vec_intr_ty:{sname}", set(), set(), False, False
+                    else:  # vreduce_add / vreduce_or
+                        if len(inst.args) != 1 or func.inst_by_vid[inst.args[0]].ty != "v128":
+                            return f"vreduce_ty:{sname}", set(), set(), False, False
+                        if sname == "vreduce_add" and inst.ty not in ("i8", "i16", "i32", "i64"):
+                            return f"vreduce_add_ret:{inst.ty}", set(), set(), False, False
+                        if sname == "vreduce_or" and inst.ty not in ("bool", "i8", "i16", "i32", "i64"):
+                            return f"vreduce_or_ret:{inst.ty}", set(), set(), False, False
                 elif sname in ("memcpy", "memset"):
                     uses_mem = True
                     if len(inst.args) < 3:
                         return f"intr_arity:{sname}", set(), set(), False, False
                     len_inst = func.inst_by_vid.get(inst.args[2])
-                    if len_inst is None or len_inst.op != "const" or len_inst.const_val is None:
-                        return f"nonconst_{sname}", set(), set(), False, False
-                    if len_inst.const_val > 128:
-                        return f"large_{sname}:{len_inst.const_val}", set(), set(), False, False
+                    if sname == "memcpy":
+                        if len_inst is None or len_inst.op != "const" or len_inst.const_val is None:
+                            return f"nonconst_{sname}", set(), set(), False, False
+                        if len_inst.const_val > 128:
+                            return f"large_{sname}:{len_inst.const_val}", set(), set(), False, False
+                    else:
+                        if len_inst is not None and len_inst.op == "const" and len_inst.const_val is not None:
+                            if len_inst.const_val > 128:
+                                return f"large_{sname}:{len_inst.const_val}", set(), set(), False, False
                 else:
                     return f"intr:{sname}", set(), set(), False, False
             else:
@@ -511,6 +967,12 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
             elif op == "bitcast" and inst.vid is not None and inst.ty == "ptr":
                 if inst.args[0] in vid_slot:
                     vid_slot[inst.vid] = vid_slot[inst.args[0]]
+
+    # Propagate slot derivation across loop_last_defs if all iterations agree on the same slot
+    for ev, (_, pairs) in func.loop_last_defs.items():
+        slots_seen = {vid_slot[v] for _, v in pairs if v in vid_slot}
+        if len(slots_seen) == 1 and all(v in vid_slot for _, v in pairs):
+            vid_slot[ev] = next(iter(slots_seen))
 
     # Pass 2: check how slot-derived pointers are used (escape detection)
     for bid in topo:
@@ -541,7 +1003,6 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
             elif op == "icmp":
                 a, b = inst.args
                 if a in vid_slot or b in vid_slot:
-                    # Comparing a slot address with a non-slot address or different slot can depend on layout
                     if a in vid_slot and b in vid_slot and vid_slot[a] == vid_slot[b]:
                         pass
                     else:
@@ -653,7 +1114,21 @@ def encode_shift(op: str, lhs: str, rhs: str, w: int) -> str:
     return f"((_ extract {w - 1} 0) {shifted})"
 
 
-def encode_icmp(pred: str, a: str, b: str) -> str:
+def vec_lane_extract(v: str, lane_idx: int, eb: int) -> str:
+    lo = lane_idx * eb
+    hi = lo + eb - 1
+    return f"((_ extract {hi} {lo}) {v})"
+
+
+def vec_pack_lanes(lanes: List[str]) -> str:
+    assert lanes
+    expr = lanes[0]
+    for lane in lanes[1:]:
+        expr = f"(concat {lane} {expr})"
+    return expr
+
+
+def encode_icmp_bool(pred: str, a: str, b: str) -> str:
     cmp_map = {
         "eq": f"(= {a} {b})",
         "ne": f"(distinct {a} {b})",
@@ -666,17 +1141,183 @@ def encode_icmp(pred: str, a: str, b: str) -> str:
         "sgt": f"(bvsgt {a} {b})",
         "sge": f"(bvsge {a} {b})",
     }
-    return f"(ite {cmp_map[pred]} #b1 #b0)"
+    return cmp_map[pred]
+
+
+def encode_icmp(pred: str, a: str, b: str) -> str:
+    return f"(ite {encode_icmp_bool(pred, a, b)} #b1 #b0)"
+
+
+def encode_vec_icmp(pred: str, a: str, b: str, eb: int) -> str:
+    nlanes = 128 // eb
+    ones = bv_lit((1 << eb) - 1, eb)
+    zeros = bv_lit(0, eb)
+    lanes = []
+    for i in range(nlanes):
+        ai = vec_lane_extract(a, i, eb)
+        bi = vec_lane_extract(b, i, eb)
+        lanes.append(f"(ite {encode_icmp_bool(pred, ai, bi)} {ones} {zeros})")
+    return vec_pack_lanes(lanes)
+
+
+def encode_vec_binop(op: str, a: str, b: str, eb: int, r_b: str, is_before: bool, ub_conds: List[str]) -> str:
+    if op == "and":
+        return f"(bvand {a} {b})"
+    if op == "or":
+        return f"(bvor {a} {b})"
+    if op == "xor":
+        return f"(bvxor {a} {b})"
+    nlanes = 128 // eb
+    lanes: List[str] = []
+    for i in range(nlanes):
+        ai = vec_lane_extract(a, i, eb)
+        bi = vec_lane_extract(b, i, eb)
+        if op == "add":
+            lanes.append(f"(bvadd {ai} {bi})")
+        elif op == "sub":
+            lanes.append(f"(bvsub {ai} {bi})")
+        elif op == "mul":
+            lanes.append(f"(bvmul {ai} {bi})")
+        elif op in ("shl", "lshr", "ashr"):
+            if is_before:
+                ub_conds.append(f"(and {r_b} (bvuge {bi} {bv_lit(eb, eb)}))")
+            sh = f"(bvand {bi} {bv_lit(eb - 1, eb)})"
+            if op == "shl":
+                lanes.append(f"(bvshl {ai} {sh})")
+            elif op == "lshr":
+                lanes.append(f"(bvlshr {ai} {sh})")
+            else:
+                lanes.append(f"(bvashr {ai} {sh})")
+        else:
+            raise ValueError(f"Unhandled vector binary op {op}")
+    return vec_pack_lanes(lanes)
+
+
+def encode_vec_cast(op: str, src: str, aux: int) -> str:
+    seb = aux & 255
+    deb = (aux >> 8) & 255
+    hi_flag = (aux >> 16) & 1
+    if op == "trunc":
+        if deb == 1:
+            nlanes = 128 // seb
+            ones = bv_lit((1 << seb) - 1, seb)
+            zeros = bv_lit(0, seb)
+            lanes = []
+            for i in range(nlanes):
+                bit0 = f"((_ extract {i * seb} {i * seb}) {src})"
+                lanes.append(f"(ite (= {bit0} #b1) {ones} {zeros})")
+            return vec_pack_lanes(lanes)
+        # XTN narrowing: (16->8, 32->16, 64->32) into low 64 bits, zero-filled high 64 bits
+        nlanes = 128 // seb
+        lo_lanes = [f"((_ extract {i * seb + deb - 1} {i * seb}) {src})" for i in range(nlanes)]
+        return f"(concat {bv_lit(0, 64)} {vec_pack_lanes(lo_lanes)})"
+    # zext / sext
+    is_sext = (op == "sext")
+    if seb == 1:
+        nlanes = 128 // deb
+        ones = bv_lit((1 << deb) - 1, deb)
+        zeros = bv_lit(0, deb)
+        lanes = []
+        for i in range(nlanes):
+            bit0 = f"((_ extract {i * deb} {i * deb}) {src})"
+            if is_sext:
+                lanes.append(f"(ite (= {bit0} #b1) {ones} {zeros})")
+            else:
+                lanes.append(f"((_ zero_extend {deb - 1}) {bit0})")
+        return vec_pack_lanes(lanes)
+    # Widening UXTL/UXTL2/SXTL/SXTL2: (8->16, 16->32, 32->64)
+    nlanes = 128 // deb
+    base_lane = nlanes if hi_flag else 0
+    ext_op = "sign_extend" if is_sext else "zero_extend"
+    ext_bits = deb - seb
+    lanes = [
+        f"((_ {ext_op} {ext_bits}) {vec_lane_extract(src, base_lane + i, seb)})"
+        for i in range(nlanes)
+    ]
+    return vec_pack_lanes(lanes)
+
+
+def encode_vec_intr(sname: str, args: List[str], ret_ty: str) -> str:
+    if sname in ("vpack_trunc8", "vpack_trunc16", "vpack_trunc32"):
+        deb = 8 if sname == "vpack_trunc8" else (16 if sname == "vpack_trunc16" else 32)
+        seb = deb * 2
+        half = 128 // seb
+        va, vb = args[0], args[1]
+        lanes_a = [f"((_ extract {i * seb + deb - 1} {i * seb}) {va})" for i in range(half)]
+        lanes_b = [f"((_ extract {i * seb + deb - 1} {i * seb}) {vb})" for i in range(half)]
+        return vec_pack_lanes(lanes_a + lanes_b)
+    if sname == "usub_sat_v16":
+        va, vb = args[0], args[1]
+        lanes = []
+        for i in range(16):
+            ai = vec_lane_extract(va, i, 8)
+            bi = vec_lane_extract(vb, i, 8)
+            lanes.append(f"(ite (bvugt {ai} {bi}) (bvsub {ai} {bi}) {bv_lit(0, 8)})")
+        return vec_pack_lanes(lanes)
+    if sname == "uadd_sat_v16":
+        va, vb = args[0], args[1]
+        lanes = []
+        for i in range(16):
+            ai = vec_lane_extract(va, i, 8)
+            bi = vec_lane_extract(vb, i, 8)
+            s9 = f"(bvadd ((_ zero_extend 1) {ai}) ((_ zero_extend 1) {bi}))"
+            lanes.append(f"(ite (= ((_ extract 8 8) {s9}) #b1) {bv_lit(255, 8)} ((_ extract 7 0) {s9}))")
+        return vec_pack_lanes(lanes)
+    if sname == "vreduce_add":
+        va = args[0]
+        w = TY_BITS[ret_ty]
+        nlanes = 128 // w
+        acc = vec_lane_extract(va, 0, w)
+        for i in range(1, nlanes):
+            acc = f"(bvadd {acc} {vec_lane_extract(va, i, w)})"
+        return acc
+    if sname == "vreduce_or":
+        va = args[0]
+        if ret_ty == "bool":
+            acc = vec_lane_extract(va, 0, 8)
+            for i in range(1, 16):
+                acc = f"(bvor {acc} {vec_lane_extract(va, i, 8)})"
+            return f"((_ extract 0 0) {acc})"
+        w = TY_BITS[ret_ty]
+        nlanes = 128 // w
+        acc = vec_lane_extract(va, 0, w)
+        for i in range(1, nlanes):
+            acc = f"(bvor {acc} {vec_lane_extract(va, i, w)})"
+        return acc
+    raise ValueError(f"Unhandled vector intr {sname}")
 
 
 @dataclasses.dataclass
 class EncodedFunc:
     ret_reached: str
     ret_vals: List[str]
-    mem_ext_exit: str
+    mem_ext_exit: Dict[int, str]
     ub_conds: List[str]
+    bound_conds: List[str]
     pre_ext_ptr_conds: List[str]
-    has_ext_store: bool
+    written_ext_regs: Set[int]
+
+
+def collect_partitionable_ext_regs(func: FuncIR, topo: List[int], slot_derived: Set[int]) -> Optional[Set[int]]:
+    """
+    Returns the set of non-zero external region IDs if EVERY external memory
+    access in `func` has a non-zero `reg` (and no external memcpy/memset),
+    meaning distinct `reg` IDs are guaranteed disjoint by `alias_disjoint`.
+    """
+    regs: Set[int] = set()
+    for bid in topo:
+        for inst in func.blocks[bid].insts:
+            if inst.op in ("load", "store"):
+                if inst.args[0] not in slot_derived:
+                    if inst.reg is None or inst.reg == 0:
+                        return None
+                    regs.add(inst.reg)
+            elif inst.op == "intr" and inst.subop in ("memcpy", "memset"):
+                if inst.args[0] not in slot_derived:
+                    return None
+                if inst.subop == "memcpy" and inst.args[1] not in slot_derived:
+                    return None
+    return regs
 
 
 class SmtBuilder:
@@ -715,8 +1356,10 @@ def encode_func_smt(
     has_ext_store: bool,
     uses_mem: bool,
     param_vars: List[str],
-    mem_ext_init: str,
+    mem_ext_init_map: Dict[int, str],
     is_before: bool,
+    dyn_memset_bound: int = 16,
+    partitioned_ext: bool = False,
 ) -> EncodedFunc:
     mem_sort = "(Array (_ BitVec 64) (_ BitVec 8))"
     mem_local_init = (
@@ -724,6 +1367,7 @@ def encode_func_smt(
         if uses_mem
         else ""
     )
+    ext_reg_keys = sorted(mem_ext_init_map.keys())
 
     # Assign disjoint base addresses for each local stack slot in [SLOT_REGION_LO, SLOT_REGION_HI)
     slot_bases: Dict[int, int] = {}
@@ -734,64 +1378,122 @@ def encode_func_smt(
         stride = ((sz + 0xFFFF) // 0x10000) * 0x10000 + 0x10000
         cur_slot_addr += stride
 
+    def ext_key(reg: Optional[int]) -> int:
+        return reg if (partitioned_ext and reg is not None and reg in mem_ext_init_map) else 0
+
     def is_local_addr_expr(addr: str) -> str:
         return f"(and (bvuge {addr} {bv_lit(SLOT_REGION_LO, 64)}) (bvult {addr} {bv_lit(SLOT_REGION_HI, 64)}))"
 
-    def read_byte(mem_loc: str, mem_ext: str, addr: str, ptr_is_slot: bool) -> str:
+    def read_byte(mem_loc: str, mem_ext_map: Dict[int, str], addr: str, ptr_is_slot: bool, reg: Optional[int] = None) -> str:
         if ptr_is_slot:
             return f"(select {mem_loc} {addr})"
+        ek = ext_key(reg)
         if not escaped_slots:
-            return f"(select {mem_ext} {addr})"
-        return f"(ite {is_local_addr_expr(addr)} (select {mem_loc} {addr}) (select {mem_ext} {addr}))"
+            return f"(select {mem_ext_map[ek]} {addr})"
+        return f"(ite {is_local_addr_expr(addr)} (select {mem_loc} {addr}) (select {mem_ext_map[ek]} {addr}))"
 
-    def write_byte(mem_loc: str, mem_ext: str, addr: str, byte_val: str, ptr_is_slot: bool) -> Tuple[str, str]:
+    def write_byte(
+        mem_loc: str, mem_ext_map: Dict[int, str], addr: str, byte_val: str, ptr_is_slot: bool, reg: Optional[int] = None
+    ) -> Tuple[str, Dict[int, str]]:
         if ptr_is_slot:
             new_loc = sb.fresh(f"{prefix}_ml", mem_sort, f"(store {mem_loc} {addr} {byte_val})")
-            return new_loc, mem_ext
+            return new_loc, mem_ext_map
+        ek = ext_key(reg)
+        new_map = dict(mem_ext_map)
         if not escaped_slots:
-            new_ext = sb.fresh(f"{prefix}_me", mem_sort, f"(store {mem_ext} {addr} {byte_val})")
-            return mem_loc, new_ext
+            new_map[ek] = sb.fresh(f"{prefix}_me", mem_sort, f"(store {mem_ext_map[ek]} {addr} {byte_val})")
+            return mem_loc, new_map
         cond = is_local_addr_expr(addr)
         new_loc = sb.fresh(f"{prefix}_ml", mem_sort, f"(ite {cond} (store {mem_loc} {addr} {byte_val}) {mem_loc})")
-        new_ext = sb.fresh(f"{prefix}_me", mem_sort, f"(ite {cond} {mem_ext} (store {mem_ext} {addr} {byte_val}))")
-        return new_loc, new_ext
+        new_map[ek] = sb.fresh(f"{prefix}_me", mem_sort, f"(ite {cond} {mem_ext_map[ek]} (store {mem_ext_map[ek]} {addr} {byte_val}))")
+        return new_loc, new_map
+
+    def write_byte_cond(
+        mem_loc: str, mem_ext_map: Dict[int, str], addr: str, byte_val: str, guard: str, ptr_is_slot: bool, reg: Optional[int] = None
+    ) -> Tuple[str, Dict[int, str]]:
+        if ptr_is_slot:
+            new_loc = sb.fresh(f"{prefix}_ml", mem_sort, f"(ite {guard} (store {mem_loc} {addr} {byte_val}) {mem_loc})")
+            return new_loc, mem_ext_map
+        ek = ext_key(reg)
+        new_map = dict(mem_ext_map)
+        if not escaped_slots:
+            new_map[ek] = sb.fresh(f"{prefix}_me", mem_sort, f"(ite {guard} (store {mem_ext_map[ek]} {addr} {byte_val}) {mem_ext_map[ek]})")
+            return mem_loc, new_map
+        is_loc = is_local_addr_expr(addr)
+        new_loc = sb.fresh(
+            f"{prefix}_ml", mem_sort, f"(ite (and {guard} {is_loc}) (store {mem_loc} {addr} {byte_val}) {mem_loc})"
+        )
+        new_map[ek] = sb.fresh(
+            f"{prefix}_me", mem_sort, f"(ite (and {guard} (not {is_loc})) (store {mem_ext_map[ek]} {addr} {byte_val}) {mem_ext_map[ek]})"
+        )
+        return new_loc, new_map
 
     reach_var: Dict[int, str] = {}
     edge_var: Dict[Tuple[int, int], str] = {}
     mem_loc_out: Dict[int, str] = {}
-    mem_ext_out: Dict[int, str] = {}
+    mem_ext_out: Dict[int, Dict[int, str]] = {}
     val_var: Dict[int, str] = {}
     ovf_flag_var: Dict[int, str] = {}
 
     ub_conds: List[str] = []
+    bound_conds: List[str] = []
     pre_ext_ptr_conds: List[str] = []
+    written_ext_regs: Set[int] = set()
+    # (reach, addr_expr, nbytes, reg, is_store) for non-zero alias region disjointness when unpartitioned
+    ext_reg_accesses: List[Tuple[str, str, int, int, bool]] = []
 
-    ret_entries: List[Tuple[str, List[str], str]] = []  # (reach_blk, [ret_v...], mem_ext_at_ret)
+    def get_val(vid: int) -> str:
+        if vid in val_var:
+            return val_var[vid]
+        if vid in func.loop_last_defs:
+            lty, pairs = func.loop_last_defs[vid]
+            lw = TY_BITS[lty]
+            live = [(ub, vv) for ub, vv in pairs if ub in reach_var and vv in val_var]
+            if not live:
+                expr = bv_lit(0, lw)
+            else:
+                expr = val_var[live[0][1]]
+                for ub, vv in live[1:]:
+                    expr = f"(ite {reach_var[ub]} {val_var[vv]} {expr})"
+            val_var[vid] = sb.bind(f"{prefix}_v{vid}", f"(_ BitVec {lw})", expr)
+            return val_var[vid]
+        raise KeyError(f"SSA value %v{vid} not yet defined in {prefix}")
+
+    ret_entries: List[Tuple[str, List[str], Dict[int, str]]] = []
 
     for bid in topo:
         blk = func.blocks[bid]
         if bid == 0:
             r_b = sb.bind(f"{prefix}_reach_b0", "Bool", "true")
             cur_loc = mem_local_init
-            cur_ext = mem_ext_init
+            cur_ext = dict(mem_ext_init_map)
         else:
             in_preds = [p for p in preds[bid] if (p, bid) in edge_var]
             r_b = sb.bind(f"{prefix}_reach_b{bid}", "Bool", smt_or([edge_var[(p, bid)] for p in in_preds]))
             if not uses_mem:
                 cur_loc = ""
-                cur_ext = ""
+                cur_ext = {}
             elif len(in_preds) == 1:
                 cur_loc = mem_loc_out[in_preds[0]]
-                cur_ext = mem_ext_out[in_preds[0]]
+                cur_ext = dict(mem_ext_out[in_preds[0]])
             else:
-                loc_expr = mem_loc_out[in_preds[-1]]
-                ext_expr = mem_ext_out[in_preds[-1]]
-                for p in reversed(in_preds[:-1]):
-                    e = edge_var[(p, bid)]
-                    loc_expr = f"(ite {e} {mem_loc_out[p]} {loc_expr})"
-                    ext_expr = f"(ite {e} {mem_ext_out[p]} {ext_expr})"
-                cur_loc = sb.fresh(f"{prefix}_ml_in_b{bid}", mem_sort, loc_expr)
-                cur_ext = sb.fresh(f"{prefix}_me_in_b{bid}", mem_sort, ext_expr)
+                # Skip redundant ite when all preds share the identical array symbol!
+                if len({mem_loc_out[p] for p in in_preds}) == 1:
+                    cur_loc = mem_loc_out[in_preds[0]]
+                else:
+                    loc_expr = mem_loc_out[in_preds[-1]]
+                    for p in reversed(in_preds[:-1]):
+                        loc_expr = f"(ite {edge_var[(p, bid)]} {mem_loc_out[p]} {loc_expr})"
+                    cur_loc = sb.fresh(f"{prefix}_ml_in_b{bid}", mem_sort, loc_expr)
+                cur_ext = {}
+                for ek in ext_reg_keys:
+                    if len({mem_ext_out[p][ek] for p in in_preds}) == 1:
+                        cur_ext[ek] = mem_ext_out[in_preds[0]][ek]
+                    else:
+                        ext_expr = mem_ext_out[in_preds[-1]][ek]
+                        for p in reversed(in_preds[:-1]):
+                            ext_expr = f"(ite {edge_var[(p, bid)]} {mem_ext_out[p][ek]} {ext_expr})"
+                        cur_ext[ek] = sb.fresh(f"{prefix}_me_r{ek}_in_b{bid}", mem_sort, ext_expr)
         reach_var[bid] = r_b
 
         for inst in blk.insts:
@@ -808,17 +1510,22 @@ def encode_func_smt(
                 assert inst.vid is not None and inst.const_val is not None
                 val_var[inst.vid] = bv_lit(inst.const_val, w)
 
+            elif op == "vconst":
+                assert inst.vid is not None and inst.vconst_words is not None
+                w0 = inst.vconst_words[0] & ((1 << 64) - 1)
+                w1 = inst.vconst_words[1] & ((1 << 64) - 1)
+                val_var[inst.vid] = bv_lit((w1 << 64) | w0, 128)
+
             elif op == "slot_addr":
                 assert inst.vid is not None and inst.slot_id is not None
                 val_var[inst.vid] = bv_lit(slot_bases[inst.slot_id], 64)
 
             elif op == "phi":
                 assert inst.vid is not None
-                # Filter to reachable predecessors present in edge_var, deduplicating by pred block
                 live_pairs: List[Tuple[int, int]] = []
                 seen_p: Dict[int, int] = {}
                 for pb, pv in inst.phi_in:
-                    if (pb, bid) in edge_var and pv in val_var:
+                    if (pb, bid) in edge_var and (pv in val_var or pv in func.loop_last_defs):
                         if pb in seen_p:
                             if seen_p[pb] != pv:
                                 raise ValueError(f"Conflicting duplicate phi predecessor bb{pb} in bb{bid}")
@@ -826,34 +1533,130 @@ def encode_func_smt(
                         seen_p[pb] = pv
                         live_pairs.append((pb, pv))
                 if not live_pairs:
-                    # Unreachable/degenerate phi
                     expr = bv_lit(0, w)
                 elif len(live_pairs) == 1:
-                    expr = val_var[live_pairs[0][1]]
+                    expr = get_val(live_pairs[0][1])
                 else:
-                    expr = val_var[live_pairs[-1][1]]
+                    expr = get_val(live_pairs[-1][1])
                     for pb, pv in reversed(live_pairs[:-1]):
-                        expr = f"(ite {edge_var[(pb, bid)]} {val_var[pv]} {expr})"
+                        expr = f"(ite {edge_var[(pb, bid)]} {get_val(pv)} {expr})"
                 val_var[inst.vid] = sb.bind(vname, sort, expr)
 
             elif op == "select":
                 assert inst.vid is not None
-                c = val_var[inst.args[0]]
-                tv = val_var[inst.args[1]]
-                fv = val_var[inst.args[2]]
-                val_var[inst.vid] = sb.bind(vname, sort, f"(ite (= {c} #b1) {tv} {fv})")
+                c = get_val(inst.args[0])
+                tv = get_val(inst.args[1])
+                fv = get_val(inst.args[2])
+                cty = func.inst_by_vid[inst.args[0]].ty
+                if inst.ty == "v128" and cty == "v128":
+                    # NEON BSL: (m & t) | (~m & f)
+                    expr = f"(bvor (bvand {c} {tv}) (bvand (bvnot {c}) {fv}))"
+                else:
+                    expr = f"(ite (= {c} #b1) {tv} {fv})"
+                val_var[inst.vid] = sb.bind(vname, sort, expr)
 
             elif op == "icmp":
                 assert inst.vid is not None and inst.subop is not None
-                a = val_var[inst.args[0]]
-                b = val_var[inst.args[1]]
-                val_var[inst.vid] = sb.bind(vname, "(_ BitVec 1)", encode_icmp(inst.subop, a, b))
+                a = get_val(inst.args[0])
+                b = get_val(inst.args[1])
+                if inst.ty == "v128":
+                    assert inst.aux is not None
+                    eb = (inst.aux >> 8) & 0xFF
+                    val_var[inst.vid] = sb.bind(vname, "(_ BitVec 128)", encode_vec_icmp(inst.subop, a, b, eb))
+                else:
+                    val_var[inst.vid] = sb.bind(vname, "(_ BitVec 1)", encode_icmp(inst.subop, a, b))
+
+            elif op == "vextract":
+                assert inst.vid is not None
+                vec_v = get_val(inst.args[0])
+                idx_vid = inst.args[1]
+                eb = inst.elem_bits if inst.elem_bits is not None else TY_BITS[inst.ty]
+                eff_eb = 8 if eb <= 8 else (16 if eb <= 16 else (32 if eb <= 32 else 64))
+                nlanes = 128 // eff_eb
+                idx_inst = func.inst_by_vid[idx_vid]
+                if idx_inst.op == "const" and idx_inst.const_val is not None:
+                    lk = idx_inst.const_val & (nlanes - 1)
+                    raw = vec_lane_extract(vec_v, lk, eff_eb)
+                else:
+                    idx_v = get_val(idx_vid)
+                    idx_w = TY_BITS[idx_inst.ty]
+                    masked_idx = sb.fresh(f"{prefix}_vext_idx", f"(_ BitVec {idx_w})", f"(bvand {idx_v} {bv_lit(nlanes - 1, idx_w)})")
+                    raw = vec_lane_extract(vec_v, nlanes - 1, eff_eb)
+                    for k in range(nlanes - 2, -1, -1):
+                        raw = f"(ite (= {masked_idx} {bv_lit(k, idx_w)}) {vec_lane_extract(vec_v, k, eff_eb)} {raw})"
+                if w == eff_eb:
+                    expr = raw
+                elif w < eff_eb:
+                    expr = f"((_ extract {w - 1} 0) {raw})"
+                else:
+                    expr = f"((_ zero_extend {w - eff_eb}) {raw})"
+                val_var[inst.vid] = sb.bind(vname, sort, expr)
+
+            elif op == "vinsert":
+                assert inst.vid is not None
+                vec_v = get_val(inst.args[0])
+                val_vid = inst.args[1]
+                idx_vid = inst.args[2]
+                val_ty = func.inst_by_vid[val_vid].ty
+                val_w = TY_BITS[val_ty]
+                eb = inst.elem_bits if inst.elem_bits is not None else val_w
+                eff_eb = 8 if eb <= 8 else (16 if eb <= 16 else (32 if eb <= 32 else 64))
+                nlanes = 128 // eff_eb
+                ev_raw = get_val(val_vid)
+                if val_w == eff_eb:
+                    ev = ev_raw
+                elif val_w < eff_eb:
+                    ev = f"((_ zero_extend {eff_eb - val_w}) {ev_raw})"
+                else:
+                    ev = f"((_ extract {eff_eb - 1} 0) {ev_raw})"
+                idx_inst = func.inst_by_vid[idx_vid]
+                if idx_inst.op == "const" and idx_inst.const_val is not None:
+                    lk = idx_inst.const_val & (nlanes - 1)
+                    lanes = [ev if k == lk else vec_lane_extract(vec_v, k, eff_eb) for k in range(nlanes)]
+                else:
+                    idx_v = get_val(idx_vid)
+                    idx_w = TY_BITS[idx_inst.ty]
+                    masked_idx = sb.fresh(f"{prefix}_vins_idx", f"(_ BitVec {idx_w})", f"(bvand {idx_v} {bv_lit(nlanes - 1, idx_w)})")
+                    lanes = [
+                        f"(ite (= {masked_idx} {bv_lit(k, idx_w)}) {ev} {vec_lane_extract(vec_v, k, eff_eb)})"
+                        for k in range(nlanes)
+                    ]
+                val_var[inst.vid] = sb.bind(vname, "(_ BitVec 128)", vec_pack_lanes(lanes))
+
+            elif op == "vshuffle":
+                assert inst.vid is not None and inst.shuf_mask is not None and inst.elem_bits is not None
+                v0 = get_val(inst.args[0])
+                v1 = get_val(inst.args[1])
+                eb = inst.elem_bits
+                eff_eb = 8 if eb <= 8 else (16 if eb <= 16 else (32 if eb <= 32 else 64))
+                nlanes = 128 // eff_eb
+                mask = inst.shuf_mask
+                all_zero = len(mask) > 0 and all(m in (0, None) for m in mask)
+                if all_zero:
+                    l0 = vec_lane_extract(v0, 0, eff_eb)
+                    lanes = [l0 for _ in range(nlanes)]
+                else:
+                    lanes = []
+                    for k in range(nlanes):
+                        if k < len(mask) and mask[k] is not None:
+                            mv = mask[k]
+                            assert mv is not None
+                            if mv < nlanes:
+                                lanes.append(vec_lane_extract(v0, mv, eff_eb))
+                            else:
+                                lanes.append(vec_lane_extract(v1, (mv - nlanes) & (nlanes - 1), eff_eb))
+                        else:
+                            lanes.append(bv_lit(0, eff_eb))
+                val_var[inst.vid] = sb.bind(vname, "(_ BitVec 128)", vec_pack_lanes(lanes))
 
             elif op in SUPPORTED_BINARY_OPS:
                 assert inst.vid is not None
-                a = val_var[inst.args[0]]
-                b = val_var[inst.args[1]]
-                if op == "add" or op == "ptr_add":
+                a = get_val(inst.args[0])
+                b = get_val(inst.args[1])
+                if inst.ty == "v128":
+                    eb = inst.elem_bits if inst.elem_bits is not None else 0
+                    expr = encode_vec_binop(op, a, b, eb, r_b, is_before, ub_conds)
+                elif op == "add" or op == "ptr_add":
                     if op == "ptr_add":
                         off_ty = func.inst_by_vid[inst.args[1]].ty
                         off_w = TY_BITS[off_ty]
@@ -894,9 +1697,16 @@ def encode_func_smt(
             elif op in SUPPORTED_UNARY_OPS:
                 assert inst.vid is not None
                 src_vid = inst.args[0]
-                src_v = val_var[src_vid]
-                src_w = TY_BITS[func.inst_by_vid[src_vid].ty]
-                if op == "trunc":
+                src_v = get_val(src_vid)
+                src_ty = func.inst_by_vid[src_vid].ty
+                src_w = TY_BITS[src_ty]
+                if inst.ty == "v128" and src_ty == "v128":
+                    if op == "bitcast":
+                        expr = src_v
+                    else:
+                        assert inst.aux is not None
+                        expr = encode_vec_cast(op, src_v, inst.aux)
+                elif op == "trunc":
                     expr = src_v if w == src_w else f"((_ extract {w - 1} 0) {src_v})"
                 elif op == "zext":
                     expr = src_v if w == src_w else f"((_ zero_extend {w - src_w}) {src_v})"
@@ -916,36 +1726,40 @@ def encode_func_smt(
                 if sname in ("lifetime_start", "lifetime_end"):
                     pass
                 elif sname == "assume":
-                    cond_v = val_var[inst.args[0]]
+                    cond_v = get_val(inst.args[0])
                     ub_conds.append(f"(and {r_b} (= {cond_v} #b0))")
+                elif sname in SUPPORTED_VEC_INTRS:
+                    assert inst.vid is not None
+                    vargs = [get_val(a_vid) for a_vid in inst.args]
+                    val_var[inst.vid] = sb.bind(vname, sort, encode_vec_intr(sname, vargs, inst.ty))
                 elif sname == "ctlz":
                     assert inst.vid is not None
-                    val_var[inst.vid] = sb.bind(vname, sort, encode_ctlz(val_var[inst.args[0]], w))
+                    val_var[inst.vid] = sb.bind(vname, sort, encode_ctlz(get_val(inst.args[0]), w))
                 elif sname == "cttz":
                     assert inst.vid is not None
-                    val_var[inst.vid] = sb.bind(vname, sort, encode_cttz(val_var[inst.args[0]], w))
+                    val_var[inst.vid] = sb.bind(vname, sort, encode_cttz(get_val(inst.args[0]), w))
                 elif sname == "ctpop":
                     assert inst.vid is not None
-                    val_var[inst.vid] = sb.bind(vname, sort, encode_ctpop(val_var[inst.args[0]], w))
+                    val_var[inst.vid] = sb.bind(vname, sort, encode_ctpop(get_val(inst.args[0]), w))
                 elif sname == "bswap":
                     assert inst.vid is not None
-                    val_var[inst.vid] = sb.bind(vname, sort, encode_bswap(val_var[inst.args[0]], w))
+                    val_var[inst.vid] = sb.bind(vname, sort, encode_bswap(get_val(inst.args[0]), w))
                 elif sname == "fshl":
                     assert inst.vid is not None
                     val_var[inst.vid] = sb.bind(
                         vname, sort,
-                        encode_funnel_shift(True, val_var[inst.args[0]], val_var[inst.args[1]], val_var[inst.args[2]], w),
+                        encode_funnel_shift(True, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2]), w),
                     )
                 elif sname == "fshr":
                     assert inst.vid is not None
                     val_var[inst.vid] = sb.bind(
                         vname, sort,
-                        encode_funnel_shift(False, val_var[inst.args[0]], val_var[inst.args[1]], val_var[inst.args[2]], w),
+                        encode_funnel_shift(False, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2]), w),
                     )
                 elif sname in OVF_INTRS:
                     assert inst.vid is not None
-                    a = val_var[inst.args[0]]
-                    b = val_var[inst.args[1]]
+                    a = get_val(inst.args[0])
+                    b = get_val(inst.args[1])
                     if sname == "uadd_ovf":
                         val_var[inst.vid] = sb.bind(vname, sort, f"(bvadd {a} {b})")
                         ext_sum = f"(bvadd ((_ zero_extend 1) {a}) ((_ zero_extend 1) {b}))"
@@ -980,8 +1794,8 @@ def encode_func_smt(
                     dst_vid, src_vid, len_vid = inst.args[0], inst.args[1], inst.args[2]
                     nbytes = func.inst_by_vid[len_vid].const_val
                     assert nbytes is not None
-                    dst_v = val_var[dst_vid]
-                    src_v = val_var[src_vid]
+                    dst_v = get_val(dst_vid)
+                    src_v = get_val(src_vid)
                     dst_slot = dst_vid in slot_derived
                     src_slot = src_vid in slot_derived
                     if is_before and nbytes > 0:
@@ -995,7 +1809,9 @@ def encode_func_smt(
                             pre_ext_ptr_conds.append(
                                 f"(=> {r_b} (and (bvule {src_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {src_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
                             )
-                    snap_loc, snap_ext = cur_loc, cur_ext
+                    snap_loc, snap_ext = cur_loc, dict(cur_ext)
+                    if not dst_slot:
+                        written_ext_regs.add(0)
                     for k in range(nbytes):
                         sa = src_v if k == 0 else f"(bvadd {src_v} {bv_lit(k, 64)})"
                         da = dst_v if k == 0 else f"(bvadd {dst_v} {bv_lit(k, 64)})"
@@ -1003,22 +1819,40 @@ def encode_func_smt(
                         cur_loc, cur_ext = write_byte(cur_loc, cur_ext, da, bval, dst_slot)
                 elif sname == "memset":
                     dst_vid, byte_vid, len_vid = inst.args[0], inst.args[1], inst.args[2]
-                    nbytes = func.inst_by_vid[len_vid].const_val
-                    assert nbytes is not None
-                    dst_v = val_var[dst_vid]
+                    len_inst = func.inst_by_vid[len_vid]
+                    dst_v = get_val(dst_vid)
                     dst_slot = dst_vid in slot_derived
+                    if not dst_slot:
+                        written_ext_regs.add(0)
                     bty_w = TY_BITS[func.inst_by_vid[byte_vid].ty]
-                    bval = val_var[byte_vid] if bty_w == 8 else (
-                        f"((_ extract 7 0) {val_var[byte_vid]})" if bty_w > 8 else f"((_ zero_extend {8 - bty_w}) {val_var[byte_vid]})"
+                    bv_raw = get_val(byte_vid)
+                    bval = bv_raw if bty_w == 8 else (
+                        f"((_ extract 7 0) {bv_raw})" if bty_w > 8 else f"((_ zero_extend {8 - bty_w}) {bv_raw})"
                     )
-                    if is_before and nbytes > 0 and not dst_slot and not escaped_slots:
-                        end_a = f"(bvadd {dst_v} {bv_lit(nbytes - 1, 64)})"
-                        pre_ext_ptr_conds.append(
-                            f"(=> {r_b} (and (bvule {dst_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {dst_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
-                        )
-                    for k in range(nbytes):
-                        da = dst_v if k == 0 else f"(bvadd {dst_v} {bv_lit(k, 64)})"
-                        cur_loc, cur_ext = write_byte(cur_loc, cur_ext, da, bval, dst_slot)
+                    if len_inst.op == "const" and len_inst.const_val is not None:
+                        nbytes = len_inst.const_val
+                        if is_before and nbytes > 0 and not dst_slot and not escaped_slots:
+                            end_a = f"(bvadd {dst_v} {bv_lit(nbytes - 1, 64)})"
+                            pre_ext_ptr_conds.append(
+                                f"(=> {r_b} (and (bvule {dst_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {dst_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
+                            )
+                        for k in range(nbytes):
+                            da = dst_v if k == 0 else f"(bvadd {dst_v} {bv_lit(k, 64)})"
+                            cur_loc, cur_ext = write_byte(cur_loc, cur_ext, da, bval, dst_slot)
+                    else:
+                        # Bounded symbolic memset: exact for len <= dyn_memset_bound, flags bound_conds if len > dyn_memset_bound
+                        len_v = get_val(len_vid)
+                        len_w = TY_BITS[len_inst.ty]
+                        len64 = len_v if len_w == 64 else f"((_ zero_extend {64 - len_w}) {len_v})"
+                        bound_conds.append(f"(and {r_b} (bvugt {len64} {bv_lit(dyn_memset_bound, 64)}))")
+                        for k in range(dyn_memset_bound):
+                            da = dst_v if k == 0 else f"(bvadd {dst_v} {bv_lit(k, 64)})"
+                            in_range = f"(bvult {bv_lit(k, 64)} {len64})"
+                            if is_before and not dst_slot and not escaped_slots:
+                                pre_ext_ptr_conds.append(
+                                    f"(=> (and {r_b} {in_range}) (or (bvult {da} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {da} {bv_lit(SLOT_REGION_HI, 64)})))"
+                                )
+                            cur_loc, cur_ext = write_byte_cond(cur_loc, cur_ext, da, bval, f"(and {r_b} {in_range})", dst_slot)
                 else:
                     raise ValueError(f"Unhandled intr {sname}")
 
@@ -1026,31 +1860,33 @@ def encode_func_smt(
                 assert inst.vid is not None
                 prod_vid = inst.args[0]
                 if inst.extract_idx == 0:
-                    val_var[inst.vid] = sb.bind(vname, sort, val_var[prod_vid])
+                    val_var[inst.vid] = sb.bind(vname, sort, get_val(prod_vid))
                 else:
                     val_var[inst.vid] = sb.bind(vname, "(_ BitVec 1)", ovf_flag_var[prod_vid])
 
             elif op == "load":
                 assert inst.vid is not None
                 ptr_vid = inst.args[0]
-                ptr_v = val_var[ptr_vid]
+                ptr_v = get_val(ptr_vid)
                 ptr_slot = ptr_vid in slot_derived
                 nbytes = TY_BYTES[inst.ty]
-                if is_before and not ptr_slot and not escaped_slots:
-                    end_a = ptr_v if nbytes == 1 else f"(bvadd {ptr_v} {bv_lit(nbytes - 1, 64)})"
-                    pre_ext_ptr_conds.append(
-                        f"(=> {r_b} (and (bvule {ptr_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {ptr_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
-                    )
+                if is_before and not ptr_slot:
+                    if not escaped_slots:
+                        end_a = ptr_v if nbytes == 1 else f"(bvadd {ptr_v} {bv_lit(nbytes - 1, 64)})"
+                        pre_ext_ptr_conds.append(
+                            f"(=> {r_b} (and (bvule {ptr_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {ptr_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
+                        )
+                    if not partitioned_ext and inst.reg is not None and inst.reg != 0:
+                        ext_reg_accesses.append((r_b, ptr_v, nbytes, inst.reg, False))
                 byte_exprs = []
                 for k in range(nbytes):
                     addr_k = ptr_v if k == 0 else f"(bvadd {ptr_v} {bv_lit(k, 64)})"
-                    byte_exprs.append(read_byte(cur_loc, cur_ext, addr_k, ptr_slot))
+                    byte_exprs.append(read_byte(cur_loc, cur_ext, addr_k, ptr_slot, inst.reg))
                 if inst.ty == "bool":
                     expr = f"((_ extract 0 0) {byte_exprs[0]})"
                 elif nbytes == 1:
                     expr = byte_exprs[0]
                 else:
-                    # Little-endian: byte nbytes-1 is MSB, byte 0 is LSB
                     expr = byte_exprs[0]
                     for b_hi in byte_exprs[1:]:
                         expr = f"(concat {b_hi} {expr})"
@@ -1058,31 +1894,36 @@ def encode_func_smt(
 
             elif op == "store":
                 ptr_vid, val_vid = inst.args[0], inst.args[1]
-                ptr_v = val_var[ptr_vid]
-                v_v = val_var[val_vid]
+                ptr_v = get_val(ptr_vid)
+                v_v = get_val(val_vid)
                 v_ty = func.inst_by_vid[val_vid].ty
                 ptr_slot = ptr_vid in slot_derived
                 nbytes = TY_BYTES[v_ty]
-                if is_before and not ptr_slot and not escaped_slots:
-                    end_a = ptr_v if nbytes == 1 else f"(bvadd {ptr_v} {bv_lit(nbytes - 1, 64)})"
-                    pre_ext_ptr_conds.append(
-                        f"(=> {r_b} (and (bvule {ptr_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {ptr_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
-                    )
+                if not ptr_slot:
+                    written_ext_regs.add(ext_key(inst.reg))
+                if is_before and not ptr_slot:
+                    if not escaped_slots:
+                        end_a = ptr_v if nbytes == 1 else f"(bvadd {ptr_v} {bv_lit(nbytes - 1, 64)})"
+                        pre_ext_ptr_conds.append(
+                            f"(=> {r_b} (and (bvule {ptr_v} {end_a}) (or (bvult {end_a} {bv_lit(SLOT_REGION_LO, 64)}) (bvuge {ptr_v} {bv_lit(SLOT_REGION_HI, 64)}))))"
+                        )
+                    if not partitioned_ext and inst.reg is not None and inst.reg != 0:
+                        ext_reg_accesses.append((r_b, ptr_v, nbytes, inst.reg, True))
                 if v_ty == "bool":
                     b0 = f"((_ zero_extend 7) {v_v})"
-                    cur_loc, cur_ext = write_byte(cur_loc, cur_ext, ptr_v, b0, ptr_slot)
+                    cur_loc, cur_ext = write_byte(cur_loc, cur_ext, ptr_v, b0, ptr_slot, inst.reg)
                 else:
                     for k in range(nbytes):
                         addr_k = ptr_v if k == 0 else f"(bvadd {ptr_v} {bv_lit(k, 64)})"
                         bk = v_v if nbytes == 1 else f"((_ extract {8 * k + 7} {8 * k}) {v_v})"
-                        cur_loc, cur_ext = write_byte(cur_loc, cur_ext, addr_k, bk, ptr_slot)
+                        cur_loc, cur_ext = write_byte(cur_loc, cur_ext, addr_k, bk, ptr_slot, inst.reg)
 
             elif op == "br":
                 tgt = inst.targets[0]
                 edge_var[(bid, tgt)] = sb.bind(f"{prefix}_e_b{bid}_b{tgt}", "Bool", r_b)
 
             elif op == "cond_br":
-                c = val_var[inst.args[0]]
+                c = get_val(inst.args[0])
                 t_blk, f_blk = inst.targets
                 if t_blk == f_blk:
                     edge_var[(bid, t_blk)] = sb.bind(f"{prefix}_e_b{bid}_b{t_blk}", "Bool", r_b)
@@ -1095,7 +1936,7 @@ def encode_func_smt(
                     )
 
             elif op == "switch":
-                sv = val_var[inst.args[0]]
+                sv = get_val(inst.args[0])
                 sw_w = TY_BITS[func.inst_by_vid[inst.args[0]].ty]
                 def_blk = inst.targets[0]
                 by_tgt: Dict[int, List[str]] = {}
@@ -1111,11 +1952,14 @@ def encode_func_smt(
                     )
 
             elif op == "ret":
-                rvals = [val_var[rv] for rv in inst.args]
-                ret_entries.append((r_b, rvals, cur_ext))
+                rvals = [get_val(rv) for rv in inst.args]
+                ret_entries.append((r_b, rvals, dict(cur_ext)))
 
             elif op == "unreachable":
                 ub_conds.append(r_b)
+
+            elif op == "bound_exceeded":
+                bound_conds.append(r_b)
 
             else:
                 raise ValueError(f"Unsupported op during encode: {op}")
@@ -1123,11 +1967,24 @@ def encode_func_smt(
         mem_loc_out[bid] = cur_loc
         mem_ext_out[bid] = cur_ext
 
+    # Enforce OzoIR non-zero alias region disjointness when unpartitioned
+    if is_before and not partitioned_ext and len(ext_reg_accesses) >= 2:
+        for i in range(len(ext_reg_accesses)):
+            r1, a1, s1, reg1, st1 = ext_reg_accesses[i]
+            e1 = a1 if s1 == 1 else f"(bvadd {a1} {bv_lit(s1 - 1, 64)})"
+            for j in range(i + 1, len(ext_reg_accesses)):
+                r2, a2, s2, reg2, st2 = ext_reg_accesses[j]
+                if reg1 != reg2 and (st1 or st2):
+                    e2 = a2 if s2 == 1 else f"(bvadd {a2} {bv_lit(s2 - 1, 64)})"
+                    pre_ext_ptr_conds.append(
+                        f"(=> (and {r1} {r2}) (or (bvult {e1} {a2}) (bvult {e2} {a1})))"
+                    )
+
     # Combine all return sites (mutually exclusive in a DAG!)
     if not ret_entries:
         ret_reached = sb.bind(f"{prefix}_returns", "Bool", "false")
         ret_vals = [bv_lit(0, TY_BITS[t]) for t in func.ret_tys]
-        mem_ext_exit = mem_ext_init
+        mem_ext_exit = dict(mem_ext_init_map)
     else:
         ret_reached = sb.bind(f"{prefix}_returns", "Bool", smt_or([r for r, _, _ in ret_entries]))
         ret_vals = []
@@ -1137,21 +1994,25 @@ def encode_func_smt(
             for r_cond, rvs, _ in reversed(ret_entries[:-1]):
                 expr = f"(ite {r_cond} {rvs[ri]} {expr})"
             ret_vals.append(sb.bind(f"{prefix}_ret_{ri}", f"(_ BitVec {rw})", expr))
+        mem_ext_exit = {}
         if uses_mem:
-            m_expr = ret_entries[-1][2]
-            for r_cond, _, m_ex in reversed(ret_entries[:-1]):
-                m_expr = f"(ite {r_cond} {m_ex} {m_expr})"
-            mem_ext_exit = sb.fresh(f"{prefix}_mem_ext_exit", mem_sort, m_expr)
-        else:
-            mem_ext_exit = ""
+            for ek in ext_reg_keys:
+                if len({m_ex[ek] for _, _, m_ex in ret_entries}) == 1:
+                    mem_ext_exit[ek] = ret_entries[0][2][ek]
+                else:
+                    m_expr = ret_entries[-1][2][ek]
+                    for r_cond, _, m_ex in reversed(ret_entries[:-1]):
+                        m_expr = f"(ite {r_cond} {m_ex[ek]} {m_expr})"
+                    mem_ext_exit[ek] = sb.fresh(f"{prefix}_mem_ext_r{ek}_exit", mem_sort, m_expr)
 
     return EncodedFunc(
         ret_reached=ret_reached,
         ret_vals=ret_vals,
         mem_ext_exit=mem_ext_exit,
         ub_conds=ub_conds,
+        bound_conds=bound_conds,
         pre_ext_ptr_conds=pre_ext_ptr_conds,
-        has_ext_store=has_ext_store,
+        written_ext_regs=written_ext_regs,
     )
 
 
@@ -1163,6 +2024,7 @@ class TvResult:
     smt2: str = ""
     model: str = ""
     elapsed_ms: float = 0.0
+    is_bounded_loop: bool = False
 
 
 def verify_function_pair(
@@ -1170,6 +2032,7 @@ def verify_function_pair(
     after: FuncIR,
     z3_path: str = "/opt/homebrew/bin/z3",
     timeout_sec: float = 5.0,
+    unroll_k: int = 5,
 ) -> TvResult:
     t0 = time.perf_counter()
 
@@ -1182,26 +2045,45 @@ def verify_function_pair(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
+    is_bounded = False
     dag_b = compute_dag_topo(before)
+    if dag_b is None:
+        if unroll_k <= 0:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="CFG has backedge/cycle", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        unr_b = unroll_simple_loops(before, unroll_k)
+        if unr_b is None:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="before:complex/nested/multi-latch loop", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        before, _ = unr_b
+        dag_b = compute_dag_topo(before)
+        if dag_b is None:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="before:unroll_not_acyclic", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        is_bounded = True
+
     dag_a = compute_dag_topo(after)
-    if dag_b is None or dag_a is None:
-        return TvResult(
-            before.name,
-            "UNSUPPORTED_LOOP",
-            detail="CFG has backedge/cycle",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-        )
+    if dag_a is None:
+        if unroll_k <= 0:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="after:CFG has backedge/cycle", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        unr_a = unroll_simple_loops(after, unroll_k)
+        if unr_a is None:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="after:complex/nested/multi-latch loop", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        after, _ = unr_a
+        dag_a = compute_dag_topo(after)
+        if dag_a is None:
+            return TvResult(before.name, "UNSUPPORTED_LOOP", detail="after:unroll_not_acyclic", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        is_bounded = True
+
     topo_b, preds_b = dag_b
     topo_a, preds_a = dag_a
 
     unsup_b, sd_b, esc_b, ext_st_b, mem_b = analyze_support_and_slots(before, topo_b)
     if unsup_b is not None:
-        return TvResult(before.name, "UNSUPPORTED_OP", detail=f"before:{unsup_b}", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        return TvResult(before.name, "UNSUPPORTED_OP", detail=f"before:{unsup_b}", elapsed_ms=(time.perf_counter() - t0) * 1000.0, is_bounded_loop=is_bounded)
     unsup_a, sd_a, esc_a, ext_st_a, mem_a = analyze_support_and_slots(after, topo_a)
     if unsup_a is not None:
-        return TvResult(before.name, "UNSUPPORTED_OP", detail=f"after:{unsup_a}", elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+        return TvResult(before.name, "UNSUPPORTED_OP", detail=f"after:{unsup_a}", elapsed_ms=(time.perf_counter() - t0) * 1000.0, is_bounded_loop=is_bounded)
 
     uses_mem = mem_b or mem_a
+    dyn_memset_bound = max(unroll_k + 4, 16)
     sb = SmtBuilder(logic="QF_ABV" if uses_mem else "QF_BV")
     param_vars: List[str] = []
     for idx, pty in enumerate(before.param_tys):
@@ -1217,68 +2099,85 @@ def verify_function_pair(
             )
 
     mem_sort = "(Array (_ BitVec 64) (_ BitVec 8))"
-    mem_ext_init = "mem_ext0" if uses_mem else ""
+    mem_ext_init_map: Dict[int, str] = {}
+    partitioned_ext = False
     if uses_mem:
-        sb.emit(f"(declare-const {mem_ext_init} {mem_sort})")
+        regs_b = collect_partitionable_ext_regs(before, topo_b, sd_b) if (not esc_b and not esc_a) else None
+        regs_a = collect_partitionable_ext_regs(after, topo_a, sd_a) if (not esc_b and not esc_a) else None
+        if regs_b is not None and regs_a is not None and len(regs_b | regs_a) >= 2:
+            partitioned_ext = True
+            for r in sorted(regs_b | regs_a):
+                mname = f"mem_ext_r{r}"
+                sb.emit(f"(declare-const {mname} {mem_sort})")
+                mem_ext_init_map[r] = mname
+        else:
+            sb.emit(f"(declare-const mem_ext0 {mem_sort})")
+            mem_ext_init_map[0] = "mem_ext0"
 
     enc_b = encode_func_smt(
-        sb, "B", before, topo_b, preds_b, sd_b, esc_b, ext_st_b, uses_mem, param_vars, mem_ext_init, is_before=True
+        sb, "B", before, topo_b, preds_b, sd_b, esc_b, ext_st_b, uses_mem, param_vars, mem_ext_init_map,
+        is_before=True, dyn_memset_bound=dyn_memset_bound, partitioned_ext=partitioned_ext,
     )
     enc_a = encode_func_smt(
-        sb, "A", after, topo_a, preds_a, sd_a, esc_a, ext_st_a, uses_mem, param_vars, mem_ext_init, is_before=False
+        sb, "A", after, topo_a, preds_a, sd_a, esc_a, ext_st_a, uses_mem, param_vars, mem_ext_init_map,
+        is_before=False, dyn_memset_bound=dyn_memset_bound, partitioned_ext=partitioned_ext,
     )
 
-    # Preconditions: BEFORE has no UB, BEFORE returns, and external memory accesses don't collide with local slot arena
+    # Preconditions: BEFORE has no UB, stays within loop unroll bound, returns, and external memory accesses don't collide with local slot arena
     ub_before = sb.bind("ub_before", "Bool", smt_or(enc_b.ub_conds))
     ub_after = sb.bind("ub_after", "Bool", smt_or(enc_a.ub_conds))
+    bound_before = sb.bind("bound_before", "Bool", smt_or(enc_b.bound_conds))
+    bound_after = sb.bind("bound_after", "Bool", smt_or(enc_a.bound_conds))
     sb.emit(f"(assert (not {ub_before}))")
+    sb.emit(f"(assert (not {bound_before}))")
     sb.emit(f"(assert {enc_b.ret_reached})")
     for c in enc_b.pre_ext_ptr_conds:
         sb.emit(f"(assert {c})")
 
-    # Bad conditions: AFTER hits UB, AFTER fails to return, return value differs, or external memory differs
-    bad_terms: List[str] = [ub_after, f"(not {enc_a.ret_reached})"]
+    # Snapshot precondition-only prefix for sound finite-domain case-split guard if needed
+    pre_smt_lines = list(sb.lines)
+
+    # Bad conditions: AFTER hits UB, AFTER exceeds bound when BEFORE didn't, AFTER fails to return, return value differs, or external memory differs
+    bad_terms: List[str] = [ub_after, bound_after, f"(not {enc_a.ret_reached})"]
     for rb, ra in zip(enc_b.ret_vals, enc_a.ret_vals):
         bad_terms.append(f"(distinct {rb} {ra})")
 
-    if enc_b.has_ext_store or enc_a.has_ext_store:
+    written_regs = sorted(enc_b.written_ext_regs | enc_a.written_ext_regs)
+    if written_regs:
         sb.emit("(declare-const probe_addr (_ BitVec 64))")
         sb.emit(
             f"(assert (or (bvult probe_addr {bv_lit(SLOT_REGION_LO, 64)}) "
             f"(bvuge probe_addr {bv_lit(SLOT_REGION_HI, 64)})))"
         )
-        bad_terms.append(
-            f"(distinct (select {enc_b.mem_ext_exit} probe_addr) (select {enc_a.mem_ext_exit} probe_addr))"
-        )
+        for ek in written_regs:
+            bad_terms.append(
+                f"(distinct (select {enc_b.mem_ext_exit[ek]} probe_addr) (select {enc_a.mem_ext_exit[ek]} probe_addr))"
+            )
 
     sb.emit(f"(assert {smt_or(bad_terms)})")
-    sb.emit("(check-sat)")
-    sb.emit("(get-model)")
-    smt2 = "\n".join(sb.lines) + "\n"
+    base_smt_no_check = "\n".join(sb.lines) + "\n"
+    smt2 = base_smt_no_check + "(check-sat)\n(get-model)\n"
 
-    timeout_ms = max(100, int(timeout_sec * 1000))
-    try:
-        proc = subprocess.run(
-            [z3_path, "-smt2", f"-T:{int(max(1, round(timeout_sec)))}", f"-t:{timeout_ms}", "-in"],
-            input=smt2,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec + 2.0,
-        )
-    except subprocess.TimeoutExpired:
-        return TvResult(before.name, "TIMEOUT", detail="subprocess timeout", smt2=smt2, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+    def run_z3_query(query_smt: str, t_sec: float) -> Tuple[str, str, str]:
+        t_ms = max(100, int(t_sec * 1000))
+        try:
+            proc = subprocess.run(
+                [z3_path, "-smt2", f"-T:{int(max(1, round(t_sec)))}", f"-t:{t_ms}", "-in"],
+                input=query_smt,
+                capture_output=True,
+                text=True,
+                timeout=t_sec + 2.0,
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout", "", ""
+        ol = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        f_tok = ol[0] if ol else ""
+        return f_tok, proc.stdout, proc.stderr
 
-    out_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    first = out_lines[0] if out_lines else ""
-    elapsed = (time.perf_counter() - t0) * 1000.0
-
-    if first == "unsat":
-        return TvResult(before.name, "PROVED", smt2=smt2, elapsed_ms=elapsed)
-    if first == "sat":
-        model_txt = "\n".join(proc.stdout.splitlines()[1:]).strip()
-        # Extract key parameter + return values for concise summary
+    def format_sat_result(stdout: str, used_smt: str) -> TvResult:
+        model_txt = "\n".join(stdout.splitlines()[1:]).strip()
         summary_bits = []
-        for pv in param_vars + [f"B_ret_{i}" for i in range(len(before.ret_tys))] + [f"A_ret_{i}" for i in range(len(after.ret_tys))] + ["ub_after", "A_returns", "probe_addr"]:
+        for pv in param_vars + [f"B_ret_{i}" for i in range(len(before.ret_tys))] + [f"A_ret_{i}" for i in range(len(after.ret_tys))] + ["ub_after", "bound_after", "A_returns", "probe_addr"]:
             mm = re.search(rf"\(define-fun\s+{re.escape(pv)}\s+\(\)\s+[^\n]+\n\s+([^)\n]+)\)", model_txt)
             if mm:
                 summary_bits.append(f"{pv}={mm.group(1).strip()}")
@@ -1286,18 +2185,69 @@ def verify_function_pair(
             before.name,
             "COUNTEREXAMPLE",
             detail=", ".join(summary_bits) if summary_bits else "sat (see model)",
-            smt2=smt2,
+            smt2=used_smt,
             model=model_txt,
-            elapsed_ms=elapsed,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            is_bounded_loop=is_bounded,
         )
-    if first == "unknown" or "timeout" in proc.stdout.lower():
-        return TvResult(before.name, "TIMEOUT", detail=first or "unknown", smt2=smt2, elapsed_ms=elapsed)
+
+    # For bounded loops with memory, try fast direct query first (1.5s), then sound Z3-verified trip-count case split!
+    direct_timeout = min(timeout_sec, 1.5) if (is_bounded and uses_mem) else timeout_sec
+    first, stdout, stderr = run_z3_query(smt2, direct_timeout)
+
+    if first == "unsat":
+        return TvResult(before.name, "PROVED", detail=f"bounded(K={unroll_k})" if is_bounded else "", smt2=smt2, elapsed_ms=(time.perf_counter() - t0) * 1000.0, is_bounded_loop=is_bounded)
+    if first == "sat":
+        return format_sat_result(stdout, smt2)
+
+    # Sound Z3-verified finite-domain case split for bounded counted loops:
+    # First PROVE with Z3 that Preconditions => p_idx in {0..K} (or <0 U {0..K}), then prove every case!
+    if is_bounded and (first in ("timeout", "unknown") or "timeout" in stdout.lower()):
+        pre_prefix = "\n".join(pre_smt_lines) + "\n"
+        for idx, pty in enumerate(before.param_tys):
+            if pty not in ("i8", "i16", "i32", "i64"):
+                continue
+            pw = TY_BITS[pty]
+            pv = param_vars[idx]
+            # Try unsigned bound: Pre => p_idx <= K
+            g_u, _, _ = run_z3_query(pre_prefix + f"(assert (bvugt {pv} {bv_lit(unroll_k, pw)}))\n(check-sat)\n", 1.5)
+            case_preds: Optional[List[str]] = None
+            if g_u == "unsat":
+                case_preds = [f"(= {pv} {bv_lit(v, pw)})" for v in range(unroll_k + 1)]
+            else:
+                g_s, _, _ = run_z3_query(pre_prefix + f"(assert (bvsgt {pv} {bv_lit(unroll_k, pw)}))\n(check-sat)\n", 1.5)
+                if g_s == "unsat":
+                    case_preds = [f"(bvslt {pv} {bv_lit(0, pw)})"] + [f"(= {pv} {bv_lit(v, pw)})" for v in range(unroll_k + 1)]
+            if case_preds is not None:
+                all_unsat = True
+                for cp in case_preds:
+                    c_smt = base_smt_no_check + f"(assert {cp})\n(check-sat)\n(get-model)\n"
+                    cf, cout, _ = run_z3_query(c_smt, timeout_sec)
+                    if cf == "sat":
+                        return format_sat_result(cout, c_smt)
+                    if cf != "unsat":
+                        all_unsat = False
+                        break
+                if all_unsat:
+                    return TvResult(
+                        before.name,
+                        "PROVED",
+                        detail=f"bounded(K={unroll_k}, split={pv})",
+                        smt2=smt2,
+                        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                        is_bounded_loop=True,
+                    )
+
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    if first in ("unknown", "timeout") or "timeout" in stdout.lower():
+        return TvResult(before.name, "TIMEOUT", detail=first or "timeout", smt2=smt2, elapsed_ms=elapsed, is_bounded_loop=is_bounded)
     return TvResult(
         before.name,
         "ERROR",
-        detail=f"z3 output={proc.stdout[:200]!r} stderr={proc.stderr[:200]!r}",
+        detail=f"z3 output={stdout[:200]!r} stderr={stderr[:200]!r}",
         smt2=smt2,
         elapsed_ms=elapsed,
+        is_bounded_loop=is_bounded,
     )
 
 
@@ -1341,6 +2291,16 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare void @llvm.assume(i1)
 declare void @llvm.lifetime.start.p0(i64, ptr)
 declare void @llvm.lifetime.end.p0(i64, ptr)
+declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)
+declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.add.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)
+declare i8 @llvm.vector.reduce.or.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.or.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.or.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.or.v2i64(<2 x i64>)
 """
 
 BUILTIN_CORPUS: Dict[str, str] = {
@@ -2309,6 +3269,7 @@ def validate_ll_file(
     repro_dir: str,
     ll_src_override: Optional[str] = None,
     verbose: bool = False,
+    unroll_k: int = 5,
 ) -> List[TvResult]:
     before_map, after_map = run_dump_opt_ir(oxozone, ll_path, opt_level=opt_level)
     results: List[TvResult] = []
@@ -2319,7 +3280,7 @@ def validate_ll_file(
             results.append(TvResult(fname, "UNSUPPORTED_OP", detail="removed by optimizer"))
             continue
         af = after_map[fname]
-        res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec)
+        res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
         results.append(res)
         if res.status == "COUNTEREXAMPLE":
             saved = save_repro(repro_dir, fname, ll_src, res, bf, af)
@@ -2329,12 +3290,518 @@ def validate_ll_file(
     return results
 
 
-def run_self_tests(z3_path: str, timeout_sec: float) -> bool:
+# ============================================================================
+# 5b. Adversarial Vector Proof Corpus (12 Functions) & Bounded Loop Corpus (6 Functions)
+# ============================================================================
+
+VECTOR_CORPUS: Dict[str, str] = {
+    # 1. Blood full-mask fold: icmp -> zext -> or -> trunc -> sext -> select (<16 x i8>)
+    "vec_blood_mask_fold_i8": """
+define <16 x i8> @vec_blood_mask_fold_i8(<16 x i8> %a, <16 x i8> %b, <16 x i8> %c) {
+  %m1 = icmp eq <16 x i8> %a, %b
+  %m2 = icmp ugt <16 x i8> %b, %c
+  %z1 = zext <16 x i1> %m1 to <16 x i8>
+  %z2 = zext <16 x i1> %m2 to <16 x i8>
+  %o = or <16 x i8> %z1, %z2
+  %t = trunc <16 x i8> %o to <16 x i1>
+  %s = sext <16 x i1> %t to <16 x i8>
+  %sel = select <16 x i1> %t, <16 x i8> %a, <16 x i8> %s
+  ret <16 x i8> %sel
+}
+""",
+    # 2. Blood full-mask fold for <4 x i32> and <2 x i64> with signed predicates + and/xor
+    "vec_blood_mask_fold_i32_i64": """
+define <4 x i32> @vec_blood_mask_fold_i32_i64(<4 x i32> %a, <4 x i32> %b, <2 x i64> %x, <2 x i64> %y) {
+  %m1 = icmp slt <4 x i32> %a, %b
+  %m2 = icmp sge <4 x i32> %a, <i32 -10, i32 0, i32 7, i32 2147483647>
+  %z1 = zext <4 x i1> %m1 to <4 x i32>
+  %z2 = zext <4 x i1> %m2 to <4 x i32>
+  %an = and <4 x i32> %z1, %z2
+  %t = trunc <4 x i32> %an to <4 x i1>
+  %s = sext <4 x i1> %t to <4 x i32>
+  %m64 = icmp ne <2 x i64> %x, %y
+  %s64 = sext <2 x i1> %m64 to <2 x i64>
+  %bc = bitcast <2 x i64> %s64 to <4 x i32>
+  %sel = select <4 x i1> %t, <4 x i32> %a, <4 x i32> %bc
+  %out = xor <4 x i32> %sel, %s
+  ret <4 x i32> %out
+}
+""",
+    # 3. VConst CSE across branches and identical lane constants
+    "vec_vconst_cse": """
+define <16 x i8> @vec_vconst_cse(<16 x i8> %a, <16 x i8> %b, i1 %cond) {
+entry:
+  %c0 = add <16 x i8> %a, <i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15, i8 16>
+  br i1 %cond, label %then, label %else
+then:
+  %t0 = xor <16 x i8> %c0, <i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15, i8 16>
+  br label %merge
+else:
+  %e0 = sub <16 x i8> %b, <i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15, i8 16>
+  br label %merge
+merge:
+  %p = phi <16 x i8> [ %t0, %then ], [ %e0, %else ]
+  %res = add <16 x i8> %p, <i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15, i8 16>
+  ret <16 x i8> %res
+}
+""",
+    # 4. Select(all-true, v1, v2), Select(all-false, v1, v2), Select(m, v, v)
+    "vec_select_identities": """
+define <4 x i32> @vec_select_identities(<4 x i32> %a, <4 x i32> %b, <4 x i32> %c) {
+  %m = icmp ult <4 x i32> %a, %b
+  %s_same = select <4 x i1> %m, <4 x i32> %a, <4 x i32> %a
+  %s_true = select <4 x i1> <i1 true, i1 true, i1 true, i1 true>, <4 x i32> %s_same, <4 x i32> %b
+  %s_false = select <4 x i1> <i1 false, i1 false, i1 false, i1 false>, <4 x i32> %b, <4 x i32> %c
+  %s_mix = select <4 x i1> <i1 true, i1 false, i1 true, i1 false>, <4 x i32> %s_true, <4 x i32> %s_false
+  %res = add <4 x i32> %s_mix, %s_same
+  ret <4 x i32> %res
+}
+""",
+    # 5. Constant-insert splat fold for i8, i16, i32, i64
+    "vec_const_insert_splat_fold": """
+define <16 x i8> @vec_const_insert_splat_fold(<16 x i8> %a) {
+  %i8 = insertelement <16 x i8> poison, i8 99, i32 0
+  %sp8 = shufflevector <16 x i8> %i8, <16 x i8> poison, <16 x i32> zeroinitializer
+  %i16 = insertelement <8 x i16> poison, i16 1234, i32 0
+  %sp16 = shufflevector <8 x i16> %i16, <8 x i16> poison, <8 x i32> zeroinitializer
+  %i32 = insertelement <4 x i32> poison, i32 -55, i32 0
+  %sp32 = shufflevector <4 x i32> %i32, <4 x i32> poison, <4 x i32> zeroinitializer
+  %i64 = insertelement <2 x i64> poison, i64 81985529216486895, i32 0
+  %sp64 = shufflevector <2 x i64> %i64, <2 x i64> poison, <2 x i32> zeroinitializer
+  %b16 = bitcast <8 x i16> %sp16 to <16 x i8>
+  %b32 = bitcast <4 x i32> %sp32 to <16 x i8>
+  %b64 = bitcast <2 x i64> %sp64 to <16 x i8>
+  %t1 = add <16 x i8> %a, %sp8
+  %t2 = xor <16 x i8> %t1, %b16
+  %t3 = sub <16 x i8> %t2, %b32
+  %res = xor <16 x i8> %t3, %b64
+  ret <16 x i8> %res
+}
+""",
+    # 6. Vector widening (zext & sext) exercising UXTL/UXTL2/SXTL/SXTL2 (hi_flag!)
+    "vec_widen_zext_sext_hi": """
+define <8 x i16> @vec_widen_zext_sext_hi(<16 x i8> %a, <8 x i16> %b) {
+  %w_z = zext <16 x i8> %a to <16 x i16>
+  %w_s = sext <16 x i8> %a to <16 x i16>
+  %z_lo = shufflevector <16 x i16> %w_z, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %z_hi = shufflevector <16 x i16> %w_z, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %s_lo = shufflevector <16 x i16> %w_s, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %s_hi = shufflevector <16 x i16> %w_s, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %t1 = add <8 x i16> %z_lo, %z_hi
+  %t2 = sub <8 x i16> %s_lo, %s_hi
+  %t3 = xor <8 x i16> %t1, %t2
+  %res = add <8 x i16> %t3, %b
+  ret <8 x i16> %res
+}
+""",
+    # 7. Vector narrowing via VPackTrunc8 / VPackTrunc16 / VPackTrunc32
+    "vec_narrow_vpack_all": """
+define <16 x i8> @vec_narrow_vpack_all(<8 x i16> %a0, <8 x i16> %a1, <4 x i32> %b0, <4 x i32> %b1, <2 x i64> %c0, <2 x i64> %c1) {
+  %cat16 = shufflevector <8 x i16> %a0, <8 x i16> %a1, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>
+  %n8 = trunc <16 x i16> %cat16 to <16 x i8>
+  %cat32 = shufflevector <4 x i32> %b0, <4 x i32> %b1, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  %n16 = trunc <8 x i32> %cat32 to <8 x i16>
+  %cat64 = shufflevector <2 x i64> %c0, <2 x i64> %c1, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %n32 = trunc <4 x i64> %cat64 to <4 x i32>
+  %k16 = bitcast <8 x i16> %n16 to <16 x i8>
+  %k32 = bitcast <4 x i32> %n32 to <16 x i8>
+  %t = xor <16 x i8> %n8, %k16
+  %res = add <16 x i8> %t, %k32
+  ret <16 x i8> %res
+}
+""",
+    # 8. Vector SROA: stack slot with V128 store, partial scalar overwrite, diamond load
+    "vec_sroa_alloca_diamond": """
+define <4 x i32> @vec_sroa_alloca_diamond(<4 x i32> %v, i32 %lane_val, i1 %c) {
+entry:
+  %slot = alloca [16 x i8], align 16
+  store <4 x i32> %v, ptr %slot, align 16
+  br i1 %c, label %b1, label %b2
+b1:
+  %p4 = getelementptr i8, ptr %slot, i64 4
+  store i32 %lane_val, ptr %p4, align 4
+  br label %merge
+b2:
+  %p12 = getelementptr i8, ptr %slot, i64 12
+  store i32 %lane_val, ptr %p12, align 4
+  br label %merge
+merge:
+  %out = load <4 x i32>, ptr %slot, align 16
+  ret <4 x i32> %out
+}
+""",
+    # 9. Lane carry isolation across all 4 lane widths (8, 16, 32, 64)
+    "vec_lane_carry_isolation": """
+define <16 x i8> @vec_lane_carry_isolation(<16 x i8> %a, <16 x i8> %b) {
+  %s8 = add <16 x i8> %a, <i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1, i8 -1, i8 1>
+  %d8 = sub <16 x i8> %s8, %b
+  %a16 = bitcast <16 x i8> %d8 to <8 x i16>
+  %b16 = bitcast <16 x i8> %b to <8 x i16>
+  %m16 = mul <8 x i16> %a16, %b16
+  %a32 = bitcast <8 x i16> %m16 to <4 x i32>
+  %s32 = add <4 x i32> %a32, <i32 -1, i32 1, i32 65535, i32 -65536>
+  %a64 = bitcast <4 x i32> %s32 to <2 x i64>
+  %s64 = sub <2 x i64> %a64, <i64 -1, i64 1>
+  %res = bitcast <2 x i64> %s64 to <16 x i8>
+  ret <16 x i8> %res
+}
+""",
+    # 10. Saturating byte arithmetic (USubSatV16 / UAddSatV16) + VReduceAdd / VReduceOr
+    "vec_sat_and_reduce": """
+define i32 @vec_sat_and_reduce(<16 x i8> %a, <16 x i8> %b) {
+  %sub = call <16 x i8> @llvm.usub.sat.v16i8(<16 x i8> %a, <16 x i8> %b)
+  %add = call <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8> %a, <16 x i8> %b)
+  %m = icmp ugt <16 x i8> %a, %b
+  %sel = select <16 x i1> %m, <16 x i8> %sub, <16 x i8> %add
+  %r_add8 = call i8 @llvm.vector.reduce.add.v16i8(<16 x i8> %sel)
+  %r_or8 = call i8 @llvm.vector.reduce.or.v16i8(<16 x i8> %sel)
+  %v32 = bitcast <16 x i8> %sel to <4 x i32>
+  %r_add32 = call i32 @llvm.vector.reduce.add.v4i32(<4 x i32> %v32)
+  %z1 = zext i8 %r_add8 to i32
+  %z2 = zext i8 %r_or8 to i32
+  %t1 = add i32 %r_add32, %z1
+  %res = xor i32 %t1, %z2
+  ret i32 %res
+}
+""",
+    # 11. Shuffles (UZP1/UZP2, reverse, cross-vector) + constant & dynamic insert/extract
+    "vec_shuffle_insert_extract": """
+define <4 x i32> @vec_shuffle_insert_extract(<4 x i32> %a, <4 x i32> %b, i32 %idx, i32 %val) {
+  %uzp1 = shufflevector <4 x i32> %a, <4 x i32> %b, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
+  %uzp2 = shufflevector <4 x i32> %a, <4 x i32> %b, <4 x i32> <i32 1, i32 3, i32 5, i32 7>
+  %rev = shufflevector <4 x i32> %uzp1, <4 x i32> %uzp2, <4 x i32> <i32 7, i32 2, i32 5, i32 0>
+  %e_const = extractelement <4 x i32> %rev, i32 2
+  %mi = and i32 %idx, 3
+  %e_dyn = extractelement <4 x i32> %uzp2, i32 %mi
+  %sum = add i32 %e_const, %e_dyn
+  %ins1 = insertelement <4 x i32> %rev, i32 %sum, i32 1
+  %ins2 = insertelement <4 x i32> %ins1, i32 %val, i32 %mi
+  ret <4 x i32> %ins2
+}
+""",
+    # 12. Vector shifts (shl/lshr/ashr) + 64-bit reductions + widened 32->64
+    "vec_shifts_and_widen64": """
+define i64 @vec_shifts_and_widen64(<4 x i32> %a, <4 x i32> %b) {
+  %sh1 = shl <4 x i32> %a, <i32 1, i32 3, i32 5, i32 7>
+  %sh2 = lshr <4 x i32> %b, <i32 2, i32 4, i32 6, i32 8>
+  %sh3 = ashr <4 x i32> %a, <i32 1, i32 2, i32 3, i32 4>
+  %x1 = xor <4 x i32> %sh1, %sh2
+  %x2 = add <4 x i32> %x1, %sh3
+  %w = sext <4 x i32> %x2 to <4 x i64>
+  %lo = shufflevector <4 x i64> %w, <4 x i64> poison, <2 x i32> <i32 0, i32 1>
+  %hi = shufflevector <4 x i64> %w, <4 x i64> poison, <2 x i32> <i32 2, i32 3>
+  %comb = add <2 x i64> %lo, %hi
+  %ra = call i64 @llvm.vector.reduce.add.v2i64(<2 x i64> %comb)
+  %ro = call i64 @llvm.vector.reduce.or.v2i64(<2 x i64> %comb)
+  %res = xor i64 %ra, %ro
+  ret i64 %res
+}
+""",
+}
+
+LOOP_CORPUS: Dict[str, str] = {
+    # 1. Simple counted sum loop (exercises 4x unrolling + epilogue)
+    "loop_sum": """
+define i64 @loop_sum(i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %acc2 = add i64 %acc, %i
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
+    # 2. Loop-invariant load hoisting (LICM + rotation + 4x unrolling)
+    "loop_licm_load": """
+define i64 @loop_licm_load(ptr noalias %inv, ptr noalias %arr, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %k = load i64, ptr %inv, align 8
+  %p = getelementptr i64, ptr %arr, i64 %i
+  %v = load i64, ptr %p, align 8
+  %t = add i64 %v, %k
+  %acc2 = add i64 %acc, %t
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
+    # 3. Byte-fill memset idiom recognition
+    "loop_byte_fill_memset": """
+define void @loop_byte_fill_memset(ptr %dst, i8 %val, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr i8, ptr %dst, i64 %i
+  store i8 %val, ptr %p, align 1
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+""",
+    # 4. Guarded loop rotation + diamond if-convert inside loop body
+    "loop_guarded_rotate": """
+define i64 @loop_guarded_rotate(i64 %n, i64 %seed) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %acc = phi i64 [ %seed, %entry ], [ %acc2, %latch ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %odd = and i64 %i, 1
+  %is_odd = icmp ne i64 %odd, 0
+  br i1 %is_odd, label %then, label %else
+then:
+  %t1 = xor i64 %acc, %i
+  br label %latch
+else:
+  %t2 = add i64 %acc, %i
+  br label %latch
+latch:
+  %acc2 = phi i64 [ %t1, %then ], [ %t2, %else ]
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
+    # 5. Field LICM & stack-slot store-to-load forwarding in loop
+    "loop_field_licm": """
+define i64 @loop_field_licm(ptr %obj, i64 %n) {
+entry:
+  %s = alloca [16 x i8], align 8
+  %f0 = load i64, ptr %obj, align 8
+  store i64 %f0, ptr %s, align 8
+  %p8 = getelementptr i8, ptr %s, i64 8
+  store i64 0, ptr %p8, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %cur = load i64, ptr %s, align 8
+  %acc = load i64, ptr %p8, align 8
+  %acc2 = add i64 %acc, %cur
+  store i64 %acc2, ptr %p8, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  %res = load i64, ptr %p8, align 8
+  ret i64 %res
+}
+""",
+    # 6. LICM invariant load hoisted across noalias array store (tests region disjointness!)
+    "loop_licm_noalias_store": """
+define void @loop_licm_noalias_store(ptr noalias %inv, ptr noalias %out, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %k = load i64, ptr %inv, align 8
+  %v = add i64 %k, %i
+  %p = getelementptr i64, ptr %out, i64 %i
+  store i64 %v, ptr %p, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+""",
+}
+
+
+# ============================================================================
+# 5c. Randomized Vector DAG Generator (--vec-seeds)
+# ============================================================================
+
+def rand_vec_const(rng: random.Random, nlanes: int, eb: int) -> str:
+    elems = [f"i{eb} {rand_const(rng, eb)}" for _ in range(nlanes)]
+    return "<" + ", ".join(elems) + ">"
+
+
+def generate_random_vec_func(seed: int) -> Tuple[str, str]:
+    rng = random.Random(seed * 11400714819323198485 + 911)
+    fname = f"rand_vec_{seed:03d}"
+    family = seed % 4
+    eb = rng.choice([8, 16, 32, 64])
+    nlanes = 128 // eb
+    vty = f"<{nlanes} x i{eb}>"
+    mty = f"<{nlanes} x i1>"
+    ety = f"i{eb}"
+
+    if family == 0:
+        # Lane-local ALU + shifts + icmp/select + bitcast
+        lines = [f"define {vty} @{fname}({vty} %p0, {vty} %p1, {vty} %p2) {{", "entry:"]
+        vals = ["%p0", "%p1", "%p2"]
+        vid = 0
+
+        def nv() -> str:
+            nonlocal vid
+            vid += 1
+            return f"%t{vid}"
+
+        for _ in range(rng.randint(6, 12)):
+            kind = rng.choice(["alu", "alu_const", "shift", "icmp_sel", "splat"])
+            a = rng.choice(vals)
+            b = rng.choice(vals)
+            if kind == "alu":
+                op = rng.choice(["add", "sub", "and", "or", "xor"] + (["mul"] if eb in (8, 16, 32) else []))
+                r = nv()
+                lines.append(f"  {r} = {op} {vty} {a}, {b}")
+                vals.append(r)
+            elif kind == "alu_const":
+                op = rng.choice(["add", "sub", "and", "or", "xor"])
+                vc = rand_vec_const(rng, nlanes, eb)
+                r = nv()
+                lines.append(f"  {r} = {op} {vty} {a}, {vc}")
+                vals.append(r)
+            elif kind == "shift":
+                op = rng.choice(["shl", "lshr", "ashr"])
+                shs = ", ".join(f"{ety} {rng.randint(0, eb - 1)}" for _ in range(nlanes))
+                r = nv()
+                lines.append(f"  {r} = {op} {vty} {a}, <{shs}>")
+                vals.append(r)
+            elif kind == "icmp_sel":
+                pred = rng.choice(ICMP_PREDS)
+                m = nv()
+                r = nv()
+                lines.append(f"  {m} = icmp {pred} {vty} {a}, {b}")
+                lines.append(f"  {r} = select {mty} {m}, {vty} {rng.choice(vals)}, {vty} {rng.choice(vals)}")
+                vals.append(r)
+            else:
+                c = rand_const(rng, eb)
+                t0, r = nv(), nv()
+                lines.append(f"  {t0} = insertelement {vty} poison, {ety} {c}, i32 0")
+                lines.append(f"  {r} = shufflevector {vty} {t0}, {vty} poison, <{nlanes} x i32> zeroinitializer")
+                vals.append(r)
+        acc = vals[-1]
+        for v in vals[-3:-1]:
+            r = nv()
+            lines.append(f"  {r} = xor {vty} {acc}, {v}")
+            acc = r
+        lines.append(f"  ret {vty} {acc}")
+        lines.append("}")
+        return fname, "\n".join(lines)
+
+    if family == 1:
+        # Full-mask fold chains (icmp -> zext/sext -> and/or/xor -> trunc -> select) + VConst CSE
+        p1 = rng.choice(ICMP_PREDS)
+        p2 = rng.choice(ICMP_PREDS)
+        comb = rng.choice(["and", "or", "xor"])
+        vc = rand_vec_const(rng, nlanes, eb)
+        return fname, f"""
+define {vty} @{fname}({vty} %a, {vty} %b, {vty} %c) {{
+entry:
+  %m1 = icmp {p1} {vty} %a, %b
+  %m2 = icmp {p2} {vty} %b, {vc}
+  %z1 = zext {mty} %m1 to {vty}
+  %z2 = zext {mty} %m2 to {vty}
+  %comb = {comb} {vty} %z1, %z2
+  %tr = trunc {vty} %comb to {mty}
+  %sx = sext {mty} %tr to {vty}
+  %s1 = select {mty} %tr, {vty} %a, {vty} %c
+  %s2 = add {vty} %s1, {vc}
+  %res = xor {vty} %s2, %sx
+  ret {vty} %res
+}}
+"""
+
+    if family == 2:
+        # Shuffles + insert/extract + saturating/reduce intrinsics
+        mask_elems = [f"i32 {rng.randint(0, 2 * nlanes - 1)}" for _ in range(nlanes)]
+        mask_str = "<" + ", ".join(mask_elems) + ">"
+        ins_lane = rng.randint(0, nlanes - 1)
+        ext_lane = rng.randint(0, nlanes - 1)
+        sat_part = ""
+        if eb == 8:
+            sat_op = rng.choice(["usub.sat.v16i8", "uadd.sat.v16i8"])
+            sat_part = f"  %sat = call <16 x i8> @llvm.{sat_op}(<16 x i8> %sh, <16 x i8> %b)\n  %use = xor <16 x i8> %sh, %sat"
+        else:
+            sat_part = f"  %use = add {vty} %sh, %b"
+        red_op = rng.choice(["add", "or"])
+        return fname, f"""
+define {ety} @{fname}({vty} %a, {vty} %b, {ety} %x) {{
+entry:
+  %sh = shufflevector {vty} %a, {vty} %b, <{nlanes} x i32> {mask_str}
+{sat_part}
+  %ins = insertelement {vty} %use, {ety} %x, i32 {ins_lane}
+  %e = extractelement {vty} %ins, i32 {ext_lane}
+  %red = call {ety} @llvm.vector.reduce.{red_op}.v{nlanes}i{eb}({vty} %ins)
+  %res = xor {ety} %e, %red
+  ret {ety} %res
+}}
+"""
+
+    # family == 3: Widening (zext/sext lo+hi) + Narrowing (VPackTrunc) + Vector SROA
+    w_eb = rng.choice([8, 16, 32])
+    w_lanes = 128 // w_eb
+    w_vty = f"<{w_lanes} x i{w_eb}>"
+    wide_eb = w_eb * 2
+    wide_vty = f"<{w_lanes} x i{wide_eb}>"
+    half_lanes = w_lanes // 2
+    half_vty = f"<{half_lanes} x i{wide_eb}>"
+    lo_mask = "<" + ", ".join(f"i32 {k}" for k in range(half_lanes)) + ">"
+    hi_mask = "<" + ", ".join(f"i32 {k}" for k in range(half_lanes, w_lanes)) + ">"
+    cat_mask = "<" + ", ".join(f"i32 {k}" for k in range(w_lanes)) + ">"
+    ext_op = rng.choice(["zext", "sext"])
+    return fname, f"""
+define {w_vty} @{fname}({w_vty} %a, {w_vty} %b, i1 %c) {{
+entry:
+  %slot = alloca [16 x i8], align 16
+  %w = {ext_op} {w_vty} %a to {wide_vty}
+  %lo = shufflevector {wide_vty} %w, {wide_vty} poison, <{half_lanes} x i32> {lo_mask}
+  %hi = shufflevector {wide_vty} %w, {wide_vty} poison, <{half_lanes} x i32> {hi_mask}
+  %sum_lo = add {half_vty} %lo, %hi
+  %cat = shufflevector {half_vty} %sum_lo, {half_vty} %hi, <{w_lanes} x i32> {cat_mask}
+  %nar = trunc {wide_vty} %cat to {w_vty}
+  br i1 %c, label %t, label %f
+t:
+  store {w_vty} %nar, ptr %slot, align 16
+  br label %m
+f:
+  %x = xor {w_vty} %nar, %b
+  store {w_vty} %x, ptr %slot, align 16
+  br label %m
+m:
+  %out = load {w_vty}, ptr %slot, align 16
+  ret {w_vty} %out
+}}
+"""
+
+
+def run_self_tests(z3_path: str, timeout_sec: float, unroll_k: int = 5) -> Tuple[int, int]:
     """
     Negative / mutation self-tests: verify that our Z3 encoder IMMEDIATELY
-    catches subtle 1-bit soundness bugs as COUNTEREXAMPLE!
+    catches subtle 1-bit scalar, vector, and loop soundness bugs as COUNTEREXAMPLE!
+    Returns (caught_count, total_count).
     """
     cases = [
+        # --- Scalar mutation tests (5) ---
         (
             "range_off_by_one",
             """func global @t(i64) -> bool {
@@ -2451,18 +3918,152 @@ bb0:
 }
 """,
         ),
+        # --- Vector & Loop mutation tests (5) ---
+        (
+            "vec_swapped_v128_halves",
+            """func global @t(v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = vconst 0x0000000000000001 0x0000000000000002 lanes=2
+  %v2: v128 = xor %v0, %v1
+  ret %v2
+}
+""",
+            """func global @t(v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = vconst 0x0000000000000002 0x0000000000000001 lanes=2
+  %v2: v128 = xor %v0, %v1
+  ret %v2
+}
+""",
+        ),
+        (
+            "vec_zext_vs_sext_widen",
+            """func global @t(v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = zext %v0 ax=4104
+  ret %v1
+}
+""",
+            """func global @t(v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = sext %v0 ax=4104
+  ret %v1
+}
+""",
+        ),
+        (
+            "vec_cross_lane_carry_bvadd",
+            """func global @t(v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = add %v0, %v1 eb=8
+  ret %v2
+}
+""",
+            """func global @t(v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = add %v0, %v1 eb=64
+  ret %v2
+}
+""",
+        ),
+        (
+            "vec_reversed_bsl_select_arms",
+            """func global @t(v128, v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = param #2
+  %v3: v128 = icmp.eq %v0, %v1 ax=2048
+  %v4: v128 = select %v3, %v1, %v2
+  ret %v4
+}
+""",
+            """func global @t(v128, v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = param #2
+  %v3: v128 = icmp.eq %v0, %v1 ax=2048
+  %v4: v128 = select %v3, %v2, %v1
+  ret %v4
+}
+""",
+        ),
+        (
+            "loop_bad_licm_hoist_over_store",
+            """func global loops @t(ptr, ptr, i64, i64) -> i64 {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = param #2
+  %v3: i64 = param #3
+  %v4: i64 = const 0
+  %v5: i64 = const 1
+  br bb1
+bb1 [loop_hdr]:
+  %v6: i64 = phi [bb0: %v4], [bb2: %v11]
+  %v7: i64 = phi [bb0: %v4], [bb2: %v10]
+  %v8: bool = icmp.ult %v6, %v2
+  cond_br %v8, bb2, bb3
+bb2:
+  store [%v1], %v3 align=8 reg=0
+  %v9: i64 = load [%v0] align=8 reg=0
+  %v10: i64 = add %v7, %v9
+  %v11: i64 = add %v6, %v5
+  br bb1
+bb3:
+  ret %v7
+}
+""",
+            """func global loops @t(ptr, ptr, i64, i64) -> i64 {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = param #2
+  %v3: i64 = param #3
+  %v4: i64 = const 0
+  %v5: i64 = const 1
+  %v9: i64 = load [%v0] align=8 reg=0
+  br bb1
+bb1 [loop_hdr]:
+  %v6: i64 = phi [bb0: %v4], [bb2: %v11]
+  %v7: i64 = phi [bb0: %v4], [bb2: %v10]
+  %v8: bool = icmp.ult %v6, %v2
+  cond_br %v8, bb2, bb3
+bb2:
+  store [%v1], %v3 align=8 reg=0
+  %v10: i64 = add %v7, %v9
+  %v11: i64 = add %v6, %v5
+  br bb1
+bb3:
+  ret %v7
+}
+""",
+        ),
     ]
-    all_ok = True
-    print("=== Running negative mutation self-tests (expect COUNTEREXAMPLE on all 5) ===", flush=True)
+    caught = 0
+    total = len(cases)
+    print(f"=== Running negative mutation self-tests (expect COUNTEREXAMPLE on all {total}) ===", flush=True)
     for name, b_txt, a_txt in cases:
         bf = parse_func_dumps(b_txt)["t"]
         af = parse_func_dumps(a_txt)["t"]
-        res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec)
+        res = verify_function_pair(bf, af, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
         ok = res.status == "COUNTEREXAMPLE"
-        all_ok = all_ok and ok
+        if ok:
+            caught += 1
         tag = "PASS (caught)" if ok else f"FAIL (got {res.status})"
         print(f"  [{tag}] {name} ({res.elapsed_ms:.1f}ms): {res.detail}", flush=True)
-    return all_ok
+    pct = (100.0 * caught / total) if total else 100.0
+    print(f"Mutation self-test catch rate: {caught}/{total} ({pct:.1f}%)", flush=True)
+    return caught, total
 
 
 def main() -> int:
@@ -2470,42 +4071,63 @@ def main() -> int:
     ap.add_argument("--oxozone", default="/tmp/oxozone_z3", help="Path to oxozone binary with --dump-opt-ir")
     ap.add_argument("--z3", default="/opt/homebrew/bin/z3", help="Path to z3 binary")
     ap.add_argument("--opt-level", type=int, default=3, help="Optimization level (0..3)")
-    ap.add_argument("--seeds", type=int, default=80, help="Number of randomized DAG functions to generate and verify")
+    ap.add_argument("--seeds", type=int, default=80, help="Number of randomized scalar DAG functions to generate and verify")
+    ap.add_argument("--vec-seeds", type=int, default=0, help="Number of randomized vector DAG functions to generate and verify")
+    ap.add_argument("--unroll-k", type=int, default=5, help="Bounded loop unroll depth K for simple single-latch loops")
     ap.add_argument("--timeout", type=float, default=5.0, help="Per-function Z3 timeout in seconds")
     ap.add_argument("--repro-dir", default="/Users/jezng/src/oxozone/fuzz/z3_repro", help="Directory for counterexample repros")
     ap.add_argument("--ll", nargs="*", default=[], help="Additional .ll files to validate")
-    ap.add_argument("--corpus-only", action="store_true", help="Run only the built-in corpus")
-    ap.add_argument("--self-test", action="store_true", help="Run negative mutation self-tests and exit")
+    ap.add_argument("--corpus-only", action="store_true", help="Run only the built-in corpora")
+    ap.add_argument("--self-test", action="store_true", help="Run negative mutation self-tests (and corpora/seeds if --oxozone exists)")
+    ap.add_argument("--self-test-only", action="store_true", help="Run only negative mutation self-tests and exit")
     ap.add_argument("--verbose", action="store_true", help="Print every function result")
     args = ap.parse_args()
 
-    if args.self_test:
-        return 0 if run_self_tests(args.z3, args.timeout) else 1
+    self_test_failed = False
+    self_test_summary = ""
+    if args.self_test or args.self_test_only:
+        caught, total = run_self_tests(args.z3, args.timeout, unroll_k=args.unroll_k)
+        self_test_summary = f"{caught}/{total} ({100.0 * caught / total:.1f}%)"
+        self_test_failed = (caught != total)
+        if args.self_test_only or not os.path.exists(args.oxozone):
+            return 1 if self_test_failed else 0
 
-    all_results: List[TvResult] = []
+    cat_results: Dict[str, List[TvResult]] = {
+        "scalar_adversarial": [],
+        "vector_adversarial": [],
+        "bounded_loops": [],
+        "random_scalar_dags": [],
+        "random_vector_dags": [],
+        "external_ll": [],
+    }
     t_start = time.perf_counter()
 
     with tempfile.TemporaryDirectory(prefix="ozo_z3_tv_") as tmpdir:
-        # 1. Built-in corpus (each function in its own .ll so repros are minimal & isolated)
-        print(f"=== Running built-in corpus ({len(BUILTIN_CORPUS)} functions) at -O{args.opt_level} ===", flush=True)
-        for name, body in BUILTIN_CORPUS.items():
-            ll_src = LLVM_HEADER + body
-            ll_path = os.path.join(tmpdir, f"corpus_{name}.ll")
-            with open(ll_path, "w") as f:
-                f.write(ll_src)
-            try:
-                res_list = validate_ll_file(
-                    ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
-                    args.repro_dir, ll_src_override=ll_src, verbose=args.verbose,
-                )
-                all_results.extend(res_list)
-            except Exception as e:
-                print(f"  [ERROR] corpus @{name}: {e}", flush=True)
-                all_results.append(TvResult(name, "ERROR", detail=str(e)))
+        def run_dict_corpus(cat: str, label: str, corpus: Dict[str, str]) -> None:
+            print(f"=== Running {label} ({len(corpus)} functions) at -O{args.opt_level} ===", flush=True)
+            for name, body in corpus.items():
+                ll_src = LLVM_HEADER + body
+                ll_path = os.path.join(tmpdir, f"{cat}_{name}.ll")
+                with open(ll_path, "w") as f:
+                    f.write(ll_src)
+                try:
+                    res_list = validate_ll_file(
+                        ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
+                        args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
+                    )
+                    cat_results[cat].extend(res_list)
+                except Exception as e:
+                    print(f"  [ERROR] {cat} @{name}: {e}", flush=True)
+                    cat_results[cat].append(TvResult(name, "ERROR", detail=str(e)))
 
-        # 2. Randomized DAG IR generator
+        # 1. Built-in scalar, vector, and bounded-loop corpora
+        run_dict_corpus("scalar_adversarial", "scalar adversarial corpus", BUILTIN_CORPUS)
+        run_dict_corpus("vector_adversarial", "vector adversarial corpus", VECTOR_CORPUS)
+        run_dict_corpus("bounded_loops", f"bounded loop corpus (K={args.unroll_k})", LOOP_CORPUS)
+
+        # 2. Randomized scalar DAG IR generator
         if not args.corpus_only and args.seeds > 0:
-            print(f"=== Running randomized DAG generator ({args.seeds} seeds) at -O{args.opt_level} ===", flush=True)
+            print(f"=== Running randomized scalar DAG generator ({args.seeds} seeds) at -O{args.opt_level} ===", flush=True)
             for seed in range(args.seeds):
                 fname, body = generate_random_func(seed)
                 ll_src = LLVM_HEADER + body
@@ -2515,25 +4137,48 @@ def main() -> int:
                 try:
                     res_list = validate_ll_file(
                         ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
-                        args.repro_dir, ll_src_override=ll_src, verbose=args.verbose,
+                        args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
                     )
-                    all_results.extend(res_list)
+                    cat_results["random_scalar_dags"].extend(res_list)
                 except Exception as e:
                     print(f"  [ERROR] seed {seed} (@{fname}): {e}", flush=True)
-                    all_results.append(TvResult(fname, "ERROR", detail=str(e)))
+                    cat_results["random_scalar_dags"].append(TvResult(fname, "ERROR", detail=str(e)))
 
-        # 3. Any extra .ll files specified on CLI
+        # 3. Randomized vector DAG IR generator
+        if not args.corpus_only and args.vec_seeds > 0:
+            print(f"=== Running randomized vector DAG generator ({args.vec_seeds} seeds) at -O{args.opt_level} ===", flush=True)
+            for seed in range(args.vec_seeds):
+                fname, body = generate_random_vec_func(seed)
+                ll_src = LLVM_HEADER + body
+                ll_path = os.path.join(tmpdir, f"{fname}.ll")
+                with open(ll_path, "w") as f:
+                    f.write(ll_src)
+                try:
+                    res_list = validate_ll_file(
+                        ll_path, args.oxozone, args.opt_level, args.z3, args.timeout,
+                        args.repro_dir, ll_src_override=ll_src, verbose=args.verbose, unroll_k=args.unroll_k,
+                    )
+                    cat_results["random_vector_dags"].extend(res_list)
+                except Exception as e:
+                    print(f"  [ERROR] vec-seed {seed} (@{fname}): {e}", flush=True)
+                    cat_results["random_vector_dags"].append(TvResult(fname, "ERROR", detail=str(e)))
+
+        # 4. Any extra .ll files specified on CLI
         for extra_ll in args.ll:
             print(f"=== Validating external file: {extra_ll} ===", flush=True)
             try:
                 res_list = validate_ll_file(
                     extra_ll, args.oxozone, args.opt_level, args.z3, args.timeout,
-                    args.repro_dir, verbose=args.verbose,
+                    args.repro_dir, verbose=args.verbose, unroll_k=args.unroll_k,
                 )
-                all_results.extend(res_list)
+                cat_results["external_ll"].extend(res_list)
             except Exception as e:
                 print(f"  [ERROR] {extra_ll}: {e}", flush=True)
-                all_results.append(TvResult(extra_ll, "ERROR", detail=str(e)))
+                cat_results["external_ll"].append(TvResult(extra_ll, "ERROR", detail=str(e)))
+
+    all_results: List[TvResult] = []
+    for rlist in cat_results.values():
+        all_results.extend(rlist)
 
     counts: Dict[str, int] = {
         "PROVED": 0,
@@ -2549,14 +4194,26 @@ def main() -> int:
     total_sec = time.perf_counter() - t_start
     print("\n=== Z3 OzoIR Translation Validation Summary ===", flush=True)
     print(f"Total functions checked: {len(all_results)} in {total_sec:.2f}s", flush=True)
+    for cat, rlist in cat_results.items():
+        if not rlist:
+            continue
+        p = sum(1 for r in rlist if r.status == "PROVED")
+        cx = sum(1 for r in rlist if r.status == "COUNTEREXAMPLE")
+        to = sum(1 for r in rlist if r.status == "TIMEOUT")
+        un = sum(1 for r in rlist if r.status in ("UNSUPPORTED_LOOP", "UNSUPPORTED_OP"))
+        er = sum(1 for r in rlist if r.status == "ERROR")
+        print(f"  {cat:20s}: {p}/{len(rlist)} PROVED (cx={cx}, to={to}, unsup={un}, err={er})", flush=True)
+    print(f"  --- TOTAL ---", flush=True)
     print(f"  PROVED:           {counts['PROVED']}", flush=True)
     print(f"  COUNTEREXAMPLE:   {counts['COUNTEREXAMPLE']}", flush=True)
     print(f"  TIMEOUT:          {counts['TIMEOUT']}", flush=True)
     print(f"  UNSUPPORTED_LOOP: {counts['UNSUPPORTED_LOOP']}", flush=True)
     print(f"  UNSUPPORTED_OP:   {counts['UNSUPPORTED_OP']}", flush=True)
     print(f"  ERROR:            {counts['ERROR']}", flush=True)
+    if self_test_summary:
+        print(f"  MUTATION_CATCH:   {self_test_summary}", flush=True)
 
-    return 1 if counts["COUNTEREXAMPLE"] > 0 or counts["ERROR"] > 0 else 0
+    return 1 if (self_test_failed or counts["COUNTEREXAMPLE"] > 0 or counts["ERROR"] > 0) else 0
 
 
 if __name__ == "__main__":

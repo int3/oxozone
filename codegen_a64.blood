@@ -1199,22 +1199,36 @@ priv fn is_inline_llvm_call(m: Module, sig_id: u32) -> bool {
         || nm == "llvm.round.f32" || nm == "llvm.round.f64"
 }
 
-/// Check if `Op.Intr` is a tiny constant-size Memcpy/Memmove/Memset (`<= 64B`) lowered inline without a call.
+/// Check if `Op.Intr` is a non-volatile constant-size Memcpy/Memmove/Memset (`<= 128B`)
+/// lowered inline without a call. Shared by `inst_clobbers_caller_regs` and `emit_intr_inst`.
 priv fn is_inline_mem_intr(f: Func, idx: u64) -> bool {
     if f.ops[idx] != Op.Intr { return false }
     if (f.flags[idx] & INST_VOLATILE) != 0 { return false }
     let intr = arch_intr_from_u32(f.arg0[idx])
+    if intr != ArchIntr.Memcpy && intr != ArchIntr.Memmove && intr != ArchIntr.Memset {
+        return false
+    }
+    let argc = f.arg1[idx].to_u64()
+    if argc < 3 { return false }
     let ax = f.aux[idx].to_u64()
+    if ax + 2 >= f.aux_pool.len() { return false }
+    // Mirror `lto_mem_intr_is_volatile`: never inline volatile or dynamic-volatile memory intrinsics.
+    if argc >= 4 {
+        if ax + 3 >= f.aux_pool.len() { return false }
+        let v_inst = f.aux_pool[ax + 3].to_u64()
+        if v_inst >= f.ops.len() || f.ops[v_inst] != Op.Const { return false }
+        let cidx = f.arg0[v_inst].to_u64()
+        if cidx >= f.consts.len() || f.consts[cidx] != 0 { return false }
+    }
     if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove {
         let a2 = f.aux_pool[ax + 2].to_u64()
-        return f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= 64
+        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= 128
     }
-    if intr == ArchIntr.Memset {
-        let a1 = f.aux_pool[ax + 1].to_u64()
-        let a2 = f.aux_pool[ax + 2].to_u64()
-        return f.ops[a1] == Op.Const && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= 64
-    }
-    false
+    let a1 = f.aux_pool[ax + 1].to_u64()
+    let a2 = f.aux_pool[ax + 2].to_u64()
+    a1 < f.ops.len() && a2 < f.ops.len()
+        && f.ops[a1] == Op.Const && f.ops[a2] == Op.Const
+        && f.consts[f.arg0[a2].to_u64()] <= 128
 }
 
 priv fn inst_clobbers_caller_regs(m: Module, f: Func, idx: u64, tls_syms: Set<str>) -> bool {
@@ -2032,7 +2046,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     }
                 }
             } else if op == Op.Intr && is_inline_mem_intr(f, idx) && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Memset {
-                // Fuse single-use same-block `PtrAdd(base, Const(off))` into zero `Memset` -> single `STP XZR, XZR, [base, #off]`!
+                // Fuse single-use same-block `PtrAdd(base, Const(off))` into zero `Memset` -> `STP XZR, XZR` (<32B) or `STP Q28, Q28` (32..128B)!
                 let ax = f.aux[idx].to_u64()
                 let a0 = f.aux_pool[ax].to_u64()
                 let a1 = f.aux_pool[ax + 1].to_u64()
@@ -2043,7 +2057,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     let oid = f.arg1[a0].to_u64()
                     if f.ops[oid] == Op.Const {
                         let off = std.u64.cast_signed(f.consts[f.arg0[oid].to_u64()])
-                        let off_ok = (off % 8) == 0 && ((mlen == 16 && off >= -512 && off <= 504) || (off >= 0 && off + mlen.to_i64() <= 512))
+                        let off_ok = if mlen >= 32 {
+                            (off % 16) == 0 && off >= 0 && off + mlen.to_i64() <= 1024
+                        } else {
+                            (off % 8) == 0 && ((mlen == 16 && off >= -512 && off <= 504) || (off >= 0 && off + mlen.to_i64() <= 512))
+                        }
                         if off_ok {
                             fused_skip[a0] = true
                             has_fused_child[idx] = true
@@ -5448,6 +5466,116 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
 }
 
 /// Emit `Op.Intr` (all 32 `ArchIntr` variants).
+/// Stream exact non-overlapping forward chunks covering `[0, len)` (`len <= 128`) using
+/// ONLY `VSCRATCH0..3`. Safe for non-overlapping `Memcpy` AND forward `Memmove` (`dst <= src`)
+/// because each chunk loads all bytes into registers before storing any byte.
+/// Precondition: `dst_off0` and `src_off0` are non-negative, 16B-aligned, and `off0 + len <= 1024`.
+priv fn emit_mem_copy_chunks_fwd(mut cb: CodeBuf, dst_base: u8, dst_off0: i64, src_base: u8, src_off0: i64, len: u64) {
+    let off: u64 = 0
+    while len - off >= 64 {
+        let so = (src_off0 + off.to_i64()).to_i16()
+        let doff = (dst_off0 + off.to_i64()).to_i16()
+        emit_ldp_q_off(mut cb, VSCRATCH0, VSCRATCH1, src_base, so)
+        emit_ldp_q_off(mut cb, VSCRATCH2, VSCRATCH3, src_base, so + 32)
+        emit_stp_q_off(mut cb, VSCRATCH0, VSCRATCH1, dst_base, doff)
+        emit_stp_q_off(mut cb, VSCRATCH2, VSCRATCH3, dst_base, doff + 32)
+        off += 64
+    }
+    if len - off >= 32 {
+        let so = (src_off0 + off.to_i64()).to_i16()
+        let doff = (dst_off0 + off.to_i64()).to_i16()
+        emit_ldp_q_off(mut cb, VSCRATCH0, VSCRATCH1, src_base, so)
+        emit_stp_q_off(mut cb, VSCRATCH0, VSCRATCH1, dst_base, doff)
+        off += 32
+    }
+    if len - off >= 16 {
+        let su = (src_off0 + off.to_i64()).to_u32()
+        let du = (dst_off0 + off.to_i64()).to_u32()
+        emit_ldr_q(mut cb, VSCRATCH0, src_base, su)
+        emit_str_q(mut cb, VSCRATCH0, dst_base, du)
+        off += 16
+    }
+    if len - off >= 8 {
+        let su = (src_off0 + off.to_i64()).to_u32()
+        let du = (dst_off0 + off.to_i64()).to_u32()
+        emit_ldr_fp(mut cb, true, VSCRATCH0, src_base, su)
+        emit_str_fp(mut cb, true, VSCRATCH0, dst_base, du)
+        off += 8
+    }
+    if len - off >= 4 {
+        let su = (src_off0 + off.to_i64()).to_u32()
+        let du = (dst_off0 + off.to_i64()).to_u32()
+        emit_ldr_fp(mut cb, false, VSCRATCH0, src_base, su)
+        emit_str_fp(mut cb, false, VSCRATCH0, dst_base, du)
+        off += 4
+    }
+    if len - off >= 2 {
+        let su = (src_off0 + off.to_i64()).to_u32()
+        let du = (dst_off0 + off.to_i64()).to_u32()
+        emit_ldr_h_fp(mut cb, VSCRATCH0, src_base, su)
+        emit_str_h_fp(mut cb, VSCRATCH0, dst_base, du)
+        off += 2
+    }
+    if len - off >= 1 {
+        let su = (src_off0 + off.to_i64()).to_u32()
+        let du = (dst_off0 + off.to_i64()).to_u32()
+        emit_ldr_b_fp(mut cb, VSCRATCH0, src_base, su)
+        emit_str_b_fp(mut cb, VSCRATCH0, dst_base, du)
+    }
+}
+
+/// Stream exact non-overlapping backward chunks from top of `[0, len)` down to `0` (`len <= 128`)
+/// using ONLY `VSCRATCH0..3`. Peeling low remainder bits first guarantees every immediate offset
+/// is strictly aligned to its load/store width, and each chunk loads all bytes before storing so
+/// `dst > src` overlaps at ANY distance `d >= 1` are 100% exact.
+priv fn emit_mem_copy_chunks_bwd(mut cb: CodeBuf, dst_base: u8, src_base: u8, len: u64) {
+    let rem = len
+    if (rem & 1) != 0 {
+        rem -= 1
+        let u = rem.to_u32()
+        emit_ldr_b_fp(mut cb, VSCRATCH0, src_base, u)
+        emit_str_b_fp(mut cb, VSCRATCH0, dst_base, u)
+    }
+    if (rem & 2) != 0 {
+        rem -= 2
+        let u = rem.to_u32()
+        emit_ldr_h_fp(mut cb, VSCRATCH0, src_base, u)
+        emit_str_h_fp(mut cb, VSCRATCH0, dst_base, u)
+    }
+    if (rem & 4) != 0 {
+        rem -= 4
+        let u = rem.to_u32()
+        emit_ldr_fp(mut cb, false, VSCRATCH0, src_base, u)
+        emit_str_fp(mut cb, false, VSCRATCH0, dst_base, u)
+    }
+    if (rem & 8) != 0 {
+        rem -= 8
+        let u = rem.to_u32()
+        emit_ldr_fp(mut cb, true, VSCRATCH0, src_base, u)
+        emit_str_fp(mut cb, true, VSCRATCH0, dst_base, u)
+    }
+    if (rem & 16) != 0 {
+        rem -= 16
+        let u = rem.to_u32()
+        emit_ldr_q(mut cb, VSCRATCH0, src_base, u)
+        emit_str_q(mut cb, VSCRATCH0, dst_base, u)
+    }
+    if (rem & 32) != 0 {
+        rem -= 32
+        let ioff = rem.to_i16()
+        emit_ldp_q_off(mut cb, VSCRATCH0, VSCRATCH1, src_base, ioff)
+        emit_stp_q_off(mut cb, VSCRATCH0, VSCRATCH1, dst_base, ioff)
+    }
+    while rem >= 64 {
+        rem -= 64
+        let ioff = rem.to_i16()
+        emit_ldp_q_off(mut cb, VSCRATCH0, VSCRATCH1, src_base, ioff)
+        emit_ldp_q_off(mut cb, VSCRATCH2, VSCRATCH3, src_base, ioff + 32)
+        emit_stp_q_off(mut cb, VSCRATCH0, VSCRATCH1, dst_base, ioff)
+        emit_stp_q_off(mut cb, VSCRATCH2, VSCRATCH3, dst_base, ioff + 32)
+    }
+}
+
 priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, blk: u32, idx: u64) {
     let intr = arch_intr_from_u32(f.arg0[idx])
     let ax = f.aux[idx].to_u64()
@@ -5468,11 +5596,65 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
             let a0 = f.aux_pool[ax]
             let a1 = f.aux_pool[ax + 1]
             let a2 = f.aux_pool[ax + 2]
-            // Inline tiny constant-size Memcpy / Memmove (0..64B):
-            // Loads ALL bytes into VSCRATCH0..3 BEFORE storing ANY byte -> 100% overlap-safe for Memmove too!
+            // Inline constant-size Memcpy / Memmove (0..128B):
+            // - 0..64B: branchless load-all-into-VSCRATCH0..3-then-store (100% overlap-safe for Memmove too!)
+            // - 65..128B Memcpy: non-overlapping 64B/32B/16B LDP Q/STP Q + exact tail (0 spills, 0 calls!)
+            // - 65..128B Memmove: `cmp dst, src; b.hi bwd` directional non-overlapping chunk copy!
             if is_inline_mem_intr(f, idx) && (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) {
                 let len = f.consts[f.arg0[a2.to_u64()].to_u64()]
                 if len == 0 { return }
+                if len > 64 {
+                    if intr == ArchIntr.Memcpy {
+                        let dst_base: u8 = SCRATCH0
+                        let dst_off0: i64 = 0
+                        if alloc.remat_slot_id[a0.to_u64()] != INVALID_ID {
+                            let so = alloc.slot_sp_off[alloc.remat_slot_id[a0.to_u64()].to_u64()] + alloc.remat_slot_off[a0.to_u64()]
+                            if so >= 0 && (so % 16) == 0 && so + len.to_i64() <= 1024 {
+                                dst_base = SP
+                                dst_off0 = so
+                            } else {
+                                dst_base = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
+                            }
+                        } else {
+                            dst_base = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
+                        }
+                        let src_base: u8 = SCRATCH1
+                        let src_off0: i64 = 0
+                        if alloc.remat_slot_id[a1.to_u64()] != INVALID_ID {
+                            let so = alloc.slot_sp_off[alloc.remat_slot_id[a1.to_u64()].to_u64()] + alloc.remat_slot_off[a1.to_u64()]
+                            if so >= 0 && (so % 16) == 0 && so + len.to_i64() <= 1024 {
+                                src_base = SP
+                                src_off0 = so
+                            } else {
+                                src_base = get_gpr(mut ec.cb, f, alloc, a1, SCRATCH1)
+                            }
+                        } else {
+                            src_base = get_gpr(mut ec.cb, f, alloc, a1, SCRATCH1)
+                        }
+                        emit_mem_copy_chunks_fwd(mut ec.cb, dst_base, dst_off0, src_base, src_off0, len)
+                    } else {
+                        // Overlap-safe directional 65..128B Memmove: rebase both pointers so off == 0 and neither is SP!
+                        let dst_reg = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
+                        let src_reg = get_gpr(mut ec.cb, f, alloc, a1, SCRATCH1)
+                        assert dst_reg != SP && src_reg != SP
+                        emit_cmp_reg(mut ec.cb, true, dst_reg, src_reg)
+                        let br_bwd_off = codebuf_len(ec.cb)
+                        emit_b_cond(mut ec.cb, Cond.Hi, 0)
+                        emit_mem_copy_chunks_fwd(mut ec.cb, dst_reg, 0, src_reg, 0, len)
+                        let br_done_off = codebuf_len(ec.cb)
+                        emit_b(mut ec.cb, 0)
+                        let bwd_lbl = codebuf_len(ec.cb)
+                        emit_mem_copy_chunks_bwd(mut ec.cb, dst_reg, src_reg, len)
+                        let done_lbl = codebuf_len(ec.cb)
+                        let d_bwd = ((bwd_lbl - br_bwd_off) / 4).to_i64()
+                        let d_done = ((done_lbl - br_done_off) / 4).to_i64()
+                        assert d_bwd >= -262_144 && d_bwd <= 262_143
+                        assert d_done >= -33_554_432 && d_done <= 33_554_431
+                        codebuf_patch32(mut ec.cb, br_bwd_off, enc_b_cond(Cond.Hi, d_bwd.to_i32()))
+                        codebuf_patch32(mut ec.cb, br_done_off, enc_b(d_done.to_i32()))
+                    }
+                    return
+                }
                 let aligned_fast = len == 1 || len == 2 || len == 3 || len == 4 || len == 8 || len == 16 || len == 24 || len == 32 || len == 48 || len == 64
                 // Exact per-length maximum SP offset so every emitted scaled LDR/STR (imm12 <= 4095)
                 // or unscaled LDUR/STUR (off <= 255) stays strictly in range!
@@ -5562,10 +5744,18 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
                     emit_str_fp(mut ec.cb, true, VSCRATCH1, dst_base, du + 16)
                 } else if len == 32 {
-                    emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
-                    emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
-                    emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
-                    emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
+                    if src_off0 <= 1008 {
+                        emit_ldp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, src_base, si)
+                    } else {
+                        emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
+                        emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
+                    }
+                    if dst_off0 <= 1008 {
+                        emit_stp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, dst_base, di)
+                    } else {
+                        emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
+                        emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
+                    }
                 } else if len < 32 {
                     let tail = (len - 16).to_i16()
                     emit_ldur_q(mut ec.cb, VSCRATCH0, src_base, si)
@@ -5573,12 +5763,22 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     emit_stur_q(mut ec.cb, VSCRATCH0, dst_base, di)
                     emit_stur_q(mut ec.cb, VSCRATCH1, dst_base, di + tail)
                 } else if len == 48 {
-                    emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
-                    emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
-                    emit_ldr_q(mut ec.cb, VSCRATCH2, src_base, su + 32)
-                    emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
-                    emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
-                    emit_str_q(mut ec.cb, VSCRATCH2, dst_base, du + 32)
+                    if src_off0 <= 1008 {
+                        emit_ldp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, src_base, si)
+                        emit_ldr_q(mut ec.cb, VSCRATCH2, src_base, su + 32)
+                    } else {
+                        emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
+                        emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
+                        emit_ldr_q(mut ec.cb, VSCRATCH2, src_base, su + 32)
+                    }
+                    if dst_off0 <= 1008 {
+                        emit_stp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, dst_base, di)
+                        emit_str_q(mut ec.cb, VSCRATCH2, dst_base, du + 32)
+                    } else {
+                        emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
+                        emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
+                        emit_str_q(mut ec.cb, VSCRATCH2, dst_base, du + 32)
+                    }
                 } else if len < 48 {
                     let tail = (len - 16).to_i16()
                     emit_ldur_q(mut ec.cb, VSCRATCH0, src_base, si)
@@ -5588,14 +5788,24 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     emit_stur_q(mut ec.cb, VSCRATCH1, dst_base, di + 16)
                     emit_stur_q(mut ec.cb, VSCRATCH2, dst_base, di + tail)
                 } else if len == 64 {
-                    emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
-                    emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
-                    emit_ldr_q(mut ec.cb, VSCRATCH2, src_base, su + 32)
-                    emit_ldr_q(mut ec.cb, VSCRATCH3, src_base, su + 48)
-                    emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
-                    emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
-                    emit_str_q(mut ec.cb, VSCRATCH2, dst_base, du + 32)
-                    emit_str_q(mut ec.cb, VSCRATCH3, dst_base, du + 48)
+                    if src_off0 <= 976 {
+                        emit_ldp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, src_base, si)
+                        emit_ldp_q_off(mut ec.cb, VSCRATCH2, VSCRATCH3, src_base, si + 32)
+                    } else {
+                        emit_ldr_q(mut ec.cb, VSCRATCH0, src_base, su)
+                        emit_ldr_q(mut ec.cb, VSCRATCH1, src_base, su + 16)
+                        emit_ldr_q(mut ec.cb, VSCRATCH2, src_base, su + 32)
+                        emit_ldr_q(mut ec.cb, VSCRATCH3, src_base, su + 48)
+                    }
+                    if dst_off0 <= 976 {
+                        emit_stp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH1, dst_base, di)
+                        emit_stp_q_off(mut ec.cb, VSCRATCH2, VSCRATCH3, dst_base, di + 32)
+                    } else {
+                        emit_str_q(mut ec.cb, VSCRATCH0, dst_base, du)
+                        emit_str_q(mut ec.cb, VSCRATCH1, dst_base, du + 16)
+                        emit_str_q(mut ec.cb, VSCRATCH2, dst_base, du + 32)
+                        emit_str_q(mut ec.cb, VSCRATCH3, dst_base, du + 48)
+                    }
                 } else {
                     let tail = (len - 16).to_i16()
                     emit_ldur_q(mut ec.cb, VSCRATCH0, src_base, si)
@@ -5609,11 +5819,15 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 }
                 return
             }
-            // Inline tiny constant-size Memset (0..64B) using STP XZR,XZR (for 0) or MOVI+STR Q/D/S/H/B!
+            // Inline constant-size Memset (0..128B):
+            // - bval == 0 && len < 32: STP XZR, XZR + exact tail
+            // - bval == 0 && len >= 32: MOVI V28.2D, #0 + STP Q28, Q28 + exact tail
+            // - bval != 0: MOVI V28.16B, #bval + STP Q28, Q28 + exact tail
             if is_inline_mem_intr(f, idx) && intr == ArchIntr.Memset {
                 let bval = f.consts[f.arg0[a1.to_u64()].to_u64()] & 0xFF
                 let len = f.consts[f.arg0[a2.to_u64()].to_u64()]
                 if len == 0 { return }
+                let use_q = (bval != 0) || (len >= 32)
                 let dst_base: u8 = SCRATCH0
                 let dst_off0: i64 = 0
                 if bval == 0 && alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.PtrAdd {
@@ -5622,7 +5836,12 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     let off = std.u64.cast_signed(f.consts[f.arg0[oid.to_u64()].to_u64()])
                     if alloc.remat_slot_id[pbase.to_u64()] != INVALID_ID {
                         let so = alloc.slot_sp_off[alloc.remat_slot_id[pbase.to_u64()].to_u64()] + alloc.remat_slot_off[pbase.to_u64()] + off
-                        if so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512)) {
+                        let so_ok = if use_q {
+                            so >= 0 && (so % 16) == 0 && so + len.to_i64() <= 1024
+                        } else {
+                            so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512))
+                        }
+                        if so_ok {
                             dst_base = SP
                             dst_off0 = so
                         } else {
@@ -5635,10 +5854,10 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     }
                 } else if alloc.remat_slot_id[a0.to_u64()] != INVALID_ID {
                     let so = alloc.slot_sp_off[alloc.remat_slot_id[a0.to_u64()].to_u64()] + alloc.remat_slot_off[a0.to_u64()]
-                    let ok_sp = if bval == 0 {
-                        so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512))
+                    let ok_sp = if use_q {
+                        so >= 0 && (so % 16) == 0 && so + len.to_i64() <= 1024
                     } else {
-                        so >= 0 && (so % 16) == 0 && so + 64 <= 504
+                        so >= 0 && (so % 8) == 0 && ((len == 16 && so <= 504) || (so + len.to_i64() <= 512))
                     }
                     if ok_sp {
                         dst_base = SP
@@ -5649,11 +5868,11 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 } else {
                     dst_base = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
                 }
-                // Defensive range & alignment check so every emitted STP / STR* is guaranteed valid.
-                let memset_off_ok = if bval == 0 {
-                    (dst_off0 % 8) == 0 && ((len == 16 && dst_off0 >= -512 && dst_off0 <= 504) || (dst_off0 >= 0 && dst_off0 + len.to_i64() <= 512))
+                // Defensive range & alignment check so every emitted STP Q / STP / STR* is guaranteed valid.
+                let memset_off_ok = if use_q {
+                    dst_off0 >= 0 && (dst_off0 % 16) == 0 && dst_off0 + len.to_i64() <= 1024
                 } else {
-                    dst_off0 >= 0 && (dst_off0 % 16) == 0 && dst_off0 + len.to_i64() <= 4095
+                    (dst_off0 % 8) == 0 && ((len == 16 && dst_off0 >= -512 && dst_off0 <= 504) || (dst_off0 >= 0 && dst_off0 + len.to_i64() <= 512))
                 }
                 if !memset_off_ok {
                     emit_add_signed_imm(mut ec.cb, SCRATCH0, dst_base, dst_off0, SCRATCH1)
@@ -5661,7 +5880,7 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     dst_off0 = 0
                 }
                 let off: u64 = 0
-                if bval == 0 {
+                if bval == 0 && !use_q {
                     while off < len {
                         let rem = len - off
                         let doff_i = dst_off0 + off.to_i64()
@@ -5682,12 +5901,41 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                             off += 1
                         }
                     }
+                } else if bval == 0 {
+                    emit_movi_v2d_zero(mut ec.cb, VSCRATCH0)
+                    while off < len {
+                        let rem = len - off
+                        let doff_i = dst_off0 + off.to_i64()
+                        if rem >= 32 {
+                            emit_stp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH0, dst_base, doff_i.to_i16())
+                            off += 32
+                        } else if rem >= 16 {
+                            emit_str_q(mut ec.cb, VSCRATCH0, dst_base, doff_i.to_u32())
+                            off += 16
+                        } else if rem >= 8 {
+                            emit_str(mut ec.cb, true, XZR, dst_base, doff_i.to_u32())
+                            off += 8
+                        } else if rem >= 4 {
+                            emit_str(mut ec.cb, false, XZR, dst_base, doff_i.to_u32())
+                            off += 4
+                        } else if rem >= 2 {
+                            emit_strh(mut ec.cb, XZR, dst_base, doff_i.to_u32())
+                            off += 2
+                        } else {
+                            emit_strb(mut ec.cb, XZR, dst_base, doff_i.to_u32())
+                            off += 1
+                        }
+                    }
                 } else {
                     emit_movi_v16b(mut ec.cb, VSCRATCH0, bval.to_u8())
                     while off < len {
                         let rem = len - off
-                        let doff = (dst_off0 + off.to_i64()).to_u32()
-                        if rem >= 16 {
+                        let doff_i = dst_off0 + off.to_i64()
+                        let doff = doff_i.to_u32()
+                        if rem >= 32 {
+                            emit_stp_q_off(mut ec.cb, VSCRATCH0, VSCRATCH0, dst_base, doff_i.to_i16())
+                            off += 32
+                        } else if rem >= 16 {
                             emit_str_q(mut ec.cb, VSCRATCH0, dst_base, doff)
                             off += 16
                         } else if rem >= 8 {

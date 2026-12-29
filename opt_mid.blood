@@ -929,14 +929,14 @@ pub fn build_ptr_decomp(f: Func) -> PtrDecomp {
             break
         }
         let base_root: u32 = if root[cur.to_u64()] != INVALID_ID { root[cur.to_u64()] } else { cur }
-        let acc: u64 = if root[cur.to_u64()] != INVALID_ID { off[cur.to_u64()].to_u64() } else { 0 }
+        let acc: u64 = if root[cur.to_u64()] != INVALID_ID { std.i64.cast_unsigned(off[cur.to_u64()]) } else { 0 }
         let k = chain_ids.len()
         while k > 0 {
             k -= 1
             let cid = chain_ids[k].to_u64()
             acc = wrap_add_u64(acc, chain_offs[k])
             root[cid] = base_root
-            off[cid] = acc.to_i64()
+            off[cid] = std.u64.cast_signed(acc)
         }
     }
     PtrDecomp { root: root, off: off }
@@ -947,7 +947,7 @@ pub fn const_ranges_disjoint(off_a: i64, size_a: u64, off_b: i64, size_b: u64) -
     if size_a == 0 || size_b == 0 {
         return false
     }
-    let d = wrap_sub_u64(off_b.to_u64(), off_a.to_u64())
+    let d = wrap_sub_u64(std.i64.cast_unsigned(off_b), std.i64.cast_unsigned(off_a))
     d >= size_a && wrap_sub_u64(0, d) >= size_b
 }
 
@@ -4723,6 +4723,9 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
             changed = true
         }
+        if run_local_copy_forward(m, mut f, mut stats) {
+            changed = true
+        }
         if run_range_check_fold(m, mut f, mut stats) {
             changed = true
         }
@@ -6121,6 +6124,768 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
             blk_keep[cfg.rpo[ri].to_u64()] = 1
         }
         compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+    }
+    changed
+}
+
+/// Mirror `lto_mem_intr_is_volatile`: true iff a Memcpy/Memmove/Memset is volatile or dynamic-volatile.
+priv fn opt_mem_intr_is_volatile(f: Func, idx: u64) -> bool {
+    if (f.flags[idx] & INST_VOLATILE) != 0 {
+        return true
+    }
+    let argc = f.arg1[idx].to_u64()
+    if argc >= 4 {
+        let ax = f.aux[idx].to_u64()
+        if ax + 3 < f.aux_pool.len() {
+            let v_inst = f.aux_pool[ax + 3].to_u64()
+            if v_inst < f.ops.len() && f.ops[v_inst] == Op.Const {
+                let cidx = f.arg0[v_inst].to_u64()
+                if cidx < f.consts.len() && f.consts[cidx] == 0 {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct SlotCopySnap {
+    pub slot: u32
+    pub kind: u8
+    pub dst_off: i64
+    pub len: u64
+    pub src_ptr: u32
+    pub src_root: u32
+    pub src_off: i64
+    pub src_slot: u32
+}
+
+/// Linear RPO single-predecessor non-escaping struct-copy & load forwarding + fixpoint dead-slot
+/// copy elimination:
+/// - Forwards chained temp copies (`src -> A -> B -> (+off) C`) and scalar `Load`s from tracked
+///   temp slots directly to `src + off` (including across single-predecessor `switch`/`br` edges
+///   such as Blood enum matches!), upgrading `Memcpy` -> `Memmove` whenever `dst` and forwarded
+///   `src` are not provably disjoint, and deleting zero-length or self-copies (`dst == src + off`).
+/// - Rewrites `Memcpy`/`Memmove` sourced from a `Memset`-initialized temp slot into `Memset`.
+/// - Eliminates all writes (`Store`/`Memcpy`/`Memmove`/`Memset`) and `Lifetime*` intrinsics on
+///   non-escaping stack slots that have zero remaining reads anywhere in the function.
+priv fn run_local_copy_forward(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    let ns = f.slots.len()
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if ns == 0 || n == 0 || nb == 0 {
+        return false
+    }
+    let mc_id = arch_intr_to_u32(ArchIntr.Memcpy)
+    let mm_id = arch_intr_to_u32(ArchIntr.Memmove)
+    let ms_id = arch_intr_to_u32(ArchIntr.Memset)
+    let has_mem_intr = for i in 0..n {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.Intr {
+            let a0 = f.arg0[i]
+            if a0 == mc_id || a0 == mm_id || a0 == ms_id {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !has_mem_intr {
+        return false
+    }
+
+    // 1. Pointer decomposition + non-escaping stack slot identification.
+    let pd = build_ptr_decomp(f)
+    let ptr_slot = Vec.filled<u32>(n, INVALID_ID)
+    let ptr_off = Vec.filled<i64>(n, 0)
+    let slot_escaped = Vec.filled<u8>(ns, 0)
+
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let r = pd.root[i].to_u64()
+        if r < n && f.ops[r] == Op.SlotAddr {
+            let sid = f.arg0[r]
+            let s = sid.to_u64()
+            if s < ns {
+                let off = pd.off[i]
+                if off >= 0 && off.to_u64() <= f.slots[s].size.to_u64() {
+                    ptr_slot[i] = sid
+                    ptr_off[i] = off
+                } else {
+                    slot_escaped[s] = 1
+                }
+            }
+        }
+    }
+
+    let uses_buf: Vec<u32> = []
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[i]
+        let flg = f.flags[i]
+        match op {
+            Op.SlotAddr => {}
+            Op.PtrAdd => {
+                let base = f.arg0[i].to_u64()
+                let off_id = f.arg1[i].to_u64()
+                if ptr_slot[off_id] != INVALID_ID {
+                    slot_escaped[ptr_slot[off_id].to_u64()] = 1
+                }
+                if ptr_slot[base] != INVALID_ID && ptr_slot[i] == INVALID_ID {
+                    slot_escaped[ptr_slot[base].to_u64()] = 1
+                }
+            }
+            Op.Bitcast => {
+                let a0 = f.arg0[i].to_u64()
+                if ptr_slot[a0] != INVALID_ID && ptr_slot[i] == INVALID_ID {
+                    slot_escaped[ptr_slot[a0].to_u64()] = 1
+                }
+            }
+            Op.Load => {
+                let p = f.arg0[i].to_u64()
+                if ptr_slot[p] != INVALID_ID && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    slot_escaped[ptr_slot[p].to_u64()] = 1
+                }
+            }
+            Op.Store => {
+                let p = f.arg0[i].to_u64()
+                let v = f.arg1[i].to_u64()
+                if ptr_slot[v] != INVALID_ID {
+                    slot_escaped[ptr_slot[v].to_u64()] = 1
+                }
+                if ptr_slot[p] != INVALID_ID && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    slot_escaped[ptr_slot[p].to_u64()] = 1
+                }
+            }
+            Op.Intr => {
+                let intr = arch_intr_from_u32(f.arg0[i])
+                let argc = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                    // Non-escaping
+                } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) && argc >= 3 {
+                    let dst = f.aux_pool[ax].to_u64()
+                    let src = f.aux_pool[ax + 1].to_u64()
+                    if opt_mem_intr_is_volatile(f, i) {
+                        if ptr_slot[dst] != INVALID_ID { slot_escaped[ptr_slot[dst].to_u64()] = 1 }
+                        if ptr_slot[src] != INVALID_ID { slot_escaped[ptr_slot[src].to_u64()] = 1 }
+                    }
+                    for k in 2..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if ptr_slot[u] != INVALID_ID {
+                            slot_escaped[ptr_slot[u].to_u64()] = 1
+                        }
+                    }
+                } else if intr == ArchIntr.Memset && argc >= 3 {
+                    let dst = f.aux_pool[ax].to_u64()
+                    if opt_mem_intr_is_volatile(f, i) {
+                        if ptr_slot[dst] != INVALID_ID { slot_escaped[ptr_slot[dst].to_u64()] = 1 }
+                    }
+                    for k in 1..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if ptr_slot[u] != INVALID_ID {
+                            slot_escaped[ptr_slot[u].to_u64()] = 1
+                        }
+                    }
+                } else {
+                    for k in 0..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if ptr_slot[u] != INVALID_ID {
+                            slot_escaped[ptr_slot[u].to_u64()] = 1
+                        }
+                    }
+                }
+            }
+            _ => {
+                uses_buf.clear()
+                opt_collect_inst_uses(f, i, mut uses_buf)
+                for k in 0..uses_buf.len() {
+                    let u = uses_buf[k].to_u64()
+                    if ptr_slot[u] != INVALID_ID {
+                        slot_escaped[ptr_slot[u].to_u64()] = 1
+                    }
+                }
+            }
+        }
+    }
+
+    let has_non_esc = for s in 0..ns {
+        if slot_escaped[s] == 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_non_esc {
+        return false
+    }
+
+    // 2. RPO copy-chain & scalar-load forwarding with single-predecessor CFG propagation.
+    let cfg = build_cfg(f)
+    let st_kind = Vec.filled<u8>(ns, 0)
+    let st_dst_off = Vec.filled<i64>(ns, 0)
+    let st_len = Vec.filled<u64>(ns, 0)
+    let st_src_ptr = Vec.filled<u32>(ns, INVALID_ID)
+    let st_src_root = Vec.filled<u32>(ns, INVALID_ID)
+    let st_src_off = Vec.filled<i64>(ns, 0)
+    let st_src_slot = Vec.filled<u32>(ns, INVALID_ID)
+    let active_slots: Vec<u32> = []
+    let exit_snaps: Vec<Vec<SlotCopySnap>> = Vec.with_capacity<Vec<SlotCopySnap>>(nb)
+    for _ in 0..nb {
+        exit_snaps.push([])
+    }
+    let visited_rpo = Vec.filled<u8>(nb, 0)
+
+    let blk_insts = extract_blk_insts(f)
+    let new_blk_insts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    for _ in 0..nb {
+        new_blk_insts.push([])
+    }
+    let changed = false
+
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let b_u32 = bi.to_u32()
+        let list = blk_insts[bi]
+        let out_list: Vec<u32> = Vec.with_capacity<u32>(list.len())
+
+        for ai in 0..active_slots.len() {
+            st_kind[active_slots[ai].to_u64()] = 0
+        }
+        active_slots.clear()
+
+        // Inherit tracked state across single-predecessor CFG edges (strictly dominating pred!).
+        let p_start = cfg.pred_off[bi].to_u64()
+        let p_end = cfg.pred_off[bi + 1].to_u64()
+        if bi != 0 && p_end - p_start == 1 {
+            let p = cfg.pred_flat[p_start].to_u64()
+            if p != bi && visited_rpo[p] != 0 {
+                let snap = exit_snaps[p]
+                for si in 0..snap.len() {
+                    let e = snap[si]
+                    let s = e.slot.to_u64()
+                    st_kind[s] = e.kind
+                    st_dst_off[s] = e.dst_off
+                    st_len[s] = e.len
+                    st_src_ptr[s] = e.src_ptr
+                    st_src_root[s] = e.src_root
+                    st_src_off[s] = e.src_off
+                    st_src_slot[s] = e.src_slot
+                    active_slots.push(e.slot)
+                }
+            }
+        }
+
+        for k in 0..list.len() {
+            let id = list[k]
+            let idx = id.to_u64()
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            if op == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[idx])
+                let argc = f.arg1[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                    for j in 0..argc {
+                        let u = f.aux_pool[ax + j].to_u64()
+                        // Skip non-pointer size operand (`i64`) of `llvm.lifetime.start/end`!
+                        if u < f.tys.len() && f.tys[u] != Ty.Ptr {
+                            continue
+                        }
+                        let us = if u < ptr_slot.len() { ptr_slot[u] } else { INVALID_ID }
+                        if us != INVALID_ID {
+                            let us_u = us.to_u64()
+                            let us_esc = slot_escaped[us_u] != 0
+                            st_kind[us_u] = 0
+                            for ai in 0..active_slots.len() {
+                                let ak = active_slots[ai].to_u64()
+                                if st_kind[ak] == 1 && (st_src_slot[ak] == us || (us_esc && st_src_slot[ak] == INVALID_ID)) {
+                                    st_kind[ak] = 0
+                                }
+                            }
+                        } else {
+                            for ai in 0..active_slots.len() {
+                                let ak = active_slots[ai].to_u64()
+                                if st_kind[ak] == 1 && (st_src_slot[ak] == INVALID_ID || slot_escaped[st_src_slot[ak].to_u64()] != 0) {
+                                    st_kind[ak] = 0
+                                }
+                            }
+                        }
+                    }
+                    out_list.push(id)
+                    continue
+                }
+                if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && argc >= 3 {
+                    let is_vol = opt_mem_intr_is_volatile(f, idx)
+                    let dst_id = f.aux_pool[ax]
+                    let a1_id = f.aux_pool[ax + 1]
+                    let len_id = f.aux_pool[ax + 2]
+                    let dst_u = dst_id.to_u64()
+                    let a1_u = a1_id.to_u64()
+                    let len_u = len_id.to_u64()
+                    let has_clen = len_u < n && f.ops[len_u] == Op.Const
+                    let clen: u64 = if has_clen { f.consts[f.arg0[len_u].to_u64()] } else { 0 }
+
+                    // Delete zero-length non-volatile memory intrinsics immediately.
+                    if !is_vol && has_clen && clen == 0 {
+                        f.flags[idx] = f.flags[idx] | INST_DEAD
+                        changed = true
+                        stats.insts_dce += 1
+                        continue
+                    }
+
+                    let d_sid = if dst_u < ptr_slot.len() { ptr_slot[dst_u] } else { INVALID_ID }
+                    let d_off: i64 = if dst_u < ptr_off.len() && d_sid != INVALID_ID { ptr_off[dst_u] } else if dst_u < n { pd.off[dst_u] } else { 0 }
+                    let d_root: u32 = if dst_u < n { pd.root[dst_u] } else { INVALID_ID }
+
+                    let cur_intr = intr
+                    let cur_src_id = a1_id
+                    let cur_src_slot: u32 = if a1_u < ptr_slot.len() { ptr_slot[a1_u] } else { INVALID_ID }
+                    let cur_src_root: u32 = if a1_u < n { pd.root[a1_u] } else { INVALID_ID }
+                    let cur_src_off: i64 = if a1_u < ptr_off.len() && cur_src_slot != INVALID_ID { ptr_off[a1_u] } else if a1_u < n { pd.off[a1_u] } else { 0 }
+
+                    // Try forwarding `Memcpy`/`Memmove` sourced from a tracked non-escaping slot `A`!
+                    let deleted_self = false
+                    if (cur_intr == ArchIntr.Memcpy || cur_intr == ArchIntr.Memmove) && !is_vol && has_clen {
+                        if cur_src_slot != INVALID_ID && slot_escaped[cur_src_slot.to_u64()] == 0 {
+                            let s_a = cur_src_slot.to_u64()
+                            if st_kind[s_a] != 0 {
+                                let r0 = cur_src_off
+                                let d0 = st_dst_off[s_a]
+                                let n_cov = st_len[s_a]
+                                if r0 >= d0 {
+                                    let delta = std.i64.cast_unsigned(r0 - d0)
+                                    if clen <= n_cov && delta <= n_cov - clen {
+                                        if st_kind[s_a] == 2 {
+                                            // Rewrite Memcpy/Memmove from Memset-initialized slot -> Memset!
+                                            f.arg0[idx] = ms_id
+                                            f.aux_pool[ax + 1] = st_src_ptr[s_a]
+                                            f.regions[idx] = REGION_GLOBAL
+                                            f.scopes[idx] = alias_scope_empty()
+                                            cur_intr = ArchIntr.Memset
+                                            cur_src_id = st_src_ptr[s_a]
+                                            cur_src_slot = INVALID_ID
+                                            cur_src_root = INVALID_ID
+                                            cur_src_off = 0
+                                            changed = true
+                                            stats.insts_folded += 1
+                                        } else if st_kind[s_a] == 1 {
+                                            let orig_src = st_src_ptr[s_a]
+                                            let orig_root = st_src_root[s_a]
+                                            let orig_off = std.u64.cast_signed(wrap_add_u64(std.i64.cast_unsigned(st_src_off[s_a]), delta))
+                                            let orig_slot = st_src_slot[s_a]
+                                            if d_root != INVALID_ID && d_root == orig_root && d_off == orig_off {
+                                                // Exact self-copy (`dst == src + delta`) -> delete!
+                                                f.flags[idx] = f.flags[idx] | INST_DEAD
+                                                changed = true
+                                                stats.insts_dce += 1
+                                                deleted_self = true
+                                            } else {
+                                                let new_src_id = orig_src
+                                                if delta != 0 {
+                                                    let c_idx = func_add_const(mut f, delta)
+                                                    let c_off = raw_emit(mut f, b_u32, Op.Const, Ty.I64, c_idx, INVALID_ID, 0)
+                                                    let pa = raw_emit(mut f, b_u32, Op.PtrAdd, Ty.Ptr, orig_src, c_off, 0)
+                                                    ptr_slot.push(INVALID_ID)
+                                                    ptr_off.push(0)
+                                                    ptr_slot.push(orig_slot)
+                                                    ptr_off.push(orig_off)
+                                                    out_list.push(c_off)
+                                                    out_list.push(pa)
+                                                    new_src_id = pa
+                                                }
+                                                f.aux_pool[ax + 1] = new_src_id
+                                                f.regions[idx] = REGION_GLOBAL
+                                                f.scopes[idx] = alias_scope_empty()
+                                                // Soundness: if forwarding a `Memcpy` where `dst` and `orig_src + delta`
+                                                // are NOT provably disjoint, upgrade `Memcpy` -> `Memmove`!
+                                                let provably_disjoint =
+                                                    (d_sid != INVALID_ID && slot_escaped[d_sid.to_u64()] == 0 && orig_slot != d_sid)
+                                                    || (orig_slot != INVALID_ID && slot_escaped[orig_slot.to_u64()] == 0 && d_sid != orig_slot)
+                                                    || (d_sid != INVALID_ID && orig_slot != INVALID_ID && d_sid != orig_slot)
+                                                    || (d_root != INVALID_ID && d_root == orig_root && const_ranges_disjoint(d_off, clen, orig_off, clen))
+                                                if cur_intr == ArchIntr.Memcpy && !provably_disjoint {
+                                                    f.arg0[idx] = mm_id
+                                                    cur_intr = ArchIntr.Memmove
+                                                }
+                                                cur_src_id = new_src_id
+                                                cur_src_slot = orig_slot
+                                                cur_src_root = orig_root
+                                                cur_src_off = orig_off
+                                                changed = true
+                                                stats.loads_forwarded += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if deleted_self {
+                        continue
+                    }
+
+                    out_list.push(id)
+
+                    // Invalidate any tracked entries clobbered by this write to `dst_id`.
+                    if d_sid != INVALID_ID && slot_escaped[d_sid.to_u64()] == 0 {
+                        let ds = d_sid.to_u64()
+                        if is_vol || !has_clen || st_kind[ds] == 0 || !const_ranges_disjoint(d_off, clen, st_dst_off[ds], st_len[ds]) {
+                            st_kind[ds] = 0
+                        }
+                        for ai in 0..active_slots.len() {
+                            let ak = active_slots[ai].to_u64()
+                            if st_kind[ak] == 1 && st_src_slot[ak] == d_sid {
+                                if is_vol || !has_clen || !const_ranges_disjoint(d_off, clen, st_src_off[ak], st_len[ak]) {
+                                    st_kind[ak] = 0
+                                }
+                            }
+                        }
+                    } else {
+                        for ai in 0..active_slots.len() {
+                            let ak = active_slots[ai].to_u64()
+                            if st_kind[ak] != 1 {
+                                continue
+                            }
+                            let ks = st_src_slot[ak]
+                            if ks != INVALID_ID && slot_escaped[ks.to_u64()] == 0 {
+                                continue
+                            }
+                            if d_sid != INVALID_ID && ks != INVALID_ID && d_sid != ks {
+                                continue
+                            }
+                            if !is_vol && has_clen && d_root != INVALID_ID && d_root == st_src_root[ak] && const_ranges_disjoint(d_off, clen, st_src_off[ak], st_len[ak]) {
+                                continue
+                            }
+                            st_kind[ak] = 0
+                        }
+                    }
+
+                    // Record new tracked state for non-escaping destination slot `d_sid`.
+                    if !is_vol && has_clen && d_sid != INVALID_ID && slot_escaped[d_sid.to_u64()] == 0 {
+                        let ds = d_sid.to_u64()
+                        let ssz = f.slots[ds].size.to_u64()
+                        if d_off >= 0 && clen <= ssz && d_off.to_u64() <= ssz - clen {
+                            if cur_intr == ArchIntr.Memset {
+                                if st_kind[ds] == 0 {
+                                    active_slots.push(d_sid)
+                                }
+                                st_kind[ds] = 2
+                                st_dst_off[ds] = d_off
+                                st_len[ds] = clen
+                                st_src_ptr[ds] = cur_src_id
+                                st_src_root[ds] = INVALID_ID
+                                st_src_off[ds] = 0
+                                st_src_slot[ds] = INVALID_ID
+                            } else {
+                                // Only record COPY if `dst` and `src` do not overlap in the same slot `d_sid`!
+                                let self_ok = cur_src_slot != d_sid || const_ranges_disjoint(d_off, clen, cur_src_off, clen)
+                                if self_ok {
+                                    if st_kind[ds] == 0 {
+                                        active_slots.push(d_sid)
+                                    }
+                                    st_kind[ds] = 1
+                                    st_dst_off[ds] = d_off
+                                    st_len[ds] = clen
+                                    st_src_ptr[ds] = cur_src_id
+                                    st_src_root[ds] = cur_src_root
+                                    st_src_off[ds] = cur_src_off
+                                    st_src_slot[ds] = cur_src_slot
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                // Any other intrinsic with write/sync effects invalidates external-source entries.
+                if (intr_effects(f.arg0[idx]) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                    for ai in 0..active_slots.len() {
+                        let ak = active_slots[ai].to_u64()
+                        if st_kind[ak] == 1 && (st_src_slot[ak] == INVALID_ID || slot_escaped[st_src_slot[ak].to_u64()] != 0) {
+                            st_kind[ak] = 0
+                        }
+                    }
+                }
+                out_list.push(id)
+                continue
+            }
+
+            // Forward non-volatile, non-atomic `Op.Load` reading from a tracked COPY temp slot `A`
+            // directly to `orig_src + delta` (updating region, scope, and alignment soundly!).
+            if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                let p = f.arg0[idx].to_u64()
+                let l_sid = if p < ptr_slot.len() { ptr_slot[p] } else { INVALID_ID }
+                if l_sid != INVALID_ID && slot_escaped[l_sid.to_u64()] == 0 {
+                    let s_a = l_sid.to_u64()
+                    if st_kind[s_a] == 1 {
+                        let sz = ty_size(f.tys[idx]).to_u64()
+                        let r0 = ptr_off[p]
+                        let d0 = st_dst_off[s_a]
+                        let n_cov = st_len[s_a]
+                        if sz > 0 && r0 >= d0 {
+                            let delta = std.i64.cast_unsigned(r0 - d0)
+                            if sz <= n_cov && delta <= n_cov - sz {
+                                let orig_src = st_src_ptr[s_a]
+                                let orig_slot = st_src_slot[s_a]
+                                let orig_off = std.u64.cast_signed(wrap_add_u64(std.i64.cast_unsigned(st_src_off[s_a]), delta))
+                                let new_ptr = orig_src
+                                if delta != 0 {
+                                    let c_idx = func_add_const(mut f, delta)
+                                    let c_off = raw_emit(mut f, b_u32, Op.Const, Ty.I64, c_idx, INVALID_ID, 0)
+                                    let pa = raw_emit(mut f, b_u32, Op.PtrAdd, Ty.Ptr, orig_src, c_off, 0)
+                                    ptr_slot.push(INVALID_ID)
+                                    ptr_off.push(0)
+                                    ptr_slot.push(orig_slot)
+                                    ptr_off.push(orig_off)
+                                    out_list.push(c_off)
+                                    out_list.push(pa)
+                                    new_ptr = pa
+                                }
+                                f.arg0[idx] = new_ptr
+                                f.arg1[idx] = 1
+                                f.regions[idx] = if orig_slot != INVALID_ID { f.slots[orig_slot.to_u64()].region_id } else { REGION_GLOBAL }
+                                f.scopes[idx] = alias_scope_empty()
+                                changed = true
+                                stats.loads_forwarded += 1
+                            }
+                        }
+                    }
+                }
+                out_list.push(id)
+                continue
+            }
+
+            // Non-intrinsic instructions: invalidate tracked state on stores/calls/atomics/any mem-writing op.
+            if op == Op.Store {
+                let p = f.arg0[idx].to_u64()
+                let sz = ty_size(f.tys[f.arg1[idx].to_u64()]).to_u64()
+                let is_atomic = (f.flags[idx] & INST_ATOMIC) != 0
+                let is_va = (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) != 0
+                if is_atomic {
+                    // Atomic store acts as a thread-sync barrier: conservatively kill ALL kind-1
+                    // entries whose source is unknown (`INVALID_ID`) or escaped BEFORE slot checks.
+                    for ai in 0..active_slots.len() {
+                        let ak = active_slots[ai].to_u64()
+                        if st_kind[ak] == 1 && (st_src_slot[ak] == INVALID_ID || slot_escaped[st_src_slot[ak].to_u64()] != 0) {
+                            st_kind[ak] = 0
+                        }
+                    }
+                }
+                let w_sid = if p < ptr_slot.len() { ptr_slot[p] } else { INVALID_ID }
+                let w_off: i64 = if p < ptr_off.len() && w_sid != INVALID_ID { ptr_off[p] } else if p < n { pd.off[p] } else { 0 }
+                let w_root: u32 = if p < n { pd.root[p] } else { INVALID_ID }
+                if w_sid != INVALID_ID && slot_escaped[w_sid.to_u64()] == 0 {
+                    let ws = w_sid.to_u64()
+                    if is_va || sz == 0 || st_kind[ws] == 0 || !const_ranges_disjoint(w_off, sz, st_dst_off[ws], st_len[ws]) {
+                        st_kind[ws] = 0
+                    }
+                    for ai in 0..active_slots.len() {
+                        let ak = active_slots[ai].to_u64()
+                        if st_kind[ak] == 1 && st_src_slot[ak] == w_sid {
+                            if is_va || sz == 0 || !const_ranges_disjoint(w_off, sz, st_src_off[ak], st_len[ak]) {
+                                st_kind[ak] = 0
+                            }
+                        }
+                    }
+                } else if !is_atomic {
+                    for ai in 0..active_slots.len() {
+                        let ak = active_slots[ai].to_u64()
+                        if st_kind[ak] != 1 {
+                            continue
+                        }
+                        let ks = st_src_slot[ak]
+                        if ks != INVALID_ID && slot_escaped[ks.to_u64()] == 0 {
+                            continue
+                        }
+                        if w_sid != INVALID_ID && ks != INVALID_ID && w_sid != ks {
+                            continue
+                        }
+                        if !is_va && sz > 0 && w_root != INVALID_ID && w_root == st_src_root[ak] && const_ranges_disjoint(w_off, sz, st_src_off[ak], st_len[ak]) {
+                            continue
+                        }
+                        st_kind[ak] = 0
+                    }
+                }
+            } else if op != Op.Param && op != Op.Br && op != Op.CondBr && op != Op.Switch && op != Op.Ret && op != Op.Unreachable {
+                let eff = inst_effects(m, f, idx)
+                if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                    for ai in 0..active_slots.len() {
+                        let ak = active_slots[ai].to_u64()
+                        if st_kind[ak] == 1 && (st_src_slot[ak] == INVALID_ID || slot_escaped[st_src_slot[ak].to_u64()] != 0) {
+                            st_kind[ak] = 0
+                        }
+                    }
+                }
+            }
+            out_list.push(id)
+        }
+
+        new_blk_insts[bi] = out_list
+        visited_rpo[bi] = 1
+
+        // Save exit snapshot ONLY if `bi` has at least one single-predecessor successor!
+        let s_start = cfg.succ_off[bi].to_u64()
+        let s_end = cfg.succ_off[bi + 1].to_u64()
+        let need_snap = for si in s_start..s_end {
+            let succ = cfg.succ_flat[si].to_u64()
+            if succ != bi && succ != 0 && (cfg.pred_off[succ + 1] - cfg.pred_off[succ]) == 1 {
+                break true
+            }
+        } else {
+            false
+        }
+        if need_snap && !active_slots.is_empty() {
+            let snap: Vec<SlotCopySnap> = []
+            for ai in 0..active_slots.len() {
+                let sid = active_slots[ai]
+                let s = sid.to_u64()
+                if st_kind[s] != 0 {
+                    snap.push(SlotCopySnap {
+                        slot: sid
+                        kind: st_kind[s]
+                        dst_off: st_dst_off[s]
+                        len: st_len[s]
+                        src_ptr: st_src_ptr[s]
+                        src_root: st_src_root[s]
+                        src_off: st_src_off[s]
+                        src_slot: st_src_slot[s]
+                    })
+                    // Deduplicate in case `sid` appeared twice in `active_slots`
+                    st_kind[s] = 0
+                }
+            }
+            exit_snaps[bi] = snap
+        }
+    }
+
+    for bi in 0..nb {
+        if visited_rpo[bi] == 0 {
+            new_blk_insts[bi] = blk_insts[bi].clone()
+        }
+    }
+
+    // 3. Fixpoint dead non-escaping slot elimination:
+    //    If a non-escaping slot has ZERO remaining reads (`Load`, source of `Memcpy`/`Memmove`)
+    //    anywhere in the function, delete all writes (`Store`/`Memcpy`/`Memmove`/`Memset`) and
+    //    `LifetimeStart`/`LifetimeEnd` targeting it.
+    let dead_round = true
+    while dead_round {
+        dead_round = false
+        let slot_has_read = Vec.filled<u8>(ns, 0)
+        for bi in 0..nb {
+            let list = new_blk_insts[bi]
+            for k in 0..list.len() {
+                let idx = list[k].to_u64()
+                if (f.flags[idx] & INST_DEAD) != 0 {
+                    continue
+                }
+                let op = f.ops[idx]
+                if op == Op.Load {
+                    let p = f.arg0[idx].to_u64()
+                    if p < ptr_slot.len() && ptr_slot[p] != INVALID_ID {
+                        slot_has_read[ptr_slot[p].to_u64()] = 1
+                    }
+                } else if op == Op.Intr {
+                    let intr = arch_intr_from_u32(f.arg0[idx])
+                    if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) && f.arg1[idx] >= 2 {
+                        let src = f.aux_pool[f.aux[idx].to_u64() + 1].to_u64()
+                        if src < ptr_slot.len() && ptr_slot[src] != INVALID_ID {
+                            slot_has_read[ptr_slot[src].to_u64()] = 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let any_dead_slot = for s in 0..ns {
+            if slot_escaped[s] == 0 && slot_has_read[s] == 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_dead_slot {
+            break
+        }
+
+        for bi in 0..nb {
+            let list = new_blk_insts[bi]
+            let filtered: Vec<u32> = Vec.with_capacity<u32>(list.len())
+            let blk_dropped = false
+            for k in 0..list.len() {
+                let id = list[k]
+                let idx = id.to_u64()
+                if (f.flags[idx] & INST_DEAD) != 0 {
+                    blk_dropped = true
+                    continue
+                }
+                let drop = false
+                let op = f.ops[idx]
+                if op == Op.Store {
+                    let p = f.arg0[idx].to_u64()
+                    if p < ptr_slot.len() && ptr_slot[p] != INVALID_ID {
+                        let s = ptr_slot[p].to_u64()
+                        if slot_escaped[s] == 0 && slot_has_read[s] == 0 {
+                            drop = true
+                        }
+                    }
+                } else if op == Op.Intr {
+                    let intr = arch_intr_from_u32(f.arg0[idx])
+                    let argc = f.arg1[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && argc >= 1 {
+                        let dst = f.aux_pool[ax].to_u64()
+                        if dst < ptr_slot.len() && ptr_slot[dst] != INVALID_ID {
+                            let s = ptr_slot[dst].to_u64()
+                            if slot_escaped[s] == 0 && slot_has_read[s] == 0 {
+                                drop = true
+                            }
+                        }
+                    } else if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                        for j in 0..argc {
+                            let u = f.aux_pool[ax + j].to_u64()
+                            if u < ptr_slot.len() && ptr_slot[u] != INVALID_ID {
+                                let s = ptr_slot[u].to_u64()
+                                if slot_escaped[s] == 0 && slot_has_read[s] == 0 {
+                                    drop = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if drop {
+                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                    stats.insts_dce += 1
+                    changed = true
+                    dead_round = true
+                    blk_dropped = true
+                } else {
+                    filtered.push(id)
+                }
+            }
+            if blk_dropped {
+                new_blk_insts[bi] = filtered
+            }
+        }
+    }
+
+    if changed {
+        let total_n = f.ops.len()
+        let val_fwd: Vec<u32> = Vec.with_capacity<u32>(total_n)
+        for i in 0..total_n {
+            val_fwd.push(i.to_u32())
+        }
+        let blk_keep = Vec.filled<u8>(nb, 1)
+        compact_func(mut f, new_blk_insts, blk_keep, mut val_fwd)
     }
     changed
 }

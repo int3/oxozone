@@ -5132,3 +5132,474 @@ test "opt_mid_tls_addr_barrier_no_cse_or_licm_across_opaque_call" {
         assert outside_tls == 0
     }
 }
+
+test "opt_local_copy_forward_chains_memmove_upgrade_and_invalidation" {
+    // 1. Chained temp copies: src -> 128B A -> 128B B -> (+8) 120B C (read via load from C)
+    //    Should collapse to ONE 120B memcpy(C, src + 8, 120) and eliminate slots A & B!
+    {
+        let m = module_new()
+        let s0 = sig_new("chain_128_120")
+        s0.param_tys.push(Ty.Ptr)
+        s0.ret_tys.push(Ty.I64)
+        m.sigs.push(s0)
+
+        let f = func_new("chain_128_120")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let sb = func_add_slot(mut f, 128, 8, 2)
+        let sc = func_add_slot(mut f, 120, 8, 3)
+
+        let b0 = func_add_block(mut f)
+        let psrc = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let pb = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sb, INVALID_ID)
+        let pc = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sc, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c120 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 120), INVALID_ID)
+        let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let lta_s = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pa)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeStart), 2, lta_s)
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(psrc); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+
+        let ltb_s = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pb)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeStart), 2, ltb_s)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pb); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+
+        let pb8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, pb, c8)
+        let ax3 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pc); f.aux_pool.push(pb8); f.aux_pool.push(c120); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax3)
+
+        let lta_e = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pa)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeEnd), 2, lta_e)
+        let ltb_e = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pb)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeEnd), 2, ltb_e)
+
+        let v = func_emit(mut f, b0, Op.Load, Ty.I64, pc, 8)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, v, 1)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        let n_mm: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy { n_mc += 1 }
+                if intr == ArchIntr.Memmove { n_mm += 1 }
+            }
+        }
+        // With scalar load forwarding, `Load(C)` forwards straight to `Load(src + 8)`,
+        // eliminating ALL 3 copies (A, B, C) and ALL 3 stack slots!
+        assert n_mc == 0
+        assert n_mm == 0
+        assert fo.slots.len() == 0
+    }
+
+    // 1b. Enum-match single-predecessor pattern (like bsqlite `resume_range_cursor`):
+    //     bb0: src -> 128B A -> 128B B; tag = load i8 B; br tag -> bb1 else bb2
+    //     bb1 (single pred bb0): memcpy(C, B+8, 120); pass C to opaque call
+    //     Should eliminate BOTH A & B, load tag directly from src, and do ONE 120B copy in bb1!
+    {
+        let m = module_new()
+        let s0 = sig_new("enum_match_chain")
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+        let s_use = sig_new("use_ptr")
+        s_use.param_tys.push(Ty.Ptr)
+        s_use.effects = EFF_READS_MEM | EFF_WRITES_MEM | EFF_IO_SYNC
+        m.sigs.push(s_use)
+
+        let f = func_new("enum_match_chain")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let sb = func_add_slot(mut f, 128, 8, 2)
+        let sc = func_add_slot(mut f, 120, 8, 3)
+
+        let b0 = func_add_block(mut f)
+        let psrc = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let pb = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sb, INVALID_ID)
+        let pc = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sc, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c120 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 120), INVALID_ID)
+        let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+        let c1b = func_emit(mut f, b0, Op.Const, Ty.I8, func_add_const(mut f, 1), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let lta_s = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pa)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeStart), 2, lta_s)
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(psrc); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        let ltb_s = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pb)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeStart), 2, ltb_s)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pb); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let tag = func_emit(mut f, b0, Op.Load, Ty.I8, pb, 1)
+        let cmp = func_emit_aux(mut f, b0, Op.ICmp, Ty.Bool, tag, c1b, icmp_pred_to_u32(ICmpPred.Eq))
+        let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, cmp, 1, 2)
+
+        let b1 = func_add_block(mut f)
+        let pb8 = func_emit(mut f, b1, Op.PtrAdd, Ty.Ptr, pb, c8)
+        let ax3 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pc); f.aux_pool.push(pb8); f.aux_pool.push(c120); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b1, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax3)
+        let cax = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pc)
+        let _ = func_emit_aux(mut f, b1, Op.Call, Ty.Void, 1, 1, cax)
+        let _ = func_emit(mut f, b1, Op.Ret, Ty.Void, INVALID_ID, 0)
+
+        let b2 = func_add_block(mut f)
+        let _ = func_emit(mut f, b2, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        let n_mm: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy { n_mc += 1 }
+                if intr == ArchIntr.Memmove { n_mm += 1 }
+            }
+        }
+        // Only ONE copy remains (in bb1, 120B, upgraded to memmove since sc escaped to call),
+        // and both temp slots A & B are eliminated (only sc remains)!
+        assert n_mc + n_mm == 1
+        assert fo.slots.len() == 1
+    }
+
+    // 2. Alias-soundness upgrade: external src -> temp A -> external dst must upgrade Memcpy -> Memmove!
+    {
+        let m = module_new()
+        let s0 = sig_new("alias_upgrade")
+        s0.param_tys.push(Ty.Ptr)
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+
+        let f = func_new("alias_upgrade")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let b0 = func_add_block(mut f)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let psrc = func_emit(mut f, b0, Op.Param, Ty.Ptr, 1, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(psrc); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        let n_mm: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy { n_mc += 1 }
+                if intr == ArchIntr.Memmove { n_mm += 1 }
+            }
+        }
+        assert n_mc == 0
+        assert n_mm == 1
+        assert fo.slots.len() == 0
+    }
+
+    // 3. Memset -> Memcpy forwarding & Self-copy elimination & Store clobber invalidation
+    {
+        let m = module_new()
+        let s0 = sig_new("memset_fwd")
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+
+        let f = func_new("memset_fwd")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let b0 = func_add_block(mut f)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let c5a = func_emit(mut f, b0, Op.Const, Ty.I8, func_add_const(mut f, 0x5A), INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c120 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 120), INVALID_ID)
+        let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(c5a); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax1)
+        let pa8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, pa, c8)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa8); f.aux_pool.push(c120); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        let n_ms: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy { n_mc += 1 }
+                if intr == ArchIntr.Memset { n_ms += 1 }
+            }
+        }
+        assert n_mc == 0
+        assert n_ms == 1
+        assert fo.slots.len() == 0
+    }
+
+    // 4. Clobber invalidation: store to `src` between `A <- src` and `dst <- A` MUST NOT forward!
+    {
+        let m = module_new()
+        let s0 = sig_new("clobber_no_fwd")
+        s0.param_tys.push(Ty.Ptr)
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+
+        let f = func_new("clobber_no_fwd")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let b0 = func_add_block(mut f)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let psrc = func_emit(mut f, b0, Op.Param, Ty.Ptr, 1, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c99 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 99), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(psrc); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        let _ = func_emit(mut f, b0, Op.Store, Ty.Void, psrc, c99)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr && arch_intr_from_u32(fo.arg0[i]) == ArchIntr.Memcpy {
+                n_mc += 1
+            }
+        }
+        assert n_mc == 2
+        assert fo.slots.len() == 1
+    }
+
+    // 5. Opus Audit #1: `lifetime.end` on an escaped slot MUST block forwarding from an unknown ptr
+    //    (e.g. `phi [&B, &D]` could alias escaped slot `B`, so ending `B`'s lifetime invalidates it!).
+    {
+        let m = module_new()
+        let s0 = sig_new("escaped_lifetime_blocks_unknown_ptr")
+        s0.param_tys.push(Ty.Bool)
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+
+        let f = func_new("escaped_lifetime_blocks_unknown_ptr")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let sb = func_add_slot(mut f, 128, 8, 2)
+        let sd = func_add_slot(mut f, 128, 8, 3)
+
+        let b0 = func_add_block(mut f)
+        let pcond = func_emit(mut f, b0, Op.Param, Ty.Bool, 0, INVALID_ID)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 1, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let pb = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sb, INVALID_ID)
+        let pd = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sd, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+        let _ = func_emit_aux(mut f, b0, Op.CondBr, Ty.Void, pcond, 1, 2)
+
+        let b1 = func_add_block(mut f)
+        let _ = func_emit(mut f, b1, Op.Br, Ty.Void, 3, INVALID_ID)
+
+        let b2 = func_add_block(mut f)
+        let _ = func_emit(mut f, b2, Op.Br, Ty.Void, 3, INVALID_ID)
+
+        let b3 = func_add_block(mut f)
+        let pax = f.aux_pool.len().to_u32()
+        f.aux_pool.push(b1); f.aux_pool.push(pb); f.aux_pool.push(b2); f.aux_pool.push(pd)
+        let unk = func_emit_aux(mut f, b3, Op.Phi, Ty.Ptr, 2, INVALID_ID, pax)
+        // Copy unknown ptr (which may point to escaped slot B!) -> temp A
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(unk); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b3, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        // End lifetime of escaped slot B -> MUST invalidate A <- unk!
+        let lt_e = f.aux_pool.len().to_u32()
+        f.aux_pool.push(c128); f.aux_pool.push(pb)
+        let _ = func_emit_aux(mut f, b3, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeEnd), 2, lt_e)
+        // Copy A -> pdst: MUST NOT forward past `lifetime.end(B)`!
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b3, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b3, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove { n_mc += 1 }
+            }
+        }
+        assert n_mc == 2
+    }
+
+    // 6. Opus Audit #2: Atomic store to a distinct slot MUST act as thread-sync barrier and block
+    //    forwarding from an escaped slot (another thread could synchronize on the atomic and mutate it!).
+    {
+        let m = module_new()
+        let s0 = sig_new("atomic_store_blocks_escaped_fwd")
+        s0.param_tys.push(Ty.Ptr)
+        m.sigs.push(s0)
+        let s_pub = sig_new("publish_ptr")
+        s_pub.param_tys.push(Ty.Ptr)
+        s_pub.effects = EFF_READS_MEM | EFF_WRITES_MEM | EFF_IO_SYNC
+        m.sigs.push(s_pub)
+
+        let f = func_new("atomic_store_blocks_escaped_fwd")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let sb = func_add_slot(mut f, 128, 8, 2)
+        let sflag = func_add_slot(mut f, 8, 8, 3)
+
+        let b0 = func_add_block(mut f)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let pb = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sb, INVALID_ID)
+        let pflag = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sflag, INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c1 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        // Escape `sb` and `sflag` to external threads via call
+        let cax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pb)
+        let _ = func_emit_aux(mut f, b0, Op.Call, Ty.Void, 1, 1, cax1)
+        let cax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pflag)
+        let _ = func_emit_aux(mut f, b0, Op.Call, Ty.Void, 1, 1, cax2)
+
+        // Copy escaped `sb` -> non-escaping temp `sa`
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(pb); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        // Atomic store to distinct slot `sflag` -> MUST invalidate `sa <- sb`!
+        let st_at = func_emit(mut f, b0, Op.Store, Ty.Void, pflag, c1)
+        f.flags[st_at.to_u64()] = f.flags[st_at.to_u64()] | INST_ATOMIC
+        // Copy `sa` -> `pdst`: MUST NOT forward past the atomic store!
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, INVALID_ID, 0)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_mc: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove { n_mc += 1 }
+            }
+        }
+        assert n_mc == 2
+    }
+
+    // 7. Opus Audit #4: Negative source offset (`p - 16`) forwarding MUST NOT trap on `i64 -> u64`
+    //    conversion in either copy-forwarding or load-forwarding paths!
+    {
+        let m = module_new()
+        let s0 = sig_new("neg_src_offset_fwd")
+        s0.param_tys.push(Ty.Ptr)
+        s0.param_tys.push(Ty.Ptr)
+        s0.ret_tys.push(Ty.I64)
+        m.sigs.push(s0)
+
+        let f = func_new("neg_src_offset_fwd")
+        f.sig_id = 0
+        let sa = func_add_slot(mut f, 128, 8, 1)
+        let b0 = func_add_block(mut f)
+        let pdst = func_emit(mut f, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+        let psrc = func_emit(mut f, b0, Op.Param, Ty.Ptr, 1, INVALID_ID)
+        let pa = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, sa, INVALID_ID)
+        let cm16 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, std.i64.cast_unsigned(-16)), INVALID_ID)
+        let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+        let c128 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 128), INVALID_ID)
+        let c120 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 120), INVALID_ID)
+        let c0b = func_emit(mut f, b0, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID)
+
+        let psrc_m16 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, psrc, cm16)
+        let ax1 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pa); f.aux_pool.push(psrc_m16); f.aux_pool.push(c128); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax1)
+        let pa8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, pa, c8)
+        let v = func_emit(mut f, b0, Op.Load, Ty.I64, pa8, 8)
+        let ax2 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(pdst); f.aux_pool.push(pa8); f.aux_pool.push(c120); f.aux_pool.push(c0b)
+        let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax2)
+        let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, v, 1)
+        m.funcs.push(f)
+
+        optimize_module(mut m, 3)
+        let fo = m.funcs[0]
+        assert func_verify_detail(fo) == ""
+        assert func_verify_ssa(fo) == ""
+        let n_copy: u64 = 0
+        for i in 0..fo.ops.len() {
+            if fo.ops[i] == Op.Intr {
+                let intr = arch_intr_from_u32(fo.arg0[i])
+                if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove { n_copy += 1 }
+            }
+        }
+        // Both Load and Memcpy forwarded off `sa` (with `p - 16 + 8 = p - 8`), eliminating `sa`!
+        assert n_copy == 1
+        assert fo.slots.len() == 0
+    }
+}
+
