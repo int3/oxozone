@@ -1,0 +1,928 @@
+/// Frozen atom-granular `CompiledUnit`, semantic `Fixup`s, and merged `MH_OBJECT` emitter (Sink A).
+///
+/// Pre-`BIR` backend/linker boundary:
+/// - Frontends / codegen emit immutable per-`AtomKind` byte buffers, atom descriptors,
+///   symbol definitions/imports, semantic fixups, and ordered module initializers.
+/// - `merge_compiled_units_to_macho` resolves symbols deterministically across units
+///   (unit-scoped `Local`s, canonical non-locals, prevailing-first `OdrMergeable`,
+///   `Strong` > `OdrMergeable` > `Weak`/`Interposable` > `Import`/`AvailableExternally`),
+///   optionally performs post-codegen atom GC over actual emitted fixups, and lowers
+///   surviving atoms into a single `MH_OBJECT` via `macho.blood`.
+namespace oxozone
+
+/// Target link environment fixed before global planning and linking.
+@derive(Copy, Eq)
+pub enum LinkEnvironment {
+    ClosedExecutable
+    MixedNative
+    Relocatable
+    JitSession
+}
+
+/// Semantic symbol binding (frontend-owned, independent of LLVM linkage strings).
+@derive(Copy, Eq)
+pub enum SymBinding {
+    Local
+    Strong
+    OdrMergeable
+    Weak
+    Interposable
+    AvailableExternally
+}
+
+/// High-level symbol category.
+@derive(Copy, Eq)
+pub enum SymKind {
+    Func
+    Data
+    Tlv
+    Import
+}
+
+/// Section/storage class for an independently placeable atom.
+@derive(Copy, Eq)
+pub enum AtomKind {
+    Code
+    RoBytes
+    RoPtrs
+    WritableData
+    ZeroFill
+    TlvInit
+    TlvZero
+    TlvVars
+    Blame
+    JumpTable
+    ModInit
+}
+
+/// Architecture-level semantic fixup kind (no Mach-O reloc encoding details).
+@derive(Copy, Eq)
+pub enum FixupKind {
+    Call26
+    Jump26
+    Page21
+    PageOff12Add
+    PageOff12Ldst
+    GotPage21
+    GotLoad12
+    TlvPage21
+    TlvLoad12
+    Abs64
+    Delta32
+    TlvTemplateOff64
+}
+
+/// One independently placeable code or data atom inside a `CompiledUnit`.
+@derive(Copy, Eq)
+pub struct CuAtom {
+    pub kind: AtomKind
+    pub buf_off: u32
+    pub file_size: u32
+    pub mem_size: u64
+    pub align_p2: u32
+    pub first_fix: u32
+    pub fix_count: u32
+    pub owner_sym: u32
+    pub is_root: bool
+}
+
+/// A symbol declaration or definition inside a `CompiledUnit`.
+pub struct CuSymDef {
+    pub name: str
+    pub stable_id: u64
+    pub kind: SymKind
+    pub binding: SymBinding
+    pub vis: SymVis
+    pub atom_idx: u32
+    pub atom_off: u32
+    pub size: u32
+    pub is_defined: bool
+}
+
+/// A semantic cross-atom or external reference attached to an atom.
+@derive(Copy, Eq)
+pub struct CuFixup {
+    pub atom_idx: u32
+    pub offset: u32
+    pub kind: FixupKind
+    pub target_sym: u32
+    pub sub_target_sym: u32
+    pub addend: i64
+}
+
+/// Immutable (once sealed) atom-granular native compilation unit.
+/// `buffers` has one flat byte buffer per `AtomKind` index `0..11`.
+pub struct CompiledUnit {
+    pub unit_id: u32
+    pub name: str
+    pub buffers: Vec<Vec<u8>>
+    pub atoms: Vec<CuAtom>
+    pub syms: Vec<CuSymDef>
+    pub fixups: Vec<CuFixup>
+    pub init_syms: Vec<u32>
+}
+
+priv const CU_ATOM_KIND_COUNT: u64 = 11
+
+priv fn cu_atom_kind_idx(kind: AtomKind) -> u64 {
+    match kind {
+        .Code => 0
+        .RoBytes => 1
+        .RoPtrs => 2
+        .WritableData => 3
+        .ZeroFill => 4
+        .TlvInit => 5
+        .TlvZero => 6
+        .TlvVars => 7
+        .Blame => 8
+        .JumpTable => 9
+        .ModInit => 10
+    }
+}
+
+priv fn cu_atom_kind_to_mach_sec(kind: AtomKind) -> MachSecKind {
+    match kind {
+        .Code => .Text
+        .RoBytes | .JumpTable => .Const
+        .RoPtrs => .DataConst
+        .WritableData => .Data
+        .ZeroFill => .Bss
+        .TlvInit => .ThreadData
+        .TlvZero => .ThreadBss
+        .TlvVars => .ThreadVars
+        .Blame => .BloodBlame
+        .ModInit => .ModInitFunc
+    }
+}
+
+priv fn cu_atom_kind_is_zerofill(kind: AtomKind) -> bool {
+    kind is .ZeroFill | .TlvZero
+}
+
+@overflow(wrap)
+priv fn cu_fnv1a_bytes(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    let i: u64 = 0
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn cu_fnv1a_u32(seed: u64, v: u32) -> u64 {
+    let h = seed
+    h = (h ^ (v & 0xff).to_u64()) * 1099511628211
+    h = (h ^ ((v >> 8) & 0xff).to_u64()) * 1099511628211
+    h = (h ^ ((v >> 16) & 0xff).to_u64()) * 1099511628211
+    h = (h ^ ((v >> 24) & 0xff).to_u64()) * 1099511628211
+    h
+}
+
+priv fn cu_compute_stable_id(unit_id: u32, name: str, binding: SymBinding, vis: SymVis) -> u64 {
+    let seed: u64 = 14695981039346656037
+    let h = if binding is .Local || vis is .Local {
+        cu_fnv1a_u32(seed, unit_id)
+    } else {
+        seed
+    }
+    cu_fnv1a_bytes(h, std.bytes.of_str(name).view_of())
+}
+
+/// Create an empty `CompiledUnit` with 11 per-`AtomKind` byte buffers.
+pub fn compiled_unit_new(unit_id: u32, name: str) -> CompiledUnit {
+    let buffers: Vec<Vec<u8>> = Vec.with_capacity(CU_ATOM_KIND_COUNT)
+    let i: u64 = 0
+    while i < CU_ATOM_KIND_COUNT {
+        buffers.push([])
+        i += 1
+    }
+    CompiledUnit {
+        unit_id: unit_id,
+        name: name.clone(),
+        buffers: buffers,
+        atoms: [],
+        syms: [],
+        fixups: [],
+        init_syms: [],
+    }
+}
+
+/// Intern (or upgrade an earlier undefined import of) a symbol in `cu` and return its symbol index.
+pub fn cu_intern_sym(
+    mut cu: CompiledUnit,
+    name: str,
+    kind: SymKind,
+    binding: SymBinding,
+    vis: SymVis,
+) -> u32 {
+    let nlen = name.len()
+    let i: u64 = 0
+    while i < cu.syms.len() {
+        if cu.syms[i].name.len() == nlen && cu.syms[i].name == name {
+            // Upgrade placeholder import/undef metadata when a concrete declaration arrives.
+            let incoming_is_concrete = !(kind is .Import) && !(vis is .Undef)
+            let existing_is_placeholder = !cu.syms[i].is_defined
+                && (cu.syms[i].kind is .Import || cu.syms[i].vis is .Undef)
+            if incoming_is_concrete && existing_is_placeholder {
+                cu.syms[i].kind = kind
+                cu.syms[i].binding = binding
+                cu.syms[i].vis = vis
+                cu.syms[i].stable_id = cu_compute_stable_id(cu.unit_id, name, binding, vis)
+            }
+            return i.to_u32()
+        }
+        i += 1
+    }
+
+    let idx = cu.syms.len().to_u32()
+    let sid = cu_compute_stable_id(cu.unit_id, name, binding, vis)
+    cu.syms.push(CuSymDef {
+        name: name.clone(),
+        stable_id: sid,
+        kind: kind,
+        binding: binding,
+        vis: vis,
+        atom_idx: INVALID_ID,
+        atom_off: 0,
+        size: 0,
+        is_defined: false,
+    })
+    idx
+}
+
+/// Append a new atom to `cu` and return its atom index.
+pub fn cu_add_atom(
+    mut cu: CompiledUnit,
+    kind: AtomKind,
+    bytes: [u8],
+    mem_size: u64,
+    align_p2: u32,
+    owner_sym: u32,
+    is_root: bool,
+) -> u32 {
+    let kidx = cu_atom_kind_idx(kind)
+    let buf_off = cu.buffers[kidx].len().to_u32()
+    let file_size = bytes.len().to_u32()
+    if bytes.len() > 0 {
+        cu.buffers[kidx].push_bytes(bytes)
+    }
+    let eff_mem = if mem_size < bytes.len() { bytes.len() } else { mem_size }
+    let atom_idx = cu.atoms.len().to_u32()
+    cu.atoms.push(CuAtom {
+        kind: kind,
+        buf_off: buf_off,
+        file_size: file_size,
+        mem_size: eff_mem,
+        align_p2: align_p2,
+        first_fix: 0,
+        fix_count: 0,
+        owner_sym: owner_sym,
+        is_root: is_root,
+    })
+    atom_idx
+}
+
+/// Bind `sym_idx` to a definition at `atom_off` inside `atom_idx`.
+pub fn cu_define_sym(mut cu: CompiledUnit, sym_idx: u32, atom_idx: u32, atom_off: u32, size: u32) {
+    let si = sym_idx.to_u64()
+    let ai = atom_idx.to_u64()
+    assert si < cu.syms.len()
+    assert ai < cu.atoms.len()
+    cu.syms[si].atom_idx = atom_idx
+    cu.syms[si].atom_off = atom_off
+    cu.syms[si].size = size
+    cu.syms[si].is_defined = true
+    if cu.atoms[ai].owner_sym == INVALID_ID && atom_off == 0 {
+        cu.atoms[ai].owner_sym = sym_idx
+    }
+}
+
+/// Attach a semantic fixup to `atom_idx` at byte `offset`.
+pub fn cu_add_fixup(
+    mut cu: CompiledUnit,
+    atom_idx: u32,
+    offset: u32,
+    kind: FixupKind,
+    target_sym: u32,
+    sub_target_sym: u32,
+    addend: i64,
+) {
+    let ai = atom_idx.to_u64()
+    assert ai < cu.atoms.len()
+    let fix_idx = cu.fixups.len().to_u32()
+    if cu.atoms[ai].fix_count == 0 {
+        cu.atoms[ai].first_fix = fix_idx
+        cu.atoms[ai].fix_count = 1
+    } else if cu.atoms[ai].first_fix + cu.atoms[ai].fix_count == fix_idx {
+        cu.atoms[ai].fix_count += 1
+    }
+    cu.fixups.push(CuFixup {
+        atom_idx: atom_idx,
+        offset: offset,
+        kind: kind,
+        target_sym: target_sym,
+        sub_target_sym: sub_target_sym,
+        addend: addend,
+    })
+}
+
+/// Register a module constructor symbol to be emitted into `__DATA,__mod_init_func`.
+pub fn cu_add_init(mut cu: CompiledUnit, sym_idx: u32) {
+    assert sym_idx.to_u64() < cu.syms.len()
+    cu.init_syms.push(sym_idx)
+}
+
+/// Map a Mach-O `RelocKind` onto its corresponding semantic `FixupKind`.
+pub fn cu_reloc_kind_to_fixup(rk: RelocKind) -> FixupKind {
+    match rk {
+        .Branch26 => .Call26
+        .Page21 => .Page21
+        .PageOff12 => .PageOff12Add
+        .GotLoadPage21 => .GotPage21
+        .GotLoadPageOff12 => .GotLoad12
+        .TlvpLoadPage21 => .TlvPage21
+        .TlvpLoadPageOff12 => .TlvLoad12
+        .Unsigned64 => .Abs64
+        .Subtractor32 | .Unsigned32 => .Delta32
+        .Addend => .Abs64
+    }
+}
+
+/// Map a semantic `FixupKind` onto its primary Mach-O `RelocKind`.
+pub fn cu_fixup_to_reloc_kind(fk: FixupKind) -> RelocKind {
+    match fk {
+        .Call26 | .Jump26 => .Branch26
+        .Page21 => .Page21
+        .PageOff12Add | .PageOff12Ldst => .PageOff12
+        .GotPage21 => .GotLoadPage21
+        .GotLoad12 => .GotLoadPageOff12
+        .TlvPage21 => .TlvpLoadPage21
+        .TlvLoad12 => .TlvpLoadPageOff12
+        .Abs64 | .TlvTemplateOff64 => .Unsigned64
+        .Delta32 => .Subtractor32
+    }
+}
+
+// ============================================================================
+// Merged MH_OBJECT Emitter (Sink A)
+// ============================================================================
+
+priv struct CuGlobalSym {
+    emit_name: str
+    mangled_key: str
+    kind: SymKind
+    binding: SymBinding
+    vis: SymVis
+    is_local: bool
+    has_def: bool
+    win_rank: u8
+    win_unit: u32
+    win_sym: u32
+    win_ga: u32
+    win_atom_off: u32
+}
+
+priv fn cu_def_rank(sym: CuSymDef) -> u8 {
+    if !sym.is_defined || sym.vis is .Undef || sym.kind is .Import {
+        return 0
+    }
+    match sym.binding {
+        .AvailableExternally => 0
+        .Weak | .Interposable => 1
+        .OdrMergeable => 2
+        .Strong | .Local => 3
+    }
+}
+
+priv fn cu_is_unit_local(sym: CuSymDef) -> bool {
+    sym.is_defined && (sym.binding is .Local || sym.vis is .Local)
+}
+
+priv fn cu_scope_local_name(unit_id: u32, sym_idx: u32, orig_name: str) -> str {
+    if orig_name.len() > 0 && orig_name.byte(0) == 1 {
+        let stripped = std.bytes.Bytes.with_capacity(orig_name.len() - 1)
+        let i: u64 = 1
+        while i < orig_name.len() {
+            stripped.push_byte(orig_name.byte(i))
+            i += 1
+        }
+        let body = std.text.from_utf8_lossy(stripped.view_of())
+        let b = std.bytes.Bytes.with_capacity(body.len() + 32)
+        b.push_byte(1)
+        b.push_str("l__ozo_u${unit_id}_s${sym_idx}_${body}")
+        return std.text.from_utf8_lossy(b.view_of())
+    }
+    "__ozo_u${unit_id}_s${sym_idx}_${orig_name}"
+}
+
+priv fn cu_find_mach_sec_idx(obj: MachObj, sec: MachSecKind) -> u64 {
+    let i: u64 = 0
+    while i < obj.secs.len() {
+        if obj.secs[i].kind == sec {
+            return i
+        }
+        i += 1
+    }
+    assert false
+    0
+}
+
+@overflow(wrap)
+priv fn cu_add_u32_i64(base: u32, delta: i64) -> u32 {
+    ((base.to_i64() + delta) & 0xffff_ffff).to_u32()
+}
+
+@overflow(wrap)
+priv fn cu_add_u64_i64(base: u64, delta: i64) -> u64 {
+    if delta >= 0 {
+        base + delta.to_u64()
+    } else {
+        base - (-delta).to_u64()
+    }
+}
+
+priv fn cu_apply_u32_addend(mut obj: MachObj, sec: MachSecKind, off: u64, addend: i64) {
+    if addend == 0 { return }
+    let sidx = cu_find_mach_sec_idx(obj, sec)
+    assert off + 4 <= obj.secs[sidx].data.len()
+    let cur = obj.secs[sidx].data[off].to_u32()
+        | (obj.secs[sidx].data[off + 1].to_u32() << 8)
+        | (obj.secs[sidx].data[off + 2].to_u32() << 16)
+        | (obj.secs[sidx].data[off + 3].to_u32() << 24)
+    let next = cu_add_u32_i64(cur, addend)
+    obj.secs[sidx].data.put_u32_le(off, next)
+}
+
+priv fn cu_apply_u64_addend(mut obj: MachObj, sec: MachSecKind, off: u64, addend: i64) {
+    if addend == 0 { return }
+    let sidx = cu_find_mach_sec_idx(obj, sec)
+    assert off + 8 <= obj.secs[sidx].data.len()
+    let lo = obj.secs[sidx].data[off].to_u32()
+        | (obj.secs[sidx].data[off + 1].to_u32() << 8)
+        | (obj.secs[sidx].data[off + 2].to_u32() << 16)
+        | (obj.secs[sidx].data[off + 3].to_u32() << 24)
+    let hi = obj.secs[sidx].data[off + 4].to_u32()
+        | (obj.secs[sidx].data[off + 5].to_u32() << 8)
+        | (obj.secs[sidx].data[off + 6].to_u32() << 16)
+        | (obj.secs[sidx].data[off + 7].to_u32() << 24)
+    let cur = lo.to_u64() | (hi.to_u64() << 32)
+    let next = cu_add_u64_i64(cur, addend)
+    obj.secs[sidx].data.put_u64_le(off, next)
+}
+
+priv fn cu_unit_count(units: [CompiledUnit], single: Option<view CompiledUnit>) -> u64 {
+    if single is .Some(_) { 1 } else { units.len() }
+}
+
+priv fn cu_unit_at(units: [CompiledUnit], single: Option<view CompiledUnit>, idx: u64) -> view CompiledUnit {
+    if single is .Some(u) { u } else { units[idx] }
+}
+
+priv fn cu_get_or_add_undef_mach(
+    mut obj: MachObj,
+    gsyms: [CuGlobalSym],
+    mut gsym_to_mach: Vec<u32>,
+    gs_idx: u32,
+) -> u32 {
+    let gi = gs_idx.to_u64()
+    let existing = gsym_to_mach[gi]
+    if existing != INVALID_ID {
+        return existing
+    }
+    let midx = mach_add_undef(mut obj, gsyms[gi].emit_name)
+    gsym_to_mach[gi] = midx
+    midx
+}
+
+priv fn cu_merge_impl(
+    units: [CompiledUnit],
+    single: Option<view CompiledUnit>,
+    run_atom_gc: bool,
+    env: LinkEnvironment,
+) -> Vec<u8> {
+    let n_units = cu_unit_count(units, single)
+
+    // 1. Assign dense global atom IDs (ga = unit_atom_base[u] + a).
+    let unit_atom_base: Vec<u32> = Vec.with_capacity(n_units)
+    let total_atoms_u64: u64 = 0
+    for u in 0..n_units {
+        unit_atom_base.push(total_atoms_u64.to_u32())
+        total_atoms_u64 += cu_unit_at(units, single, u).atoms.len()
+    }
+
+    // 2. Count mangled symbol name occurrences across all units so colliding locals get scoped.
+    let mangled_counts: Map<str, u32> = Map.new()
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        for s in 0..cu.syms.len() {
+            let m = mach_mangle_name(cu.syms[s].name)
+            let prev = mangled_counts.lookup(m) ?? 0
+            mangled_counts.insert(move m, prev + 1)
+        }
+    }
+
+    // 3. Deterministic global symbol resolution across units.
+    let gsyms: Vec<CuGlobalSym> = []
+    let nonlocal_map: Map<str, u32> = Map.new()
+    let sym_to_global: Vec<Vec<u32>> = Vec.with_capacity(n_units)
+
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        let u_map: Vec<u32> = Vec.with_capacity(cu.syms.len())
+        for s in 0..cu.syms.len() {
+            let sym = cu.syms[s]
+            let mangled = mach_mangle_name(sym.name)
+            if cu_is_unit_local(sym) {
+                let cnt = mangled_counts.lookup(mangled) ?? 1
+                let emit_name = if cnt > 1 {
+                    cu_scope_local_name(cu.unit_id, s.to_u32(), sym.name)
+                } else {
+                    sym.name.clone()
+                }
+                let emit_mangled = mach_mangle_name(emit_name)
+                let ga = if sym.atom_idx != INVALID_ID { atom_base + sym.atom_idx } else { INVALID_ID }
+                let gidx = gsyms.len().to_u32()
+                gsyms.push(CuGlobalSym {
+                    emit_name: move emit_name,
+                    mangled_key: move emit_mangled,
+                    kind: sym.kind,
+                    binding: sym.binding,
+                    vis: .Local,
+                    is_local: true,
+                    has_def: sym.atom_idx != INVALID_ID,
+                    win_rank: 3,
+                    win_unit: u.to_u32(),
+                    win_sym: s.to_u32(),
+                    win_ga: ga,
+                    win_atom_off: sym.atom_off,
+                })
+                u_map.push(gidx)
+            } else {
+                let rank = cu_def_rank(sym)
+                let ga = if rank > 0 && sym.atom_idx != INVALID_ID {
+                    atom_base + sym.atom_idx
+                } else {
+                    INVALID_ID
+                }
+                if nonlocal_map.lookup(mangled) is .Some(existing) {
+                    let ei = existing.to_u64()
+                    // Higher precedence overrides (Strong > OdrMergeable > Weak/Interposable > Undef/AvailableExternally).
+                    // Equal precedence keeps the first defining unit deterministically (prevailing ODR winner).
+                    if rank > gsyms[ei].win_rank {
+                        gsyms[ei].emit_name = sym.name.clone()
+                        gsyms[ei].kind = sym.kind
+                        gsyms[ei].binding = sym.binding
+                        gsyms[ei].vis = sym.vis
+                        gsyms[ei].has_def = ga != INVALID_ID
+                        gsyms[ei].win_rank = rank
+                        gsyms[ei].win_unit = u.to_u32()
+                        gsyms[ei].win_sym = s.to_u32()
+                        gsyms[ei].win_ga = ga
+                        gsyms[ei].win_atom_off = sym.atom_off
+                    }
+                    u_map.push(existing)
+                } else {
+                    let gidx = gsyms.len().to_u32()
+                    nonlocal_map.insert(mangled.clone(), gidx)
+                    gsyms.push(CuGlobalSym {
+                        emit_name: sym.name.clone(),
+                        mangled_key: move mangled,
+                        kind: sym.kind,
+                        binding: sym.binding,
+                        vis: if rank > 0 { sym.vis } else { .Undef },
+                        is_local: false,
+                        has_def: rank > 0 && ga != INVALID_ID,
+                        win_rank: rank,
+                        win_unit: u.to_u32(),
+                        win_sym: s.to_u32(),
+                        win_ga: ga,
+                        win_atom_off: sym.atom_off,
+                    })
+                    u_map.push(gidx)
+                }
+            }
+        }
+        sym_to_global.push(move u_map)
+    }
+
+    // 4. Identify duplicate/overridden atoms (lost ODR/Weak/AvailableExternally merge).
+    let atom_has_def_sym: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    let atom_has_win_sym: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        for s in 0..cu.syms.len() {
+            let sym = cu.syms[s]
+            if sym.is_defined && sym.atom_idx != INVALID_ID {
+                let ga = (atom_base + sym.atom_idx).to_u64()
+                atom_has_def_sym[ga] = true
+                let gs = sym_to_global[u][s].to_u64()
+                if gsyms[gs].has_def
+                    && gsyms[gs].win_unit == u.to_u32()
+                    && gsyms[gs].win_sym == s.to_u32()
+                {
+                    atom_has_win_sym[ga] = true
+                }
+            }
+        }
+    }
+
+    let atom_discarded: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            let owner = cu.atoms[a].owner_sym
+            if owner != INVALID_ID && owner.to_u64() < cu.syms.len() {
+                let osym = cu.syms[owner.to_u64()]
+                if osym.is_defined {
+                    let gs = sym_to_global[u][owner.to_u64()].to_u64()
+                    let owner_won = gsyms[gs].has_def
+                        && gsyms[gs].win_unit == u.to_u32()
+                        && gsyms[gs].win_sym == owner
+                    if !owner_won {
+                        atom_discarded[ga] = true
+                    }
+                }
+            } else if atom_has_def_sym[ga] && !atom_has_win_sym[ga] {
+                atom_discarded[ga] = true
+            }
+        }
+    }
+
+    // 5. Index per-atom fixups (works whether fixups were added contiguously or interleaved).
+    let atom_fix_indices: Vec<Vec<u32>> = Vec.with_capacity(total_atoms_u64)
+    let ai_init: u64 = 0
+    while ai_init < total_atoms_u64 {
+        atom_fix_indices.push([])
+        ai_init += 1
+    }
+    let ga_to_unit: Vec<u32> = Vec.with_capacity(total_atoms_u64)
+    let ga_to_local_atom: Vec<u32> = Vec.with_capacity(total_atoms_u64)
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            ga_to_unit.push(u.to_u32())
+            ga_to_local_atom.push(a.to_u32())
+        }
+        for fi in 0..cu.fixups.len() {
+            let fa = cu.fixups[fi].atom_idx
+            let ga = (atom_base + fa).to_u64()
+            atom_fix_indices[ga].push(fi.to_u32())
+        }
+    }
+
+    // 6. Optional post-codegen Atom GC from roots over emitted fixups.
+    let atom_alive: Vec<bool> = Vec.filled(total_atoms_u64, false)
+    if !run_atom_gc {
+        for ga in 0..total_atoms_u64 {
+            atom_alive[ga] = !atom_discarded[ga]
+        }
+    } else {
+        let worklist: Vec<u32> = []
+        let root_exported = !(env is .ClosedExecutable)
+
+        // Seed roots: is_root atoms and ModInit atoms.
+        for u in 0..n_units {
+            let cu = cu_unit_at(units, single, u)
+            let atom_base = unit_atom_base[u]
+            for a in 0..cu.atoms.len() {
+                let ga = atom_base + a.to_u32()
+                let gau = ga.to_u64()
+                if !atom_discarded[gau] && (cu.atoms[a].is_root || cu.atoms[a].kind is .ModInit) {
+                    if !atom_alive[gau] {
+                        atom_alive[gau] = true
+                        worklist.push(ga)
+                    }
+                }
+            }
+            // Seed roots from init_syms.
+            for ii in 0..cu.init_syms.len() {
+                let s_idx = cu.init_syms[ii].to_u64()
+                let gs = sym_to_global[u][s_idx].to_u64()
+                if gsyms[gs].has_def && gsyms[gs].win_ga != INVALID_ID {
+                    let tga = gsyms[gs].win_ga
+                    let tgau = tga.to_u64()
+                    if !atom_discarded[tgau] && !atom_alive[tgau] {
+                        atom_alive[tgau] = true
+                        worklist.push(tga)
+                    }
+                }
+            }
+        }
+
+        // Seed roots from `_main` (and externally visible exported symbols when not closed-world).
+        for gi in 0..gsyms.len() {
+            if gsyms[gi].has_def && gsyms[gi].win_ga != INVALID_ID {
+                let is_main = gsyms[gi].mangled_key == "_main"
+                let is_export = root_exported
+                    && (gsyms[gi].vis is .Global | .WeakDef)
+                if is_main || is_export {
+                    let tga = gsyms[gi].win_ga
+                    let tgau = tga.to_u64()
+                    if !atom_discarded[tgau] && !atom_alive[tgau] {
+                        atom_alive[tgau] = true
+                        worklist.push(tga)
+                    }
+                }
+            }
+        }
+
+        // Mark transitive closure across fixups (`target_sym` and `sub_target_sym`).
+        let head: u64 = 0
+        while head < worklist.len() {
+            let ga = worklist[head].to_u64()
+            head += 1
+            let u = ga_to_unit[ga].to_u64()
+            let cu = cu_unit_at(units, single, u)
+            let fixes = atom_fix_indices[ga]
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                if fix.target_sym != INVALID_ID && fix.target_sym.to_u64() < cu.syms.len() {
+                    let gs = sym_to_global[u][fix.target_sym.to_u64()].to_u64()
+                    if gsyms[gs].has_def && gsyms[gs].win_ga != INVALID_ID {
+                        let tga = gsyms[gs].win_ga
+                        let tgau = tga.to_u64()
+                        if !atom_discarded[tgau] && !atom_alive[tgau] {
+                            atom_alive[tgau] = true
+                            worklist.push(tga)
+                        }
+                    }
+                }
+                if fix.sub_target_sym != INVALID_ID && fix.sub_target_sym.to_u64() < cu.syms.len() {
+                    let gs = sym_to_global[u][fix.sub_target_sym.to_u64()].to_u64()
+                    if gsyms[gs].has_def && gsyms[gs].win_ga != INVALID_ID {
+                        let tga = gsyms[gs].win_ga
+                        let tgau = tga.to_u64()
+                        if !atom_discarded[tgau] && !atom_alive[tgau] {
+                            atom_alive[tgau] = true
+                            worklist.push(tga)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Place all surviving atoms into one MachObj in deterministic (unit, atom) order.
+    let obj = mach_obj_new()
+    let atom_placed_off: Vec<u64> = Vec.filled(total_atoms_u64, 0)
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            if !atom_alive[ga] { continue }
+            let atom = cu.atoms[a]
+            let sec = cu_atom_kind_to_mach_sec(atom.kind)
+            let off = mach_sec_align(mut obj, sec, atom.align_p2)
+            atom_placed_off[ga] = off
+            if cu_atom_kind_is_zerofill(atom.kind) {
+                let _ = mach_sec_reserve_zero(mut obj, sec, atom.mem_size)
+            } else {
+                let kidx = cu_atom_kind_idx(atom.kind)
+                if atom.file_size > 0 {
+                    let start = atom.buf_off.to_u64()
+                    let end = start + atom.file_size.to_u64()
+                    let slice_bytes = cu.buffers[kidx].slice(start, end)
+                    let _ = mach_sec_append(mut obj, sec, slice_bytes)
+                }
+                if atom.mem_size > atom.file_size.to_u64() {
+                    let _ = mach_sec_reserve_zero(mut obj, sec, atom.mem_size - atom.file_size.to_u64())
+                }
+            }
+        }
+    }
+
+    // 8. Define all winning symbols whose defining atom survived.
+    let gsym_to_mach: Vec<u32> = Vec.filled(gsyms.len(), INVALID_ID)
+    for gi in 0..gsyms.len() {
+        if gsyms[gi].has_def && gsyms[gi].win_ga != INVALID_ID {
+            let ga = gsyms[gi].win_ga.to_u64()
+            if !atom_alive[ga] { continue }
+            let wu = gsyms[gi].win_unit.to_u64()
+            let wa = ga_to_local_atom[ga].to_u64()
+            let atom = cu_unit_at(units, single, wu).atoms[wa]
+            let sec = cu_atom_kind_to_mach_sec(atom.kind)
+            let sym_off = atom_placed_off[ga] + gsyms[gi].win_atom_off.to_u64()
+            let midx = mach_add_sym(mut obj, gsyms[gi].emit_name, gsyms[gi].vis, sec, sym_off)
+            gsym_to_mach[gi] = midx
+        }
+    }
+
+    // 9. Lower all fixups on surviving atoms into Mach-O relocations.
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        let atom_base = unit_atom_base[u]
+        for a in 0..cu.atoms.len() {
+            let ga = (atom_base + a.to_u32()).to_u64()
+            if !atom_alive[ga] { continue }
+            let atom = cu.atoms[a]
+            let sec = cu_atom_kind_to_mach_sec(atom.kind)
+            let base_off = atom_placed_off[ga]
+            let fixes = atom_fix_indices[ga]
+            for k in 0..fixes.len() {
+                let fix = cu.fixups[fixes[k].to_u64()]
+                let rel_off_u64 = base_off + fix.offset.to_u64()
+                let rel_off = rel_off_u64.to_u32()
+                let target_gs = sym_to_global[u][fix.target_sym.to_u64()]
+                let target_mach = cu_get_or_add_undef_mach(mut obj, gsyms.view_of(), mut gsym_to_mach, target_gs)
+                match fix.kind {
+                    .Delta32 => {
+                        let sub_gs = sym_to_global[u][fix.sub_target_sym.to_u64()]
+                        let sub_mach = cu_get_or_add_undef_mach(mut obj, gsyms.view_of(), mut gsym_to_mach, sub_gs)
+                        cu_apply_u32_addend(mut obj, sec, rel_off_u64, fix.addend)
+                        mach_add_subtractor_reloc(mut obj, sec, rel_off, target_mach, sub_mach)
+                    }
+                    .Call26 | .Jump26 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .Branch26, fix.addend.to_i32())
+                    }
+                    .Page21 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .Page21, fix.addend.to_i32())
+                    }
+                    .PageOff12Add | .PageOff12Ldst => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .PageOff12, fix.addend.to_i32())
+                    }
+                    .GotPage21 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .GotLoadPage21, 0)
+                    }
+                    .GotLoad12 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .GotLoadPageOff12, 0)
+                    }
+                    .TlvPage21 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .TlvpLoadPage21, 0)
+                    }
+                    .TlvLoad12 => {
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .TlvpLoadPageOff12, 0)
+                    }
+                    .Abs64 | .TlvTemplateOff64 => {
+                        cu_apply_u64_addend(mut obj, sec, rel_off_u64, fix.addend)
+                        mach_add_reloc(mut obj, sec, rel_off, target_mach, .Unsigned64, 0)
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. Emit `init_syms` in deterministic unit order into `__DATA,__mod_init_func`.
+    let emitted_inits: Set<u32> = Set.new()
+    for u in 0..n_units {
+        let cu = cu_unit_at(units, single, u)
+        for ii in 0..cu.init_syms.len() {
+            let s_idx = cu.init_syms[ii].to_u64()
+            let gs = sym_to_global[u][s_idx]
+            if emitted_inits.insert(gs) {
+                let mach_sym = cu_get_or_add_undef_mach(mut obj, gsyms.view_of(), mut gsym_to_mach, gs)
+                let init_off = mach_sec_align(mut obj, .ModInitFunc, 3)
+                let _ = mach_sec_reserve_zero(mut obj, .ModInitFunc, 8)
+                mach_add_reloc(mut obj, .ModInitFunc, init_off.to_u32(), mach_sym, .Unsigned64, 0)
+            }
+        }
+    }
+
+    mach_emit(obj)
+}
+
+priv fn cu_infer_default_env(units: [CompiledUnit]) -> LinkEnvironment {
+    for u in 0..units.len() {
+        for a in 0..units[u].atoms.len() {
+            if units[u].atoms[a].is_root {
+                return .ClosedExecutable
+            }
+        }
+        for s in 0..units[u].syms.len() {
+            if units[u].syms[s].is_defined && mach_mangle_name(units[u].syms[s].name) == "_main" {
+                return .ClosedExecutable
+            }
+        }
+    }
+    .Relocatable
+}
+
+/// Emit a single `CompiledUnit` as a 64-bit ARM64 Mach-O `MH_OBJECT` byte stream.
+pub fn compiled_unit_to_macho_bytes(cu: CompiledUnit) -> Vec<u8> {
+    let empty: Vec<CompiledUnit> = []
+    cu_merge_impl(empty.view_of(), .Some(cu), false, .Relocatable)
+}
+
+/// Merge one or more `CompiledUnit`s into a single 64-bit ARM64 Mach-O `MH_OBJECT`
+/// with explicit `LinkEnvironment` control over post-codegen atom GC roots.
+pub fn merge_compiled_units_to_macho_env(
+    units: [CompiledUnit],
+    run_atom_gc: bool,
+    env: LinkEnvironment,
+) -> Vec<u8> {
+    cu_merge_impl(units, .None, run_atom_gc, env)
+}
+
+/// Merge one or more `CompiledUnit`s into a single 64-bit ARM64 Mach-O `MH_OBJECT`
+/// (Sink A: permanent fallback & golden oracle).
+pub fn merge_compiled_units_to_macho(units: [CompiledUnit], run_atom_gc: bool) -> Vec<u8> {
+    let env = cu_infer_default_env(units)
+    cu_merge_impl(units, .None, run_atom_gc, env)
+}

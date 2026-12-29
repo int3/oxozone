@@ -26,6 +26,7 @@ priv fn delegate_to_clang(args: [str]) -> u8 needs { std.sys.Process, std.sys.St
     cmd.stdout = std.sys.Stream.Inherit
     cmd.stderr = std.sys.Stream.Inherit
     for i in 0..args.len() {
+        if args[i] == "--use-clang-ld" { continue }
         cmd.args.push(args[i].clone())
     }
     let out = std.sys.Process.run_status(cmd) catch {
@@ -37,6 +38,234 @@ priv fn delegate_to_clang(args: [str]) -> u8 needs { std.sys.Process, std.sys.St
     match out.status {
         std.sys.Exit.Code(c) => c
         _ => 1
+    }
+}
+
+priv fn ld_normalize_macos_ver(raw: str) -> Option<str> from {} {
+    if raw.is_empty() { return .None }
+    let dots: u64 = 0
+    let digits_in_part: u64 = 0
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch == '.' {
+            if digits_in_part == 0 { return .None }
+            dots += 1
+            digits_in_part = 0
+        } else if ch >= '0' && ch <= '9' {
+            digits_in_part += 1
+        } else {
+            return .None
+        }
+    }
+    if digits_in_part == 0 || dots > 2 { return .None }
+    if dots == 0 {
+        return .Some("${raw}.0.0")
+    }
+    if dots == 1 {
+        return .Some("${raw}.0")
+    }
+    .Some(raw.clone())
+}
+
+priv fn ld_parse_arm64_macos_target(triple: str) -> Option<str> from {} {
+    let rest = if triple.starts_with("arm64-apple-macosx") {
+        triple[18..triple.len()].clone()
+    } else if triple.starts_with("aarch64-apple-macosx") {
+        triple[20..triple.len()].clone()
+    } else if triple.starts_with("arm64-apple-macos") {
+        triple[17..triple.len()].clone()
+    } else if triple.starts_with("aarch64-apple-macos") {
+        triple[19..triple.len()].clone()
+    } else if triple.starts_with("arm64-apple-darwin") || triple.starts_with("aarch64-apple-darwin") {
+        return .Some("15.0.0")
+    } else {
+        return .None
+    }
+    if rest.is_empty() {
+        return .Some("15.0.0")
+    }
+    ld_normalize_macos_ver(rest)
+}
+
+priv fn ld_is_benign_compiler_flag(a: str) -> bool {
+    a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz"
+        || a == "-g" || a == "-g0" || a == "-g1" || a == "-g2" || a == "-g3"
+        || a == "-w" || a == "-Wall" || a == "-Wextra" || a == "-pipe"
+        || a == "-pthread" || a == "-Qunused-arguments"
+        || a == "-fPIC" || a == "-fPIE" || a == "-fomit-frame-pointer"
+        || a == "-fno-omit-frame-pointer" || a == "-fno-strict-aliasing"
+        || a == "-fno-stack-protector" || a == "-fno-common"
+        || a.starts_with("-Wno-") || a.starts_with("-mcpu=") || a.starts_with("-mtune=")
+}
+
+priv fn ld_is_darwin_system_lib(lib: str) -> bool {
+    lib == "m" || lib == "pthread" || lib == "dl" || lib == "c" || lib == "System"
+}
+
+/// Resolve the macOS SDK path with zero subprocess overhead on the fast path.
+pub fn resolve_macos_sdk_path() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let clt_sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+    if (std.sys.Fs.exists(clt_sdk) catch { std.sys.IoError { .. } => false }) {
+        return .Some(clt_sdk)
+    }
+    let xcode_sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    if (std.sys.Fs.exists(xcode_sdk) catch { std.sys.IoError { .. } => false }) {
+        return .Some(xcode_sdk)
+    }
+    let cmd = std.sys.command("xcrun")
+    cmd.args.push("--show-sdk-path")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    if !(out.status is .Code(0)) {
+        return .None
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (std.sys.Fs.exists(trimmed) catch { std.sys.IoError { .. } => false }) {
+        return .Some(trimmed)
+    }
+    .None
+}
+
+/// Attempt to link standard arm64 macOS `.o`/`.a` inputs directly via `/usr/bin/ld`,
+/// bypassing `clang` driver overhead (`~200 ms -> ~20 ms`).
+/// Returns `.None` for any non-object input, unsupported/exotic flag, or missing SDK,
+/// allowing the caller to fall back transparently to `clang`.
+pub fn try_direct_ld_link(args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.sys.Fs.exists("/usr/bin/ld") catch { std.sys.IoError { .. } => false }) {
+        return .None
+    }
+
+    let deploy_ver = "15.0.0"
+    let out_path = ""
+    let explicit_sdk = ""
+    let show_time = false
+    let inputs: Vec<str> = []
+    let extra_ld_flags: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--use-clang-ld" {
+            return .None
+        } else if a == "--time" {
+            show_time = true
+        } else if a == "-o" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            out_path = args[i].clone()
+        } else if a.starts_with("-o") && a.len() > 2 {
+            out_path = a[2..a.len()].clone()
+        } else if a == "-arch" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            if args[i] != "arm64" { return .None }
+        } else if a == "-target" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            let .Some(ver) = ld_parse_arm64_macos_target(args[i]) else { return .None }
+            deploy_ver = ver
+        } else if a.starts_with("--target=") {
+            let triple = a[9..a.len()].clone()
+            let .Some(ver) = ld_parse_arm64_macos_target(triple) else { return .None }
+            deploy_ver = ver
+        } else if a.starts_with("-mmacosx-version-min=") {
+            let raw_ver = a[21..a.len()].clone()
+            let .Some(ver) = ld_normalize_macos_ver(raw_ver) else { return .None }
+            deploy_ver = ver
+        } else if a.starts_with("-mmacos-version-min=") {
+            let raw_ver = a[20..a.len()].clone()
+            let .Some(ver) = ld_normalize_macos_ver(raw_ver) else { return .None }
+            deploy_ver = ver
+        } else if a == "-isysroot" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            explicit_sdk = args[i].clone()
+        } else if a == "-L" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            extra_ld_flags.push("-L")
+            extra_ld_flags.push(args[i].clone())
+        } else if a.starts_with("-L") && a.len() > 2 {
+            extra_ld_flags.push(a.clone())
+        } else if a == "-l" {
+            if i + 1 >= args.len() { return .None }
+            i += 1
+            if !ld_is_darwin_system_lib(args[i]) {
+                extra_ld_flags.push("-l${args[i]}")
+            }
+        } else if a.starts_with("-l") && a.len() > 2 {
+            let lib = a[2..a.len()]
+            if !ld_is_darwin_system_lib(lib) {
+                extra_ld_flags.push(a.clone())
+            }
+        } else if ld_is_benign_compiler_flag(a) {
+            // Ignored by direct linker fast path
+        } else if a.starts_with("-") {
+            // Any exotic/unrecognized flag (-shared, -dylib, -bundle, -r, -Wl,..., -fsanitize=..., -framework, etc.)
+            return .None
+        } else if a.ends_with(".o") || a.ends_with(".a") {
+            inputs.push(a.clone())
+        } else {
+            // Non-object source or library input (.c, .cc, .cpp, .ll, .s, .S, etc.)
+            return .None
+        }
+        i += 1
+    }
+
+    if inputs.is_empty() {
+        return .None
+    }
+
+    let sdk_path = if !explicit_sdk.is_empty() {
+        if (std.sys.Fs.exists(explicit_sdk) catch { std.sys.IoError { .. } => false }) {
+            explicit_sdk
+        } else {
+            return .None
+        }
+    } else {
+        let .Some(p) = resolve_macos_sdk_path() else { return .None }
+        p
+    }
+
+    let final_out = if out_path.is_empty() { "a.out" } else { out_path }
+
+    let t0 = std.perf.now_ns()
+    let cmd = std.sys.command("/usr/bin/ld")
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd.args.push("-arch")
+    cmd.args.push("arm64")
+    cmd.args.push("-platform_version")
+    cmd.args.push("macos")
+    cmd.args.push(deploy_ver.clone())
+    cmd.args.push(deploy_ver)
+    cmd.args.push("-syslibroot")
+    cmd.args.push(sdk_path)
+    cmd.args.push("-o")
+    cmd.args.push(final_out.clone())
+    for j in 0..inputs.len() {
+        cmd.args.push(inputs[j].clone())
+    }
+    for j in 0..extra_ld_flags.len() {
+        cmd.args.push(extra_ld_flags[j].clone())
+    }
+    cmd.args.push("-lSystem")
+
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let t1 = std.perf.now_ns()
+    if show_time {
+        let us = (t1 - t0) / 1000
+        std.sys.Stdio.eprintln("oxozone-ld-time ${final_out}: ${us}us")
+    }
+    match out.status {
+        std.sys.Exit.Code(c) => .Some(c)
+        _ => .Some(1)
     }
 }
 
@@ -119,7 +348,15 @@ pub fn main() -> u8 {
             i += 1
         }
 
-        // If linking `.o` files or compiling `.c` files (no `.ll` inputs), delegate to clang.
+        // If linking `.o`/`.a` files directly without `-c`/`--dump-ir`/`.ll`, try direct `/usr/bin/ld` first.
+        if !compile_only && !dump_ir && ll_inputs.is_empty() {
+            if try_direct_ld_link(args.view_of()) is .Some(rc) {
+                return rc
+            }
+            return delegate_to_clang(args.view_of())
+        }
+
+        // If compiling non-`.ll` files (e.g. `.c`) or mixed inputs, delegate to clang.
         if ll_inputs.is_empty() || (!compile_only && !dump_ir && !other_inputs.is_empty()) {
             return delegate_to_clang(args.view_of())
         }
