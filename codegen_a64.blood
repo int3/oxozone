@@ -725,6 +725,7 @@ priv struct Interval {
     remat_fallback: bool
     hint_reg: u8 // 255 = no hint
     weight: u64
+    call_cross_weight: u64
 }
 
 @derive(Copy, Eq)
@@ -750,10 +751,15 @@ priv struct FuncAlloc {
     used_callee_fprs: Vec<u8>
     callee_gpr_sp_off: Vec<i64>
     callee_fpr_sp_off: Vec<i64>
-    frame_size: u64           // 16-byte aligned total frame bytes (0 for frameless leaf)
-    fp_lr_sp_off: u64         // positive SP offset where (FP, LR) is saved when save_fp_lr
+    call_save_sp_off: i64         // SP offset of shared per-call caller-save scratch area
+    call_save_idx: Vec<u32>       // empty if no call saves; else len n (INVALID_ID if none at idx)
+    call_save_gpr_mask: Vec<u32>  // bit r (0..=15) => save/restore Xr
+    call_save_fpr_mask: Vec<u32>  // bit r (0..=7, 16..=27) => save/restore Dr (64-bit)
+    call_save_v128_mask: Vec<u32> // bit r (0..=7, 16..=27) => save/restore Qr (128-bit)
+    frame_size: u64               // 16-byte aligned total frame bytes (0 for frameless leaf)
+    fp_lr_sp_off: u64             // positive SP offset where (FP, LR) is saved when save_fp_lr
     out_arg_size: u64
-    save_fp_lr: bool          // true when has_calls || uses_frame_addr
+    save_fp_lr: bool              // true when has_calls || uses_frame_addr
     has_calls: bool
 }
 
@@ -1019,10 +1025,11 @@ priv fn compute_rpo_dfs(
 }
 
 /// Compute loop-body-first Reverse Post-Order (RPO) of blocks reachable from block 0, returning:
-/// `(layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth)` where `dfs_rpo` keeps every
+/// `(layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, is_cold_blk)` where `dfs_rpo` keeps every
 /// loop contiguous `[hdr..latch]` before its exits (eliminating false interval overlap on outer IVs!)
-/// and `layout_rpo` sinks `[cold]` / `unreachable` / `trap` blocks to the end for tight hot layout.
-priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u8>) {
+/// and `layout_rpo` sinks `[cold]` / `unreachable` / `trap` blocks (and blocks exclusively dominated
+/// by cold predecessors, like `bp_grow -> bp_alloc`!) to the end for tight hot layout.
+priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u8>, Vec<bool>) {
     let nb = f.blocks.len()
     let succs_cache: Vec<Vec<u32>> = Vec.with_capacity(nb)
     let is_cold_blk: Vec<bool> = Vec.with_capacity(nb)
@@ -1031,12 +1038,53 @@ priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<V
         is_cold_blk.push(is_block_cold_or_trap(m, f, bi.to_u32()))
     }
     if nb == 0 {
-        return ([], [], [], succs_cache, [])
+        return ([], [], [], succs_cache, [], is_cold_blk)
     }
 
     let empty_depth: Vec<u8> = []
     let empty_hdr: Vec<bool> = []
     let (dfs_rpo, visited) = compute_rpo_dfs(nb, succs_cache.view_of(), is_cold_blk.view_of(), empty_depth.view_of(), empty_hdr.view_of(), false)
+
+    // Propagate coldness forward: any non-entry block whose EVERY reachable predecessor is cold
+    // (e.g. `bp_grow -> bp_alloc` after a `!prof` cold branch!) is also cold.
+    let pred_cnt: Vec<u32> = Vec.filled(nb, 0)
+    for ri in 0..dfs_rpo.len() {
+        let u = dfs_rpo[ri].to_u64()
+        let sc = succs_cache[u]
+        for si in 0..sc.len() {
+            let v = sc[si].to_u64()
+            if v < nb && visited[v] {
+                pred_cnt[v] += 1
+            }
+        }
+    }
+    let pred_cold: Vec<u32> = Vec.filled(nb, 0)
+    let cold_changed = true
+    while cold_changed {
+        cold_changed = false
+        for ri in 0..dfs_rpo.len() {
+            pred_cold[dfs_rpo[ri].to_u64()] = 0
+        }
+        for ri in 0..dfs_rpo.len() {
+            let u = dfs_rpo[ri].to_u64()
+            if !is_cold_blk[u] { continue }
+            let sc = succs_cache[u]
+            for si in 0..sc.len() {
+                let v = sc[si].to_u64()
+                if v < nb && visited[v] {
+                    pred_cold[v] += 1
+                }
+            }
+        }
+        for ri in 0..dfs_rpo.len() {
+            let bi = dfs_rpo[ri].to_u64()
+            if bi != 0 && !is_cold_blk[bi] && pred_cnt[bi] > 0 && pred_cold[bi] == pred_cnt[bi] {
+                is_cold_blk[bi] = true
+                cold_changed = true
+            }
+        }
+    }
+
     let (blk_loop_depth, is_loop_hdr) = compute_loop_depths(nb, dfs_rpo.view_of(), visited.view_of(), succs_cache.view_of())
 
     let has_loop = for bi in 0..nb {
@@ -1067,17 +1115,6 @@ priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<V
     // For a simple natural loop `(H, L)` where header `H != 0` ends in `CondBr` to `(L, exit)`,
     // latch `L` has only 1 reachable predecessor (`H`), no Phis, and ends in `Br(H)`, place `L`
     // immediately BEFORE `H` so `L` falls straight through into `H` (0 unconditional backedge `b`)!
-    let pred_cnt: Vec<u32> = Vec.filled(nb, 0)
-    for ri in 0..dfs_rpo.len() {
-        let u = dfs_rpo[ri].to_u64()
-        let sc = succs_cache[u]
-        for si in 0..sc.len() {
-            let v = sc[si].to_u64()
-            if v < nb && visited[v] {
-                pred_cnt[v] += 1
-            }
-        }
-    }
     let li: u64 = 1
     while li + 1 < layout_rpo.len() {
         let h = layout_rpo[li]
@@ -1108,7 +1145,7 @@ priv fn compute_rpo(m: Module, f: Func) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<V
         li += 1
     }
 
-    (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth)
+    (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, is_cold_blk)
 }
 
 /// Collect all non-Phi SSA operand InstIds read by instruction `idx`.
@@ -1225,6 +1262,46 @@ priv fn inst_clobbers_caller_regs_returning(m: Module, f: Func, blk: u32, idx: u
         return false
     }
     true
+}
+
+/// True iff returning clobbering call `idx` in block `bi` is marked cold (block or callee).
+priv fn is_cold_call_site(m: Module, f: Func, bi: u64, idx: u64) -> bool {
+    if f.blocks[bi].is_cold { return true }
+    let op = f.ops[idx]
+    if op == Op.Call || op == Op.TailCall {
+        let sid = f.arg0[idx].to_u64()
+        if sid < m.sigs.len() && m.sigs[sid].is_cold { return true }
+    } else if op == Op.IndirectCall {
+        let sid = f.aux_pool[f.aux[idx].to_u64()].to_u64()
+        if sid < m.sigs.len() && m.sigs[sid].is_cold { return true }
+    }
+    false
+}
+
+priv fn popcount_u32(v_in: u32) -> u64 {
+    let v = v_in
+    let c: u64 = 0
+    while v != 0 {
+        c += 1
+        v = v & (v - 1)
+    }
+    c
+}
+
+priv fn interval_callee_benefit(iv: Interval) -> u64 {
+    if !iv.crosses_call || iv.remat_fallback || iv.ty == Ty.V128 { return 0 }
+    let split_c = iv.call_cross_weight * 2
+    if split_c < iv.weight { split_c } else { iv.weight }
+}
+
+priv fn interval_evict_cost(a: Interval, is_caller_reg: bool) -> u64 {
+    if a.remat_fallback { return 0 }
+    if is_caller_reg && a.crosses_call {
+        let sc = a.call_cross_weight * 2
+        if a.weight > sc { a.weight - sc } else { 1 }
+    } else {
+        a.weight
+    }
 }
 
 /// Check if an FCmp predicate maps to a single AArch64 branch condition code.
@@ -1645,7 +1722,7 @@ priv fn ivs_overlap(a: Interval, b: Interval, seg_starts: [u32], seg_ends: [u32]
 priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     let n = f.ops.len()
     let nb = f.blocks.len()
-    let (layout_rpo, dfs_rpo, blk_in_rpo, succs_cache, blk_loop_depth) = compute_rpo(m, f)
+    let (layout_rpo, dfs_rpo, blk_in_rpo, succs_cache, blk_loop_depth, is_cold_blk) = compute_rpo(m, f)
     // Use loop-body-first topological `dfs_rpo` for Pass 4a (linear positions & live intervals)
     // so every loop `[hdr..latch]` is contiguous before its exits and cold dead-ends stay adjacent
     // to their predecessor, while `FuncAlloc.rpo = layout_rpo` sinks cold/trap blocks to the end!
@@ -1660,7 +1737,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
         let b = f.blocks[bi]
-        let bd = blk_loop_depth[bi]
+        let bd: u8 = if is_cold_blk[bi] { 0 } else { blk_loop_depth[bi] }
         let bmult = depth_weight_mult(bd)
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
@@ -1678,7 +1755,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                     let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
                     if pbu < nb && blk_in_rpo[pbu] {
                         use_count[pv] += 1
-                        let pd = blk_loop_depth[pbu]
+                        let pd: u8 = if is_cold_blk[pbu] { 0 } else { blk_loop_depth[pbu] }
                         let eff_d = if pd > bd { pd } else { bd }
                         if eff_d > max_loop_depth[pv] { max_loop_depth[pv] = eff_d }
                         val_weight[pv] += depth_weight_mult(eff_d)
@@ -1874,7 +1951,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
         let b = f.blocks[bi]
-        let bd = blk_loop_depth[bi]
+        let bd: u8 = if is_cold_blk[bi] { 0 } else { blk_loop_depth[bi] }
         let bmult = depth_weight_mult(bd)
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
@@ -2321,6 +2398,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     let blk_has_ret_call: Vec<bool> = Vec.filled(nb, false)
     let has_calls = false
     let uses_frame_addr = false
+    let has_returns_twice = false
     let max_out_arg_size: u64 = 0
     let cur_pos: u32 = 0
 
@@ -2352,6 +2430,12 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 }
             } else if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
                 let sid = f.arg0[idx].to_u64()
+                if sid < m.sigs.len() {
+                    let cname = m.sigs[sid].name
+                    if cname == "setjmp" || cname == "_setjmp" || cname == "sigsetjmp" || cname == "__sigsetjmp" {
+                        has_returns_twice = true
+                    }
+                }
                 let nargs = f.arg1[idx].to_u64()
                 let ax = f.aux[idx].to_u64()
                 let atys: Vec<Ty> = Vec.with_capacity(nargs)
@@ -2481,10 +2565,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // 4b. Exact bitset backward liveness sweep for `val_crosses_call`!
+    // 4b. Exact bitset backward liveness sweep for `val_crosses_call` and `val_call_cross_weight`!
     // Only values actually in the live bitset right AFTER a returning clobbering call are marked
     // `crosses_call = true` — cold `noreturn` trap calls NEVER poison hot caller-saved registers!
     let val_crosses_call: Vec<bool> = Vec.filled(n, false)
+    let val_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let cur_live: Vec<u64> = Vec.filled(nwords, 0)
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
@@ -2517,6 +2602,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             }
             // Mark every value live right AFTER this returning clobbering call!
             if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+                let call_w: u64 = if is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx) {
+                    1
+                } else {
+                    depth_weight_mult(blk_loop_depth[bi])
+                }
                 for w in 0..nwords {
                     let bits = cur_live[w]
                     while bits != 0 {
@@ -2524,6 +2614,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                         let v = (w << 6) + tz
                         if v < n {
                             val_crosses_call[v] = true
+                            val_call_cross_weight[v] += call_w
                         }
                         bits = bits & (bits - 1)
                     }
@@ -2976,6 +3067,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             remat_fallback: remat_fallback[idx]
             hint_reg: reg_hints[idx]
             weight: val_weight[idx]
+            call_cross_weight: val_call_cross_weight[idx]
         }
         if cls == CLASS_GPR {
             gpr_ivs.push(iv)
@@ -2984,20 +3076,29 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
-    // 7. Wimmer-Mössenböck lifetime-hole linear scan with weighted eviction for GPRs and FPRs.
+    // 7. Wimmer-Mössenböck lifetime-hole linear scan with weighted eviction and bounded
+    //    cold-call caller-save splitting for GPRs and FPRs/V128.
     let used_callee_gpr_mask: u32 = 0
     let used_callee_fpr_mask: u32 = 0
 
     // GPR linear scan:
     // Caller-saved: X0..X15 (16 regs — X15 unlocked!)
     // Callee-saved: X19..X28 (10 regs)
+    // Tie-break equal start by callee_benefit DESC so hot-call-crossing values take X19..X28 first
+    // and cold-call-crossing values overflow cleanly into X9..X15!
     gpr_ivs.sort_by { a, b =>
         if a.start < b.start { .Less } else if a.start > b.start { .Greater }
-        else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
+        else {
+            let ba = interval_callee_benefit(a)
+            let bb = interval_callee_benefit(b)
+            if ba > bb { .Less } else if ba < bb { .Greater }
+            else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
+        }
     }
     let gpr_active: Vec<Interval> = []
     let gpr_inactive: Vec<Interval> = []
     let gpr_caller_order: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let gpr_split_order: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1, 0]
     let gpr_callee_order: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 
     for i in 0..gpr_ivs.len() {
@@ -3130,21 +3231,53 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             // Never spill or evict for a rematerializable constant!
             locs[iid] = loc_remat(iv.inst)
         } else {
-            // Loop-depth weighted eviction across ALL legal GPRs (handling BOTH active & conflicting inactive!)
+            let split_cost = iv.call_cross_weight * 2
+            let can_split_call = !has_returns_twice && iv.crosses_call && split_cost < iv.weight
+            // Check if a free caller-saved GPR exists for cold-call splitting (prefer Phi/copy hint in X9..X15, else X9..X15, X8, X7..X0)
+            let free_split_r: u8 = 255
+            if can_split_call {
+                for ci in 0u64..3 {
+                    let hr = cand_regs[ci]
+                    if hr >= 9 && hr <= 15 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
+                        free_split_r = hr
+                        break
+                    }
+                }
+                if free_split_r == 255 {
+                    for k in 0u64..16 {
+                        let r = gpr_split_order[k]
+                        if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                            free_split_r = r
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Loop-depth weighted eviction across legal GPRs (handling BOTH active & conflicting inactive!)
+            // When `can_split_call && free_split_r != 255`, only search callee-saved eviction to see if
+            // evicting a cheap callee-saved occupant beats `split_cost` (otherwise take `free_split_r` with 0 evictions!).
             let best_r: u8 = 255
             let best_all_remat = false
             let best_weight: u64 = iv.weight
             let best_end: u32 = iv.end
             let iv_depth = max_loop_depth[iid]
-            let n_legal: u64 = if iv.crosses_call { 10 } else { 26 }
+            let n_legal: u64 = if !iv.crosses_call {
+                26
+            } else if can_split_call && free_split_r == 255 {
+                26
+            } else {
+                10
+            }
             for li in 0..n_legal {
-                let r: u8 = if iv.crosses_call {
+                let r: u8 = if !iv.crosses_call {
+                    if li < 16 { gpr_caller_order[li] } else { gpr_callee_order[li - 16] }
+                } else if li < 10 {
                     gpr_callee_order[li]
-                } else if li < 16 {
-                    gpr_caller_order[li]
                 } else {
-                    gpr_callee_order[li - 16]
+                    gpr_split_order[li - 10]
                 }
+                let is_caller_r = r <= 15
                 let total_w: u64 = 0
                 let all_remat = true
                 let cnt: u32 = 0
@@ -3153,7 +3286,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ai in 0..gpr_active.len() {
                     let a = gpr_active[ai]
                     if locs[a.inst.to_u64()].reg == r {
-                        total_w += a.weight
+                        total_w += interval_evict_cost(a, is_caller_r)
                         if !a.remat_fallback {
                             all_remat = false
                             let ad = max_loop_depth[a.inst.to_u64()]
@@ -3166,7 +3299,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ii in 0..gpr_inactive.len() {
                     let a = gpr_inactive[ii]
                     if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
-                        total_w += a.weight
+                        total_w += interval_evict_cost(a, is_caller_r)
                         if !a.remat_fallback {
                             all_remat = false
                             let ad = max_loop_depth[a.inst.to_u64()]
@@ -3179,25 +3312,33 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 if cnt == 0 { continue }
                 // Never allow a depth-0 value to evict a hot loop value!
                 if !all_remat && iv_depth == 0 && max_occ_d > 0 { continue }
-                let can_evict = all_remat || total_w < iv.weight || (cnt == 1 && total_w == iv.weight && max_e > iv.end)
+                let eff_cost = (if all_remat { 0u64 } else { total_w }) + (if iv.crosses_call && is_caller_r { split_cost } else { 0 })
+                let eff_all_remat = all_remat && !(iv.crosses_call && is_caller_r)
+                let can_evict = eff_all_remat
+                    || eff_cost < iv.weight
+                    || (!(iv.crosses_call && is_caller_r) && cnt == 1 && eff_cost == iv.weight && max_e > iv.end)
                 if !can_evict { continue }
                 let better = if best_r == 255 {
                     true
-                } else if all_remat && !best_all_remat {
+                } else if eff_all_remat && !best_all_remat {
                     true
-                } else if !all_remat && best_all_remat {
+                } else if !eff_all_remat && best_all_remat {
                     false
                 } else {
-                    total_w < best_weight || (total_w == best_weight && max_e > best_end)
+                    eff_cost < best_weight || (eff_cost == best_weight && max_e > best_end)
                 }
                 if better {
                     best_r = r
-                    best_all_remat = all_remat
-                    best_weight = total_w
+                    best_all_remat = eff_all_remat
+                    best_weight = eff_cost
                     best_end = max_e
                 }
             }
-            if best_r != 255 {
+            if free_split_r != 255 && (best_r == 255 || (!best_all_remat && split_cost <= best_weight)) {
+                // Allocate free caller-saved GPR with zero evictions!
+                locs[iid] = loc_reg(free_split_r)
+                gpr_active.push(iv)
+            } else if best_r != 255 {
                 // Evict all conflicting occupants on `best_r` from both active & inactive
                 let awi2: u64 = 0
                 for ai in 0..gpr_active.len() {
@@ -3252,11 +3393,17 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     // Callee-saved: V8..V15 (8 regs; ONLY lower 64 bits preserved by AAPCS64 -> F32/F64 ONLY, never V128!)
     fpr_ivs.sort_by { a, b =>
         if a.start < b.start { .Less } else if a.start > b.start { .Greater }
-        else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
+        else {
+            let ba = interval_callee_benefit(a)
+            let bb = interval_callee_benefit(b)
+            if ba > bb { .Less } else if ba < bb { .Greater }
+            else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
+        }
     }
     let fpr_active: Vec<Interval> = []
     let fpr_inactive: Vec<Interval> = []
     let fpr_caller_order: [u8; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+    let fpr_split_order: [u8; 20] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 7, 6, 5, 4, 3, 2, 1, 0]
     let fpr_callee_order: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
 
     for i in 0..fpr_ivs.len() {
@@ -3299,8 +3446,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             let _ = fpr_inactive.pop() catch { NotFound => iv }
         }
 
-        // V128 crossing a call MUST spill (AAPCS64 only preserves D8..D15, not Q8..Q15!)
-        if iv.crosses_call && iv.ty == Ty.V128 {
+        let split_cost = iv.call_cross_weight * 2
+        let can_split_call = !has_returns_twice && iv.crosses_call && split_cost < iv.weight
+
+        // V128 crossing a HOT call (not profitable to split) MUST spill (AAPCS64 only preserves D8..D15, not Q8..Q15!)
+        if iv.crosses_call && iv.ty == Ty.V128 && !can_split_call {
             locs[iid] = loc_spill(0)
             spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: 2 })
             continue
@@ -3386,20 +3536,51 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
             }
             fpr_active.push(iv)
         } else {
-            // Loop-depth weighted FPR eviction across all legal FPRs (active + conflicting inactive)
+            let free_split_r: u8 = 255
+            if can_split_call {
+                for ci in 0u64..3 {
+                    let hr = cand_regs[ci]
+                    if hr >= 16 && hr <= 27 && (blocked_mask & (1u32 << hr.to_u32())) == 0 {
+                        free_split_r = hr
+                        break
+                    }
+                }
+                if free_split_r == 255 {
+                    for k in 0u64..20 {
+                        let r = fpr_split_order[k]
+                        if (blocked_mask & (1u32 << r.to_u32())) == 0 {
+                            free_split_r = r
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Loop-depth weighted FPR eviction across legal FPRs (active + conflicting inactive)
             let best_r: u8 = 255
             let best_weight: u64 = iv.weight
             let best_end: u32 = iv.end
             let iv_depth = max_loop_depth[iid]
-            let n_legal: u64 = if iv.crosses_call { 8 } else if iv.ty == Ty.V128 { 20 } else { 28 }
+            let n_legal: u64 = if !iv.crosses_call {
+                if iv.ty == Ty.V128 { 20 } else { 28 }
+            } else if iv.ty == Ty.V128 {
+                if can_split_call && free_split_r == 255 { 20 } else { 0 }
+            } else if can_split_call && free_split_r == 255 {
+                28
+            } else {
+                8
+            }
             for li in 0..n_legal {
-                let r: u8 = if iv.crosses_call {
+                let r: u8 = if !iv.crosses_call {
+                    if li < 20 { fpr_caller_order[li] } else { fpr_callee_order[li - 20] }
+                } else if iv.ty == Ty.V128 {
+                    fpr_split_order[li]
+                } else if li < 8 {
                     fpr_callee_order[li]
-                } else if li < 20 {
-                    fpr_caller_order[li]
                 } else {
-                    fpr_callee_order[li - 20]
+                    fpr_split_order[li - 8]
                 }
+                let is_caller_r = r < 8 || r >= 16
                 let total_w: u64 = 0
                 let cnt: u32 = 0
                 let max_e: u32 = 0
@@ -3407,7 +3588,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ai in 0..fpr_active.len() {
                     let a = fpr_active[ai]
                     if locs[a.inst.to_u64()].reg == r {
-                        total_w += a.weight
+                        total_w += interval_evict_cost(a, is_caller_r)
                         let ad = max_loop_depth[a.inst.to_u64()]
                         if ad > max_occ_d { max_occ_d = ad }
                         cnt += 1
@@ -3417,7 +3598,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 for ii in 0..fpr_inactive.len() {
                     let a = fpr_inactive[ii]
                     if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
-                        total_w += a.weight
+                        total_w += interval_evict_cost(a, is_caller_r)
                         let ad = max_loop_depth[a.inst.to_u64()]
                         if ad > max_occ_d { max_occ_d = ad }
                         cnt += 1
@@ -3426,15 +3607,20 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
                 }
                 if cnt == 0 { continue }
                 if iv_depth == 0 && max_occ_d > 0 { continue }
-                let can_evict = total_w < iv.weight || (cnt == 1 && total_w == iv.weight && max_e > iv.end)
+                let eff_cost = total_w + (if iv.crosses_call && is_caller_r { split_cost } else { 0 })
+                let can_evict = eff_cost < iv.weight
+                    || (!(iv.crosses_call && is_caller_r) && cnt == 1 && eff_cost == iv.weight && max_e > iv.end)
                 if !can_evict { continue }
-                if best_r == 255 || total_w < best_weight || (total_w == best_weight && max_e > best_end) {
+                if best_r == 255 || eff_cost < best_weight || (eff_cost == best_weight && max_e > best_end) {
                     best_r = r
-                    best_weight = total_w
+                    best_weight = eff_cost
                     best_end = max_e
                 }
             }
-            if best_r != 255 {
+            if free_split_r != 255 && (best_r == 255 || split_cost <= best_weight) {
+                locs[iid] = loc_reg(free_split_r)
+                fpr_active.push(iv)
+            } else if best_r != 255 {
                 let awi2: u64 = 0
                 for ai in 0..fpr_active.len() {
                     let a = fpr_active[ai]
@@ -3478,9 +3664,120 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         }
     }
 
+    // 7b. Exact per-call-site live caller-saved register bitmasks (only when at least one
+    // call-crossing value was allocated to a caller-saved register!).
+    let any_caller_call_save = for v in 0..n {
+        if val_crosses_call[v] && locs[v].kind == LOC_REG {
+            let r = locs[v].reg
+            let cls = ty_class(f.tys[v])
+            if (cls == CLASS_GPR && r <= 15) || (cls == CLASS_FPR && (r < 8 || r >= 16)) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let call_save_idx: Vec<u32> = []
+    let call_save_gpr_mask: Vec<u32> = []
+    let call_save_fpr_mask: Vec<u32> = []
+    let call_save_v128_mask: Vec<u32> = []
+    let max_call_save_bytes: u64 = 0
+    if any_caller_call_save {
+        call_save_idx = Vec.filled(n, INVALID_ID)
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            if !blk_has_ret_call[bi] { continue }
+            let row = bi * nwords
+            for w in 0..nwords {
+                cur_live[w] = live_out[row + w]
+            }
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            let idx = end
+            while idx > start {
+                idx -= 1
+                let op = f.ops[idx]
+                if op == Op.Phi { break }
+                if fused_skip[idx] || always_remat[idx] { continue }
+                if er_producer[idx] != INVALID_ID { continue }
+                if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
+                    bitset_clear(mut cur_live, 0, idx)
+                }
+                if has_er_children[idx] {
+                    let prod_u32 = idx.to_u32()
+                    for ek in (idx + 1)..end {
+                        if er_producer[ek] == prod_u32 {
+                            bitset_clear(mut cur_live, 0, ek)
+                        }
+                    }
+                }
+                if inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
+                    let gmask: u32 = 0
+                    let fmask: u32 = 0
+                    let vmask: u32 = 0
+                    for w in 0..nwords {
+                        let bits = cur_live[w]
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            let v = (w << 6) + tz
+                            if v < n && locs[v].kind == LOC_REG {
+                                let r = locs[v].reg
+                                let ty = f.tys[v]
+                                let cls = ty_class(ty)
+                                if cls == CLASS_GPR && r <= 15 {
+                                    gmask = gmask | (1u32 << r.to_u32())
+                                } else if cls == CLASS_FPR && (r < 8 || r >= 16) {
+                                    if ty == Ty.V128 {
+                                        vmask = vmask | (1u32 << r.to_u32())
+                                    } else {
+                                        fmask = fmask | (1u32 << r.to_u32())
+                                    }
+                                }
+                            }
+                            bits = bits & (bits - 1)
+                        }
+                    }
+                    if gmask != 0 || fmask != 0 || vmask != 0 {
+                        let ci = call_save_gpr_mask.len().to_u32()
+                        call_save_idx[idx] = ci
+                        call_save_gpr_mask.push(gmask)
+                        call_save_fpr_mask.push(fmask)
+                        call_save_v128_mask.push(vmask)
+                        let bytes = align_up_u64(
+                            popcount_u32(vmask) * 16 + popcount_u32(gmask) * 8 + popcount_u32(fmask) * 8,
+                            16,
+                        )
+                        if bytes > max_call_save_bytes { max_call_save_bytes = bytes }
+                    }
+                }
+                eff_uses.clear()
+                collect_inst_uses(f, idx, mut eff_uses)
+                let ui: u64 = 0
+                while ui < eff_uses.len() {
+                    let u = eff_uses[ui].to_u64()
+                    if fused_skip[u] {
+                        if f.ops[u] != Op.ExtractResult {
+                            collect_inst_uses(f, u, mut eff_uses)
+                        }
+                    } else if remat_ptr_base[u] != INVALID_ID {
+                        let rb = remat_ptr_base[u].to_u64()
+                        if !always_remat[rb] {
+                            let _ = bitset_set(mut cur_live, 0, rb)
+                        }
+                    } else if !always_remat[u] && !prod_only_er[u] {
+                        let _ = bitset_set(mut cur_live, 0, u)
+                    }
+                    ui += 1
+                }
+            }
+        }
+    }
+
     // 8. Lay out positive SP-relative stack frame (16-byte aligned total frame_size):
     //    [SP + 0             .. out_arg_size)  : outgoing call stack args
-    //    [SP + out_arg_size  .. spill_end)     : spill slots (with free-list coloring reuse!)
+    //    [SP + call_save_off .. call_save_end) : shared per-call caller-save scratch area
+    //    [SP + call_save_end .. spill_end)     : spill slots (with free-list coloring reuse!)
     //    [SP + spill_end     .. local_end)     : IR StackSlots (`f.slots`)
     //    [SP + local_end     .. saved_end)     : callee-saved GPRs + callee-saved FPRs
     //    [SP + saved_end     .. frame_size)    : (FP, LR) if `has_calls || uses_frame_addr`
@@ -3500,6 +3797,12 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
     }
 
     let sp_cursor: u64 = max_out_arg_size
+    let call_save_sp_off: i64 = 0
+    if max_call_save_bytes > 0 {
+        sp_cursor = align_up_u64(sp_cursor, 16)
+        call_save_sp_off = sp_cursor.to_i64()
+        sp_cursor += max_call_save_bytes
+    }
 
     // 8a. Free-list spill-slot coloring with SEPARATE GPR/FPR 8B free lists (Opus Fix #1)
     // and strict `end < start` reuse for V256 32B slots (Opus Fix #4)!
@@ -3596,6 +3899,11 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
         used_callee_fprs: used_callee_fprs
         callee_gpr_sp_off: callee_gpr_sp_off
         callee_fpr_sp_off: callee_fpr_sp_off
+        call_save_sp_off: call_save_sp_off
+        call_save_idx: call_save_idx
+        call_save_gpr_mask: call_save_gpr_mask
+        call_save_fpr_mask: call_save_fpr_mask
+        call_save_v128_mask: call_save_v128_mask
         frame_size: frame_size
         fp_lr_sp_off: fp_lr_sp_off
         out_arg_size: max_out_arg_size
@@ -4594,6 +4902,109 @@ priv fn find_block_extract_results(f: Func, blk: u32, prod_idx: u64) -> Vec<(u32
     out
 }
 
+/// Save (`is_save == true`) or restore (`is_save == false`) live caller-saved registers across
+/// returning clobbering call `idx` into the shared `[SP + alloc.call_save_sp_off]` scratch area,
+/// pairing registers via `STP`/`LDP` (`Q`, `X`, `D`). Touches ONLY `SCRATCH0`/`SCRATCH1` if rebasing.
+priv fn emit_call_save_or_restore(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64, is_save: bool) {
+    if alloc.call_save_idx.is_empty() { return }
+    let ci = alloc.call_save_idx[idx]
+    if ci == INVALID_ID { return }
+    let cu = ci.to_u64()
+    let vmask = alloc.call_save_v128_mask[cu]
+    let gmask = alloc.call_save_gpr_mask[cu]
+    let fmask = alloc.call_save_fpr_mask[cu]
+    if vmask == 0 && gmask == 0 && fmask == 0 { return }
+
+    let total_bytes = (popcount_u32(vmask) * 16 + popcount_u32(gmask) * 8 + popcount_u32(fmask) * 8).to_i64()
+    let base: u8 = SP
+    let off: i64 = alloc.call_save_sp_off
+    if off + total_bytes > 504 {
+        emit_add_signed_imm(mut cb, SCRATCH0, SP, off, SCRATCH1)
+        base = SCRATCH0
+        off = 0
+    }
+
+    // 1. V128 (Q regs, 16-byte aligned)
+    let vm = vmask.to_u64()
+    while vm != 0 {
+        let r0 = vm.trailing_zeros().to_u8()
+        vm = vm & (vm - 1)
+        if vm != 0 {
+            let r1 = vm.trailing_zeros().to_u8()
+            vm = vm & (vm - 1)
+            if is_save {
+                emit_stp_q_off(mut cb, r0, r1, base, off.to_i16())
+            } else {
+                emit_ldp_q_off(mut cb, r0, r1, base, off.to_i16())
+            }
+            off += 32
+        } else {
+            if is_save {
+                emit_str_q(mut cb, r0, base, off.to_u32())
+            } else {
+                emit_ldr_q(mut cb, r0, base, off.to_u32())
+            }
+            off += 16
+        }
+    }
+
+    // 2. GPRs (X regs, 8-byte aligned)
+    let gm = gmask.to_u64()
+    while gm != 0 {
+        let r0 = gm.trailing_zeros().to_u8()
+        gm = gm & (gm - 1)
+        if gm != 0 {
+            let r1 = gm.trailing_zeros().to_u8()
+            gm = gm & (gm - 1)
+            if is_save {
+                emit_stp_off(mut cb, r0, r1, base, off.to_i16())
+            } else {
+                emit_ldp_off(mut cb, r0, r1, base, off.to_i16())
+            }
+            off += 16
+        } else {
+            if is_save {
+                emit_str(mut cb, true, r0, base, off.to_u32())
+            } else {
+                emit_ldr(mut cb, true, r0, base, off.to_u32())
+            }
+            off += 8
+        }
+    }
+
+    // 3. FPR64 (D regs, 8-byte aligned)
+    let fm = fmask.to_u64()
+    while fm != 0 {
+        let r0 = fm.trailing_zeros().to_u8()
+        fm = fm & (fm - 1)
+        if fm != 0 {
+            let r1 = fm.trailing_zeros().to_u8()
+            fm = fm & (fm - 1)
+            if is_save {
+                emit_stp_d_off(mut cb, r0, r1, base, off.to_i16())
+            } else {
+                emit_ldp_d_off(mut cb, r0, r1, base, off.to_i16())
+            }
+            off += 16
+        } else {
+            if is_save {
+                emit_str_fp(mut cb, true, r0, base, off.to_u32())
+            } else {
+                emit_ldr_fp(mut cb, true, r0, base, off.to_u32())
+            }
+            off += 8
+        }
+    }
+}
+
+priv fn emit_call_save_before(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64) {
+    emit_call_save_or_restore(mut cb, alloc, idx, true)
+}
+
+priv fn emit_call_restore_after(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64) {
+    emit_call_save_or_restore(mut cb, alloc, idx, false)
+}
+
 /// Emit a direct (`Op.Call` / `Op.TailCall`) or indirect (`Op.IndirectCall`) function call.
 priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, blk: u32, idx: u64) {
     let op = f.ops[idx]
@@ -4607,6 +5018,9 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
         emit_inline_llvm_call(mut ec.cb, m, f, alloc, idx)
         return
     }
+
+    // 0. Save any live caller-saved registers BEFORE touching outgoing args or X0..X9 / V0..V7!
+    emit_call_save_before(mut ec.cb, alloc, idx)
 
     let has_sig = sid < m.sigs.len()
     let is_fastcc = if has_sig { m.sigs[sid].is_fastcc } else { false }
@@ -4734,6 +5148,9 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
         }
         emit_parallel_moves(mut ec.cb, f, alloc, ret_moves.view_of())
     }
+
+    // 6. Restore saved caller-saved registers AFTER committing all return values!
+    emit_call_restore_after(mut ec.cb, alloc, idx)
 }
 
 /// Emit `Op.Intr` (all 28 `ArchIntr` variants).
@@ -4971,6 +5388,7 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 }
                 return
             }
+            emit_call_save_before(mut ec.cb, alloc, idx)
             let mv: Vec<CopyMove> = []
             mv.push(CopyMove { dst: loc_reg(X0), src: alloc.locs[a0.to_u64()], ty: Ty.Ptr })
             mv.push(CopyMove { dst: loc_reg(X1), src: alloc.locs[a1.to_u64()], ty: f.tys[a1.to_u64()] })
@@ -4987,6 +5405,7 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 _ => "memset"
             }
             ec.relocs.push(PendingReloc { offset: bl_off, sym_name: cname, kind: .Branch26, addend: 0 })
+            emit_call_restore_after(mut ec.cb, alloc, idx)
         }
         ArchIntr.UAddOvf | ArchIntr.SAddOvf | ArchIntr.USubOvf | ArchIntr.SSubOvf | ArchIntr.UMulOvf | ArchIntr.SMulOvf => {
             let a0 = f.aux_pool[ax]
@@ -5530,12 +5949,15 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 if f.ops[a0.to_u64()] == Op.GlobalAddr {
                     let sname = f.sym_names[f.arg0[a0.to_u64()].to_u64()]
+                    emit_call_save_before(mut ec.cb, alloc, idx)
                     emit_tls_addr_into(mut ec, rd, sname)
+                    commit_gpr(mut ec.cb, alloc, id, rd)
+                    emit_call_restore_after(mut ec.cb, alloc, idx)
                 } else {
                     let ra = get_gpr(mut ec.cb, f, alloc, a0, SCRATCH0)
                     if rd != ra { emit_mov_reg(mut ec.cb, true, rd, ra) }
+                    commit_gpr(mut ec.cb, alloc, id, rd)
                 }
-                commit_gpr(mut ec.cb, alloc, id, rd)
             }
         }
     }
@@ -6176,15 +6598,20 @@ priv fn emit_block(
             Op.GlobalAddr => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sname = f.sym_names[a0.to_u64()]
+                let is_tls = tls_syms.contains(sname)
+                if is_tls { emit_call_save_before(mut ec.cb, alloc, idx) }
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 emit_sym_addr(mut ec, rd, sname, local_syms, tls_syms)
                 commit_gpr(mut ec.cb, alloc, id, rd)
+                if is_tls { emit_call_restore_after(mut ec.cb, alloc, idx) }
             }
             Op.TlsAddr => {
                 let sname = f.sym_names[a0.to_u64()]
+                emit_call_save_before(mut ec.cb, alloc, idx)
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 emit_tls_addr_into(mut ec, rd, sname)
                 commit_gpr(mut ec.cb, alloc, id, rd)
+                emit_call_restore_after(mut ec.cb, alloc, idx)
             }
             Op.PtrAdd => {
                 let lk = alloc.locs[idx].kind
@@ -6707,6 +7134,7 @@ priv fn emit_block(
             }
             Op.FRem => {
                 let is_f64 = ty == Ty.F64
+                emit_call_save_before(mut ec.cb, alloc, idx)
                 let mv: Vec<CopyMove> = []
                 mv.push(CopyMove { dst: loc_reg(V0), src: alloc.locs[a0.to_u64()], ty: ty })
                 mv.push(CopyMove { dst: loc_reg(V1), src: alloc.locs[a1.to_u64()], ty: ty })
@@ -6718,6 +7146,7 @@ priv fn emit_block(
                 if dloc.kind != LOC_NONE {
                     emit_single_move(mut ec.cb, f, alloc, dloc, loc_reg(V0), ty)
                 }
+                emit_call_restore_after(mut ec.cb, alloc, idx)
             }
             Op.FNeg => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }

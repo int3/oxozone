@@ -14,10 +14,10 @@ Measured via [`bench/bench.py`](bench/bench.py) on identical `.ll` inputs (media
 | `qsort` (200k `i64` quicksort) | `40.9 ms` | `43.1 ms` | **`1.05×`** | `2.97×` | PASS |
 | `sha256` (8 MB software SHA-256) | `44.7 ms` | `48.0 ms` | **`1.07×`** | `2.93×` | PASS |
 | `blood_bench` (**33 real Blood shards**) | `98.0 ms` | `105.9 ms` | **`1.08×`** | **`11.49×` CPU** (`216 ms` vs `2,481 ms`) | PASS |
-| `sieve` (2M prime sieve, `_memset` + branchless) | `38.7 ms` | `45.0 ms` | **`1.16×`** | `2.24×` | PASS |
-| `json_scan` (8 MB JSON state machine) | `29.1 ms` | `36.7 ms` | **`1.26×`** | `3.34×` | PASS |
-| **Compute Geomean (8 benchmarks)** | — | — | **`1.038×`** *(within 3.8% of `-O3`)* | — | **8/8** |
-| **Self-Host (70–77 Blood shards, ~30 MB IR)** | `2.06 s` wall (`15.85 s` CPU) | `0.60 s` wall (`1.98 s` CPU) | **`1.34×`** *(self-hosted)* | **`8.0×–8.7×` CPU** (`3.4×` wall; **5.2× CPU** even self-hosted) | **Stage 1 == 2 == 3** |
+| `sieve` (2M prime sieve, `_memset` + branchless) | `44.2 ms` | `49.0 ms` | **`1.11×`** | `2.37×` | PASS |
+| `json_scan` (8 MB JSON state machine) | `30.7 ms` | `36.2 ms` | **`1.18×`** | `3.36×` | PASS |
+| **Compute Geomean (8 benchmarks)** | — | — | **`1.040×`** *(within 4.0% of `-O3`)* | — | **8/8** |
+| **Self-Host (70–77 Blood shards, ~30 MB IR)** | `1.69 s` wall (`13.29 s` CPU) | `0.46 s` wall (`1.58 s` CPU) | **`1.27×`** *(self-hosted)* | **`8.4×–10.6×` CPU** (`3.7×` wall) | **Stage 1 == 2 == 3** |
 
 ## Architecture
 
