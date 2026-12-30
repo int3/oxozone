@@ -144,7 +144,7 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
         } else {
             false
         }
-        let promoted = run_mem2reg_and_sroa(mut f, mut stats)
+        let promoted = run_mem2reg_and_sroa(m, mut f, mut stats)
         if verify_each {
             if maybe_verify_pass(f, true, "phase1:mem2reg_and_sroa") is .Err(e) {
                 m.funcs[fi] = f
@@ -199,8 +199,8 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
     for fi in 0..nf_final {
         if m.funcs[fi].is_cold {
             stats.funcs_skipped_cold += 1
-            if !m.funcs[fi].slots.is_empty() {
-                let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            if !f.slots.is_empty() {
                 let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
                 if verify_each {
                     if maybe_verify_pass(f, true, "cold_dead_slot_cleanup") is .Err(e) {
@@ -208,8 +208,16 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
                         return .Err(e)
                     }
                 }
-                m.funcs[fi] = f
             }
+            if run_demote_call_crossing_tls_merges(m, mut f) {
+                if verify_each {
+                    if maybe_verify_pass(f, true, "cold:demote_call_crossing_tls_merges") is .Err(e) {
+                        m.funcs[fi] = f
+                        return .Err(e)
+                    }
+                }
+            }
+            m.funcs[fi] = f
             continue
         }
         stats.funcs_opt += 1
@@ -307,6 +315,9 @@ priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStat
     }
     let _ = erase_assumes_and_dce(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "erase_assumes_and_dce")?
+    if run_demote_call_crossing_tls_merges(m, mut f) {
+        maybe_verify_pass(f, verify_each, "demote_call_crossing_tls_merges")?
+    }
     let _ = compact_slots(mut f)
     maybe_verify_pass(f, verify_each, "compact_slots")?
     let _ = promote_sibling_tail_calls(m, mut f, mut stats)
@@ -360,7 +371,7 @@ pub fn opt_preopt_func_light_checked(m: Module, mut f: Func, verify_each: bool) 
         let _ = run_local_copy_forward(m, mut f, mut stats)
         maybe_verify_pass(f, verify_each, "preopt:local_copy_forward")?
     }
-    let _ = run_mem2reg_and_sroa(mut f, mut stats)
+    let _ = run_mem2reg_and_sroa(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "preopt:mem2reg_and_sroa")?
     if f.is_cold {
         if !f.slots.is_empty() {
@@ -465,7 +476,7 @@ pub fn optimize_module_thin_lto_checked(
         } else {
             false
         }
-        let promoted = run_mem2reg_and_sroa(mut f, mut stats)
+        let promoted = run_mem2reg_and_sroa(m, mut f, mut stats)
         if verify_each {
             if maybe_verify_pass(f, true, "thinlto:phase1:mem2reg_and_sroa") is .Err(e) {
                 m.funcs[fi] = f
@@ -526,8 +537,8 @@ pub fn optimize_module_thin_lto_checked(
         }
         if m.funcs[fi].is_cold {
             stats.funcs_skipped_cold += 1
-            if !m.funcs[fi].slots.is_empty() {
-                let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            let f = std.mem.replace(mut m.funcs[fi], func_new(""))
+            if !f.slots.is_empty() {
                 let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
                 if verify_each {
                     if maybe_verify_pass(f, true, "thinlto:cold_dead_slot_cleanup") is .Err(e) {
@@ -535,8 +546,16 @@ pub fn optimize_module_thin_lto_checked(
                         return .Err(e)
                     }
                 }
-                m.funcs[fi] = f
             }
+            if run_demote_call_crossing_tls_merges(m, mut f) {
+                if verify_each {
+                    if maybe_verify_pass(f, true, "thinlto:cold:demote_call_crossing_tls_merges") is .Err(e) {
+                        m.funcs[fi] = f
+                        return .Err(e)
+                    }
+                }
+            }
+            m.funcs[fi] = f
             continue
         }
         stats.funcs_opt += 1
@@ -567,12 +586,15 @@ pub fn optimize_func_checked(m: Module, mut f: Func, level: u8, verify_each: boo
         let _ = run_local_copy_forward(m, mut f, mut stats)
         maybe_verify_pass(f, verify_each, "local_copy_forward")?
     }
-    let _ = run_mem2reg_and_sroa(mut f, mut stats)
+    let _ = run_mem2reg_and_sroa(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "mem2reg_and_sroa")?
     if f.is_cold {
         if !f.slots.is_empty() {
             let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
             maybe_verify_pass(f, verify_each, "cold_dead_slot_cleanup")?
+        }
+        if run_demote_call_crossing_tls_merges(m, mut f) {
+            maybe_verify_pass(f, verify_each, "cold:demote_call_crossing_tls_merges")?
         }
         return .Ok(())
     }
@@ -2927,18 +2949,48 @@ priv struct SroaField {
     pub off: u32
     pub ty: Ty
     pub sub_slot: u32
+    pub punned: bool
+    pub enum_narrow: bool
+}
+
+/// Allowlisted same-width scalar punning unification to a deterministic integer carrier:
+/// - `{Ty.I32, Ty.F32}` -> `Ty.I32`
+/// - `{Ty.I64, Ty.F64, Ty.Ptr}` -> `Ty.I64`
+/// Rejects `Ty.Bool`, `Ty.I8`, `Ty.I16`, `Ty.V128`, `Ty.V256`, `Ty.Void`, and mismatched widths.
+priv fn sroa_unify_pun_ty(a: Ty, b: Ty) -> Option<Ty> {
+    if a == b {
+        return .Some(a)
+    }
+    if (a == Ty.I32 || a == Ty.F32) && (b == Ty.I32 || b == Ty.F32) {
+        return .Some(Ty.I32)
+    }
+    if (a == Ty.I64 || a == Ty.F64 || a == Ty.Ptr) && (b == Ty.I64 || b == Ty.F64 || b == Ty.Ptr) {
+        return .Some(Ty.I64)
+    }
+    .None
+}
+
+/// True iff `memcpy_convert_scalar` supports an exact, bit-preserving scalar conversion `src_ty -> dst_ty`.
+priv fn scalar_pun_convertible(src_ty: Ty, dst_ty: Ty) -> bool {
+    if src_ty == dst_ty {
+        return true
+    }
+    if (src_ty == Ty.I32 || src_ty == Ty.F32) && (dst_ty == Ty.I32 || dst_ty == Ty.F32) {
+        return true
+    }
+    (src_ty == Ty.I64 || src_ty == Ty.F64 || src_ty == Ty.Ptr) && (dst_ty == Ty.I64 || dst_ty == Ty.F64 || dst_ty == Ty.Ptr)
 }
 
 /// Analyze all `StackSlot`s for escaping uses and constant-offset scalar accesses.
 /// Performs SROA splitting on eligible multi-field struct/slice slots, then promotes all
 /// non-escaping scalar slots to SSA with minimal Phi insertion.
-priv fn run_mem2reg_and_sroa(mut f: Func, mut stats: OptStats) -> bool {
+pub fn run_mem2reg_and_sroa(m: Module, mut f: Func, mut stats: OptStats) -> bool {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return false
     }
     let mc_did = expand_small_local_memcpy(mut f, mut stats)
     let norm_did = normalize_enum_slot_accesses(mut f, mut stats)
-    let sroa_did = run_scalar_sroa(mut f, mut stats)
+    let sroa_did = run_scalar_sroa(m, mut f, mut stats)
     let mem2reg_did = run_mem2reg(mut f, mut stats)
     if mc_did || norm_did || sroa_did || mem2reg_did {
         let _ = compact_slots(mut f)
@@ -3046,7 +3098,9 @@ priv fn normalize_enum_slot_accesses(mut f: Func, mut stats: OptStats) -> bool {
                         ptr_off[i] = total.to_u32()
                         prop = true
                     } else {
-                        slot_bad[sid.to_u64()] = 1
+                        let sid_u = sid.to_u64()
+                        slot_bad[sid_u] = 1
+                        f.slots[sid_u].escaped = true
                     }
                 }
             }
@@ -3468,7 +3522,7 @@ priv fn memcpy_convert_scalar(mut f: Func, blk: u32, val: u32, src_ty: Ty, dst_t
         out.push(c)
         return c
     }
-    val
+    INVALID_ID
 }
 
 priv fn memcpy_plan_chunks(
@@ -3504,7 +3558,7 @@ priv fn memcpy_plan_chunks(
             let dsz = ty_size(dt)
             if dt != Ty.Bool && cur + dsz <= cl {
                 if s_fty is .Some(st) {
-                    if st != Ty.Bool && ty_size(st) == dsz {
+                    if st != Ty.Bool && ty_size(st) == dsz && scalar_pun_convertible(st, dt) {
                         chosen_lty = st
                         chosen_sty = dt
                         chosen_sz = dsz
@@ -3614,7 +3668,15 @@ priv fn sroa_sim_add_field(mut flist: Vec<SroaField>, off: u32, ty: Ty, slot_siz
             if ft == ty {
                 return true
             }
-            if (off % 8) == 0 && off + 8 <= slot_size {
+            if sroa_unify_pun_ty(ft, ty) is .Some(unified) {
+                if flist[i].enum_narrow {
+                    return false
+                }
+                flist[i].ty = unified
+                flist[i].punned = true
+                return true
+            }
+            if !flist[i].punned && (off % 8) == 0 && off + 8 <= slot_size {
                 if (ft == Ty.I64 && ty_is_narrow_int(ty)) || (ty == Ty.I64 && ty_is_narrow_int(ft)) {
                     for j in 0..flist.len() {
                         if j != i {
@@ -3626,6 +3688,7 @@ priv fn sroa_sim_add_field(mut flist: Vec<SroaField>, off: u32, ty: Ty, slot_siz
                         }
                     }
                     flist[i].ty = Ty.I64
+                    flist[i].enum_narrow = true
                     return true
                 }
             }
@@ -3638,7 +3701,7 @@ priv fn sroa_sim_add_field(mut flist: Vec<SroaField>, off: u32, ty: Ty, slot_siz
     if flist.len() >= 16 {
         return false
     }
-    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID })
+    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID, punned: false, enum_narrow: false })
     true
 }
 
@@ -3726,7 +3789,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let off = ptr_off[p]
                     let sz = ty_size(ty)
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
-                        sroa_record_field(mut fields[s], mut field_conflict, s, off, ty)
+                        memcpy_record_field(mut fields[s], mut field_conflict, s, off, ty, f.slots[s].size)
                     } else {
                         slot_sroa_bad[s] = 1
                     }
@@ -3745,7 +3808,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let off = ptr_off[p]
                     let sz = ty_size(ty)
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
-                        sroa_record_field(mut fields[s], mut field_conflict, s, off, ty)
+                        memcpy_record_field(mut fields[s], mut field_conflict, s, off, ty, f.slots[s].size)
                     } else {
                         slot_sroa_bad[s] = 1
                     }
@@ -3929,7 +3992,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                                 let d_target = d_off + (sf.off - s_off)
                                 if !memcpy_has_overlap_field(fields[ds], d_target, d_target + sz) {
                                     if fields[ds].len() < 16 {
-                                        fields[ds].push(SroaField { off: d_target, ty: sf.ty, sub_slot: INVALID_ID })
+                                        fields[ds].push(SroaField { off: d_target, ty: sf.ty, sub_slot: INVALID_ID, punned: false, enum_narrow: false })
                                         prop_changed = true
                                     }
                                 }
@@ -3943,7 +4006,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                                 let s_target = s_off + (df.off - d_off)
                                 if !memcpy_has_overlap_field(fields[ss], s_target, s_target + sz) {
                                     if fields[ss].len() < 16 {
-                                        fields[ss].push(SroaField { off: s_target, ty: df.ty, sub_slot: INVALID_ID })
+                                        fields[ss].push(SroaField { off: s_target, ty: df.ty, sub_slot: INVALID_ID, punned: false, enum_narrow: false })
                                         prop_changed = true
                                     }
                                 }
@@ -4121,6 +4184,19 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 cl, d_sid, s_sid, d_base_off, s_base_off, d_al_base, s_al_base,
                 d_has_f, s_has_f, fields.view_of(), mut c_offs, mut c_ltys, mut c_stys,
             )
+            // Fail closed if any planned chunk lacks an exact scalar conversion.
+            let plan_ok = for ci in 0..c_offs.len() {
+                if !scalar_pun_convertible(c_ltys[ci], c_stys[ci]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !plan_ok {
+                f.flags[idx] = f.flags[idx] & (~INST_DEAD)
+                new_blk_insts[bi].push(id)
+                continue
+            }
 
             // Emit ALL loads (+ conversions) first
             let loaded_vals: Vec<u32> = Vec.with_capacity<u32>(c_offs.len())
@@ -4148,6 +4224,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 f.flags[ld.to_u64()] = INST_SAFE_DCE_LOAD
                 new_blk_insts[bi].push(ld)
                 let conv = memcpy_convert_scalar(mut f, b_u32, ld, lty, sty, mut new_blk_insts[bi])
+                assert conv != INVALID_ID
                 loaded_vals.push(conv)
             }
 
@@ -4186,7 +4263,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
 /// Split non-escaping aggregate `StackSlot`s accessed only at non-overlapping constant
 /// scalar offsets (e.g. `{ ptr, i64, i64 }` slices or `{ i64, i1 }` pairs) into individual
 /// scalar `StackSlot`s so `mem2reg` promotes every field to SSA registers.
-priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
+priv fn run_scalar_sroa(m: Module, mut f: Func, mut stats: OptStats) -> bool {
     let ns = f.slots.len()
     let n = f.ops.len()
     if ns == 0 || n == 0 {
@@ -4225,7 +4302,9 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                         ptr_off[i] = total.to_u32()
                         prop = true
                     } else {
-                        slot_bad[sid.to_u64()] = 1
+                        let sid_u = sid.to_u64()
+                        slot_bad[sid_u] = 1
+                        f.slots[sid_u].escaped = true
                     }
                 }
             }
@@ -4265,7 +4344,9 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                 let v = f.arg1[i].to_u64()
                 // Storing a slot pointer as a VALUE escapes that slot!
                 if ptr_slot[v] != INVALID_ID {
-                    slot_bad[ptr_slot[v].to_u64()] = 1
+                    let esc_s = ptr_slot[v].to_u64()
+                    slot_bad[esc_s] = 1
+                    f.slots[esc_s].escaped = true
                 }
                 let sid = ptr_slot[p]
                 if sid != INVALID_ID {
@@ -4285,10 +4366,14 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                 let base = f.arg0[i].to_u64()
                 let off_id = f.arg1[i].to_u64()
                 if ptr_slot[off_id] != INVALID_ID {
-                    slot_bad[ptr_slot[off_id].to_u64()] = 1
+                    let es = ptr_slot[off_id].to_u64()
+                    slot_bad[es] = 1
+                    f.slots[es].escaped = true
                 }
                 if ptr_slot[base] != INVALID_ID && ptr_slot[i] == INVALID_ID {
-                    slot_bad[ptr_slot[base].to_u64()] = 1
+                    let es = ptr_slot[base].to_u64()
+                    slot_bad[es] = 1
+                    f.slots[es].escaped = true
                 }
             }
             Op.Intr => {
@@ -4322,7 +4407,9 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                     for k in 0..argc {
                         let u = f.aux_pool[ax + k].to_u64()
                         if ptr_slot[u] != INVALID_ID {
-                            slot_bad[ptr_slot[u].to_u64()] = 1
+                            let es = ptr_slot[u].to_u64()
+                            slot_bad[es] = 1
+                            f.slots[es].escaped = true
                         }
                     }
                 }
@@ -4333,7 +4420,164 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                 for k in 0..uses_buf.len() {
                     let u = uses_buf[k].to_u64()
                     if ptr_slot[u] != INVALID_ID {
-                        slot_bad[ptr_slot[u].to_u64()] = 1
+                        let es = ptr_slot[u].to_u64()
+                        slot_bad[es] = 1
+                        f.slots[es].escaped = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2.5: TLS migration-safety guard for punned slots.
+    // Never pun-promote a slot whose punned field stores a TLS-derived pointer (which could turn a
+    // memory-resident TLS pointer across a diamond + call into a `tls_merged` Phi rejected by `verify_alloc`).
+    let any_punned_cand = for s in 0..ns {
+        if slot_bad[s] == 0 {
+            let pfound = for a in 0..fields[s].len() {
+                if fields[s][a].punned {
+                    break true
+                }
+            } else {
+                false
+            }
+            if pfound {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if any_punned_cand {
+        let tls_syms: Set<str> = Set.new()
+        for gi in 0..m.globals.len() {
+            if m.globals[gi].is_tls {
+                let _ = tls_syms.insert(m.globals[gi].name.clone())
+            }
+        }
+        let has_tls_inst = for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 { continue }
+            let op = f.ops[i]
+            if op == Op.TlsAddr
+                || (op == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.TlsAddr)
+                || (op == Op.GlobalAddr && !tls_syms.is_empty() && f.arg0[i].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[i].to_u64()]))
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_tls_inst {
+            let tls_derived = Vec.filled<u8>(n, 0)
+            let slot_tls = Vec.filled<u8>(ns, 0)
+            for i in 0..n {
+                if (f.flags[i] & INST_DEAD) != 0 { continue }
+                let op = f.ops[i]
+                if op == Op.TlsAddr
+                    || (op == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.TlsAddr)
+                    || (op == Op.GlobalAddr && !tls_syms.is_empty() && f.arg0[i].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[i].to_u64()]))
+                {
+                    tls_derived[i] = 1
+                }
+            }
+            let tchg = true
+            while tchg {
+                tchg = false
+                for i in 0..n {
+                    if (f.flags[i] & INST_DEAD) != 0 { continue }
+                    let op = f.ops[i]
+                    if op == Op.Store {
+                        let p = f.arg0[i].to_u64()
+                        let v = f.arg1[i].to_u64()
+                        if p < n && v < n && tls_derived[v] != 0 && ptr_slot[p] != INVALID_ID {
+                            let st_s = ptr_slot[p].to_u64()
+                            if slot_tls[st_s] == 0 {
+                                slot_tls[st_s] = 1
+                                tchg = true
+                            }
+                        }
+                        continue
+                    }
+                    if op == Op.Intr {
+                        let intr = arch_intr_from_u32(f.arg0[i])
+                        if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) && f.arg1[i].to_u64() >= 3 {
+                            let ax = f.aux[i].to_u64()
+                            let dst = f.aux_pool[ax].to_u64()
+                            let src = f.aux_pool[ax + 1].to_u64()
+                            if dst < n && src < n && ptr_slot[dst] != INVALID_ID && ptr_slot[src] != INVALID_ID {
+                                let ds = ptr_slot[dst].to_u64()
+                                let ss = ptr_slot[src].to_u64()
+                                if slot_tls[ss] != 0 && slot_tls[ds] == 0 {
+                                    slot_tls[ds] = 1
+                                    tchg = true
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if tls_derived[i] != 0 { continue }
+                    if op == Op.Bitcast || op == Op.PtrToInt || op == Op.IntToPtr || op == Op.ZExt || op == Op.SExt || op == Op.Trunc {
+                        let a0 = f.arg0[i].to_u64()
+                        if a0 < n && tls_derived[a0] != 0 {
+                            tls_derived[i] = 1
+                            tchg = true
+                        }
+                    } else if op == Op.PtrAdd {
+                        let a0 = f.arg0[i].to_u64()
+                        let a1 = f.arg1[i].to_u64()
+                        let null_base = a0 < n && f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                        if (a0 < n && tls_derived[a0] != 0) || (null_base && a1 < n && tls_derived[a1] != 0) {
+                            tls_derived[i] = 1
+                            tchg = true
+                        }
+                    } else if op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.And || op == Op.Or || op == Op.Xor || op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                        let a0 = f.arg0[i].to_u64()
+                        let a1 = f.arg1[i].to_u64()
+                        if (a0 < n && tls_derived[a0] != 0) || (a1 < n && tls_derived[a1] != 0) {
+                            tls_derived[i] = 1
+                            tchg = true
+                        }
+                    } else if op == Op.Load {
+                        let p = f.arg0[i].to_u64()
+                        if p < n && ptr_slot[p] != INVALID_ID && slot_tls[ptr_slot[p].to_u64()] != 0 {
+                            tls_derived[i] = 1
+                            tchg = true
+                        }
+                    } else if op == Op.Select {
+                        let t_id = f.arg1[i].to_u64()
+                        let f_id = f.aux[i].to_u64()
+                        if (t_id < n && tls_derived[t_id] != 0) || (f_id < n && tls_derived[f_id] != 0) {
+                            tls_derived[i] = 1
+                            tchg = true
+                        }
+                    } else if op == Op.Phi {
+                        let pc = f.arg0[i].to_u64()
+                        let ax = f.aux[i].to_u64()
+                        for k in 0..pc {
+                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                            if pv < n && tls_derived[pv] != 0 {
+                                tls_derived[i] = 1
+                                tchg = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..n {
+                if (f.flags[i] & INST_DEAD) != 0 || f.ops[i] != Op.Store { continue }
+                let p = f.arg0[i].to_u64()
+                let v = f.arg1[i].to_u64()
+                if p < n && v < n && tls_derived[v] != 0 {
+                    let sid = ptr_slot[p]
+                    if sid != INVALID_ID {
+                        let s = sid.to_u64()
+                        if slot_bad[s] == 0 {
+                            let fi = sroa_find_field(fields[s], ptr_off[p])
+                            if fi < fields[s].len() && fields[s][fi].punned {
+                                slot_bad[s] = 1
+                            }
+                        }
                     }
                 }
             }
@@ -4341,8 +4585,8 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
     }
 
     // Pass 3: validate non-overlapping fields and decide which slots to SROA-split
-    // Only split slots that either have >= 2 distinct fields, OR have a single field at off > 0,
-    // OR have a zero-memset that we want to lower to scalar stores.
+    // Split slots that have >= 2 distinct fields, OR a single field at off > 0,
+    // OR a zero-memset to lower, OR any same-width punned field (including single-field offset-0 unions!).
     let has_zero_memset = Vec.filled<u8>(ns, 0)
     for k in 0..zero_memsets.len() {
         let mi = zero_memsets[k].to_u64()
@@ -4380,7 +4624,14 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
         if overlap {
             continue
         }
-        let needs_split = nf >= 2 || fields[s][0].off > 0 || has_zero_memset[s] != 0
+        let any_punned = for a in 0..nf {
+            if fields[s][a].punned {
+                break true
+            }
+        } else {
+            false
+        }
+        let needs_split = nf >= 2 || fields[s][0].off > 0 || has_zero_memset[s] != 0 || any_punned
         if !needs_split {
             continue
         }
@@ -4441,6 +4692,8 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
     }
 
     // Rewrite instructions block by block
+    let fwd_src: Vec<u32> = []
+    let fwd_dst: Vec<u32> = []
     for bi in 0..nb {
         let start_k: u64 = if bi == 0 { b0_pos } else { 0 }
         let list = blk_insts[bi]
@@ -4455,10 +4708,31 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                     let s = sid.to_u64()
                     let off = ptr_off[p]
                     let fi = sroa_find_field(fields[s], off)
-                    f.arg0[idx] = sub_saddrs[s][fi]
-                    f.regions[idx] = f.slots[fields[s][fi].sub_slot.to_u64()].region_id
+                    let fty = fields[s][fi].ty
+                    let orig_ty = f.tys[idx]
+                    let sub_addr = sub_saddrs[s][fi]
+                    let sub_reg = f.slots[fields[s][fi].sub_slot.to_u64()].region_id
+                    if orig_ty == fty {
+                        f.arg0[idx] = sub_addr
+                        f.regions[idx] = sub_reg
+                        new_blk_insts[bi].push(id)
+                    } else {
+                        let orig_scp = f.scopes[idx]
+                        let orig_flg = f.flags[idx] & (~INST_DEAD)
+                        f.flags[idx] = f.flags[idx] | INST_DEAD
+                        let ld = raw_emit(mut f, bi.to_u32(), Op.Load, fty, sub_addr, ty_size(fty), INVALID_ID)
+                        f.regions[ld.to_u64()] = sub_reg
+                        f.scopes[ld.to_u64()] = orig_scp
+                        f.flags[ld.to_u64()] = orig_flg
+                        new_blk_insts[bi].push(ld)
+                        let conv = memcpy_convert_scalar(mut f, bi.to_u32(), ld, fty, orig_ty, mut new_blk_insts[bi])
+                        assert conv != INVALID_ID
+                        fwd_src.push(id)
+                        fwd_dst.push(conv)
+                    }
+                } else {
+                    new_blk_insts[bi].push(id)
                 }
-                new_blk_insts[bi].push(id)
             } else if op == Op.Store {
                 let p = f.arg0[idx].to_u64()
                 let sid = ptr_slot[p]
@@ -4466,10 +4740,27 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
                     let s = sid.to_u64()
                     let off = ptr_off[p]
                     let fi = sroa_find_field(fields[s], off)
-                    f.arg0[idx] = sub_saddrs[s][fi]
-                    f.regions[idx] = f.slots[fields[s][fi].sub_slot.to_u64()].region_id
+                    let fty = fields[s][fi].ty
+                    let val_id = f.arg1[idx]
+                    let vty = f.tys[val_id.to_u64()]
+                    let sub_addr = sub_saddrs[s][fi]
+                    let sub_reg = f.slots[fields[s][fi].sub_slot.to_u64()].region_id
+                    if vty == fty {
+                        f.arg0[idx] = sub_addr
+                        f.regions[idx] = sub_reg
+                        new_blk_insts[bi].push(id)
+                    } else {
+                        let conv = memcpy_convert_scalar(mut f, bi.to_u32(), val_id, vty, fty, mut new_blk_insts[bi])
+                        assert conv != INVALID_ID
+                        f.arg0[idx] = sub_addr
+                        f.arg1[idx] = conv
+                        f.aux[idx] = ty_size(fty)
+                        f.regions[idx] = sub_reg
+                        new_blk_insts[bi].push(id)
+                    }
+                } else {
+                    new_blk_insts[bi].push(id)
                 }
-                new_blk_insts[bi].push(id)
             } else if op == Op.Intr {
                 let intr = arch_intr_from_u32(f.arg0[idx])
                 let argc = f.arg1[idx].to_u64()
@@ -4536,15 +4827,46 @@ priv fn run_scalar_sroa(mut f: Func, mut stats: OptStats) -> bool {
 
     let blk_keep = Vec.filled<u8>(nb, 1)
     let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
+    for k in 0..fwd_src.len() {
+        val_fwd[fwd_src[k].to_u64()] = fwd_dst[k]
+    }
     compact_func(mut f, new_blk_insts, blk_keep, mut val_fwd)
     true
 }
 
-priv fn sroa_record_field(mut flist: Vec<SroaField>, mut slot_bad: Vec<u8>, s: u64, off: u32, ty: Ty) {
+priv fn memcpy_record_field(mut flist: Vec<SroaField>, mut slot_bad: Vec<u8>, s: u64, off: u32, ty: Ty, slot_size: u32) {
     for i in 0..flist.len() {
         if flist[i].off == off {
-            if flist[i].ty != ty {
-                slot_bad[s] = 1
+            let ft = flist[i].ty
+            if ft != ty {
+                if sroa_unify_pun_ty(ft, ty) is .Some(unified) {
+                    if flist[i].enum_narrow {
+                        slot_bad[s] = 1
+                    } else {
+                        flist[i].ty = unified
+                        flist[i].punned = true
+                    }
+                } else if !flist[i].punned && (off % 8) == 0 && off + 8 <= slot_size && ((ft == Ty.I64 && ty_is_narrow_int(ty)) || (ty == Ty.I64 && ty_is_narrow_int(ft))) {
+                    let has_inner = for j in 0..flist.len() {
+                        if j != i {
+                            let jo = flist[j].off
+                            let jsz = ty_size(flist[j].ty)
+                            if jo < off + 8 && off < jo + jsz {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if has_inner {
+                        slot_bad[s] = 1
+                    } else {
+                        flist[i].ty = Ty.I64
+                        flist[i].enum_narrow = true
+                    }
+                } else {
+                    slot_bad[s] = 1
+                }
             }
             return
         }
@@ -4553,7 +4875,28 @@ priv fn sroa_record_field(mut flist: Vec<SroaField>, mut slot_bad: Vec<u8>, s: u
         slot_bad[s] = 1
         return
     }
-    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID })
+    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID, punned: false, enum_narrow: false })
+}
+
+priv fn sroa_record_field(mut flist: Vec<SroaField>, mut slot_bad: Vec<u8>, s: u64, off: u32, ty: Ty) {
+    for i in 0..flist.len() {
+        if flist[i].off == off {
+            if flist[i].ty != ty {
+                if sroa_unify_pun_ty(flist[i].ty, ty) is .Some(unified) {
+                    flist[i].ty = unified
+                    flist[i].punned = true
+                } else {
+                    slot_bad[s] = 1
+                }
+            }
+            return
+        }
+    }
+    if flist.len() >= 16 {
+        slot_bad[s] = 1
+        return
+    }
+    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID, punned: false, enum_narrow: false })
 }
 
 priv fn sroa_find_field(flist: Vec<SroaField>, off: u32) -> u64 {
@@ -5871,6 +6214,12 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
             sig_to_fn[si] = fi
         }
     }
+    let mod_tls_syms: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            let _ = mod_tls_syms.insert(m.globals[gi].name.clone())
+        }
+    }
 
     // Compute exact intra-module recursive SCC membership (self + mutual recursion)
     // so recursive callers get the same stack-growth guard (<= 256B single, <= 512B cumulative) as ThinLTO.
@@ -6313,7 +6662,24 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                         b_callees.push(batch[bi].callee_fi)
                     }
                     let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
-                    let done_n = inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    let tls_keep = opt_filter_tls_safe_inline_batch(m, caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of(), mod_tls_syms)
+                    let done_n: u32 = if !tls_keep.is_empty() {
+                        let f_calls: Vec<u32> = []
+                        let f_callees: Vec<u32> = []
+                        for bi in 0..b_calls.len() {
+                            if tls_keep[bi] != 0 {
+                                f_calls.push(b_calls[bi])
+                                f_callees.push(b_callees[bi])
+                            }
+                        }
+                        if !f_calls.is_empty() {
+                            inline_call_sites_batch(mut caller, f_calls.view_of(), f_callees.view_of(), m.funcs.view_of())
+                        } else {
+                            0
+                        }
+                    } else {
+                        inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    }
                     m.funcs[fi] = caller
                     if done_n > 0 {
                         per_fn_inlines = done_n
@@ -6329,7 +6695,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                 if !caller.is_cold && func_has_copy_intr(caller) {
                     let _ = run_local_copy_forward(m, mut caller, mut stats)
                 }
-                let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                let _ = run_mem2reg_and_sroa(m, mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
                 }
@@ -6339,7 +6705,7 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                     if !caller.is_cold && func_has_copy_intr(caller) {
                         let _ = run_local_copy_forward(m, mut caller, mut stats)
                     }
-                    let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                    let _ = run_mem2reg_and_sroa(m, mut caller, mut stats)
                 }
                 // Always refresh `fn_cost[fi]` immediately so later callers in the same round
                 // (including Round 0!) see updated `eff_ops` & `alloca_bytes` (prevents exponential blowup!).
@@ -6384,6 +6750,12 @@ priv fn inline_module_with_hints(
     for si in 0..nsigs {
         if name_to_fn.lookup(m.sigs[si].name) is .Some(fi) {
             sig_to_fn[si] = fi
+        }
+    }
+    let mod_tls_syms: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            let _ = mod_tls_syms.insert(m.globals[gi].name.clone())
         }
     }
 
@@ -6907,13 +7279,33 @@ priv fn inline_module_with_hints(
                         b_callees.push(batch[bi].callee_fi)
                     }
                     let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
-                    let done_n = inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    let tls_keep = opt_filter_tls_safe_inline_batch(m, caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of(), mod_tls_syms)
+                    let done_n: u32 = if !tls_keep.is_empty() {
+                        let f_calls: Vec<u32> = []
+                        let f_callees: Vec<u32> = []
+                        for bi in 0..b_calls.len() {
+                            if tls_keep[bi] != 0 {
+                                f_calls.push(b_calls[bi])
+                                f_callees.push(b_callees[bi])
+                            }
+                        }
+                        if !f_calls.is_empty() {
+                            inline_call_sites_batch(mut caller, f_calls.view_of(), f_callees.view_of(), m.funcs.view_of())
+                        } else {
+                            0
+                        }
+                    } else {
+                        inline_call_sites_batch(mut caller, b_calls.view_of(), b_callees.view_of(), m.funcs.view_of())
+                    }
                     m.funcs[fi] = caller
                     if done_n > 0 {
                         per_fn_inlines = done_n
                         stats.calls_inlined += done_n.to_u64()
                         round_inlined = true
                         for bi in 0..batch.len() {
+                            if !tls_keep.is_empty() && tls_keep[bi] == 0 {
+                                continue
+                            }
                             let bc = batch[bi].callee_fi.to_u64()
                             if bc < imported_flags.len() && imported_flags[bc] != 0 {
                                 cross_inlines += 1
@@ -6944,7 +7336,7 @@ priv fn inline_module_with_hints(
                 if !caller.is_cold && func_has_copy_intr(caller) {
                     let _ = run_local_copy_forward(m, mut caller, mut stats)
                 }
-                let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                let _ = run_mem2reg_and_sroa(m, mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
                 }
@@ -6954,7 +7346,7 @@ priv fn inline_module_with_hints(
                     if !caller.is_cold && func_has_copy_intr(caller) {
                         let _ = run_local_copy_forward(m, mut caller, mut stats)
                     }
-                    let _ = run_mem2reg_and_sroa(mut caller, mut stats)
+                    let _ = run_mem2reg_and_sroa(m, mut caller, mut stats)
                 }
                 // Always refresh `fn_cost[fi]` & cached `cold_blks` immediately so later callers in the same round
                 // see updated `eff_ops` & `alloca_bytes` (prevents exponential blowup!).
@@ -8150,7 +8542,7 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
         if !sroa_rerun_done && !f.slots.is_empty() && (lcf_ch || cso_ch) {
             sroa_rerun_done = true
-            if run_mem2reg_and_sroa(mut f, mut stats) {
+            if run_mem2reg_and_sroa(m, mut f, mut stats) {
                 changed = true
                 maybe_verify_pass(f, verify_each, "super:mem2reg_and_sroa")?
                 let _ = run_dce(m, mut f, mut stats)
@@ -8275,6 +8667,674 @@ priv fn tls_cse_op_preserves_cache(f: Func, idx: u64) -> bool {
     }
 }
 
+/// Shared TLS migration-safety taint result used identically by `opt_analyze_tls_call_crossings`
+/// (`src/opt_mid.blood`) and `verify_alloc` (`src/codegen_a64.blood`).
+pub struct TlsTaintResult {
+    pub tls_derived: Vec<u64>
+    pub tls_merged: Vec<u64>
+    pub has_any_tls: bool
+    pub has_any_tls_merged: bool
+}
+
+/// Deep-clone a `Func` (used for rare TLS-safe inline batch simulation).
+pub fn opt_func_clone(f: Func) -> Func {
+    let syms: Vec<str> = Vec.with_capacity(f.sym_names.len())
+    for i in 0..f.sym_names.len() {
+        syms.push(f.sym_names[i].clone())
+    }
+    Func {
+        name: f.name.clone(),
+        linkage: f.linkage,
+        is_hidden: f.is_hidden,
+        sig_id: f.sig_id,
+        is_cold: f.is_cold,
+        has_loops: f.has_loops,
+        is_fastcc: f.is_fastcc,
+        effects: f.effects,
+        cc_contract: f.cc_contract,
+        slots: f.slots.clone(),
+        blocks: f.blocks.clone(),
+        ops: f.ops.clone(),
+        tys: f.tys.clone(),
+        flags: f.flags.clone(),
+        inst_block: f.inst_block.clone(),
+        arg0: f.arg0.clone(),
+        arg1: f.arg1.clone(),
+        aux: f.aux.clone(),
+        regions: f.regions.clone(),
+        scopes: f.scopes.clone(),
+        facts: f.facts.clone(),
+        aux_pool: f.aux_pool.clone(),
+        consts: f.consts.clone(),
+        vconsts: f.vconsts.clone(),
+        sym_names: syms,
+    }
+}
+
+priv fn opt_func_has_tls_syms(f: Func, tls_syms: Set<str>) -> bool {
+    let n = f.ops.len()
+    for idx in 0..n {
+        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+        let op = f.ops[idx]
+        if op == Op.TlsAddr
+            || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)
+            || (op == Op.GlobalAddr && !tls_syms.is_empty() && f.arg0[idx].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]))
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Filter `(site_calls, site_callees)` so splicing them into `caller` NEVER introduces a new
+/// call-crossing `tls_merged` value (zero-overhead bypass when neither `caller` nor any candidate
+/// `callee` contains a TLS instruction). Returns empty `Vec<u8>` when all sites are kept, or a
+/// `0/1` keep mask of length `site_calls.len()` when one or more sites must be rejected.
+pub fn opt_filter_tls_safe_inline_batch(
+    m: Module,
+    caller: Func,
+    site_calls: [u32],
+    site_callees: [u32],
+    funcs: [Func],
+    tls_syms: Set<str>,
+) -> Vec<u8> {
+    let nsites = site_calls.len()
+    if nsites == 0 {
+        return []
+    }
+    let any_tls = opt_func_has_tls_syms(caller, tls_syms)
+    if !any_tls {
+        for k in 0..nsites {
+            let cf = site_callees[k].to_u64()
+            if cf < funcs.len() && opt_func_has_tls_syms(funcs[cf], tls_syms) {
+                any_tls = true
+                break
+            }
+        }
+    }
+    if !any_tls {
+        return []
+    }
+    let (_, pre_mc, _) = opt_analyze_tls_call_crossings(m, caller)
+    let try_all = opt_func_clone(caller)
+    let _ = inline_call_sites_batch(mut try_all, site_calls, site_callees, funcs)
+    let (_, all_mc, _) = opt_analyze_tls_call_crossings(m, try_all)
+    if all_mc <= pre_mc {
+        return []
+    }
+    let keep = Vec.filled<u8>(nsites, 0)
+    let acc_calls: Vec<u32> = []
+    let acc_callees: Vec<u32> = []
+    for k in 0..nsites {
+        acc_calls.push(site_calls[k])
+        acc_callees.push(site_callees[k])
+        let try_f = opt_func_clone(caller)
+        let _ = inline_call_sites_batch(mut try_f, acc_calls.view_of(), acc_callees.view_of(), funcs)
+        let (_, trial_mc, _) = opt_analyze_tls_call_crossings(m, try_f)
+        if trial_mc <= pre_mc {
+            keep[k] = 1
+        } else {
+            let _ = acc_calls.pop() ?? 0
+            let _ = acc_callees.pop() ?? 0
+        }
+    }
+    keep
+}
+
+/// Replace every operand occurrence of `old_v` in non-Phi instruction `idx` with `new_v`.
+priv fn opt_replace_inst_operand(mut f: Func, idx: u64, old_v: u32, new_v: u32) {
+    let op = f.ops[idx]
+    match op {
+        Op.Const | Op.FConst | Op.VConst | Op.Param | Op.SlotAddr | Op.GlobalAddr | Op.TlsAddr | Op.Fence | Op.Unreachable | Op.Br | Op.Phi => {}
+        Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load | Op.ExtractResult | Op.CondBr | Op.Switch => {
+            if f.arg0[idx] == old_v { f.arg0[idx] = new_v }
+        }
+        Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.ICmp | Op.FCmp | Op.Store | Op.PtrAdd | Op.AtomicRmw | Op.VExtract | Op.VShuffle => {
+            if f.arg0[idx] == old_v { f.arg0[idx] = new_v }
+            if f.arg1[idx] == old_v { f.arg1[idx] = new_v }
+        }
+        Op.Select => {
+            if f.arg0[idx] == old_v { f.arg0[idx] = new_v }
+            if f.arg1[idx] == old_v { f.arg1[idx] = new_v }
+            if f.aux[idx] == old_v { f.aux[idx] = new_v }
+        }
+        Op.CmpXchg | Op.VInsert => {
+            if f.arg0[idx] == old_v { f.arg0[idx] = new_v }
+            if f.arg1[idx] == old_v { f.arg1[idx] = new_v }
+            let ax = f.aux[idx].to_u64()
+            if f.aux_pool[ax] == old_v { f.aux_pool[ax] = new_v }
+        }
+        Op.Intr | Op.Call | Op.TailCall => {
+            let argc = f.arg1[idx].to_u64()
+            if argc > 0 {
+                let ax = f.aux[idx].to_u64()
+                for k in 0..argc {
+                    if f.aux_pool[ax + k] == old_v { f.aux_pool[ax + k] = new_v }
+                }
+            }
+        }
+        Op.IndirectCall => {
+            if f.arg0[idx] == old_v { f.arg0[idx] = new_v }
+            let argc = f.arg1[idx].to_u64()
+            let ax = f.aux[idx].to_u64()
+            for k in 0..argc {
+                if f.aux_pool[ax + 1 + k] == old_v { f.aux_pool[ax + 1 + k] = new_v }
+            }
+        }
+        Op.Ret => {
+            let a0 = f.arg0[idx]
+            let a1 = f.arg1[idx]
+            if a0 != INVALID_ID {
+                if a1 == INVALID_ID || a1 == 1 {
+                    if a0 == old_v { f.arg0[idx] = new_v }
+                } else if a1 > 1 {
+                    for k in 0..a1.to_u64() {
+                        if f.aux_pool[a0.to_u64() + k] == old_v { f.aux_pool[a0.to_u64() + k] = new_v }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Late migration-safety repair pass (runs at the end of optimization, with NO `mem2reg` after it):
+/// If any `tls_merged` value is still live across a returning call (e.g., via an out-param accessor
+/// or non-slot store-to-load forwarding exposing a `TlsAddr` into a pre-existing `Phi`/`Select`),
+/// demotes each crossing `Op.Phi`/`Op.Select` root in-place to a dedicated local `StackSlot`
+/// (`Store` immediately after the def with zero intervening calls; `Load` before each use or before
+/// the incoming predecessor terminator for `Phi` uses). Keeping the `Phi`/`Select` in place avoids
+/// critical-edge and loop-exit clobbering completely.
+priv fn run_demote_call_crossing_tls_merges(m: Module, mut f: Func) -> bool {
+    let (_, merged_cross, crossing_src) = opt_analyze_tls_call_crossings(m, f)
+    if merged_cross == 0 {
+        return false
+    }
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 {
+        return false
+    }
+    let tls_syms: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            let _ = tls_syms.insert(m.globals[gi].name.clone())
+        }
+    }
+    let cfg = build_cfg(f)
+    let taint = opt_compute_tls_taint(f, cfg.rpo.view_of(), tls_syms)
+    if !taint.has_any_tls_merged {
+        return false
+    }
+
+    let demote_idx = Vec.filled<u32>(n, INVALID_ID)
+    let demote_ids: Vec<u32> = []
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            if op != Op.Phi && op != Op.Select { continue }
+            let w = idx >> 6
+            let bit = 1u64 << (idx & 63)
+            if (taint.tls_merged[w] & bit) != 0 && (crossing_src[w] & bit) != 0 && ty_is_promotable_mem(f.tys[idx]) {
+                demote_idx[idx] = demote_ids.len().to_u32()
+                demote_ids.push(idx.to_u32())
+            }
+        }
+    }
+    if demote_ids.is_empty() {
+        return false
+    }
+
+    let nd = demote_ids.len()
+    let next_reg = func_max_region(f)
+    let demote_sa: Vec<u32> = Vec.with_capacity(nd)
+    let demote_reg: Vec<u16> = Vec.with_capacity(nd)
+    let demote_ty: Vec<Ty> = Vec.with_capacity(nd)
+    let demote_sz: Vec<u32> = Vec.with_capacity(nd)
+    for k in 0..nd {
+        let d_u = demote_ids[k].to_u64()
+        let ty = f.tys[d_u]
+        let sz = ty_size(ty)
+        let reg: u16 = if next_reg < 65534 {
+            next_reg += 1
+            next_reg
+        } else {
+            REGION_GLOBAL
+        }
+        let sid = func_add_slot(mut f, sz, sz.to_u16(), reg)
+        let sa = raw_emit(mut f, 0, Op.SlotAddr, Ty.Ptr, sid, INVALID_ID, INVALID_ID)
+        demote_sa.push(sa)
+        demote_reg.push(reg)
+        demote_ty.push(ty)
+        demote_sz.push(sz)
+    }
+
+    // Collect predecessor edge reloads for any Phi incoming operand referencing a demoted value
+    let pred_phi_aux: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let pred_phi_val: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        pred_phi_aux.push([])
+        pred_phi_val.push([])
+    }
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            if f.ops[idx] != Op.Phi { break }
+            let pc = f.arg0[idx].to_u64()
+            let ax = f.aux[idx].to_u64()
+            for j in 0..pc {
+                let pb = f.aux_pool[ax + j * 2].to_u64()
+                let pv = f.aux_pool[ax + j * 2 + 1]
+                let pvu = pv.to_u64()
+                if pb < nb && pvu < n && demote_idx[pvu] != INVALID_ID {
+                    pred_phi_aux[pb].push((ax + j * 2 + 1).to_u32())
+                    pred_phi_val[pb].push(pv)
+                }
+            }
+        }
+    }
+
+    let blk_insts = extract_blk_insts(f)
+    let new_blk_insts: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        new_blk_insts.push([])
+    }
+    let uses_buf: Vec<u32> = []
+    let uniq_dem: Vec<u32> = []
+    let edge_v: Vec<u32> = []
+    let edge_ld: Vec<u32> = []
+
+    for bi in 0..nb {
+        let b_u32 = bi.to_u32()
+        let list = blk_insts[bi]
+        let pos: u64 = 0
+        if bi == 0 {
+            while pos < list.len() && f.ops[list[pos].to_u64()] == Op.Param {
+                new_blk_insts[0].push(list[pos])
+                pos += 1
+            }
+            for k in 0..nd {
+                new_blk_insts[0].push(demote_sa[k])
+            }
+        }
+        // Keep block Phis at top, then immediately spill any demoted Phis before the first non-Phi inst
+        let phi_spills: Vec<u32> = []
+        while pos < list.len() && f.ops[list[pos].to_u64()] == Op.Phi {
+            let pid = list[pos]
+            let pu = pid.to_u64()
+            new_blk_insts[bi].push(pid)
+            if pu < n && demote_idx[pu] != INVALID_ID {
+                phi_spills.push(pid)
+            }
+            pos += 1
+        }
+        for k in 0..phi_spills.len() {
+            let pid = phi_spills[k]
+            let dk = demote_idx[pid.to_u64()].to_u64()
+            let st = raw_emit(mut f, b_u32, Op.Store, Ty.Void, demote_sa[dk], pid, demote_sz[dk])
+            f.regions[st.to_u64()] = demote_reg[dk]
+            new_blk_insts[bi].push(st)
+        }
+        // Rewrite remaining non-Phi instructions in block `bi`
+        for k in pos..list.len() {
+            let id = list[k]
+            let idx = id.to_u64()
+            let op = f.ops[idx]
+            if op_is_terminator(op) && !pred_phi_aux[bi].is_empty() {
+                edge_v.clear()
+                edge_ld.clear()
+                for ei in 0..pred_phi_aux[bi].len() {
+                    let aux_pos = pred_phi_aux[bi][ei].to_u64()
+                    let pv = pred_phi_val[bi][ei]
+                    let ld = INVALID_ID
+                    for ci in 0..edge_v.len() {
+                        if edge_v[ci] == pv {
+                            ld = edge_ld[ci]
+                            break
+                        }
+                    }
+                    if ld == INVALID_ID {
+                        let dk = demote_idx[pv.to_u64()].to_u64()
+                        ld = raw_emit(mut f, b_u32, Op.Load, demote_ty[dk], demote_sa[dk], demote_sz[dk], INVALID_ID)
+                        f.regions[ld.to_u64()] = demote_reg[dk]
+                        new_blk_insts[bi].push(ld)
+                        edge_v.push(pv)
+                        edge_ld.push(ld)
+                    }
+                    f.aux_pool[aux_pos] = ld
+                }
+            }
+            if (f.flags[idx] & INST_DEAD) == 0 {
+                uses_buf.clear()
+                opt_collect_inst_uses(f, idx, mut uses_buf)
+                uniq_dem.clear()
+                for ui in 0..uses_buf.len() {
+                    let u = uses_buf[ui]
+                    let uu = u.to_u64()
+                    if uu < n && demote_idx[uu] != INVALID_ID {
+                        let seen = for ci in 0..uniq_dem.len() {
+                            if uniq_dem[ci] == u { break true }
+                        } else {
+                            false
+                        }
+                        if !seen {
+                            uniq_dem.push(u)
+                        }
+                    }
+                }
+                for ui in 0..uniq_dem.len() {
+                    let u = uniq_dem[ui]
+                    let dk = demote_idx[u.to_u64()].to_u64()
+                    let ld = raw_emit(mut f, b_u32, Op.Load, demote_ty[dk], demote_sa[dk], demote_sz[dk], INVALID_ID)
+                    f.regions[ld.to_u64()] = demote_reg[dk]
+                    new_blk_insts[bi].push(ld)
+                    opt_replace_inst_operand(mut f, idx, u, ld)
+                }
+            }
+            new_blk_insts[bi].push(id)
+            if op == Op.Select && idx < n && demote_idx[idx] != INVALID_ID {
+                let dk = demote_idx[idx].to_u64()
+                let st = raw_emit(mut f, b_u32, Op.Store, Ty.Void, demote_sa[dk], id, demote_sz[dk])
+                f.regions[st.to_u64()] = demote_reg[dk]
+                new_blk_insts[bi].push(st)
+            }
+        }
+    }
+
+    let blk_keep = Vec.filled<u8>(nb, 1)
+    let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
+    compact_func(mut f, new_blk_insts, blk_keep, mut val_fwd)
+    true
+}
+
+/// Shared TLS taint analysis over `rpo`:
+/// - `tls_derived`: every TLS address def propagated through `Phi`, `Select`,
+///   `Bitcast`/`PtrToInt`/`IntToPtr`/`ZExt`/`SExt`/`Trunc`, and `PtrAdd`/`Add`/`Sub`/`And`/`Or`/`Xor`.
+/// - `tls_merged`: every CFG-merged/selected TLS value (`Phi`/`Select` with a `tls_derived` operand)
+///   and its transitive derivatives, filtered to keep every `Ty.Ptr` value AND every non-`Ty.Ptr` value
+///   that flows into any `Ty.Ptr`-typed `tls_merged` value (`IntToPtr`, `PtrAdd(null, off)`, etc.),
+///   allowing opaque non-dereferenced integer TIDs (e.g. `std.sync.mutex_lock_slow_inner`) cleanly.
+pub fn opt_compute_tls_taint(f: Func, rpo: [u32], tls_syms: Set<str>) -> TlsTaintResult {
+    let n = f.ops.len()
+    let nwords: u64 = (n + 63) / 64
+    let tls_derived = Vec.filled<u64>(nwords, 0)
+    let tls_merged = Vec.filled<u64>(nwords, 0)
+    let has_any_tls = false
+    let has_any_tls_merged = false
+
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            let is_t = op == Op.TlsAddr
+                || (op == Op.GlobalAddr && !tls_syms.is_empty() && f.arg0[idx].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]))
+                || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)
+            if is_t {
+                tls_derived[idx >> 6] = tls_derived[idx >> 6] | (1u64 << (idx & 63))
+                has_any_tls = true
+            }
+        }
+    }
+    if !has_any_tls {
+        return TlsTaintResult {
+            tls_derived: tls_derived,
+            tls_merged: tls_merged,
+            has_any_tls: false,
+            has_any_tls_merged: false,
+        }
+    }
+
+    let chg = true
+    while chg {
+        chg = false
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let s = b.inst_start.to_u64()
+            let e = s + b.inst_len.to_u64()
+            for idx in s..e {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                let w = idx >> 6
+                let bit = 1u64 << (idx & 63)
+                if op == Op.Phi {
+                    if (tls_merged[w] & bit) == 0 {
+                        let pc = f.arg0[idx].to_u64()
+                        let ax = f.aux[idx].to_u64()
+                        for k in 0..pc {
+                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                            if pv < n && (tls_derived[pv >> 6] & (1u64 << (pv & 63))) != 0 {
+                                tls_derived[w] = tls_derived[w] | bit
+                                tls_merged[w] = tls_merged[w] | bit
+                                has_any_tls_merged = true
+                                chg = true
+                                break
+                            }
+                        }
+                    }
+                } else if op == Op.Select {
+                    if (tls_merged[w] & bit) == 0 {
+                        let t_id = f.arg1[idx].to_u64()
+                        let f_id = f.aux[idx].to_u64()
+                        if (t_id < n && (tls_derived[t_id >> 6] & (1u64 << (t_id & 63))) != 0)
+                            || (f_id < n && (tls_derived[f_id >> 6] & (1u64 << (f_id & 63))) != 0)
+                        {
+                            tls_derived[w] = tls_derived[w] | bit
+                            tls_merged[w] = tls_merged[w] | bit
+                            has_any_tls_merged = true
+                            chg = true
+                        }
+                    }
+                } else if op == Op.Bitcast || op == Op.PtrToInt || op == Op.IntToPtr || op == Op.ZExt || op == Op.SExt || op == Op.Trunc {
+                    let src = f.arg0[idx].to_u64()
+                    if src < n {
+                        let sb = 1u64 << (src & 63)
+                        if (tls_derived[w] & bit) == 0 && (tls_derived[src >> 6] & sb) != 0 {
+                            tls_derived[w] = tls_derived[w] | bit
+                            chg = true
+                        }
+                        if (tls_merged[w] & bit) == 0 && (tls_merged[src >> 6] & sb) != 0 {
+                            tls_merged[w] = tls_merged[w] | bit
+                            has_any_tls_merged = true
+                            chg = true
+                        }
+                    }
+                } else if op == Op.PtrAdd {
+                    let a0 = f.arg0[idx].to_u64()
+                    let a1 = f.arg1[idx].to_u64()
+                    let null_base = a0 < n && f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                    let d0 = a0 < n && (tls_derived[a0 >> 6] & (1u64 << (a0 & 63))) != 0
+                    let d1 = null_base && a1 < n && (tls_derived[a1 >> 6] & (1u64 << (a1 & 63))) != 0
+                    if (tls_derived[w] & bit) == 0 && (d0 || d1) {
+                        tls_derived[w] = tls_derived[w] | bit
+                        chg = true
+                    }
+                    let m0 = a0 < n && (tls_merged[a0 >> 6] & (1u64 << (a0 & 63))) != 0
+                    let m1 = null_base && a1 < n && (tls_merged[a1 >> 6] & (1u64 << (a1 & 63))) != 0
+                    if (tls_merged[w] & bit) == 0 && (m0 || m1) {
+                        tls_merged[w] = tls_merged[w] | bit
+                        has_any_tls_merged = true
+                        chg = true
+                    }
+                } else if op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.And || op == Op.Or || op == Op.Xor || op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                    let a0 = f.arg0[idx].to_u64()
+                    let a1 = f.arg1[idx].to_u64()
+                    let d0 = a0 < n && (tls_derived[a0 >> 6] & (1u64 << (a0 & 63))) != 0
+                    let d1 = a1 < n && (tls_derived[a1 >> 6] & (1u64 << (a1 & 63))) != 0
+                    if (tls_derived[w] & bit) == 0 && (d0 || d1) {
+                        tls_derived[w] = tls_derived[w] | bit
+                        chg = true
+                    }
+                    let m0 = a0 < n && (tls_merged[a0 >> 6] & (1u64 << (a0 & 63))) != 0
+                    let m1 = a1 < n && (tls_merged[a1 >> 6] & (1u64 << (a1 & 63))) != 0
+                    if (tls_merged[w] & bit) == 0 && (m0 || m1) {
+                        tls_merged[w] = tls_merged[w] | bit
+                        has_any_tls_merged = true
+                        chg = true
+                    }
+                }
+            }
+        }
+    }
+
+    if has_any_tls_merged {
+        let reaches_ptr = Vec.filled<u64>(nwords, 0)
+        let has_ptr = false
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let s = b.inst_start.to_u64()
+            let e = s + b.inst_len.to_u64()
+            for idx in s..e {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let w = idx >> 6
+                let bit = 1u64 << (idx & 63)
+                if f.tys[idx] == Ty.Ptr && (tls_merged[w] & bit) != 0 {
+                    reaches_ptr[w] = reaches_ptr[w] | bit
+                    has_ptr = true
+                }
+            }
+        }
+        if has_ptr {
+            let bchg = true
+            while bchg {
+                bchg = false
+                for ri in 0..rpo.len() {
+                    let bi = rpo[ri].to_u64()
+                    let b = f.blocks[bi]
+                    let s = b.inst_start.to_u64()
+                    let e = s + b.inst_len.to_u64()
+                    for idx in s..e {
+                        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                        if (reaches_ptr[idx >> 6] & (1u64 << (idx & 63))) == 0 { continue }
+                        let op = f.ops[idx]
+                        if op == Op.Bitcast || op == Op.PtrToInt || op == Op.IntToPtr || op == Op.ZExt || op == Op.SExt || op == Op.Trunc {
+                            let src = f.arg0[idx].to_u64()
+                            if src < n {
+                                let sw = src >> 6
+                                let sb = 1u64 << (src & 63)
+                                if (tls_merged[sw] & sb) != 0 && (reaches_ptr[sw] & sb) == 0 {
+                                    reaches_ptr[sw] = reaches_ptr[sw] | sb
+                                    bchg = true
+                                }
+                            }
+                        } else if op == Op.PtrAdd {
+                            let a0 = f.arg0[idx].to_u64()
+                            let null_base = a0 < n && f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                            if a0 < n {
+                                let w0 = a0 >> 6
+                                let b0 = 1u64 << (a0 & 63)
+                                if (tls_merged[w0] & b0) != 0 && (reaches_ptr[w0] & b0) == 0 {
+                                    reaches_ptr[w0] = reaches_ptr[w0] | b0
+                                    bchg = true
+                                }
+                            }
+                            if null_base {
+                                let a1 = f.arg1[idx].to_u64()
+                                if a1 < n {
+                                    let w1 = a1 >> 6
+                                    let b1 = 1u64 << (a1 & 63)
+                                    if (tls_merged[w1] & b1) != 0 && (reaches_ptr[w1] & b1) == 0 {
+                                        reaches_ptr[w1] = reaches_ptr[w1] | b1
+                                        bchg = true
+                                    }
+                                }
+                            }
+                        } else if op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.And || op == Op.Or || op == Op.Xor || op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                            let a0 = f.arg0[idx].to_u64()
+                            if a0 < n {
+                                let w0 = a0 >> 6
+                                let b0 = 1u64 << (a0 & 63)
+                                if (tls_merged[w0] & b0) != 0 && (reaches_ptr[w0] & b0) == 0 {
+                                    reaches_ptr[w0] = reaches_ptr[w0] | b0
+                                    bchg = true
+                                }
+                            }
+                            let a1 = f.arg1[idx].to_u64()
+                            if a1 < n {
+                                let w1 = a1 >> 6
+                                let b1 = 1u64 << (a1 & 63)
+                                if (tls_merged[w1] & b1) != 0 && (reaches_ptr[w1] & b1) == 0 {
+                                    reaches_ptr[w1] = reaches_ptr[w1] | b1
+                                    bchg = true
+                                }
+                            }
+                        } else if op == Op.Select {
+                            let t_id = f.arg1[idx].to_u64()
+                            if t_id < n {
+                                let tw = t_id >> 6
+                                let tb = 1u64 << (t_id & 63)
+                                if (tls_merged[tw] & tb) != 0 && (reaches_ptr[tw] & tb) == 0 {
+                                    reaches_ptr[tw] = reaches_ptr[tw] | tb
+                                    bchg = true
+                                }
+                            }
+                            let f_id = f.aux[idx].to_u64()
+                            if f_id < n {
+                                let fw = f_id >> 6
+                                let fb = 1u64 << (f_id & 63)
+                                if (tls_merged[fw] & fb) != 0 && (reaches_ptr[fw] & fb) == 0 {
+                                    reaches_ptr[fw] = reaches_ptr[fw] | fb
+                                    bchg = true
+                                }
+                            }
+                        } else if op == Op.Phi {
+                            let pc = f.arg0[idx].to_u64()
+                            let ax = f.aux[idx].to_u64()
+                            for k in 0..pc {
+                                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                                if pv < n {
+                                    let pw = pv >> 6
+                                    let pb = 1u64 << (pv & 63)
+                                    if (tls_merged[pw] & pb) != 0 && (reaches_ptr[pw] & pb) == 0 {
+                                        reaches_ptr[pw] = reaches_ptr[pw] | pb
+                                        bchg = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        has_any_tls_merged = false
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let s = b.inst_start.to_u64()
+            let e = s + b.inst_len.to_u64()
+            for idx in s..e {
+                let w = idx >> 6
+                let bit = 1u64 << (idx & 63)
+                if (tls_merged[w] & bit) == 0 { continue }
+                if f.tys[idx] != Ty.Ptr && (reaches_ptr[w] & bit) == 0 {
+                    tls_merged[w] = tls_merged[w] & (~bit)
+                } else {
+                    has_any_tls_merged = true
+                }
+            }
+        }
+    }
+
+    TlsTaintResult {
+        tls_derived: tls_derived,
+        tls_merged: tls_merged,
+        has_any_tls: has_any_tls,
+        has_any_tls_merged: has_any_tls_merged,
+    }
+}
+
 /// Static migration-safety analysis for `Op.TlsAddr` (shared by `run_tls_cse` BLK-1 guard and
 /// `--verify-each` monotonicity verification):
 /// Independently computes backward liveness over reachable blocks and returns
@@ -8339,85 +9399,12 @@ priv fn opt_analyze_tls_call_crossings(m: Module, f: Func) -> (u64, u64, Vec<u64
 
     let cfg = build_cfg(f)
     let nwords: u64 = (n + 63) / 64
-    let tls_derived = Vec.filled<u64>(nwords, 0)
-    let tls_merged = Vec.filled<u64>(nwords, 0)
-    let has_reach_tls = false
-    for ri in 0..cfg.rpo.len() {
-        let bi = cfg.rpo[ri].to_u64()
-        let b = f.blocks[bi]
-        let s = b.inst_start.to_u64()
-        let e = s + b.inst_len.to_u64()
-        for idx in s..e {
-            if (f.flags[idx] & INST_DEAD) != 0 { continue }
-            let op = f.ops[idx]
-            let is_t = op == Op.TlsAddr
-                || (op == Op.GlobalAddr && f.arg0[idx].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]))
-                || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)
-            if is_t {
-                tls_derived[idx >> 6] = tls_derived[idx >> 6] | (1u64 << (idx & 63))
-                has_reach_tls = true
-            }
-        }
-    }
-    if !has_reach_tls {
+    let taint = opt_compute_tls_taint(f, cfg.rpo.view_of(), tls_syms)
+    if !taint.has_any_tls {
         return (0, 0, [])
     }
-    let chg = true
-    while chg {
-        chg = false
-        for ri in 0..cfg.rpo.len() {
-            let bi = cfg.rpo[ri].to_u64()
-            let b = f.blocks[bi]
-            let s = b.inst_start.to_u64()
-            let e = s + b.inst_len.to_u64()
-            for idx in s..e {
-                if (f.flags[idx] & INST_DEAD) != 0 { continue }
-                let op = f.ops[idx]
-                let w = idx >> 6
-                let bit = 1u64 << (idx & 63)
-                if op == Op.Phi {
-                    if (tls_merged[w] & bit) == 0 {
-                        let pc = f.arg0[idx].to_u64()
-                        let ax = f.aux[idx].to_u64()
-                        for k in 0..pc {
-                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
-                            if pv < n && (tls_derived[pv >> 6] & (1u64 << (pv & 63))) != 0 {
-                                tls_derived[w] = tls_derived[w] | bit
-                                tls_merged[w] = tls_merged[w] | bit
-                                chg = true
-                                break
-                            }
-                        }
-                    }
-                } else if op == Op.Select {
-                    if (tls_merged[w] & bit) == 0 {
-                        let t_id = f.arg1[idx].to_u64()
-                        let f_id = f.aux[idx].to_u64()
-                        if (t_id < n && (tls_derived[t_id >> 6] & (1u64 << (t_id & 63))) != 0)
-                            || (f_id < n && (tls_derived[f_id >> 6] & (1u64 << (f_id & 63))) != 0)
-                        {
-                            tls_derived[w] = tls_derived[w] | bit
-                            tls_merged[w] = tls_merged[w] | bit
-                            chg = true
-                        }
-                    }
-                } else if op == Op.PtrAdd || op == Op.Bitcast {
-                    let src = f.arg0[idx].to_u64()
-                    if src < n {
-                        let sb = 1u64 << (src & 63)
-                        if (tls_derived[w] & bit) == 0 && (tls_derived[src >> 6] & sb) != 0 {
-                            tls_derived[w] = tls_derived[w] | bit
-                            chg = true
-                        }
-                        if (tls_merged[w] & bit) == 0 && (tls_merged[src >> 6] & sb) != 0 {
-                            tls_merged[w] = tls_merged[w] | bit
-                            chg = true
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let tls_derived = taint.tls_derived
+    let tls_merged = taint.tls_merged
 
     // Backward liveness restricted to `tls_derived` values!
     let live_in = Vec.filled<u64>(nb * nwords, 0)
@@ -8595,13 +9582,54 @@ priv fn opt_analyze_tls_call_crossings(m: Module, f: Func) -> (u64, u64, Vec<u64
                 if (f.flags[idx] & INST_DEAD) != 0 { continue }
                 if (crossing_src[idx >> 6] & (1u64 << (idx & 63))) == 0 { continue }
                 let op = f.ops[idx]
-                if op == Op.PtrAdd || op == Op.Bitcast {
+                if op == Op.Bitcast || op == Op.PtrToInt || op == Op.IntToPtr || op == Op.ZExt || op == Op.SExt || op == Op.Trunc {
                     let src = f.arg0[idx].to_u64()
                     if src < n {
                         let sw = src >> 6
                         let sb = 1u64 << (src & 63)
                         if (tls_derived[sw] & sb) != 0 && (crossing_src[sw] & sb) == 0 {
                             crossing_src[sw] = crossing_src[sw] | sb
+                            bchg = true
+                        }
+                    }
+                } else if op == Op.PtrAdd {
+                    let a0 = f.arg0[idx].to_u64()
+                    let null_base = a0 < n && f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                    if a0 < n {
+                        let w0 = a0 >> 6
+                        let b0 = 1u64 << (a0 & 63)
+                        if (tls_derived[w0] & b0) != 0 && (crossing_src[w0] & b0) == 0 {
+                            crossing_src[w0] = crossing_src[w0] | b0
+                            bchg = true
+                        }
+                    }
+                    if null_base {
+                        let a1 = f.arg1[idx].to_u64()
+                        if a1 < n {
+                            let w1 = a1 >> 6
+                            let b1 = 1u64 << (a1 & 63)
+                            if (tls_derived[w1] & b1) != 0 && (crossing_src[w1] & b1) == 0 {
+                                crossing_src[w1] = crossing_src[w1] | b1
+                                bchg = true
+                            }
+                        }
+                    }
+                } else if op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.And || op == Op.Or || op == Op.Xor || op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                    let a0 = f.arg0[idx].to_u64()
+                    if a0 < n {
+                        let w0 = a0 >> 6
+                        let b0 = 1u64 << (a0 & 63)
+                        if (tls_derived[w0] & b0) != 0 && (crossing_src[w0] & b0) == 0 {
+                            crossing_src[w0] = crossing_src[w0] | b0
+                            bchg = true
+                        }
+                    }
+                    let a1 = f.arg1[idx].to_u64()
+                    if a1 < n {
+                        let w1 = a1 >> 6
+                        let b1 = 1u64 << (a1 & 63)
+                        if (tls_derived[w1] & b1) != 0 && (crossing_src[w1] & b1) == 0 {
+                            crossing_src[w1] = crossing_src[w1] | b1
                             bchg = true
                         }
                     }
@@ -13177,6 +14205,32 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     return a0
                 }
             }
+            if op == Op.Bitcast && f.ops[a0.to_u64()] == Op.FConst {
+                let bits = f.consts[f.arg0[a0.to_u64()].to_u64()]
+                if (src_ty == Ty.F64 && ty == Ty.I64) || (src_ty == Ty.F32 && ty == Ty.I32) {
+                    let res = mask_val(bits, ty)
+                    let ci = func_add_const(mut f, res)
+                    f.ops[idx] = Op.Const
+                    f.arg0[idx] = ci
+                    f.arg1[idx] = INVALID_ID
+                    f.aux[idx] = INVALID_ID
+                    f.flags[idx] = INST_NONE
+                    return idx.to_u32()
+                }
+            }
+            if op == Op.Bitcast && f.ops[a0.to_u64()] == Op.Const {
+                let bits = f.consts[f.arg0[a0.to_u64()].to_u64()]
+                if (src_ty == Ty.I64 && ty == Ty.F64) || (src_ty == Ty.I32 && ty == Ty.F32) {
+                    let res = mask_val(bits, src_ty)
+                    let ci = func_add_const(mut f, res)
+                    f.ops[idx] = Op.FConst
+                    f.arg0[idx] = ci
+                    f.arg1[idx] = INVALID_ID
+                    f.aux[idx] = INVALID_ID
+                    f.flags[idx] = INST_NONE
+                    return idx.to_u32()
+                }
+            }
             if f.ops[a0.to_u64()] == Op.Const && ty_is_int_or_ptr(src_ty) && ty_is_int_or_ptr(ty) {
                 let v = f.consts[f.arg0[a0.to_u64()].to_u64()]
                 if eval_int_cast(op, src_ty, ty, v) is .Some(res) {
@@ -13265,6 +14319,12 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
             if op == Op.IntToPtr && src_op == Op.PtrToInt && ty == Ty.Ptr && src_ty == Ty.I64 {
                 let inner = f.arg0[a0.to_u64()]
                 if f.tys[inner.to_u64()] == Ty.Ptr {
+                    return inner
+                }
+            }
+            if op == Op.Bitcast && src_op == Op.Bitcast && ty_is_scalar_mem(ty) && ty_is_scalar_mem(src_ty) {
+                let inner = f.arg0[a0.to_u64()]
+                if f.tys[inner.to_u64()] == ty && ty_size(ty) == ty_size(src_ty) {
                     return inner
                 }
             }
@@ -26736,7 +27796,7 @@ pub fn opt_run_agg_proj_module(mut m: Module, mut stats: OptStats) -> bool {
     // Append newly synthesized clones and run Phase 1 SROA/mem2reg + DCE on them immediately!
     for i in 0..new_funcs.len() {
         let f = std.mem.replace(mut new_funcs[i], func_new(""))
-        let _ = run_mem2reg_and_sroa(mut f, mut stats)
+        let _ = run_mem2reg_and_sroa(m, mut f, mut stats)
         let _ = run_cfg_cleanup(mut f, mut stats)
         let _ = run_dce(m, mut f, mut stats)
         m.funcs.push(move f)
