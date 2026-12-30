@@ -8912,8 +8912,8 @@ lo:
         let m = parse_llvm_ir(ll)?
         optimize_module(mut m, 3)
         let f = m.funcs[0]
-        let (rpo_on, _d_on, _v_on, _s_on, _ld_on, _sc_on, ml_cold_on, _pc_on) = compute_rpo(m, f, true)
-        let (rpo_off, _d_off, _v_off, _s_off, _ld_off, _sc_off, ml_cold_off, _pc_off) = compute_rpo(m, f, false)
+        let (rpo_on, _d_on, _v_on, _s_on, _ld_on, _oh_on, _sc_on, ml_cold_on, _pc_on) = compute_rpo(m, f, true)
+        let (rpo_off, _d_off, _v_off, _s_off, _ld_off, _oh_off, _sc_off, ml_cold_off, _pc_off) = compute_rpo(m, f, false)
 
         // Under `--no-ml-branch`, no block is marked ml_cold.
         let any_cold_off = for i in 0..ml_cold_off.len() {
@@ -13284,5 +13284,119 @@ test "verify_ssa_and_verify_alloc_reject_dead_phi_operand_and_multi_colliding_ed
     }
 }
 
+test "wave_k1_4a_selective_loop_narrow_store_ldp_unpairing" {
+    let ll = """
+declare void @ext_escape2(ptr, ptr)
+declare void @ext_escape1(ptr)
+declare void @ext_barrier()
 
+; Case 1: %a (slot 0) has an UNPAIRED scalar store inside the loop, adjacent to %b (slot 1).
+; Scalar stack LDP across [a, b] MUST be suppressed inside the loop to avoid M4 STLF stalls!
+define i64 @k14a_loop_narrow_store(i64 %n) {
+entry:
+  %a = alloca i64, align 8
+  %b = alloca i64, align 8
+  store i64 0, ptr %a, align 8
+  store i64 %n, ptr %b, align 8
+  call void @ext_escape2(ptr %a, ptr %b)
+  br label %hdr
+hdr:
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  call void @ext_barrier()
+  %va = load i64, ptr %a, align 8
+  %vb = load i64, ptr %b, align 8
+  %done = icmp uge i64 %va, %vb
+  br i1 %done, label %exit, label %body
+body:
+  %va1 = add i64 %va, 1
+  store i64 %va1, ptr %a, align 8
+  %acc2 = add i64 %acc, %va
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+
+; Case 2: %a and %b are initialized BEFORE the loop (never stored directly inside the loop).
+; Scalar stack LDP across [a, b] MUST be PRESERVED!
+define i64 @k14a_loop_readonly_slots(i64 %n) {
+entry:
+  %a = alloca i64, align 8
+  %b = alloca i64, align 8
+  store i64 3, ptr %a, align 8
+  store i64 7, ptr %b, align 8
+  call void @ext_escape2(ptr %a, ptr %b)
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %ni, %hdr ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %hdr ]
+  call void @ext_barrier()
+  %va = load i64, ptr %a, align 8
+  %vb = load i64, ptr %b, align 8
+  %s = add i64 %va, %vb
+  %acc2 = add i64 %acc, %s
+  %ni = add i64 %i, 1
+  %cont = icmp ult i64 %ni, %n
+  br i1 %cont, label %hdr, label %exit
+exit:
+  ret i64 %acc2
+}
+
+; Case 3: 24B struct initialized in loop with paired STP ([0..16)) + unpaired STR ([16..24)).
+; Reading [0..16) with LDP MUST be PRESERVED because the unpaired STR at +16 does not overlap [0..16)!
+define i64 @k14a_loop_stp_plus_str(i64 %n) {
+entry:
+  %s = alloca [3 x i64], align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %ni, %hdr ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %hdr ]
+  %p0 = getelementptr inbounds i64, ptr %s, i64 0
+  %p1 = getelementptr inbounds i64, ptr %s, i64 1
+  %p2 = getelementptr inbounds i64, ptr %s, i64 2
+  store i64 %i, ptr %p0, align 8
+  store i64 %acc, ptr %p1, align 8
+  store i64 9, ptr %p2, align 8
+  call void @ext_escape1(ptr %s)
+  %v0 = load i64, ptr %p0, align 8
+  %v1 = load i64, ptr %p1, align 8
+  %sum = add i64 %v0, %v1
+  %acc2 = add i64 %acc, %sum
+  %ni = add i64 %i, 1
+  %cont = icmp ult i64 %ni, %n
+  br i1 %cont, label %hdr, label %exit
+exit:
+  ret i64 %acc2
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+    let empty: Set<str> = Set.new()
+    let copts = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: false, verify_each: false }
+    for fi in 0..m.funcs.len() {
+        let f = m.funcs[fi]
+        let .Ok((code, _)) = compile_func_checked(m, f, empty, empty, copts) else {
+            assert false
+            continue
+        }
+        let nwords = code.len() / 4
+        // Count non-epilogue scalar `LDP Xt1, Xt2, [SP, #imm]` (`top == 0xA940_0000`, `rn == 31`, `rt1 < 19`)
+        let body_sp_ldp_x: u64 = 0
+        for wi in 0..nwords {
+            let w = cc_read_u32_le(code.view_of(), wi * 4)
+            let top = w & 0xFFC0_0000
+            let rn = (w >> 5) & 31
+            let rt1 = w & 31
+            if top == 0xA940_0000 && rn == 31 && rt1 < 19 {
+                body_sp_ldp_x += 1
+            }
+        }
+        if f.name == "k14a_loop_narrow_store" {
+            assert body_sp_ldp_x == 0
+        } else if f.name == "k14a_loop_readonly_slots" {
+            assert body_sp_ldp_x >= 1
+        } else if f.name == "k14a_loop_stp_plus_str" {
+            assert body_sp_ldp_x >= 1
+        }
+    }
+}
 
