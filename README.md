@@ -28,17 +28,21 @@ Its first north star is acting as a drop-in LLVM replacement for [Blood's](https
 
 ### 1. Real-World Blood Applications (`bench/macro_bench.py`)
 
+<!-- BENCH:MACRO:START -->
 ![Real-World Blood Applications Benchmark](docs/assets/macro_bench.png)
 
-*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting).*
+*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting; recorded `wave-k2-2a` @ `5f5e971`).*
 *`oxo --batch --lto thin --direct-exe` compiles and directly links all 824 shards in **`3.88 s`** vs **`34.63 s`** (`clang -flto=thin` + `ld`, **`8.96×`** geomean speedup), at **`1.19×`** runtime geomean vs `clang -flto=thin` (beating it on **`bgrep 0.98×`**).*
+<!-- BENCH:MACRO:END -->
 
 ### 2. Untouched Holdout Blood Applications (`bench/holdout_bench.py`)
 
+<!-- BENCH:HOLDOUT:START -->
 ![Untouched Holdout Blood Applications Benchmark](docs/assets/holdout_bench.png)
 
-*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity).*
+*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity; recorded `wave-k2-2a` @ `5f5e971`).*
 *`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.84 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`10.33×`** geomean speedup), at **`1.24×`** runtime geomean vs `clang -flto=thin`.*
+<!-- BENCH:HOLDOUT:END -->
 
 ---
 
@@ -70,10 +74,10 @@ Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a frozen 5-stage
    - **Target-specific AArch64 fusion:** Positive SP-relative spill slots, `UBFX`, masked shift fusion, `adds; b.hs` overflow-branch fusion, `CCMP`/`CINC`/`BIC`/`TST`/`EXTR`/`BSL`/`UXTL`/`XTN`/`MOVI`/`UZP`/`LDP Q`, dense O(1) jump tables, and sibling tail calls.
 
 5. **Correctness & Verification Stack (`fuzz/`, `src/*_tests.blood`)**
-   - **272 / 272 native unit, `FileCheck`-style codegen, and clang-differential tests**, plus a **1,001-case op×type differential matrix (`fuzz/op_type_matrix.py`)** verifying fail-closed or bit-exact parity across scalar, odd-width, and vector types under dual `0x55`/`0xAA` poisoning.
-   - **Symbolic Allocator & Machine-Code Contract Verifiers (`--verify-alloc`, `--stress-regs 4..26`):** Independent liveness, frame-area disjointness, edge-move simulation, and AArch64 opcode-decoding clobber verification across all macro shards.
-   - **5-Mode Dual-Poisoned Differential Fuzzer (`fuzz/diff_fuzz.py`):** Tests `c99`, `ir`, `lto`, `vector`, and `memframe` with dual `0x55`/`0xAA` poisoning, `--verify-alloc`, `--stress-regs 6`, and full corpus coverage.
-   - **Alive2-Style Z3 SMT Translation Validator (`fuzz/z3_tv.py`):** Proves scalar, observable-trap relational bounds, lane-aware `V128` vector, and bounded-unrolled loop equivalence (`UNSAT`) with negative mutation self-tests.
+   - **320 / 320 native unit, `FileCheck`-style codegen, and clang-differential tests**, plus a **1,074-case op×type differential matrix (`fuzz/op_type_matrix.py`)** verifying fail-closed or bit-exact parity across scalar, odd-width, vector, and composed-cast types under dual `0x55`/`0xAA` poisoning.
+   - **Symbolic Allocator, Pass-Boundary & Machine-Code Contract Verifiers (`--verify-each`, `--verify-alloc`, `--stress-regs 4..26`, `--inline-fuzz-seed`):** Independent liveness, frame-area disjointness, edge-move simulation, ThinLTO legality stress fuzzing, and an independent `llvm-objdump` decoder cross-check (`fuzz/cc_decode_crosscheck.py`, 500,800 AArch64 words).
+   - **6-Mode Dual-Poisoned Differential Fuzzer (`fuzz/diff_fuzz.py`) & Metamorphic Macro-Shard Harness (`fuzz/metamorphic_test.py`):** Tests `c99`, `ir`, `lto`, `vector`, `memframe`, and `structural` CFG generators under dual `0x55`/`0xAA` poisoning + `--verify-alloc` + `--stress-regs 6`, plus block-reordering, manifest-permutation, and symbol-collision metamorphic tests on real Blood shards.
+   - **Alive2-Style Z3 SMT Translation Validator (`fuzz/z3_tv.py`):** Proves scalar, observable-trap relational bounds, lane-aware `V128` vector, and bounded-unrolled loop equivalence (`141/147` `UNSAT`, 0 counterexamples) with `23/23` negative mutation self-tests.
    - **3-Stage Bit-Exact Signed Self-Hosting:** `Stage 1 == Stage 2 == Stage 3` identical ARM64 executable (`codesign --verify --strict` OK).
 
 ---
@@ -129,13 +133,14 @@ blood build --release -o /tmp/oxo
 blood build --emit ir -o /tmp/my-blood-ir
 /tmp/oxo --batch --lto thin --direct-exe --manifest /tmp/my-blood-ir/MANIFEST.txt -o /tmp/my-app --time
 
-# Run 6-app real-world macro suite, 4-app untouched holdout suite, and regenerate README charts
-python3 bench/macro_bench.py --oxo /tmp/oxo --runs 5 --record
-python3 bench/holdout_bench.py --oxo /tmp/oxo --runs 5 --record
-uv run --with matplotlib python3 bench/render_charts.py
+# Run 6-app real-world macro suite & 4-app untouched holdout suite (--record auto-refreshes charts & README)
+python3 bench/macro_bench.py --oxo /tmp/oxo --runs 5 --jobs 6 --record
+python3 bench/holdout_bench.py --oxo /tmp/oxo --runs 5 --jobs 6 --record
+uv run --with matplotlib python3 bench/render_charts.py --check
 
-# Run 5-mode differential fuzzer (w/ corpus coverage & --verify-alloc) & Z3 SMT translation validator
+# Run 6-mode differential fuzzer, op×type matrix & Z3 SMT translation validator
 python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes all --seeds 40 --jobs 8 --check-corpus
+python3 fuzz/op_type_matrix.py --oxo /tmp/oxo --jobs 6
 python3 fuzz/z3_tv.py --oxo /tmp/oxo --seeds 80 --vec-seeds 25 --self-test
 
 # Re-train & evaluate the 6-fold LOAO-CV Q10 branch-hotness MLP

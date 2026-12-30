@@ -35,6 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -1338,6 +1339,34 @@ def record_results(
     print(f"\nRecorded holdout benchmark run to {RUNS_JSONL}")
 
 
+def refresh_charts_and_readme() -> None:
+    render_script = BENCH_DIR / "render_charts.py"
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        candidate = Path.home() / ".local" / "bin" / "uv"
+        if candidate.is_file():
+            uv_bin = str(candidate)
+
+    if uv_bin:
+        cmd = [uv_bin, "run", "--with", "matplotlib", "python3", str(render_script), "--update-readme"]
+    elif importlib.util.find_spec("matplotlib") is not None:
+        cmd = [sys.executable, str(render_script), "--update-readme"]
+    else:
+        raise RuntimeError(
+            "Cannot auto-refresh charts/README: neither `uv` (on PATH or ~/.local/bin/uv) "
+            "nor `matplotlib` in the current Python environment was found."
+        )
+
+    res = run_cmd_text(cmd, cwd=REPO_ROOT)
+    if res.stdout.strip():
+        print(res.stdout.strip(), flush=True)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip()
+        raise RuntimeError(
+            f"Chart/README refresh failed (exit {res.returncode}): {err or 'no output'}"
+        )
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
@@ -1397,7 +1426,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--record",
         action="store_true",
-        help="Append structured JSON record to runs/holdout_index.jsonl",
+        help="Append structured JSON record to runs/holdout_index.jsonl and auto-refresh charts & README",
+    )
+    p.add_argument(
+        "--no-render",
+        action="store_true",
+        help="Skip automatic chart & README refresh after --record",
     )
     p.add_argument(
         "--label",
@@ -1477,6 +1511,12 @@ def main(argv: list[str]) -> int:
             label=args.label,
             skip_clang_build=args.skip_clang_build,
         )
+        if not args.no_render:
+            try:
+                refresh_charts_and_readme()
+            except Exception as exc:
+                print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+                return 1
 
     return 0 if all(r.parity_ok for r in results) else 1
 
