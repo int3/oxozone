@@ -715,10 +715,11 @@ pub struct CompileOpts {
     pub verify_alloc: bool
     pub stress_regs: u8 // 0 = default (all 26 GPRs); >= 4 = cap allocatable GPRs to N
     pub ml_branch: bool = true // Wave I3 learned static branch-hotness policy
+    pub verify_each: bool = false // Verify IR/SSA/CFG/uses after every opt_mid pass
 }
 
 pub fn compile_opts_default() -> CompileOpts {
-    CompileOpts { verify_alloc: false, stress_regs: 0, ml_branch: true }
+    CompileOpts { verify_alloc: false, stress_regs: 0, ml_branch: true, verify_each: false }
 }
 
 priv struct FuncAlloc {
@@ -8084,6 +8085,10 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
     if nb == 0 || n == 0 {
         return .Ok(())
     }
+    let ssa_err = func_verify_ssa(f)
+    if !ssa_err.is_empty() {
+        return .Err("SSA verification failed: ${ssa_err}")
+    }
 
     let tls_syms: Set<str> = Set.new()
     for gi in 0..m.globals.len() {
@@ -8562,6 +8567,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         // Block entry check: all Phis in `bi` must be pairwise non-interfering with remaining `cur_live` and each other
         for pidx in start..end {
             if f.ops[pidx] != Op.Phi { break }
+            if (f.flags[pidx] & INST_DEAD) != 0 { continue }
             let ploc = loc_in_block(alloc, bi_u32, pidx.to_u32())
             if ploc.kind != LOC_NONE {
                 verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pidx.to_u32(), ploc)?
@@ -8630,37 +8636,52 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             let s_end = s_start + sb.inst_len.to_u64()
             for pidx in s_start..s_end {
                 if f.ops[pidx] != Op.Phi { break }
-                let dloc = loc_in_block(alloc, s_blk, pidx.to_u32())
-                if dloc.kind == LOC_NONE { continue }
+                if (f.flags[pidx] & INST_DEAD) != 0 { continue }
                 let pty = f.tys[pidx]
                 let pcls = ty_class(pty)
                 let pc = f.arg0[pidx].to_u64()
                 let ax = f.aux[pidx].to_u64()
+                let match_cnt: u32 = 0
+                let matched_pv: u32 = INVALID_ID
                 for k in 0..pc {
                     if f.aux_pool[ax + k * 2] == p_blk {
-                        let pv = f.aux_pool[ax + k * 2 + 1]
-                        let sloc = loc_in_block(alloc, p_blk, pv)
-                        if sloc.kind == LOC_NONE {
-                            return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} incoming %v${pv} has LOC_NONE in bb${p_blk}")
-                        }
-                        verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pv, sloc)?
-                        let hit_idx: u64 = moves.len()
-                        for mi in 0..moves.len() {
-                            if verify_locs_collide(pcls, dloc, pty, ty_class(moves[mi].ty), moves[mi].dst, moves[mi].ty) {
-                                hit_idx = mi
-                                break
-                            }
-                        }
-                        if hit_idx < moves.len() {
-                            let mv = moves[hit_idx]
-                            if mv.dst != dloc || mv.src != sloc || ty_class(mv.ty) != pcls {
-                                return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} dst clobbered/mismatched by move[${hit_idx}]")
-                            }
-                        } else if dloc != sloc {
-                            return .Err("edge bb${p_blk}->bb${s_blk}: missing move for Phi %v${pidx} from %v${pv}")
-                        }
-                        break
+                        match_cnt += 1
+                        matched_pv = f.aux_pool[ax + k * 2 + 1]
                     }
+                }
+                if match_cnt == 0 {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} missing incoming entry for predecessor bb${p_blk}")
+                }
+                if match_cnt > 1 {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} has duplicate incoming entries (${match_cnt}) for predecessor bb${p_blk}")
+                }
+                if f.tys[matched_pv.to_u64()] != pty {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} incoming %v${matched_pv} type ${ty_name(f.tys[matched_pv.to_u64()])} != ${ty_name(pty)}")
+                }
+                let dloc = loc_in_block(alloc, s_blk, pidx.to_u32())
+                if dloc.kind == LOC_NONE { continue }
+                let pv = matched_pv
+                let sloc = loc_in_block(alloc, p_blk, pv)
+                if sloc.kind == LOC_NONE {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} incoming %v${pv} has LOC_NONE in bb${p_blk}")
+                }
+                verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pv, sloc)?
+                let hit_idx: u64 = moves.len()
+                for mi in 0..moves.len() {
+                    if verify_locs_collide(pcls, dloc, pty, ty_class(moves[mi].ty), moves[mi].dst, moves[mi].ty) {
+                        if hit_idx < moves.len() {
+                            return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} dst collided with multiple moves (move[${hit_idx}] and move[${mi}])")
+                        }
+                        hit_idx = mi
+                    }
+                }
+                if hit_idx < moves.len() {
+                    let mv = moves[hit_idx]
+                    if mv.dst != dloc || mv.src != sloc || ty_class(mv.ty) != pcls || spill_byte_size(mv.ty) != spill_byte_size(pty) {
+                        return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} dst clobbered/mismatched by move[${hit_idx}]")
+                    }
+                } else if dloc != sloc {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: missing move for Phi %v${pidx} from %v${pv}")
                 }
             }
 
@@ -8687,13 +8708,15 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                             let hit_idx: u64 = moves.len()
                             for mi in 0..moves.len() {
                                 if verify_locs_collide(vcls, dloc, vty, ty_class(moves[mi].ty), moves[mi].dst, moves[mi].ty) {
+                                    if hit_idx < moves.len() {
+                                        return .Err("edge bb${p_blk}->bb${s_blk}: live-in %v${v} dst collided with multiple moves (move[${hit_idx}] and move[${mi}])")
+                                    }
                                     hit_idx = mi
-                                    break
                                 }
                             }
                             if hit_idx < moves.len() {
                                 let mv = moves[hit_idx]
-                                if mv.dst != dloc || mv.src != sloc || ty_class(mv.ty) != vcls {
+                                if mv.dst != dloc || mv.src != sloc || ty_class(mv.ty) != vcls || spill_byte_size(mv.ty) != spill_byte_size(vty) {
                                     return .Err("edge bb${p_blk}->bb${s_blk}: live-in %v${v} clobbered/mismatched by move[${hit_idx}]")
                                 }
                             } else if dloc != sloc {
@@ -15426,6 +15449,11 @@ priv fn cc_in_ranges(off: u64, ranges: [(u64, u64)]) -> bool {
 /// - `kind == 6`: `BR Xn`
 /// - `kind == 7`: unrecognized instruction (FAIL CLOSED in `rco_sanitize` & contract verifier!)
 priv const CC_KIND_UNKNOWN: u8 = 7
+
+/// Public wrapper exposing `cc_decode_insn` for `--check-decode-hex` / `llvm-objdump` cross-check.
+pub fn cc_decode_insn_raw(insn: u32) -> (u32, u32, u8) {
+    cc_decode_insn(insn)
+}
 
 priv fn cc_decode_insn(insn: u32) -> (u32, u32, u8) {
     let op0 = (insn >> 25) & 0xF

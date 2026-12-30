@@ -67,7 +67,7 @@ VECTOR_SPECS: List[Tuple[str, str, int, str, bool]] = [
     ("v32i8", "<32 x i8>", 32, "i8", False),
 ]
 
-INT_BINOPS = ["add", "sub", "mul", "udiv", "sdiv", "and", "or", "xor", "shl", "lshr", "ashr"]
+INT_BINOPS = ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "and", "or", "xor", "shl", "lshr", "ashr"]
 FLOAT_BINOPS = ["fadd", "fsub", "fmul", "fdiv"]
 
 
@@ -368,15 +368,15 @@ def emit_safe_rhs_int(ty: str, op: str, val_b: str, pfx: str) -> Tuple[List[str]
         else:
             lines.append(f"  %{pfx}_sh = urem {ty} {val_b}, {bits}")
         return lines, f"%{pfx}_sh"
-    if op == "udiv":
+    if op in ("udiv", "urem"):
         if bits == 1:
             return lines, "1"
         lines.append(f"  %{pfx}_d = or {ty} {val_b}, 1")
         return lines, f"%{pfx}_d"
-    if op == "sdiv":
+    if op in ("sdiv", "srem"):
         if bits == 1:
             # For i1, 1 is -1; avoid INT_MIN / -1 by forcing LHS or returning safe divisor?
-            # We handle i1 sdiv specially in caller (LHS=0, RHS=1)
+            # We handle i1 sdiv/srem specially in caller (LHS=0, RHS=1)
             return lines, "1"
         if bits == 2:
             return lines, "1"
@@ -417,12 +417,12 @@ def emit_safe_rhs_vec(llvm_ty: str, lanes: int, elem_ty: str, op: str, vec_b: st
             lines.append(f"  %{pfx}_cv = shufflevector {llvm_ty} %{pfx}_c0, {llvm_ty} poison, <{lanes} x i32> zeroinitializer")
             lines.append(f"  %{pfx}_d = urem {llvm_ty} {vec_b}, %{pfx}_cv")
         return lines, f"%{pfx}_d"
-    if op == "udiv":
+    if op in ("udiv", "urem"):
         lines.append(f"  %{pfx}_c0 = insertelement {llvm_ty} poison, {elem_ty} 1, i32 0")
         lines.append(f"  %{pfx}_cv = shufflevector {llvm_ty} %{pfx}_c0, {llvm_ty} poison, <{lanes} x i32> zeroinitializer")
         lines.append(f"  %{pfx}_d = or {llvm_ty} {vec_b}, %{pfx}_cv")
         return lines, f"%{pfx}_d"
-    if op == "sdiv":
+    if op in ("sdiv", "srem"):
         if bits <= 2:
             lines.append(f"  %{pfx}_c0 = insertelement {llvm_ty} poison, {elem_ty} 1, i32 0")
             lines.append(f"  %{pfx}_d = shufflevector {llvm_ty} %{pfx}_c0, {llvm_ty} poison, <{lanes} x i32> zeroinitializer")
@@ -537,10 +537,10 @@ entry:
             mk_a, va = emit_make_scalar(name, "%a", "%b", "lhs")
             mk_b, vb = emit_make_scalar(name, "%b", "%a", "rhs")
             safe_l, vrhs = emit_safe_rhs_int(name, op, vb, "safe")
-            vlhs = "0" if (name == "i1" and op == "sdiv") else va
+            vlhs = "0" if (name == "i1" and op in ("sdiv", "srem")) else va
             hs_l, hv = emit_hash_scalar(name, "%res", "out")
-            # Also mark i128 udiv/sdiv as unsupported-allowed if oxo rejects cleanly
-            unsup = is_odd or (name == "i128" and op in ("udiv", "sdiv"))
+            # Also mark i128 udiv/sdiv/urem/srem as unsupported-allowed if oxo rejects cleanly
+            unsup = is_odd or (name == "i128" and op in ("udiv", "sdiv", "urem", "srem"))
             ir = make_main_driver(
                 "",
                 f"""define internal i64 @target_binop(i64 %a, i64 %b) noinline {{
@@ -599,10 +599,10 @@ entry:
             mk_a, va = emit_make_vector(lty, lanes, ety, "%a", "%b", "lhs")
             mk_b, vb = emit_make_vector(lty, lanes, ety, "%b", "%a", "rhs")
             safe_l, vrhs = emit_safe_rhs_vec(lty, lanes, ety, op, vb, "safe")
-            vlhs = "zeroinitializer" if (ety == "i1" and op == "sdiv") else va
+            vlhs = "zeroinitializer" if (ety == "i1" and op in ("sdiv", "srem")) else va
             hs_l, hv = emit_hash_vector(lty, lanes, ety, "%res", "out")
-            # Vector udiv/sdiv/i1-arith may be rejected cleanly
-            unsup = is_odd or (op in ("udiv", "sdiv"))
+            # Vector udiv/sdiv/urem/srem/i1-arith may be rejected cleanly
+            unsup = is_odd or (op in ("udiv", "sdiv", "urem", "srem"))
             ir = make_main_driver(
                 "",
                 f"""define internal i64 @target_vbinop(i64 %a, i64 %b) noinline {{

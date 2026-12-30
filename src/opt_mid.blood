@@ -63,10 +63,45 @@ pub fn optimize_module(mut m: Module, level: u8) {
 
 /// Optimize all functions in `m` at `level` (0..=3) and return detailed stats.
 pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
+    match optimize_module_checked(mut m, level, false) {
+        .Ok(st) => st
+        .Err(_) => opt_stats_new()
+    }
+}
+
+priv fn maybe_verify_pass(f: Func, verify_each: bool, pass_name: str) -> Result<(), str> {
+    if !verify_each {
+        return .Ok(())
+    }
+    let err = func_verify_pass_invariants(f)
+    if !err.is_empty() {
+        return .Err("verify-each failed after ${pass_name} in @${f.name}: ${err}")
+    }
+    .Ok(())
+}
+
+/// Verify every function in `m` with `func_verify_pass_invariants`, naming `stage` on first failure.
+pub fn verify_module_pass_invariants(m: Module, stage: str) -> Result<(), str> {
+    for fi in 0..m.funcs.len() {
+        let f = m.funcs[fi]
+        let err = func_verify_pass_invariants(f)
+        if !err.is_empty() {
+            return .Err("verify-each failed after ${stage} in @${f.name}: ${err}")
+        }
+    }
+    .Ok(())
+}
+
+/// Optimize all functions in `m` at `level` (0..=3), optionally running full IR/SSA/CFG/use verification
+/// after every transforming pass when `verify_each == true` (zero overhead when `verify_each == false`).
+pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> Result<OptStats, str> {
     let stats = opt_stats_new()
     stats.funcs_total = m.funcs.len()
+    if verify_each {
+        verify_module_pass_invariants(m, "input")?
+    }
     if level == 0 {
-        return stats
+        return .Ok(stats)
     }
 
     // Phase 1: Call-slot forwarding + Entry-alloca SROA + mem2reg (+ lightweight CFG/DCE pre-cleanup)
@@ -74,10 +109,34 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
     for fi in 0..nf {
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
         let cs_changed = run_call_slot_opt(m, mut f, mut stats)
+        if verify_each {
+            if maybe_verify_pass(f, true, "phase1:call_slot_opt") is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
+        }
         let promoted = run_mem2reg_and_sroa(mut f, mut stats)
+        if verify_each {
+            if maybe_verify_pass(f, true, "phase1:mem2reg_and_sroa") is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
+        }
         if !f.is_cold && (promoted || cs_changed || level >= 2) {
             let _ = run_cfg_cleanup(mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "phase1:cfg_cleanup") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
             let _ = run_dce(m, mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "phase1:dce") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
         }
         m.funcs[fi] = f
     }
@@ -85,12 +144,18 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
     // Phase 2: Selective intra-module inlining (level >= 2)
     if level >= 2 {
         inline_module(mut m, mut stats)
+        if verify_each {
+            verify_module_pass_invariants(m, "phase2:inline_module")?
+        }
     }
 
     // Phase 2.5: Conservative shallow-descriptor call summaries (desc_ro_nocap_mask)
     if level >= 2 {
         compute_module_desc_summaries(mut m, false)
         let _ = opt_run_agg_proj_module(mut m, mut stats)
+        if verify_each {
+            verify_module_pass_invariants(m, "phase2.5:agg_proj")?
+        }
     }
 
     // Phase 2.75: Intra-module contract assignment for non-address-taken Linkage.Internal helpers
@@ -105,78 +170,105 @@ pub fn optimize_module_with_stats(mut m: Module, level: u8) -> OptStats {
             if !m.funcs[fi].slots.is_empty() {
                 let f = std.mem.replace(mut m.funcs[fi], func_new(""))
                 let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
+                if verify_each {
+                    if maybe_verify_pass(f, true, "cold_dead_slot_cleanup") is .Err(e) {
+                        m.funcs[fi] = f
+                        return .Err(e)
+                    }
+                }
                 m.funcs[fi] = f
             }
             continue
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        run_final_func_opt(m, mut f, level, mut stats)
+        let r = run_final_func_opt(m, mut f, level, mut stats, verify_each)
         m.funcs[fi] = f
+        r?
     }
 
-    stats
+    .Ok(stats)
 }
 
 /// Shared final per-function optimization pipeline (used by `optimize_module_with_stats`,
 /// `optimize_module_thin_lto`, and `optimize_func`, NOT ThinLTO Phase 1.5 `opt_preopt_func_light`).
-priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats) {
+priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats, verify_each: bool) -> Result<(), str> {
     let max_rounds: u32 = if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-    let last_changed = run_super_pass(m, mut f, max_rounds, mut stats)
+    let last_changed = run_super_pass(m, mut f, max_rounds, mut stats, verify_each)?
     if level >= 2 && f.has_loops {
-        let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats)
+        let loop_changed = run_optimize_loops(m, mut f, level >= 3, mut stats, verify_each)?
         if loop_changed {
-            last_changed = run_super_pass(m, mut f, 2, mut stats)
+            last_changed = run_super_pass(m, mut f, 2, mut stats, verify_each)?
         }
     }
     if last_changed {
-        run_terminal_const_cleanup(m, mut f, mut stats)
+        run_terminal_const_cleanup(m, mut f, mut stats, verify_each)?
     }
     let _ = erase_assumes_and_dce(m, mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "erase_assumes_and_dce")?
     let _ = compact_slots(mut f)
+    maybe_verify_pass(f, verify_each, "compact_slots")?
     let _ = promote_sibling_tail_calls(m, mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "promote_sibling_tail_calls")?
+    .Ok(())
 }
 
 /// Terminal constant cleanup after the final super-pass round when it stopped before fixpoint:
 /// collapses constant `Select`/`Trunc`/`ZExt`/`SExt`/`ICmp`/bitwise/`CondBr` chains and prunes
 /// dead blocks/edges without running `try_if_convert` (so no new `Select`s are created).
-priv fn run_terminal_const_cleanup(m: Module, mut f: Func, mut stats: OptStats) {
+priv fn run_terminal_const_cleanup(m: Module, mut f: Func, mut stats: OptStats, verify_each: bool) -> Result<(), str> {
     if f.blocks.is_empty() || f.ops.is_empty() {
-        return
+        return .Ok(())
     }
     for _round in 0..2 {
         let changed = false
         if run_sccp(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "terminal:sccp")?
         if run_cfg_cleanup_impl(mut f, false, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "terminal:cfg_cleanup")?
         if run_dce(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "terminal:dce")?
         if !changed {
             break
         }
     }
+    .Ok(())
 }
 
 /// Lightweight pre-optimization for ThinLTO Phase 1.5 candidate export helpers:
 /// runs entry-alloca SROA/mem2reg + CFG cleanup + DCE + 1-round super-pass + slot compaction once.
 pub fn opt_preopt_func_light(m: Module, mut f: Func) {
+    let _ = opt_preopt_func_light_checked(m, mut f, false)
+}
+
+pub fn opt_preopt_func_light_checked(m: Module, mut f: Func, verify_each: bool) -> Result<(), str> {
     let stats = opt_stats_new()
+    maybe_verify_pass(f, verify_each, "preopt:input")?
     let _ = run_call_slot_opt(m, mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "preopt:call_slot_opt")?
     let _ = run_mem2reg_and_sroa(mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "preopt:mem2reg_and_sroa")?
     if f.is_cold {
         if !f.slots.is_empty() {
             let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
+            maybe_verify_pass(f, verify_each, "preopt:cold_dead_slot_cleanup")?
         }
-        return
+        return .Ok(())
     }
     let _ = run_cfg_cleanup(mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "preopt:cfg_cleanup")?
     let _ = run_dce(m, mut f, mut stats)
-    let _ = run_super_pass(m, mut f, 1, mut stats)
+    maybe_verify_pass(f, verify_each, "preopt:dce")?
+    let _ = run_super_pass(m, mut f, 1, mut stats, verify_each)?
     let _ = compact_slots(mut f)
+    maybe_verify_pass(f, verify_each, "preopt:compact_slots")?
+    .Ok(())
 }
 
 pub const LTO_EDGE_CLONE: u8 = 1
@@ -200,11 +292,43 @@ pub fn optimize_module_thin_lto(
     approved_edges: Map<u64, u8>,
     is_closed_world: bool,
 ) -> (OptStats, u64) {
+    match optimize_module_thin_lto_checked(
+        mut m,
+        level,
+        preopt_flags,
+        move_inline_flags,
+        imported_flags,
+        no_clone_flags,
+        caller_is_recursive,
+        approved_edges,
+        is_closed_world,
+        false,
+    ) {
+        .Ok(r) => r
+        .Err(_) => (opt_stats_new(), 0)
+    }
+}
+
+pub fn optimize_module_thin_lto_checked(
+    mut m: Module,
+    level: u8,
+    preopt_flags: [u8],
+    move_inline_flags: [u8],
+    imported_flags: [u8],
+    no_clone_flags: [u8],
+    caller_is_recursive: [u8],
+    approved_edges: Map<u64, u8>,
+    is_closed_world: bool,
+    verify_each: bool,
+) -> Result<(OptStats, u64), str> {
     let stats = opt_stats_new()
     stats.funcs_total = m.funcs.len()
+    if verify_each {
+        verify_module_pass_invariants(m, "thinlto:input")?
+    }
     if level == 0 {
         strip_module_lto_call_flags(mut m)
-        return (stats, 0)
+        return .Ok((stats, 0))
     }
 
     // Phase 1: Call-slot forwarding + Entry-alloca SROA + mem2reg (skipping pre-optimized functions from Phase 1.5)
@@ -215,17 +339,41 @@ pub fn optimize_module_thin_lto(
         }
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
         let cs_changed = run_call_slot_opt(m, mut f, mut stats)
+        if verify_each {
+            if maybe_verify_pass(f, true, "thinlto:phase1:call_slot_opt") is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
+        }
         let promoted = run_mem2reg_and_sroa(mut f, mut stats)
+        if verify_each {
+            if maybe_verify_pass(f, true, "thinlto:phase1:mem2reg_and_sroa") is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
+        }
         if !f.is_cold && (promoted || cs_changed || level >= 2) {
             let _ = run_cfg_cleanup(mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "thinlto:phase1:cfg_cleanup") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
             let _ = run_dce(m, mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "thinlto:phase1:dce") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
         }
         m.funcs[fi] = f
     }
 
     // Phase 2: Binding hint-guided intra-module + cross-shard ThinLTO inlining
     let cross_inlines: u64 = if level >= 2 {
-        inline_module_with_hints(
+        let ci = inline_module_with_hints(
             mut m,
             mut stats,
             move_inline_flags,
@@ -234,6 +382,10 @@ pub fn optimize_module_thin_lto(
             caller_is_recursive,
             approved_edges,
         )
+        if verify_each {
+            verify_module_pass_invariants(m, "thinlto:phase2:inline_module_with_hints")?
+        }
+        ci
     } else {
         strip_module_lto_call_flags(mut m)
         0
@@ -254,34 +406,50 @@ pub fn optimize_module_thin_lto(
             if !m.funcs[fi].slots.is_empty() {
                 let f = std.mem.replace(mut m.funcs[fi], func_new(""))
                 let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
+                if verify_each {
+                    if maybe_verify_pass(f, true, "thinlto:cold_dead_slot_cleanup") is .Err(e) {
+                        m.funcs[fi] = f
+                        return .Err(e)
+                    }
+                }
                 m.funcs[fi] = f
             }
             continue
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        run_final_func_opt(m, mut f, level, mut stats)
+        let r = run_final_func_opt(m, mut f, level, mut stats, verify_each)
         m.funcs[fi] = f
+        r?
     }
 
-    (stats, cross_inlines)
+    .Ok((stats, cross_inlines))
 }
 
 /// Optimize a single function `f` in the context of module `m`.
 pub fn optimize_func(m: Module, mut f: Func, level: u8) {
+    let _ = optimize_func_checked(m, mut f, level, false)
+}
+
+/// Optimize a single function `f` in the context of module `m`, verifying every pass when `verify_each == true`.
+pub fn optimize_func_checked(m: Module, mut f: Func, level: u8, verify_each: bool) -> Result<(), str> {
     let stats = opt_stats_new()
+    maybe_verify_pass(f, verify_each, "input")?
     if level == 0 {
-        return
+        return .Ok(())
     }
     let _ = run_call_slot_opt(m, mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "call_slot_opt")?
     let _ = run_mem2reg_and_sroa(mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "mem2reg_and_sroa")?
     if f.is_cold {
         if !f.slots.is_empty() {
             let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
+            maybe_verify_pass(f, verify_each, "cold_dead_slot_cleanup")?
         }
-        return
+        return .Ok(())
     }
-    run_final_func_opt(m, mut f, level, mut stats)
+    run_final_func_opt(m, mut f, level, mut stats, verify_each)
 }
 
 // ============================================================================
@@ -6766,9 +6934,9 @@ priv fn inline_call_site(mut caller: Func, call_id: u32, callee: Func) -> bool {
 // Phase 3: Fused Click-Cooper Middle-End Super-Pass
 // ============================================================================
 
-priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptStats) -> bool {
+priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptStats, verify_each: bool) -> Result<bool, str> {
     if f.blocks.is_empty() || f.ops.is_empty() {
-        return false
+        return .Ok(false)
     }
     let last_changed = false
     for _round in 0..max_rounds {
@@ -6776,39 +6944,49 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         if run_sccp(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:sccp")?
         if run_tls_cse(mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:tls_cse")?
         if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
         if run_known_bits_bounds(mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:known_bits_bounds")?
         if run_jump_threading(mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:jump_threading")?
         if run_local_copy_forward(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:local_copy_forward")?
         if run_call_slot_opt(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:call_slot_opt")?
         if run_range_check_fold(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:range_check_fold")?
         if run_dce(m, mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:dce")?
         if run_cfg_cleanup(mut f, mut stats) {
             changed = true
         }
+        maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
         last_changed = changed
         if !changed {
             break
         }
     }
-    last_changed
+    .Ok(last_changed)
 }
 
 /// Fail-closed allowlist: returns true iff `op` (and its `ArchIntr` if `Op.Intr`) is guaranteed
@@ -13005,9 +13183,9 @@ priv fn discover_natural_loops(f: Func, cfg: CfgInfo) -> Vec<NaturalLoop> {
     loops
 }
 
-priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats: OptStats) -> bool {
+priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats: OptStats, verify_each: bool) -> Result<bool, str> {
     if !f.has_loops || f.is_cold || f.blocks.is_empty() {
-        return false
+        return .Ok(false)
     }
 
     let cfg = build_cfg(f)
@@ -13018,7 +13196,7 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
         for bi in 0..f.blocks.len() {
             f.blocks[bi].loop_depth = 0
         }
-        return false
+        return .Ok(false)
     }
 
     // Refresh accurate loop_hdr and loop_depth metadata
@@ -13038,6 +13216,7 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
 
     // 4A. Region & Same-Base Constant-Offset Aware LICM (hoists invariant base/limit/len/buf first!)
     let (licm_ch, licm_hoisted_load) = run_licm(m, mut f, mut stats)
+    maybe_verify_pass(f, verify_each, "loops:licm")?
     if licm_ch {
         any_changed = true
         // Only run post-LICM GVN + KnownBits + CFG cleanup when LICM actually hoisted a Load
@@ -13045,9 +13224,12 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
         // avoiding redundant full-function passes on giant 30k-inst functions where only a Const hoisted.
         if licm_hoisted_load || f.ops.len() <= 8000 {
             let gvn_ch = run_dom_gvn_peephole_forward(m, mut f, mut stats)
+            maybe_verify_pass(f, verify_each, "loops:post_licm_gvn")?
             let kb_ch = run_known_bits_bounds(mut f, mut stats)
+            maybe_verify_pass(f, verify_each, "loops:post_licm_known_bits")?
             if gvn_ch || kb_ch {
                 let _ = run_cfg_cleanup(mut f, mut stats)
+                maybe_verify_pass(f, verify_each, "loops:post_licm_cfg_cleanup")?
             }
         }
     }
@@ -13055,41 +13237,51 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
     // 4B. Repeated-byte memset loop-idiom recognition (BEFORE loop rotation & unrolling!)
     if run_memset_idiom(mut f, mut stats) {
         any_changed = true
+        maybe_verify_pass(f, verify_each, "loops:memset_idiom")?
         let _ = run_cfg_cleanup(mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "loops:post_memset_cfg_cleanup")?
         let _ = run_local_copy_forward(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "loops:post_memset_copy_forward")?
         func_recompute_has_loops(mut f)
         if !f.has_loops {
-            return any_changed
+            return .Ok(any_changed)
         }
     }
 
     // 4C. Loop-Carried Store-to-Load Forwarding (promotes loop-carried struct field loads like s->pos to Phis!)
     if run_loop_store_load_forward(m, mut f, mut stats) {
         any_changed = true
+        maybe_verify_pass(f, verify_each, "loops:loop_store_load_forward")?
         let _ = run_licm(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "loops:post_lslf_licm")?
     }
 
     // 4D. Guarded While-Loop Rotation for body-only invariant loads (e.g. s->buf in scan_string)
     if run_loop_rotate_for_licm(m, mut f, mut stats) {
         any_changed = true
+        maybe_verify_pass(f, verify_each, "loops:loop_rotate_for_licm")?
         let _ = run_licm(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "loops:post_rotate_licm")?
     }
 
     // 4E. Small Counted-Loop Full Unrolling + Sound 2x f64 NEON Vectorization + 4x Runtime-Count Unrolling (level >= 3)
     if allow_unroll {
         if run_small_loop_unroll(mut f, mut stats) {
             any_changed = true
+            maybe_verify_pass(f, verify_each, "loops:small_loop_unroll")?
         }
         let vec_hdrs: Vec<u32> = []
         if run_vectorize_f64_2x(mut f, mut stats, mut vec_hdrs) {
             any_changed = true
+            maybe_verify_pass(f, verify_each, "loops:vectorize_f64_2x")?
         }
         if run_runtime_unroll_4x(mut f, mut stats, vec_hdrs) {
             any_changed = true
+            maybe_verify_pass(f, verify_each, "loops:runtime_unroll_4x")?
         }
     }
 
-    any_changed
+    .Ok(any_changed)
 }
 
 @derive(Copy, Eq)
@@ -17956,13 +18148,23 @@ priv fn unroll_runtime_4x_loop(mut f: Func, hdr: u32, body: u32, pre: u32, is_tw
 // ============================================================================
 
 /// Verifies structural invariants (`func_verify_detail`), plus strict SSA dominance,
-/// Phi placement at top of blocks, and Phi incoming predecessor matching!
+/// no live instruction referencing an `INST_DEAD` operand (including `Phi` incoming values),
+/// Phi placement at top of blocks, and all 4 strict Phi invariants:
+///   1. Every reachable CFG predecessor of a reachable Phi block has an incoming entry,
+///   2. No duplicate incoming predecessor on a Phi,
+///   3. Every incoming block is an actual CFG predecessor of the Phi's block,
+///   4. Every incoming value's `Ty` matches the Phi's `Ty`.
 pub fn func_verify_ssa(f: Func) -> str {
     let base = func_verify_detail(f)
     if !base.is_empty() {
         return base
     }
     let cfg = build_cfg(f)
+    let nb = f.blocks.len()
+    let is_reach_pred_stamp = Vec.filled<u32>(nb, 0)
+    let seen_phi_pred_stamp = Vec.filled<u32>(nb, 0)
+    let blk_stamp: u32 = 0
+    let phi_stamp: u32 = 0
     let uses_buf: Vec<u32> = []
     for ri in 0..cfg.rpo.len() {
         let b = cfg.rpo[ri]
@@ -17971,23 +18173,86 @@ pub fn func_verify_ssa(f: Func) -> str {
         let start = blk.inst_start.to_u64()
         let end = start + blk.inst_len.to_u64()
         let seen_non_phi = false
+        let reach_preds_marked = false
+        let reach_pred_cnt: u64 = 0
         for idx in start..end {
             let op = f.ops[idx]
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                if op != Op.Phi && op != Op.Param {
+                    seen_non_phi = true
+                }
+                continue
+            }
             if op == Op.Phi {
+                if b == 0 {
+                    return "inst ${idx} phi is illegal in entry block 0"
+                }
                 if seen_non_phi {
                     return "inst ${idx} phi after non-phi in block ${bi}"
                 }
+                if !reach_preds_marked {
+                    blk_stamp += 1
+                    let p0 = cfg.pred_off[bi].to_u64()
+                    let p1 = cfg.pred_off[bi + 1].to_u64()
+                    reach_pred_cnt = p1 - p0
+                    for pi in p0..p1 {
+                        is_reach_pred_stamp[cfg.pred_flat[pi].to_u64()] = blk_stamp
+                    }
+                    reach_preds_marked = true
+                }
+                phi_stamp += 1
+                let pty = f.tys[idx]
                 let np = f.arg0[idx].to_u64()
                 let ax = f.aux[idx].to_u64()
+                let matched_reach: u64 = 0
                 for k in 0..np {
                     let pb = f.aux_pool[ax + k * 2]
                     let pv = f.aux_pool[ax + k * 2 + 1]
-                    if cfg.rpo_num[pb.to_u64()] != INVALID_ID {
-                        let def_blk = f.inst_block[pv.to_u64()]
+                    let pbu = pb.to_u64()
+                    let pvu = pv.to_u64()
+                    // Reject live Phi referencing an INST_DEAD incoming value
+                    if (f.flags[pvu] & INST_DEAD) != 0 {
+                        return "live phi ${idx} in bb${bi} uses INST_DEAD operand %v${pv}"
+                    }
+                    // 2. Reject duplicate incoming predecessor
+                    if seen_phi_pred_stamp[pbu] == phi_stamp {
+                        return "phi ${idx} in bb${bi} has duplicate incoming predecessor bb${pb}"
+                    }
+                    seen_phi_pred_stamp[pbu] = phi_stamp
+                    // 4. Reject incoming value Ty != Phi Ty
+                    let vty = f.tys[pvu]
+                    if vty != pty {
+                        return "phi ${idx} in bb${bi} incoming %v${pv} from bb${pb} has type ${ty_name(vty)} != phi type ${ty_name(pty)}"
+                    }
+                    if cfg.rpo_num[pbu] != INVALID_ID {
+                        // 3a. Reachable incoming block MUST be an actual reachable CFG predecessor of b
+                        if is_reach_pred_stamp[pbu] != blk_stamp {
+                            return "phi ${idx} in bb${bi} has incoming block bb${pb} which is not a CFG predecessor of bb${bi}"
+                        }
+                        matched_reach += 1
+                        let def_blk = f.inst_block[pvu]
                         if !cfg_dominates(cfg, def_blk, pb) {
                             return "phi ${idx} in bb${bi} uses %v${pv} from bb${def_blk} which does not dominate pred bb${pb}"
                         }
+                    } else {
+                        // 3b. Unreachable incoming block must still have an actual CFG edge pb -> b
+                        let s0 = cfg.succ_off[pbu].to_u64()
+                        let s1 = cfg.succ_off[pbu + 1].to_u64()
+                        let has_edge = for si in s0..s1 {
+                            if cfg.succ_flat[si] == b {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !has_edge {
+                            return "phi ${idx} in bb${bi} has unreachable incoming block bb${pb} which is not a CFG predecessor of bb${bi}"
+                        }
                     }
+                }
+                // 1. Every reachable CFG predecessor of b MUST have an incoming entry
+                if matched_reach != reach_pred_cnt {
+                    return "phi ${idx} in bb${bi} missing incoming predecessor (matched ${matched_reach} of ${reach_pred_cnt} reachable preds)"
                 }
             } else {
                 if op != Op.Param {
@@ -18009,6 +18274,9 @@ pub fn func_verify_ssa(f: Func) -> str {
                 opt_collect_inst_uses(f, idx, mut uses_buf)
                 for k in 0..uses_buf.len() {
                     let u = uses_buf[k].to_u64()
+                    if (f.flags[u] & INST_DEAD) != 0 {
+                        return "live inst ${idx} in bb${bi} uses INST_DEAD operand %v${u}"
+                    }
                     let def_blk = f.inst_block[u]
                     if def_blk == b {
                         if u >= idx {
@@ -18019,6 +18287,142 @@ pub fn func_verify_ssa(f: Func) -> str {
                     }
                 }
             }
+        }
+    }
+    ""
+}
+
+/// Full `--verify-each` checker: validates non-empty blocks, runs `func_verify_ssa`
+/// (which includes `func_verify_detail` and live-uses-`INST_DEAD` checks),
+/// verifies cached `Block.succ0`/`Block.succ1` and live terminators on all blocks,
+/// rejects edges targeting entry block 0, and cross-checks `build_cfg` succ/pred CSR tables
+/// against independently derived terminator edges.
+pub fn func_verify_pass_invariants(f: Func) -> str {
+    let nb = f.blocks.len()
+    // 0. Check non-empty blocks BEFORE calling func_verify_ssa / build_cfg.
+    for bi in 0..nb {
+        if f.blocks[bi].inst_len == 0 {
+            return "block ${bi} is empty"
+        }
+    }
+    let ssa = func_verify_ssa(f)
+    if !ssa.is_empty() {
+        return ssa
+    }
+    let cfg = build_cfg(f)
+    // 1. Verify every block ends with a live terminator and cached Block.succ0 / Block.succ1 match.
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let term = (b.inst_start + b.inst_len - 1).to_u64()
+        if (f.flags[term] & INST_DEAD) != 0 {
+            return "block ${bi} terminator %v${term} is marked INST_DEAD"
+        }
+        let top = f.ops[term]
+        match top {
+            Op.Br => {
+                if b.succ0 != f.arg0[term] || b.succ1 != INVALID_ID {
+                    return "block ${bi} cached succ0/succ1 (${b.succ0}, ${b.succ1}) disagrees with br bb${f.arg0[term]}"
+                }
+            }
+            Op.CondBr => {
+                if b.succ0 != f.arg1[term] || b.succ1 != f.aux[term] {
+                    return "block ${bi} cached succ0/succ1 (${b.succ0}, ${b.succ1}) disagrees with cond_br (${f.arg1[term]}, ${f.aux[term]})"
+                }
+            }
+            Op.Switch => {
+                if b.succ0 != f.arg1[term] || b.succ1 != INVALID_ID {
+                    return "block ${bi} cached succ0/succ1 (${b.succ0}, ${b.succ1}) disagrees with switch default bb${f.arg1[term]}"
+                }
+            }
+            Op.Ret | Op.Unreachable => {
+                if b.succ0 != INVALID_ID || b.succ1 != INVALID_ID {
+                    return "block ${bi} cached succ0/succ1 (${b.succ0}, ${b.succ1}) non-empty on ${op_name(top)}"
+                }
+            }
+            _ => {
+                return "block ${bi} ends with non-terminator opcode ${op_name(top)}"
+            }
+        }
+    }
+    // 2. Independently derive terminator successors/predecessors across reachable blocks,
+    // verify exact agreement with build_cfg succ/pred CSR tables (including duplicate rejection),
+    // and reject any edge targeting entry block 0.
+    let term_pred_cnt = Vec.filled<u32>(nb, 0)
+    let term_succ_mark = Vec.filled<u32>(nb, 0)
+    let term_stamp: u32 = 0
+    for ri in 0..cfg.rpo.len() {
+        let b = cfg.rpo[ri]
+        let bi = b.to_u64()
+        let blk = f.blocks[bi]
+        let term = (blk.inst_start + blk.inst_len - 1).to_u64()
+        term_stamp += 1
+        let term_succ_cnt: u64 = 0
+        match f.ops[term] {
+            Op.Br => {
+                let d = f.arg0[term].to_u64()
+                if d < nb && term_succ_mark[d] != term_stamp {
+                    term_succ_mark[d] = term_stamp
+                    term_pred_cnt[d] += 1
+                    term_succ_cnt += 1
+                }
+            }
+            Op.CondBr => {
+                let d0 = f.arg1[term].to_u64()
+                let d1 = f.aux[term].to_u64()
+                if d0 < nb && term_succ_mark[d0] != term_stamp {
+                    term_succ_mark[d0] = term_stamp
+                    term_pred_cnt[d0] += 1
+                    term_succ_cnt += 1
+                }
+                if d1 < nb && term_succ_mark[d1] != term_stamp {
+                    term_succ_mark[d1] = term_stamp
+                    term_pred_cnt[d1] += 1
+                    term_succ_cnt += 1
+                }
+            }
+            Op.Switch => {
+                let def_d = f.arg1[term].to_u64()
+                if def_d < nb && term_succ_mark[def_d] != term_stamp {
+                    term_succ_mark[def_d] = term_stamp
+                    term_pred_cnt[def_d] += 1
+                    term_succ_cnt += 1
+                }
+                let sw_ax = f.aux[term].to_u64()
+                let ncases = f.aux_pool[sw_ax].to_u64()
+                for k in 0..ncases {
+                    let cd = f.aux_pool[sw_ax + 1 + k * 2 + 1].to_u64()
+                    if cd < nb && term_succ_mark[cd] != term_stamp {
+                        term_succ_mark[cd] = term_stamp
+                        term_pred_cnt[cd] += 1
+                        term_succ_cnt += 1
+                    }
+                }
+            }
+            Op.Ret | Op.Unreachable => {}
+            _ => {
+                return "block ${bi} ends with non-terminator opcode ${op_name(f.ops[term])}"
+            }
+        }
+        let s0 = cfg.succ_off[bi].to_u64()
+        let s1 = cfg.succ_off[bi + 1].to_u64()
+        if (s1 - s0) != term_succ_cnt {
+            return "block ${bi} CFG succ count mismatch (cfg=${s1 - s0} vs terminator=${term_succ_cnt})"
+        }
+        for si in s0..s1 {
+            let sd = cfg.succ_flat[si].to_u64()
+            if sd >= nb || term_succ_mark[sd] != term_stamp {
+                return "block ${bi} CFG succ bb${sd} not in block terminator (or duplicate)"
+            }
+            term_succ_mark[sd] = 0
+        }
+    }
+    if nb > 0 && term_pred_cnt[0] != 0 {
+        return "entry block 0 has ${term_pred_cnt[0]} incoming CFG edge(s)"
+    }
+    for bi in 0..nb {
+        let pcnt = cfg.pred_off[bi + 1] - cfg.pred_off[bi]
+        if pcnt != term_pred_cnt[bi] {
+            return "block ${bi} CFG pred count mismatch (${pcnt} vs terminator ${term_pred_cnt[bi]})"
         }
     }
     ""
