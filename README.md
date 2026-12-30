@@ -114,9 +114,6 @@ Oxozone stands directly on the shoulders of these papers and systems:
   - Mircea Trofin et al., *"MLGO: a Machine Learning Guided Compiler Optimizations Framework"*, 2021 — [arXiv:2101.04808](https://arxiv.org/abs/2101.04808)
 - **SMT Translation Validation**
   - Nuno P. Lopes, Juneyoung Lee, Chung-Kil Hur, Zhengyang Liu, & John Regehr, *"Alive2: Bounded Translation Validation for LLVM"*, PLDI 2021 — [doi:10.1145/3453483.3454030](https://doi.org/10.1145/3453483.3454030)
-- **Ecosystem Context**
-  - [Blood (`anomalyco/blood`)](https://github.com/anomalyco/blood) — North Star #1 frontend & implementation language
-  - [FTLC (`rysana-os/ftlc`)](https://github.com/rysana-os/ftlc) — Whole-program fast C/C++ compiler that helped spark the initial exploration
 
 ---
 
