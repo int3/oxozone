@@ -738,6 +738,20 @@ priv fn lto_tarjan_scc(
     (scc_id, sccs, in_rec)
 }
 
+@overflow(wrap)
+priv fn lto_splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31)
+}
+
+priv fn lto_inline_fuzz_hash(seed: u64, caller_gid: u64, callee_gid: u64, inst_idx: u64) -> u64 {
+    let h = lto_splitmix64(seed ^ caller_gid)
+    h = lto_splitmix64(h ^ callee_gid)
+    lto_splitmix64(h ^ inst_idx)
+}
+
 /// Returns true if any `Op.Ret` is reachable from block 0 without passing through
 /// a known `noreturn` call or `ArchIntr.Trap`.
 priv fn lto_func_can_return(
@@ -3485,6 +3499,7 @@ priv fn lto_thin_compile_to_units(
         }
 
         // 6b. Wave J1-2 Tiered CloneInline + Exact Per-Callsite `loop_depth` + Per-Callsite Stamping!
+        // Wave K2.2b: Optional seeded legality fuzz hook (`--inline-fuzz-seed <N>`, default 0 = disabled).
         let pct_budget = (total_live_eff_ops * 8) / 100
         let clone_budget: u64 = if pct_budget > 2000 { pct_budget } else { 2000 }
         let clone_used: u64 = 0
@@ -3541,6 +3556,9 @@ priv fn lto_thin_compile_to_units(
                 if pinfo.scc_id == cinfo.scc_id {
                     continue
                 }
+                if pinfo.in_recursive_scc && cinfo.alloca_bytes > 256 {
+                    continue
+                }
                 let c_cost = cinfo.cost
                 let c_sz = c_cost.eff_ops.to_u64()
                 let site_always = (pf.flags[idx] & INST_CALL_ALWAYSINLINE) != 0
@@ -3554,25 +3572,29 @@ priv fn lto_thin_compile_to_units(
                 let is_med_always = eff_always && c_sz > 100 && c_sz <= 260 && cinfo.direct_call_sites <= 16
                     && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_sz <= 160)
                 let is_sret_med_always = is_med_always && c_cost.has_sret
+                let blocked_cold = false
                 // G3a + Wave J1-2: NEVER inline into cold blocks unless callee is <= 6 pure 0-call leaf,
                 // OR caller is a cold tiny wrapper (`<= 48` eff_ops) calling Tier 0 `alwaysinline`!
                 if site_cold && !(c_sz <= 6 && c_cost.is_pure_leaf) && !is_cold_tiny_always {
-                    continue
+                    if copts.inline_fuzz_seed == 0 {
+                        continue
+                    }
+                    blocked_cold = true
                 }
                 // Wave I3 + J1-2: Do not waste ThinLTO clone budget cloning medium/large heuristic callees into
                 // ML-predicted cold blocks, while keeping unconditional Tier 0 & low-fanout alwaysinline immune.
-                if copts.ml_branch && !(c_sz <= 24 && c_cost.is_pure_leaf) && !is_tier0_always && !is_cold_tiny_always && !is_low_fanout_always {
+                if !blocked_cold && copts.ml_branch && !(c_sz <= 24 && c_cost.is_pure_leaf) && !is_tier0_always && !is_cold_tiny_always && !is_low_fanout_always {
                     if !fn_ml_cold_done[caller_gid] {
                         fn_ml_cold_done[caller_gid] = true
                         fn_ml_cold_blks[caller_gid] = ml_compute_cold_blocks(dst_m, pf, caller_cold_blks.view_of())
                     }
                     let caller_ml_cold_blks = fn_ml_cold_blks[caller_gid]
                     if blk_i < caller_ml_cold_blks.len() && caller_ml_cold_blks[blk_i] {
-                        continue
+                        if copts.inline_fuzz_seed == 0 {
+                            continue
+                        }
+                        blocked_cold = true
                     }
-                }
-                if pinfo.in_recursive_scc && cinfo.alloca_bytes > 256 {
-                    continue
                 }
 
                 let cf_has_loops = modules[cinfo.uid.to_u64()].funcs[cinfo.fi.to_u64()].has_loops
@@ -3587,11 +3609,21 @@ priv fn lto_thin_compile_to_units(
 
                 let site_ld: u16 = 0
                 let in_loop = false
-                let tier: u8 = if caller_cold_tiny {
-                    if is_cold_tiny_always { 0 } else { 255 }
+                let is_free_tier = false
+                let tier: u8 = if blocked_cold {
+                    255
+                } else if caller_cold_tiny {
+                    if is_cold_tiny_always {
+                        is_free_tier = true
+                        0
+                    } else {
+                        255
+                    }
                 } else if is_tier0_always {
+                    is_free_tier = true
                     0
                 } else if is_tier1_leaf || is_tier1_tiny_wrap {
+                    is_free_tier = true
                     1
                 } else if caller_is_huge && !is_sret_med_always && !is_huge_loop_always && !is_huge_loop_tiny_hint {
                     255
@@ -3648,12 +3680,30 @@ priv fn lto_thin_compile_to_units(
                         255
                     }
                 }
+                let sc: i64 = 0
+                if copts.inline_fuzz_seed != 0 && !(is_tier0_always || is_cold_tiny_always) {
+                    let fh = lto_inline_fuzz_hash(copts.inline_fuzz_seed, caller_gid, ci, idx)
+                    if (fh & 3u64) == 0 {
+                        if tier != 255 {
+                            tier = 255
+                        } else if !caller_cold_tiny && c_sz <= 300 {
+                            tier = 2
+                        }
+                    }
+                    if tier != 255 && !is_free_tier {
+                        // Deterministic pseudo-random priority within charged tiers so flipped-in
+                        // candidates exercise freed budget slots while obeying every legality guard.
+                        sc = ((fh >> 2) & 0x3fff_ffffu64).to_i64()
+                    }
+                }
                 if tier == 255 {
                     continue
                 }
-                let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(pf, idx, c_cost.const_param_branch_mask)
-                let has_const_arg = const_arg_cnt >= 1
-                let sc = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, eff_always, is_hint)
+                if copts.inline_fuzz_seed == 0 || is_free_tier {
+                    let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(pf, idx, c_cost.const_param_branch_mask)
+                    let has_const_arg = const_arg_cnt >= 1
+                    sc = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, eff_always, is_hint)
+                }
                 cand_edges.push(LtoCallEdge {
                     caller_gfn: caller_gid.to_u32(),
                     callee_gfn: c_gfn,
@@ -5718,6 +5768,10 @@ pub fn lto_thin_batch_run(
         std.sys.Stdio.eprintln("oxozone: --layout-seed requires a --direct-exe closed-executable link")
         return 1
     }
+    if cfg.inline_fuzz_seed != 0 && cfg.opt_level < 2 {
+        std.sys.Stdio.eprintln("oxozone: --inline-fuzz-seed requires --lto=thin with -O2/-O3")
+        return 1
+    }
 
     let t_p0 = std.perf.now_ns()
     let modules = lto_parse_all_modules(ll_paths, workers) catch {
@@ -5730,7 +5784,7 @@ pub fn lto_thin_batch_run(
 
     let merged_bytes: Vec<u8> = []
     let stats = lto_stats_new()
-    let copts = CompileOpts { verify_alloc: cfg.verify_alloc, stress_regs: cfg.stress_regs, ml_branch: cfg.ml_branch, verify_each: cfg.verify_each }
+    let copts = CompileOpts { verify_alloc: cfg.verify_alloc, stress_regs: cfg.stress_regs, ml_branch: cfg.ml_branch, verify_each: cfg.verify_each, inline_fuzz_seed: cfg.inline_fuzz_seed }
     let inst_dir = cfg.instrument_branches_path.clone()
 
     if try_direct_exe {

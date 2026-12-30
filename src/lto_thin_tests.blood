@@ -3380,3 +3380,407 @@ test "lto_thin_wave_k1_3_huge_caller_loop_depth_ordering" {
         assert ltot_exec_exit_code(exe) == 42
     }
 }
+
+@overflow(wrap)
+priv fn ltot_sim_chain(k: u64, steps: u64, x: u64) -> u64 {
+    let acc = x + 3
+    for s in 0..steps {
+        let imm = (k + s) % 7 + 1
+        if (s & 1) == 0 {
+            acc = acc + imm
+        } else {
+            acc = acc ^ imm
+        }
+    }
+    acc
+}
+
+priv fn ltot_hash_exit(v: u64) -> u8 {
+    (((v ^ (v >> 7) ^ (v >> 14)) & 127) | 1).to_u8()
+}
+
+@target(os: "macos")
+test "lto_inline_fuzz_seed_plan_gate_soundness" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("oxo_lto_fuzz_seed_") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let paths: Vec<str> = ["s0.ll", "s1.ll"]
+        let empty_emit: Vec<str> = []
+
+        // --------------------------------------------------------------------
+        // Part 1: Flip-out, determinism, worker-count independence, & observable parity
+        // --------------------------------------------------------------------
+        let sb0 = std.bytes.Bytes.new()
+        sb0.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n\n")
+        for k in 0..8u64 {
+            sb0.push_str("declare hidden i64 @elig_${k}(i64)\n")
+        }
+        sb0.push_str("declare hidden i64 @forbid_noinl(i64)\n")
+        sb0.push_str("declare hidden i64 @forbid_cold(i64)\n")
+        sb0.push_str("declare i64 @forbid_weak(i64)\n")
+        sb0.push_str("declare hidden i64 @keep_multi(i64)\n\n")
+        sb0.push_str("define i32 @main() {\nentry:\n")
+        let prev = "11"
+        for k in 0..8u64 {
+            sb0.push_str("  %r${k} = call i64 @elig_${k}(i64 ${prev})\n")
+            prev = "%r${k}"
+        }
+        sb0.push_str("  %km = call i64 @keep_multi(i64 ${prev})\n")
+        sb0.push_str("  %a = call i64 @forbid_noinl(i64 %km)\n")
+        sb0.push_str("  %b = call i64 @forbid_cold(i64 %a)\n")
+        sb0.push_str("  %c = call i64 @forbid_weak(i64 %b)\n")
+        // Observable hash of `%c` so any wrong value / remap / clobbered register changes exit code.
+        sb0.push_str("  %s1 = lshr i64 %c, 7\n")
+        sb0.push_str("  %s2 = lshr i64 %c, 14\n")
+        sb0.push_str("  %x1 = xor i64 %c, %s1\n")
+        sb0.push_str("  %x2 = xor i64 %x1, %s2\n")
+        sb0.push_str("  %m1 = and i64 %x2, 127\n")
+        sb0.push_str("  %ans = or i64 %m1, 1\n")
+        sb0.push_str("  %r32 = trunc i64 %ans to i32\n")
+        sb0.push_str("  ret i32 %r32\n}\n")
+        let ir0 = sb0.to_str() catch {
+            std.Malformed { .. } => { assert false; return }
+        }
+
+        let sb1 = std.bytes.Bytes.new()
+        sb1.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n\n")
+        sb1.push_str("define hidden i64 @forbid_noinl(i64 %x) noinline {\nentry:\n  %r = add i64 %x, 3\n  ret i64 %r\n}\n\n")
+        sb1.push_str("define hidden i64 @forbid_cold(i64 %x) cold {\nentry:\n  %r = add i64 %x, 5\n  ret i64 %r\n}\n\n")
+        sb1.push_str("define weak i64 @forbid_weak(i64 %x) {\nentry:\n  %r = add i64 %x, 7\n  ret i64 %r\n}\n\n")
+        for k in 0..8u64 {
+            sb1.push_str("define hidden i64 @elig_${k}(i64 %x) inlinehint {\nentry:\n")
+            sb1.push_str("  %c0 = call i64 @forbid_noinl(i64 %x)\n")
+            let p = "%c0"
+            for s in 0..28u64 {
+                let op_s = if (s & 1) == 0 { "add" } else { "xor" }
+                sb1.push_str("  %t${s} = ${op_s} i64 ${p}, ${(k + s) % 7 + 1}\n")
+                p = "%t${s}"
+            }
+            sb1.push_str("  ret i64 ${p}\n}\n\n")
+        }
+        sb1.push_str("define hidden i64 @keep_multi(i64 %x) noinline {\nentry:\n")
+        let mp = "%x"
+        for k in 0..8u64 {
+            sb1.push_str("  %m${k} = call i64 @elig_${k}(i64 ${mp})\n")
+            mp = "%m${k}"
+        }
+        sb1.push_str("  ret i64 ${mp}\n}\n")
+        let ir1 = sb1.to_str() catch {
+            std.Malformed { .. } => { assert false; return }
+        }
+
+        // Independently compute expected native exit code for Part 1.
+        let exp1: u64 = 11
+        for k in 0..8u64 {
+            exp1 = ltot_sim_chain(k, 28, exp1)
+        }
+        for k in 0..8u64 {
+            exp1 = ltot_sim_chain(k, 28, exp1)
+        }
+        exp1 = exp1 + 3 + 5 + 7
+        let exp1_exit = ltot_hash_exit(exp1)
+
+        // Seed 0 (default, ml_branch: true): deterministic bit-identical across runs.
+        let m0a: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let (b0a, st0a) = lto_thin_compile_modules_with_opts(
+            mut m0a, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+            CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: 0 },
+        ) catch { LtoError { .. } => { assert false; return } }
+        assert st0a.planned_clone_inlines > 0
+
+        let m0b: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let (b0b, _st0b) = lto_thin_compile_modules_with_opts(
+            mut m0b, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+            CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: 0 },
+        ) catch { LtoError { .. } => { assert false; return } }
+        assert ltot_bytes_equal(b0a.view_of(), b0b.view_of())
+
+        // Seed 1: bit-identical across worker counts (workers=2 vs workers=1).
+        let m1_w2: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let (b1_w2, st1_w2) = lto_thin_compile_modules_with_opts(
+            mut m1_w2, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+            CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: 1 },
+        ) catch { LtoError { .. } => { assert false; return } }
+
+        let m1_w1: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+        let (b1_w1, _st1_w1) = lto_thin_compile_modules_with_opts(
+            mut m1_w1, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 1, true,
+            CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: 1 },
+        ) catch { LtoError { .. } => { assert false; return } }
+        assert ltot_bytes_equal(b1_w2.view_of(), b1_w1.view_of())
+
+        // Verify flip-out (`planned_clone_inlines < st0a`) and native parity against independently computed `exp1_exit`.
+        let exe0 = ltot_link_obj_bytes(b0a.view_of(), td.path(), "fuzz_p1_s0")
+        assert ltot_exec_exit_code(exe0) == exp1_exit
+        let exe1 = ltot_link_obj_bytes(b1_w2.view_of(), td.path(), "fuzz_p1_s1")
+        assert ltot_exec_exit_code(exe1) == exp1_exit
+
+        let saw_flip_out = st1_w2.planned_clone_inlines < st0a.planned_clone_inlines
+        for seed in 2..=6u64 {
+            let ms: Vec<Module> = [ltot_parse_ir_or_fail(ir0), ltot_parse_ir_or_fail(ir1)]
+            let (bs, sts) = lto_thin_compile_modules_with_opts(
+                mut ms, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+                CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: seed },
+            ) catch { LtoError { .. } => { assert false; return } }
+            if sts.planned_clone_inlines < st0a.planned_clone_inlines {
+                saw_flip_out = true
+                let exes = ltot_link_obj_bytes(bs.view_of(), td.path(), "fuzz_p1_s${seed}")
+                assert ltot_exec_exit_code(exes) == exp1_exit
+                break
+            }
+        }
+        assert saw_flip_out
+
+        // --------------------------------------------------------------------
+        // Part 2: Flip-in (255 -> 2) proof covering cold-block & size-rejected candidates + ml_branch: true
+        // --------------------------------------------------------------------
+        let fi0 = std.bytes.Bytes.new()
+        fi0.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n\n")
+        for k in 0..4u64 {
+            fi0.push_str("declare hidden i64 @cold_cand_${k}(i64)\n")
+        }
+        for k in 0..4u64 {
+            fi0.push_str("declare hidden i64 @big_cand_${k}(i64)\n")
+        }
+        fi0.push_str("declare hidden i64 @forbid_noinl(i64)\n")
+        fi0.push_str("declare hidden i64 @forbid_cold(i64)\n")
+        fi0.push_str("declare hidden i64 @keep_flip_in(i64)\n\n")
+        fi0.push_str("define i32 @main() {\nentry:\n")
+        // Runtime-opaque branch into structurally cold block (calls `@forbid_cold`), actually taken at runtime (10 + 3 == 13)!
+        fi0.push_str("  %tag = call i64 @forbid_noinl(i64 10)\n")
+        fi0.push_str("  %is_cold = icmp eq i64 %tag, 13\n")
+        fi0.push_str("  br i1 %is_cold, label %cold_bb, label %alt_bb\n")
+        fi0.push_str("cold_bb:\n")
+        fi0.push_str("  %fc = call i64 @forbid_cold(i64 %tag)\n")
+        let cp = "%fc"
+        for k in 0..4u64 {
+            fi0.push_str("  %cc${k} = call i64 @cold_cand_${k}(i64 ${cp})\n")
+            cp = "%cc${k}"
+        }
+        fi0.push_str("  br label %merge\n")
+        fi0.push_str("alt_bb:\n")
+        fi0.push_str("  %alt = add i64 %tag, 1\n")
+        fi0.push_str("  br label %merge\n")
+        fi0.push_str("merge:\n")
+        fi0.push_str("  %mv = phi i64 [ ${cp}, %cold_bb ], [ %alt, %alt_bb ]\n")
+        let bp = "%mv"
+        for k in 0..4u64 {
+            fi0.push_str("  %bc${k} = call i64 @big_cand_${k}(i64 ${bp})\n")
+            bp = "%bc${k}"
+        }
+        fi0.push_str("  %kf = call i64 @keep_flip_in(i64 ${bp})\n")
+        fi0.push_str("  %s1 = lshr i64 %kf, 7\n")
+        fi0.push_str("  %s2 = lshr i64 %kf, 14\n")
+        fi0.push_str("  %x1 = xor i64 %kf, %s1\n")
+        fi0.push_str("  %x2 = xor i64 %x1, %s2\n")
+        fi0.push_str("  %m1 = and i64 %x2, 127\n")
+        fi0.push_str("  %ans = or i64 %m1, 1\n")
+        fi0.push_str("  %r32 = trunc i64 %ans to i32\n")
+        fi0.push_str("  ret i32 %r32\n}\n")
+        let flip_ir0 = fi0.to_str() catch {
+            std.Malformed { .. } => { assert false; return }
+        }
+
+        let fi1 = std.bytes.Bytes.new()
+        fi1.push_str("target triple = \"arm64-apple-macosx15.0.0\"\n\n")
+        fi1.push_str("define hidden i64 @forbid_noinl(i64 %x) noinline {\nentry:\n  %r = add i64 %x, 3\n  ret i64 %r\n}\n\n")
+        fi1.push_str("define hidden i64 @forbid_cold(i64 %x) cold {\nentry:\n  %r = add i64 %x, 5\n  ret i64 %r\n}\n\n")
+        // Cold-block candidates: 20 steps + 1 call (~22 ops), blocked ONLY by `site_cold` at seed 0.
+        for k in 0..4u64 {
+            fi1.push_str("define hidden i64 @cold_cand_${k}(i64 %x) {\nentry:\n")
+            fi1.push_str("  %c0 = call i64 @forbid_noinl(i64 %x)\n")
+            let p = "%c0"
+            for s in 0..20u64 {
+                let op_s = if (s & 1) == 0 { "add" } else { "xor" }
+                fi1.push_str("  %t${s} = ${op_s} i64 ${p}, ${(k + s) % 7 + 1}\n")
+                p = "%t${s}"
+            }
+            fi1.push_str("  ret i64 ${p}\n}\n\n")
+        }
+        // Size-rejected candidates: 125 steps + 1 call (~127 ops <= 300), non-inlinehint, rejected as tier 255 at seed 0.
+        for k in 0..4u64 {
+            fi1.push_str("define hidden i64 @big_cand_${k}(i64 %x) {\nentry:\n")
+            fi1.push_str("  %c0 = call i64 @forbid_noinl(i64 %x)\n")
+            let p = "%c0"
+            for s in 0..125u64 {
+                let op_s = if (s & 1) == 0 { "add" } else { "xor" }
+                fi1.push_str("  %t${s} = ${op_s} i64 ${p}, ${(k + 4 + s) % 7 + 1}\n")
+                p = "%t${s}"
+            }
+            fi1.push_str("  ret i64 ${p}\n}\n\n")
+        }
+        fi1.push_str("define hidden i64 @keep_flip_in(i64 %x) noinline {\nentry:\n")
+        let fp = "%x"
+        for k in 0..4u64 {
+            fi1.push_str("  %kc${k} = call i64 @cold_cand_${k}(i64 ${fp})\n")
+            fp = "%kc${k}"
+        }
+        for k in 0..4u64 {
+            fi1.push_str("  %kb${k} = call i64 @big_cand_${k}(i64 ${fp})\n")
+            fp = "%kb${k}"
+        }
+        fi1.push_str("  ret i64 ${fp}\n}\n")
+        let flip_ir1 = fi1.to_str() catch {
+            std.Malformed { .. } => { assert false; return }
+        }
+
+        // Independently compute expected native exit code for Part 2.
+        let exp2: u64 = 10 + 3 + 5 // forbid_noinl(10)=13 -> cold_bb -> forbid_cold(13)=18
+        for k in 0..4u64 {
+            exp2 = ltot_sim_chain(k, 20, exp2)
+        }
+        for k in 0..4u64 {
+            exp2 = ltot_sim_chain(k + 4, 125, exp2)
+        }
+        for k in 0..4u64 {
+            exp2 = ltot_sim_chain(k, 20, exp2)
+        }
+        for k in 0..4u64 {
+            exp2 = ltot_sim_chain(k + 4, 125, exp2)
+        }
+        let exp2_exit = ltot_hash_exit(exp2)
+
+        // Seed 0 (ml_branch: true): ALL 8 candidates MUST be rejected (`planned_clone_inlines == 0`).
+        let mf0: Vec<Module> = [ltot_parse_ir_or_fail(flip_ir0), ltot_parse_ir_or_fail(flip_ir1)]
+        let (bf0, stf0) = lto_thin_compile_modules_with_opts(
+            mut mf0, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+            CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: 0 },
+        ) catch { LtoError { .. } => { assert false; return } }
+        assert stf0.planned_clone_inlines == 0
+        let exef0 = ltot_link_obj_bytes(bf0.view_of(), td.path(), "fuzz_p2_s0")
+        assert ltot_exec_exit_code(exef0) == exp2_exit
+
+        // Sweep seeds 1..=8 (ml_branch: true): MUST flip in at least one rejected candidate (`planned_clone_inlines > 0`) and preserve exact runtime value!
+        let saw_flip_in = false
+        for seed in 1..=8u64 {
+            let mfs: Vec<Module> = [ltot_parse_ir_or_fail(flip_ir0), ltot_parse_ir_or_fail(flip_ir1)]
+            let (bfs, stfs) = lto_thin_compile_modules_with_opts(
+                mut mfs, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+                CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: seed },
+            ) catch { LtoError { .. } => { assert false; return } }
+            if stfs.planned_clone_inlines > stf0.planned_clone_inlines {
+                saw_flip_in = true
+                let exefs = ltot_link_obj_bytes(bfs.view_of(), td.path(), "fuzz_p2_s${seed}")
+                assert ltot_exec_exit_code(exefs) == exp2_exit
+                break
+            }
+        }
+        assert saw_flip_in
+
+        // --------------------------------------------------------------------
+        // Part 3: Strict legality-forbidden invariance across 16 seeds
+        // Every cross-shard call is forbidden (noinline, cold, weak, callsite noinline,
+        // vararg, and recursive-SCC calling >256B alloca) -> planned_clone_inlines MUST stay 0!
+        // --------------------------------------------------------------------
+        let leg_ir0 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+declare hidden i64 @forbid_noinl(i64)
+declare hidden i64 @forbid_cold(i64)
+declare i64 @forbid_weak(i64)
+declare hidden i64 @forbid_site_noinl(i64)
+declare hidden i64 @forbid_vararg(i64, ...)
+declare hidden i64 @forbid_big_alloca(i64)
+
+define hidden i64 @rec_caller(i64 %n, i64 %acc) noinline {
+entry:
+  %done = icmp sle i64 %n, 0
+  br i1 %done, label %ret_bb, label %step_bb
+step_bb:
+  %a1 = call i64 @forbid_big_alloca(i64 %acc)
+  %n1 = sub i64 %n, 1
+  %r = call i64 @rec_caller(i64 %n1, i64 %a1)
+  ret i64 %r
+ret_bb:
+  ret i64 %acc
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @forbid_noinl(i64 11)
+  %b = call i64 @forbid_cold(i64 %a)
+  %c = call i64 @forbid_weak(i64 %b)
+  %d = call i64 @forbid_site_noinl(i64 %c) noinline
+  %e = call i64 (i64, ...) @forbid_vararg(i64 %d, i64 9)
+  %f = call i64 @rec_caller(i64 2, i64 %e)
+  %s1 = lshr i64 %f, 7
+  %s2 = lshr i64 %f, 14
+  %x1 = xor i64 %f, %s1
+  %x2 = xor i64 %x1, %s2
+  %m1 = and i64 %x2, 127
+  %ans = or i64 %m1, 1
+  %r32 = trunc i64 %ans to i32
+  ret i32 %r32
+}
+"""
+        let leg_ir1 = """
+target triple = "arm64-apple-macosx15.0.0"
+
+define hidden i64 @forbid_noinl(i64 %x) noinline {
+entry:
+  %r = add i64 %x, 3
+  ret i64 %r
+}
+
+define hidden i64 @forbid_cold(i64 %x) cold {
+entry:
+  %r = add i64 %x, 5
+  ret i64 %r
+}
+
+define weak i64 @forbid_weak(i64 %x) {
+entry:
+  %r = add i64 %x, 7
+  ret i64 %r
+}
+
+define hidden i64 @forbid_site_noinl(i64 %x) {
+entry:
+  %r = add i64 %x, 11
+  ret i64 %r
+}
+
+define hidden i64 @forbid_vararg(i64 %x, ...) {
+entry:
+  %r = add i64 %x, 13
+  ret i64 %r
+}
+
+define hidden i64 @use_buf(ptr %p) noinline {
+entry:
+  %v = load i64, ptr %p, align 8
+  %r = add i64 %v, 17
+  ret i64 %r
+}
+
+define hidden i64 @forbid_big_alloca(i64 %x) {
+entry:
+  %buf = alloca [300 x i8], align 16
+  store i64 %x, ptr %buf, align 8
+  %r = call i64 @use_buf(ptr %buf)
+  ret i64 %r
+}
+"""
+        let exp3_exit = ltot_hash_exit(11 + 3 + 5 + 7 + 11 + 13 + 17 + 17)
+        for seed in 1..=16u64 {
+            let ml: Vec<Module> = [ltot_parse_ir_or_fail(leg_ir0), ltot_parse_ir_or_fail(leg_ir1)]
+            let (bl, stl) = lto_thin_compile_modules_with_opts(
+                mut ml, paths.view_of(), empty_emit.view_of(), .ClosedExecutable, 3, 2, true,
+                CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true, inline_fuzz_seed: seed },
+            ) catch { LtoError { .. } => { assert false; return } }
+            assert stl.planned_clone_inlines == 0
+            if seed == 1 || seed == 16 {
+                let exel = ltot_link_obj_bytes(bl.view_of(), td.path(), "fuzz_p3_s${seed}")
+                assert ltot_exec_exit_code(exel) == exp3_exit
+            }
+        }
+    }
+}
