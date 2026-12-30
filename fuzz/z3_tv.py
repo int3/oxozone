@@ -1366,6 +1366,7 @@ def encode_func_smt(
     is_before: bool,
     dyn_memset_bound: int = 16,
     partitioned_ext: bool = False,
+    noalias_params: Optional[Set[int]] = None,
 ) -> EncodedFunc:
     mem_sort = "(Array (_ BitVec 64) (_ BitVec 8))"
     mem_local_init = (
@@ -1804,6 +1805,45 @@ def encode_func_smt(
                     src_v = get_val(src_vid)
                     dst_slot = dst_vid in slot_derived
                     src_slot = src_vid in slot_derived
+                    if nbytes > 0:
+                        ov_cond = (
+                            f"(or (bvult (bvsub {dst_v} {src_v}) {bv_lit(nbytes, 64)}) "
+                            f"(bvult (bvsub {src_v} {dst_v}) {bv_lit(nbytes, 64)}))"
+                        )
+                        if sname == "memcpy":
+                            # LLVM memcpy allows dst == src (exact self-copy) but partial overlap is UB!
+                            # Modeling this on both BEFORE (precondition) and AFTER (target UB) ensures any
+                            # unsound memmove -> memcpy downgrade produces an immediate Z3 COUNTEREXAMPLE.
+                            partial_ov = f"(and (distinct {dst_v} {src_v}) {ov_cond})"
+                            ub_conds.append(f"(and {r_b} {partial_ov})")
+                        if is_before and noalias_params:
+                            # LLVM noalias write-disjointness precondition for distinct param/slot roots
+                            def _root_obj(v: int) -> Tuple[str, int]:
+                                cur = v
+                                for _ in range(32):
+                                    ci = func.inst_by_vid.get(cur)
+                                    if ci is None:
+                                        return ("other", cur)
+                                    if ci.op == "ptr_add" or (ci.op == "bitcast" and ci.ty == "ptr"):
+                                        cur = ci.args[0]
+                                        continue
+                                    if ci.op == "param" and ci.param_idx is not None:
+                                        return ("param", ci.param_idx)
+                                    if ci.op == "slot_addr" and ci.slot_id is not None:
+                                        return ("slot", ci.slot_id)
+                                    return ("other", cur)
+                                return ("other", cur)
+                            rd = _root_obj(dst_vid)
+                            rs = _root_obj(src_vid)
+                            na_disj = False
+                            if rd[0] == "param" and rd[1] in noalias_params:
+                                if (rs[0] == "param" and rs[1] != rd[1]) or rs[0] == "slot":
+                                    na_disj = True
+                            if rs[0] == "param" and rs[1] in noalias_params:
+                                if (rd[0] == "param" and rd[1] != rs[1]) or rd[0] == "slot":
+                                    na_disj = True
+                            if na_disj:
+                                pre_ext_ptr_conds.append(f"(=> {r_b} (not {ov_cond}))")
                     if is_before and nbytes > 0:
                         if not dst_slot and not escaped_slots:
                             end_a = f"(bvadd {dst_v} {bv_lit(nbytes - 1, 64)})"
@@ -2039,6 +2079,7 @@ def verify_function_pair(
     z3_path: str = "/opt/homebrew/bin/z3",
     timeout_sec: float = 5.0,
     unroll_k: int = 5,
+    noalias_params: Optional[Set[int]] = None,
 ) -> TvResult:
     t0 = time.perf_counter()
 
@@ -2123,10 +2164,12 @@ def verify_function_pair(
     enc_b = encode_func_smt(
         sb, "B", before, topo_b, preds_b, sd_b, esc_b, ext_st_b, uses_mem, param_vars, mem_ext_init_map,
         is_before=True, dyn_memset_bound=dyn_memset_bound, partitioned_ext=partitioned_ext,
+        noalias_params=noalias_params,
     )
     enc_a = encode_func_smt(
         sb, "A", after, topo_a, preds_a, sd_a, esc_a, ext_st_a, uses_mem, param_vars, mem_ext_init_map,
         is_before=False, dyn_memset_bound=dyn_memset_bound, partitioned_ext=partitioned_ext,
+        noalias_params=noalias_params,
     )
 
     # Preconditions: BEFORE has no UB, stays within loop unroll bound, returns, and external memory accesses don't collide with local slot arena
@@ -3519,6 +3562,86 @@ miss:
   ret i64 2222
 }
 """,
+    "k23d_zero_coalesce_mixed_and_disjoint_nz": """
+define void @k23d_zero_coalesce_mixed_and_disjoint_nz(ptr %p, i64 %v) {
+entry:
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  %p12 = getelementptr inbounds i8, ptr %p, i64 12
+  %p14 = getelementptr inbounds i8, ptr %p, i64 14
+  %p15 = getelementptr inbounds i8, ptr %p, i64 15
+  %p16 = getelementptr inbounds i8, ptr %p, i64 16
+  %p24 = getelementptr inbounds i8, ptr %p, i64 24
+  store i64 0, ptr %p, align 8
+  store i64 %v, ptr %p24, align 8
+  store i32 0, ptr %p8, align 4
+  store i8 0, ptr %p15, align 1
+  store i16 0, ptr %p12, align 2
+  store i8 0, ptr %p14, align 1
+  store i64 0, ptr %p16, align 8
+  ret void
+}
+""",
+    "k23d_zero_coalesce_neg_1b_gap_and_alias": """
+define void @k23d_zero_coalesce_neg_1b_gap_and_alias(ptr %p, ptr %q, i64 %v) {
+entry:
+  store i64 0, ptr %p, align 8
+  %p9 = getelementptr inbounds i8, ptr %p, i64 9
+  store i64 0, ptr %p9, align 1
+  store i64 %v, ptr %q, align 8
+  %p17 = getelementptr inbounds i8, ptr %p, i64 17
+  store i64 0, ptr %p17, align 1
+  ret void
+}
+""",
+    "k23d_disjoint_memmove_and_overlap": """
+define i64 @k23d_disjoint_memmove_and_overlap(ptr noalias %dst, ptr noalias %src, i64 %x) {
+entry:
+  %s0 = alloca [32 x i8], align 8
+  %s1 = alloca [32 x i8], align 8
+  store i64 %x, ptr %s0, align 8
+  %s0_8 = getelementptr inbounds i8, ptr %s0, i64 8
+  store i64 42, ptr %s0_8, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %s1, ptr %s0, i64 16, i1 false)
+  call void @llvm.memmove.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  %s1_4 = getelementptr inbounds i8, ptr %s1, i64 4
+  call void @llvm.memmove.p0.p0.i64(ptr %s1_4, ptr %s1, i64 12, i1 false)
+  %r = load i64, ptr %s1_4, align 4
+  ret i64 %r
+}
+""",
+    "k23d_partial_zero_memset_sroa": """
+define i64 @k23d_partial_zero_memset_sroa(i64 %a, i64 %b, i64 %c, i1 %z) {
+entry:
+  %s = alloca [24 x i8], align 8
+  %p8 = getelementptr inbounds i8, ptr %s, i64 8
+  %p16 = getelementptr inbounds i8, ptr %s, i64 16
+  store i64 %a, ptr %s, align 8
+  store i64 %b, ptr %p8, align 8
+  store i64 %c, ptr %p16, align 8
+  br i1 %z, label %do_z, label %join
+do_z:
+  call void @llvm.memset.p0.i64(ptr %p8, i8 0, i64 16, i1 false)
+  br label %join
+join:
+  %r0 = load i64, ptr %s, align 8
+  %r1 = load i64, ptr %p8, align 8
+  %r2 = load i64, ptr %p16, align 8
+  %t0 = xor i64 %r0, %r1
+  %t1 = add i64 %t0, %r2
+  ret i64 %t1
+}
+""",
+    "k23d_partial_zero_memset_overlap_neg": """
+define i64 @k23d_partial_zero_memset_overlap_neg(i64 %a) {
+entry:
+  %s = alloca [16 x i8], align 8
+  store i64 %a, ptr %s, align 8
+  %p4 = getelementptr inbounds i8, ptr %s, i64 4
+  call void @llvm.memset.p0.i64(ptr %p4, i8 0, i64 8, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+""",
 }
 
 
@@ -4061,6 +4184,53 @@ def inline_simple_calls_for_tv(func: FuncIR, mod_funcs: Dict[str, FuncIR], depth
     return inline_simple_calls_for_tv(out, mod_funcs, depth + 1)
 
 
+def parse_ll_noalias_params(ll_src: str) -> Dict[str, Set[int]]:
+    """Extract per-function 0-based `noalias` parameter indices from LLVM IR `define` headers."""
+    res: Dict[str, Set[int]] = {}
+    for m in re.finditer(r"^\s*define\b[^\n@]*@([A-Za-z0-9_.$-]+)\(", ll_src, re.MULTILINE):
+        fname = m.group(1)
+        pos = m.end()
+        n = len(ll_src)
+        depth_p = 1
+        depth_b = 0
+        depth_k = 0
+        depth_a = 0
+        cur_start = pos
+        params: List[str] = []
+        while pos < n and depth_p > 0:
+            ch = ll_src[pos]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                depth_p -= 1
+                if depth_p == 0:
+                    params.append(ll_src[cur_start:pos])
+                    break
+            elif ch == "{":
+                depth_b += 1
+            elif ch == "}":
+                depth_b = max(0, depth_b - 1)
+            elif ch == "[":
+                depth_k += 1
+            elif ch == "]":
+                depth_k = max(0, depth_k - 1)
+            elif ch == "<":
+                depth_a += 1
+            elif ch == ">":
+                depth_a = max(0, depth_a - 1)
+            elif ch == "," and depth_p == 1 and depth_b == 0 and depth_k == 0 and depth_a == 0:
+                params.append(ll_src[cur_start:pos])
+                cur_start = pos + 1
+            pos += 1
+        na: Set[int] = set()
+        for idx, ptok in enumerate(params):
+            if re.search(r"\bnoalias\b", ptok):
+                na.add(idx)
+        if na:
+            res[fname] = na
+    return res
+
+
 def validate_ll_file(
     ll_path: str,
     oxozone: str,
@@ -4075,6 +4245,7 @@ def validate_ll_file(
     before_map, after_map = run_dump_opt_ir(oxozone, ll_path, opt_level=opt_level)
     results: List[TvResult] = []
     ll_src = ll_src_override if ll_src_override is not None else open(ll_path).read()
+    noalias_map = parse_ll_noalias_params(ll_src)
 
     for fname, bf in before_map.items():
         if fname not in after_map:
@@ -4083,7 +4254,10 @@ def validate_ll_file(
         af = after_map[fname]
         bf_in = inline_simple_calls_for_tv(bf, before_map)
         af_in = inline_simple_calls_for_tv(af, after_map)
-        res = verify_function_pair(bf_in, af_in, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k)
+        res = verify_function_pair(
+            bf_in, af_in, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k,
+            noalias_params=noalias_map.get(fname),
+        )
         results.append(res)
         if res.status == "COUNTEREXAMPLE":
             saved = save_repro(repro_dir, fname, ll_src, res, bf_in, af_in)
@@ -5779,6 +5953,56 @@ bb0:
   %v2: v128 = vshuffle %v0, %v1 eb=8 mask=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
   %v4: v128 = xor %v2, %v2 eb=8
   ret %v4
+}
+""",
+        ),
+        # --- M3b negative mutation test 1: unsound downgrade of overlapping memmove to memcpy ---
+        (
+            "k23d_overlapping_memmove_to_memcpy_bug",
+            """func global @t(ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = const 4
+  %v2: ptr = ptr_add %v0, %v1
+  %v3: i64 = const 12
+  %v4: bool = const 0
+  intr.memmove(%v2, %v0, %v3, %v4)
+  ret
+}
+""",
+            """func global @t(ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: i64 = const 4
+  %v2: ptr = ptr_add %v0, %v1
+  %v3: i64 = const 12
+  %v4: bool = const 0
+  intr.memcpy(%v2, %v0, %v3, %v4)
+  ret
+}
+""",
+        ),
+        # --- M3b negative mutation test 2: unsound downgrade of possibly-aliasing params memmove to memcpy ---
+        (
+            "k23d_unknown_alias_memmove_to_memcpy_bug",
+            """func global @t(ptr, ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = const 16
+  %v3: bool = const 0
+  intr.memmove(%v0, %v1, %v2, %v3)
+  ret
+}
+""",
+            """func global @t(ptr, ptr) -> void {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = const 16
+  %v3: bool = const 0
+  intr.memcpy(%v0, %v1, %v2, %v3)
+  ret
 }
 """,
         ),
