@@ -30,15 +30,15 @@ Its first north star is acting as a drop-in LLVM replacement for [Blood's](https
 
 ![Real-World Blood Applications Benchmark](docs/assets/macro_bench.png)
 
-*6 real-world Blood apps (824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting).*
-*`oxo --batch --lto thin --direct-exe` compiles and directly links all 824 shards in **`4.01 s`** vs **`28.55 s`** (`clang -O3` + `ld`, **`7.30×`** geomean speedup) and **`34.63 s`** (`clang -flto=thin` + `ld`, **`8.60×`** geomean speedup), at **`1.18×`** runtime geomean vs `clang -O3` (**`bgrep 0.98×`**, **`bjq 1.01×`**).*
+*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 824 shards in **`3.94 s`** vs **`34.63 s`** (`clang -flto=thin` + `ld`, **`8.83×`** geomean speedup; **`7.50×`** vs `clang -O3` + `ld` at `28.55 s`), at **`1.22×`** runtime geomean vs `clang -flto=thin` (**`1.19×`** vs `clang -O3`, beating both on **`bgrep 0.99×`**).*
 
-### 2. Canonical Compute & Self-Host Suite (`bench/bench.py`)
+### 2. Untouched Holdout Blood Applications (`bench/holdout_bench.py`)
 
-![Canonical Compute and Self-Host Benchmark](docs/assets/micro_bench.png)
+![Untouched Holdout Blood Applications Benchmark](docs/assets/holdout_bench.png)
 
-*7 canonical C compute kernels + `blood_bench` (33 Blood shards) + `selfhost` (140 shards) on identical `.ll` inputs on Apple M4 (median of `5` runs, `9/9` exact checksum parity).*
-*Reaches **`1.05×`** Compute-8 geomean (**`1.08×`** All-9 geomean) vs `clang -O3` — beating `-O3` on `nbody` (`0.75×`), `matmul` (`0.88×`), and tying `crc32` (`1.00×`) — with **`8.64×`** (`blood_bench`) and **`6.65×`** (`selfhost`) per-shard CPU compile speedup (`2.50×` / `2.79×` geomean including small startup-bound single-file C kernels).*
+*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.88 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`9.88×`** geomean speedup; **`9.09×`** vs `clang -O3` + `ld` at `7.99 s`), at **`1.26×`** runtime geomean vs `clang -flto=thin` (**`1.19×`** vs `clang -O3`).*
 
 ---
 
@@ -70,7 +70,7 @@ Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a frozen 5-stage
    - **Target-specific AArch64 fusion:** Positive SP-relative spill slots, `UBFX`, masked shift fusion, `adds; b.hs` overflow-branch fusion, `CCMP`/`CINC`/`BIC`/`TST`/`EXTR`/`BSL`/`UXTL`/`XTN`/`MOVI`/`UZP`/`LDP Q`, dense O(1) jump tables, and sibling tail calls.
 
 5. **Correctness & Verification Stack (`fuzz/`, `src/*_tests.blood`)**
-   - **219 / 219 native unit, `FileCheck`-style codegen, and clang-differential tests.**
+   - **224 / 224 native unit, `FileCheck`-style codegen, and clang-differential tests.**
    - **Symbolic Allocator & Machine-Code Contract Verifiers (`--verify-alloc`, `--stress-regs 4..26`):** Independent liveness, frame-area disjointness, edge-move simulation, and AArch64 opcode-decoding clobber verification across all macro shards.
    - **5-Mode Dual-Poisoned Differential Fuzzer (`fuzz/diff_fuzz.py`):** Tests `c99`, `ir`, `lto`, `vector`, and `memframe` with dual `0x55`/`0xAA` poisoning, `--verify-alloc`, `--stress-regs 6`, and full corpus coverage.
    - **Alive2-Style Z3 SMT Translation Validator (`fuzz/z3_tv.py`):** Proves scalar, observable-trap relational bounds, lane-aware `V128` vector, and bounded-unrolled loop equivalence (`UNSAT`) with negative mutation self-tests.
@@ -82,7 +82,7 @@ Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a frozen 5-stage
 
 Beyond implementing classic compiler techniques with fewer abstractions, Oxozone explores four vertical-integration bets that separate-compilation toolchains struggle to do cleanly:
 
-- **Zero-Bitcode ThinLTO fused with a closed-world direct `MH_EXECUTE` linker:** Flat in-memory atoms from parse to signed executable — turning 824-shard macro builds from `34.6 s` (`clang -flto=thin` + `ld`) into **`4.01 s`** (`8.60×` geomean).
+- **Zero-Bitcode ThinLTO fused with a closed-world direct `MH_EXECUTE` linker:** Flat in-memory atoms from parse to signed executable — turning 824-shard macro builds from `34.6 s` (`clang -flto=thin` + `ld`) into **`3.94 s`** (`8.83×` geomean), and 234-shard holdout builds from `8.70 s` into **`0.88 s`** (`9.88×` geomean).
 - **Contract-first closed-world calling conventions ("ABI as a link-time output"):** Assigning `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` register contracts (`X9..X15` + `Q16..Q27`) *before* parallel codegen — avoiding bottom-up IPRA serialization — verified mechanically by decoding the emitted AArch64 instructions.
 - **Consumer-driven whole-program aggregate specialization:** Propagating byte-demand summaries backward across shards to shrink large `sret` structs into 2-register returns *without* inlining either function.
 - **Deterministic pure-integer neural heuristics embedded directly in a self-hosting compiler:** Training a 2.9 KB Q10 fixed-point MLP on 1.27B real dynamic branch executions via Oxozone's own fast instrumentation builds, validated with 6-fold leave-one-app-out cross-validation while preserving 3-stage bit-exact self-hosting.
@@ -129,9 +129,9 @@ blood build --release -o /tmp/oxo
 blood build --emit ir -o /tmp/my-blood-ir
 /tmp/oxo --batch --lto thin --direct-exe --manifest /tmp/my-blood-ir/MANIFEST.txt -o /tmp/my-app --time
 
-# Run canonical compute/selfhost suite, 6-app real-world macro suite, and regenerate README charts
-python3 bench/bench.py --oxo /tmp/oxo --include-selfhost --runs 5 --record
+# Run 6-app real-world macro suite, 4-app untouched holdout suite, and regenerate README charts
 python3 bench/macro_bench.py --oxo /tmp/oxo --runs 5 --record
+python3 bench/holdout_bench.py --oxo /tmp/oxo --runs 5 --record
 uv run --with matplotlib python3 bench/render_charts.py
 
 # Run 5-mode differential fuzzer (w/ corpus coverage & --verify-alloc) & Z3 SMT translation validator
