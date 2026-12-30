@@ -772,6 +772,7 @@ priv struct FuncAlloc {
     save_fp_lr: bool              // true when has_calls || uses_frame_addr
     has_calls: bool
     h3c_overlap_mismatch: bool    // verify_alloc cross-check for ivs_overlap_in_ranges
+    liveness_oracle_err: str      // verify_alloc cross-check vs compute_liveness_dense_oracle
 }
 
 /// Look up effective `ValLoc` of `v` in region `rid` (0 = global `locs[v]`, else sparse override slice).
@@ -2731,6 +2732,377 @@ priv fn bitset_has(bs: [u64], row_off: u64, bit: u64) -> bool {
     (bs[w] & m) != 0
 }
 
+priv fn cur_live_set(mut cur_live: Vec<u64>, mut cur_nz: Vec<u64>, bit: u64) {
+    let w = bit >> 6
+    let m: u64 = 1u64 << (bit & 63)
+    let prev = cur_live[w]
+    if prev == 0 {
+        cur_live[w] = m
+        let sw = w >> 6
+        cur_nz[sw] = cur_nz[sw] | (1u64 << (w & 63))
+    } else {
+        cur_live[w] = prev | m
+    }
+}
+
+priv fn cur_live_clear(mut cur_live: Vec<u64>, mut cur_nz: Vec<u64>, bit: u64) {
+    let w = bit >> 6
+    let nxt = cur_live[w] & (~(1u64 << (bit & 63)))
+    cur_live[w] = nxt
+    if nxt == 0 {
+        let sw = w >> 6
+        cur_nz[sw] = cur_nz[sw] & (~(1u64 << (w & 63)))
+    }
+}
+
+priv fn cur_live_load_out(
+    mut cur_live: Vec<u64>,
+    mut cur_nz: Vec<u64>,
+    live_out: [u64],
+    blk_nz_w: [u64],
+    row: u64,
+    srow: u64,
+    nsum: u64,
+) {
+    for sw in 0..nsum {
+        let sm = blk_nz_w[srow + sw]
+        let cm: u64 = 0
+        while sm != 0 {
+            let stz = sm.trailing_zeros()
+            let w = (sw << 6) + stz
+            let lo = live_out[row + w]
+            if lo != 0 {
+                cur_live[w] = lo
+                cm = cm | (1u64 << stz)
+            }
+            sm = sm & (sm - 1)
+        }
+        cur_nz[sw] = cm
+    }
+}
+
+priv fn cur_live_reset(mut cur_live: Vec<u64>, mut cur_nz: Vec<u64>, nsum: u64) {
+    for sw in 0..nsum {
+        let sm = cur_nz[sw]
+        while sm != 0 {
+            let stz = sm.trailing_zeros()
+            cur_live[(sw << 6) + stz] = 0
+            sm = sm & (sm - 1)
+        }
+        cur_nz[sw] = 0
+    }
+}
+
+/// Dense backward-dataflow liveness oracle (kept for `--verify-alloc` word-for-word cross-check).
+priv fn compute_liveness_dense_oracle(
+    f: Func,
+    rpo: [u32],
+    blk_in_rpo: [bool],
+    succs_cache: [Vec<u32>],
+    fused_skip: [bool],
+    always_remat: [bool],
+    er_producer: [u32],
+    prod_only_er: [bool],
+    remat_ptr_base: [u32],
+) -> (Vec<u64>, Vec<u64>) {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    let nwords: u64 = (n + 63) / 64
+    let live_in: Vec<u64> = Vec.filled(nb * nwords, 0)
+    let live_out: Vec<u64> = Vec.filled(nb * nwords, 0)
+    let blk_use: Vec<u64> = Vec.filled(nb * nwords, 0)
+    let blk_def: Vec<u64> = Vec.filled(nb * nwords, 0)
+
+    let eff_uses: Vec<u32> = []
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri].to_u64()
+        let row = bi * nwords
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            let op = f.ops[idx]
+            if op == Op.Phi {
+                let _ = bitset_set(mut blk_def, row, idx)
+                let pc = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..pc {
+                    let pb = f.aux_pool[ax + k * 2].to_u64()
+                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                    if pb < nb && blk_in_rpo[pb] && !always_remat[pv] {
+                        let _ = bitset_set(mut live_out, pb * nwords, pv)
+                    }
+                }
+                continue
+            }
+            if fused_skip[idx] || always_remat[idx] {
+                continue
+            }
+            if er_producer[idx] != INVALID_ID {
+                // Same-block ExtractResult is emitted directly at its producer; does not read producer reg.
+                if f.tys[idx] != Ty.Void {
+                    let _ = bitset_set(mut blk_def, row, idx)
+                }
+                continue
+            }
+            eff_uses.clear()
+            collect_root_eff_uses(f, idx, fused_skip, mut eff_uses)
+            let ui: u64 = 0
+            while ui < eff_uses.len() {
+                let u = eff_uses[ui].to_u64()
+                if fused_skip[u] {
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
+                } else if remat_ptr_base[u] != INVALID_ID {
+                    let rb = remat_ptr_base[u].to_u64()
+                    if !always_remat[rb] && !bitset_has(blk_def.view_of(), row, rb) {
+                        let _ = bitset_set(mut blk_use, row, rb)
+                    }
+                } else if !always_remat[u] && !prod_only_er[u] {
+                    if !bitset_has(blk_def.view_of(), row, u) {
+                        let _ = bitset_set(mut blk_use, row, u)
+                    }
+                }
+                ui += 1
+            }
+            if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
+                let _ = bitset_set(mut blk_def, row, idx)
+            }
+        }
+    }
+
+    // Fixed-point backward iteration in reverse RPO order.
+    let changed = true
+    while changed {
+        changed = false
+        let ri = rpo.len()
+        while ri > 0 {
+            ri -= 1
+            let bi = rpo[ri].to_u64()
+            let row = bi * nwords
+            let sc = succs_cache[bi]
+            for si in 0..sc.len() {
+                let srow = sc[si].to_u64() * nwords
+                for w in 0..nwords {
+                    let cur = live_out[row + w]
+                    let nxt = cur | live_in[srow + w]
+                    if nxt != cur {
+                        live_out[row + w] = nxt
+                        changed = true
+                    }
+                }
+            }
+            for w in 0..nwords {
+                let cur = live_in[row + w]
+                let nxt = blk_use[row + w] | (live_out[row + w] & (~blk_def[row + w]))
+                if nxt != cur {
+                    live_in[row + w] = nxt
+                    changed = true
+                }
+            }
+        }
+    }
+
+    (live_in, live_out)
+}
+
+/// Wave K2.2-live: Exact SSA backward-propagation liveness solver (Brandner/Wimmer-Franz style).
+/// Eliminates dense `blk_use`/`blk_def` matrices and skips all empty words via per-seed
+/// predecessor worklist propagation, producing 100% bit-identical `(live_in, live_out)` to
+/// `compute_liveness_dense_oracle` on arbitrary CFGs (including self-loop Phis, irreducible loops,
+/// fused operands, ExtractResult, remat bases, and unreachable predecessors), plus a 64x-smaller
+/// per-block non-zero word summary `blk_nz_w` so Steps 4b/5a/7a/7b skip empty words too.
+priv fn compute_liveness_ssa(
+    f: Func,
+    rpo: [u32],
+    blk_in_rpo: [bool],
+    succs_cache: [Vec<u32>],
+    pred_cnt: [u32],
+    fused_skip: [bool],
+    always_remat: [bool],
+    er_producer: [u32],
+    prod_only_er: [bool],
+    remat_ptr_base: [u32],
+    mut eff_uses: Vec<u32>,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    let nwords: u64 = (n + 63) / 64
+    if nb == 0 || nwords == 0 {
+        return ([], [], [])
+    }
+    let nsum: u64 = (nwords + 63) / 64
+
+    let live_in: Vec<u64> = Vec.filled(nb * nwords, 0)
+    let live_out: Vec<u64> = Vec.filled(nb * nwords, 0)
+    let blk_nz_w: Vec<u64> = Vec.filled(nb * nsum, 0)
+    let def_blk: Vec<u32> = Vec.filled(n, INVALID_ID)
+    let phi_out_blks: Vec<u32> = []
+    let phi_out_vals: Vec<u32> = []
+    let in_seed_blks: Vec<u32> = []
+    let in_seed_vals: Vec<u32> = []
+
+    // Phase 1: Single linear scan over reachable blocks `rpo` to record `def_blk[idx]`,
+    // seed `live_out[pb]` from Phi incoming edges, and seed `live_in[bi]` from upward-exposed uses.
+    for ri in 0..rpo.len() {
+        let bi_u32 = rpo[ri]
+        let bi = bi_u32.to_u64()
+        let row = bi * nwords
+        let srow = bi * nsum
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            let op = f.ops[idx]
+            if op == Op.Phi {
+                def_blk[idx] = bi_u32
+                let pc = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..pc {
+                    let pb_u32 = f.aux_pool[ax + k * 2]
+                    let pb = pb_u32.to_u64()
+                    let pv_u32 = f.aux_pool[ax + k * 2 + 1]
+                    let pv = pv_u32.to_u64()
+                    if pb < nb && blk_in_rpo[pb] && !always_remat[pv] {
+                        if bitset_set(mut live_out, pb * nwords, pv) {
+                            let _ = bitset_set(mut blk_nz_w, pb * nsum, pv >> 6)
+                            phi_out_blks.push(pb_u32)
+                            phi_out_vals.push(pv_u32)
+                        }
+                    }
+                }
+                continue
+            }
+            if fused_skip[idx] || always_remat[idx] {
+                continue
+            }
+            if er_producer[idx] != INVALID_ID {
+                // Same-block ExtractResult is emitted directly at its producer; does not read producer reg.
+                if f.tys[idx] != Ty.Void {
+                    def_blk[idx] = bi_u32
+                }
+                continue
+            }
+            eff_uses.clear()
+            collect_root_eff_uses(f, idx, fused_skip, mut eff_uses)
+            let ui: u64 = 0
+            while ui < eff_uses.len() {
+                let u = eff_uses[ui].to_u64()
+                if fused_skip[u] {
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
+                } else if remat_ptr_base[u] != INVALID_ID {
+                    let rb = remat_ptr_base[u].to_u64()
+                    if !always_remat[rb] && def_blk[rb] != bi_u32 {
+                        if bitset_set(mut live_in, row, rb) {
+                            let _ = bitset_set(mut blk_nz_w, srow, rb >> 6)
+                            in_seed_blks.push(bi_u32)
+                            in_seed_vals.push(rb.to_u32())
+                        }
+                    }
+                } else if !always_remat[u] && !prod_only_er[u] {
+                    if def_blk[u] != bi_u32 {
+                        if bitset_set(mut live_in, row, u) {
+                            let _ = bitset_set(mut blk_nz_w, srow, u >> 6)
+                            in_seed_blks.push(bi_u32)
+                            in_seed_vals.push(u.to_u32())
+                        }
+                    }
+                }
+                ui += 1
+            }
+            if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
+                def_blk[idx] = bi_u32
+            }
+        }
+    }
+
+    // Phase 2: Now that `def_blk` is 100% finalized, promote Phi-out seeds `(pb, pv)` with
+    // `def_blk[pv] != pb` into `live_in[pb]` seeds (leaving self-loop / same-block Phi defs killed!).
+    for si in 0..phi_out_blks.len() {
+        let pb = phi_out_blks[si]
+        let pv = phi_out_vals[si]
+        let pvu = pv.to_u64()
+        if def_blk[pvu] != pb {
+            if bitset_set(mut live_in, pb.to_u64() * nwords, pvu) {
+                in_seed_blks.push(pb)
+                in_seed_vals.push(pv)
+            }
+        }
+    }
+
+    // Phase 3: Build flat CSR reachable predecessor lists and walk each `(blk, val)` live-in seed backward.
+    if !in_seed_blks.is_empty() {
+        let pred_off: Vec<u32> = Vec.filled(nb + 1, 0)
+        let total_preds: u32 = 0
+        for bi in 0..nb {
+            pred_off[bi] = total_preds
+            total_preds += pred_cnt[bi]
+        }
+        pred_off[nb] = total_preds
+        let pred_list: Vec<u32> = Vec.filled(total_preds.to_u64(), 0)
+        let pred_cur: Vec<u32> = Vec.filled(nb, 0)
+        for bi in 0..nb {
+            pred_cur[bi] = pred_off[bi]
+        }
+        for ri in 0..rpo.len() {
+            let u = rpo[ri]
+            let sc = succs_cache[u.to_u64()]
+            for si in 0..sc.len() {
+                let v = sc[si].to_u64()
+                if v < nb && blk_in_rpo[v] {
+                    let pos = pred_cur[v].to_u64()
+                    pred_list[pos] = u
+                    pred_cur[v] = (pos + 1).to_u32()
+                }
+            }
+        }
+
+        let wl: Vec<u32> = []
+        for si in 0..in_seed_blks.len() {
+            let start_b = in_seed_blks[si]
+            let v = in_seed_vals[si].to_u64()
+            let v_def = def_blk[v]
+            let v_word = v >> 6
+            let v_mask: u64 = 1u64 << (v & 63)
+            let v_sum_w = v_word >> 6
+            let v_sum_m: u64 = 1u64 << (v_word & 63)
+            wl.clear()
+            wl.push(start_b)
+            while !wl.is_empty() {
+                let cur_u = wl.pop() catch { NotFound => 0 }
+                let cu = cur_u.to_u64()
+                let ps = pred_off[cu].to_u64()
+                let pe = pred_off[cu + 1].to_u64()
+                for pi in ps..pe {
+                    let p_u32 = pred_list[pi]
+                    let p = p_u32.to_u64()
+                    let idx_w = p * nwords + v_word
+                    let cur_out = live_out[idx_w]
+                    if (cur_out & v_mask) == 0 {
+                        if cur_out == 0 {
+                            let sw_idx = p * nsum + v_sum_w
+                            blk_nz_w[sw_idx] = blk_nz_w[sw_idx] | v_sum_m
+                        }
+                        live_out[idx_w] = cur_out | v_mask
+                        if p_u32 != v_def {
+                            let cur_in = live_in[idx_w]
+                            if (cur_in & v_mask) == 0 {
+                                live_in[idx_w] = cur_in | v_mask
+                                wl.push(p_u32)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (live_in, live_out, blk_nz_w)
+}
+
 /// Branch condition code corresponding to overflow (`flag == 1`) after 32/64-bit `ADDS`/`SUBS`.
 priv fn ovf_intr_cond(intr: ArchIntr) -> Option<Cond> {
     match intr {
@@ -4052,100 +4424,59 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         blk_end_pos[bi] = cur_pos
     }
 
-    // 4. Exact backward dataflow liveness over reachable blocks (ignoring always_remat values).
+    // 4. Exact SSA backward-propagation liveness over reachable blocks (ignoring always_remat values).
     let nwords: u64 = (n + 63) / 64
-    let live_in: Vec<u64> = Vec.filled(nb * nwords, 0)
-    let live_out: Vec<u64> = Vec.filled(nb * nwords, 0)
-    let blk_use: Vec<u64> = Vec.filled(nb * nwords, 0)
-    let blk_def: Vec<u64> = Vec.filled(nb * nwords, 0)
-
+    let nsum: u64 = (nwords + 63) / 64
     let eff_uses: Vec<u32> = []
-    for ri in 0..rpo.len() {
-        let bi = rpo[ri].to_u64()
-        let row = bi * nwords
-        let b = f.blocks[bi]
-        let start = b.inst_start.to_u64()
-        let end = start + b.inst_len.to_u64()
-        for idx in start..end {
-            let op = f.ops[idx]
-            if op == Op.Phi {
-                let _ = bitset_set(mut blk_def, row, idx)
-                let pc = f.arg0[idx].to_u64()
-                let ax = f.aux[idx].to_u64()
-                for k in 0..pc {
-                    let pb = f.aux_pool[ax + k * 2].to_u64()
-                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
-                    if pb < nb && blk_in_rpo[pb] && !always_remat[pv] {
-                        let _ = bitset_set(mut live_out, pb * nwords, pv)
-                    }
-                }
-                continue
-            }
-            if fused_skip[idx] || always_remat[idx] {
-                continue
-            }
-            if er_producer[idx] != INVALID_ID {
-                // Same-block ExtractResult is emitted directly at its producer; does not read producer reg.
-                if f.tys[idx] != Ty.Void {
-                    let _ = bitset_set(mut blk_def, row, idx)
-                }
-                continue
-            }
-            eff_uses.clear()
-            collect_root_eff_uses(f, idx, fused_skip.view_of(), mut eff_uses)
-            let ui: u64 = 0
-            while ui < eff_uses.len() {
-                let u = eff_uses[ui].to_u64()
-                if fused_skip[u] {
-                    if f.ops[u] != Op.ExtractResult {
-                        collect_inst_uses(f, u, mut eff_uses)
-                    }
-                } else if remat_ptr_base[u] != INVALID_ID {
-                    let rb = remat_ptr_base[u].to_u64()
-                    if !always_remat[rb] && !bitset_has(blk_def.view_of(), row, rb) {
-                        let _ = bitset_set(mut blk_use, row, rb)
-                    }
-                } else if !always_remat[u] && !prod_only_er[u] {
-                    if !bitset_has(blk_def.view_of(), row, u) {
-                        let _ = bitset_set(mut blk_use, row, u)
-                    }
-                }
-                ui += 1
-            }
-            if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
-                let _ = bitset_set(mut blk_def, row, idx)
-            }
-        }
-    }
-
-    // Fixed-point backward iteration in reverse RPO order.
-    let changed = true
-    while changed {
-        changed = false
-        let ri = rpo.len()
-        while ri > 0 {
-            ri -= 1
-            let bi = rpo[ri].to_u64()
+    let (live_in, live_out, blk_nz_w) = compute_liveness_ssa(
+        f,
+        rpo.view_of(),
+        blk_in_rpo.view_of(),
+        succs_cache.view_of(),
+        pred_cnt.view_of(),
+        fused_skip.view_of(),
+        always_remat.view_of(),
+        er_producer.view_of(),
+        prod_only_er.view_of(),
+        remat_ptr_base.view_of(),
+        mut eff_uses,
+    )
+    let liveness_oracle_err: str = ""
+    if opts.verify_alloc {
+        let (ora_in, ora_out) = compute_liveness_dense_oracle(
+            f,
+            rpo.view_of(),
+            blk_in_rpo.view_of(),
+            succs_cache.view_of(),
+            fused_skip.view_of(),
+            always_remat.view_of(),
+            er_producer.view_of(),
+            prod_only_er.view_of(),
+            remat_ptr_base.view_of(),
+        )
+        for bi in 0..nb {
             let row = bi * nwords
-            let sc = succs_cache[bi]
-            for si in 0..sc.len() {
-                let srow = sc[si].to_u64() * nwords
-                for w in 0..nwords {
-                    let cur = live_out[row + w]
-                    let nxt = cur | live_in[srow + w]
-                    if nxt != cur {
-                        live_out[row + w] = nxt
-                        changed = true
-                    }
+            let srow = bi * nsum
+            for w in 0..nwords {
+                let fi = live_in[row + w]
+                let oi = ora_in[row + w]
+                if fi != oi {
+                    liveness_oracle_err = "liveness oracle mismatch (live_in): blk=${bi} word_idx=${w} fast=${fi} oracle=${oi}"
+                    break
+                }
+                let fo = live_out[row + w]
+                let oo = ora_out[row + w]
+                if fo != oo {
+                    liveness_oracle_err = "liveness oracle mismatch (live_out): blk=${bi} word_idx=${w} fast=${fo} oracle=${oo}"
+                    break
+                }
+                if (fi | fo) != 0 && !bitset_has(blk_nz_w.view_of(), srow, w) {
+                    liveness_oracle_err = "liveness summary mismatch (blk_nz_w missing bit): blk=${bi} word_idx=${w}"
+                    break
                 }
             }
-            for w in 0..nwords {
-                let cur = live_in[row + w]
-                let nxt = blk_use[row + w] | (live_out[row + w] & (~blk_def[row + w]))
-                if nxt != cur {
-                    live_in[row + w] = nxt
-                    changed = true
-                }
+            if !liveness_oracle_err.is_empty() {
+                break
             }
         }
     }
@@ -4163,13 +4494,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let val_std_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let val_tls_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let cur_live: Vec<u64> = Vec.filled(nwords, 0)
+    let cur_nz: Vec<u64> = Vec.filled(nsum, 0)
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
         if !blk_has_ret_call[bi] { continue }
-        let row = bi * nwords
-        for w in 0..nwords {
-            cur_live[w] = live_out[row + w]
-        }
+        cur_live_load_out(mut cur_live, mut cur_nz, live_out.view_of(), blk_nz_w.view_of(), bi * nwords, bi * nsum, nsum)
         let b = f.blocks[bi]
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
@@ -4182,13 +4511,13 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             if er_producer[idx] != INVALID_ID { continue }
             // Clear `idx` and any same-block ExtractResults emitted right at `idx`
             if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
-                bitset_clear(mut cur_live, 0, idx)
+                cur_live_clear(mut cur_live, mut cur_nz, idx)
             }
             if has_er_children[idx] {
                 let prod_u32 = idx.to_u32()
                 for ek in (idx + 1)..end {
                     if er_producer[ek] == prod_u32 {
-                        bitset_clear(mut cur_live, 0, ek)
+                        cur_live_clear(mut cur_live, mut cur_nz, ek)
                     }
                 }
             }
@@ -4202,36 +4531,48 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     if ml_cold_blk[bi] && w > 2 { 2 } else { w }
                 }
                 if is_tls {
-                    for w in 0..nwords {
-                        let bits = cur_live[w]
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros()
-                            let v = (w << 6) + tz
-                            if v < n {
-                                val_crosses_tls[v] = true
-                                val_tls_cross_weight[v] += call_w
+                    for sw in 0..nsum {
+                        let sm = cur_nz[sw]
+                        while sm != 0 {
+                            let stz = sm.trailing_zeros()
+                            let w = (sw << 6) + stz
+                            let bits = cur_live[w]
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros()
+                                let v = (w << 6) + tz
+                                if v < n {
+                                    val_crosses_tls[v] = true
+                                    val_tls_cross_weight[v] += call_w
+                                }
+                                bits = bits & (bits - 1)
                             }
-                            bits = bits & (bits - 1)
+                            sm = sm & (sm - 1)
                         }
                     }
                 } else {
                     let is_cc = call_is_contracted(m, f, idx)
-                    for w in 0..nwords {
-                        let bits = cur_live[w]
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros()
-                            let v = (w << 6) + tz
-                            if v < n {
-                                val_crosses_call[v] = true
-                                val_call_cross_weight[v] += call_w
-                                if is_cc {
-                                    val_crosses_contract_call[v] = true
-                                } else {
-                                    val_crosses_std_call[v] = true
-                                    val_std_call_cross_weight[v] += call_w
+                    for sw in 0..nsum {
+                        let sm = cur_nz[sw]
+                        while sm != 0 {
+                            let stz = sm.trailing_zeros()
+                            let w = (sw << 6) + stz
+                            let bits = cur_live[w]
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros()
+                                let v = (w << 6) + tz
+                                if v < n {
+                                    val_crosses_call[v] = true
+                                    val_call_cross_weight[v] += call_w
+                                    if is_cc {
+                                        val_crosses_contract_call[v] = true
+                                    } else {
+                                        val_crosses_std_call[v] = true
+                                        val_std_call_cross_weight[v] += call_w
+                                    }
                                 }
+                                bits = bits & (bits - 1)
                             }
-                            bits = bits & (bits - 1)
+                            sm = sm & (sm - 1)
                         }
                     }
                 }
@@ -4249,14 +4590,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 } else if remat_ptr_base[u] != INVALID_ID {
                     let rb = remat_ptr_base[u].to_u64()
                     if !always_remat[rb] {
-                        let _ = bitset_set(mut cur_live, 0, rb)
+                        cur_live_set(mut cur_live, mut cur_nz, rb)
                     }
                 } else if !always_remat[u] && !prod_only_er[u] {
-                    let _ = bitset_set(mut cur_live, 0, u)
+                    cur_live_set(mut cur_live, mut cur_nz, u)
                 }
                 ui += 1
             }
         }
+        cur_live_reset(mut cur_live, mut cur_nz, nsum)
     }
 
     // 5. Build exact Wimmer-Mössenböck sorted disjoint live-range segments `(seg_starts, seg_ends)`
@@ -4282,30 +4624,37 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let end = start + b.inst_len.to_u64()
         touched.clear()
 
-        // 5a. Live-in & live-out bitsets for block `bi`
+        // 5a. Live-in & live-out bitsets for block `bi` (skipping empty words via `blk_nz_w`)
         let row = bi * nwords
-        for w in 0..nwords {
-            let lin = live_in[row + w]
-            let lout = live_out[row + w]
-            let bits = lin | lout
-            while bits != 0 {
-                let tz = bits.trailing_zeros()
-                let v = (w << 6) + tz
-                if v < n {
-                    let in_b = (lin & (1u64 << tz)) != 0
-                    let out_b = (lout & (1u64 << tz)) != 0
-                    let rs: u32 = if in_b { bstart } else { bend }
-                    let re: u32 = if out_b { bend } else { bstart }
-                    if blk_v_s[v] == INVALID_ID {
-                        touched.push(v.to_u32())
-                        blk_v_s[v] = rs
-                        blk_v_e[v] = re
-                    } else {
-                        if rs < blk_v_s[v] { blk_v_s[v] = rs }
-                        if re > blk_v_e[v] { blk_v_e[v] = re }
+        let srow = bi * nsum
+        for sw in 0..nsum {
+            let sm = blk_nz_w[srow + sw]
+            while sm != 0 {
+                let stz = sm.trailing_zeros()
+                let w = (sw << 6) + stz
+                let lin = live_in[row + w]
+                let lout = live_out[row + w]
+                let bits = lin | lout
+                while bits != 0 {
+                    let tz = bits.trailing_zeros()
+                    let v = (w << 6) + tz
+                    if v < n {
+                        let in_b = (lin & (1u64 << tz)) != 0
+                        let out_b = (lout & (1u64 << tz)) != 0
+                        let rs: u32 = if in_b { bstart } else { bend }
+                        let re: u32 = if out_b { bend } else { bstart }
+                        if blk_v_s[v] == INVALID_ID {
+                            touched.push(v.to_u32())
+                            blk_v_s[v] = rs
+                            blk_v_e[v] = re
+                        } else {
+                            if rs < blk_v_s[v] { blk_v_s[v] = rs }
+                            if re > blk_v_e[v] { blk_v_e[v] = re }
+                        }
                     }
+                    bits = bits & (bits - 1)
                 }
-                bits = bits & (bits - 1)
+                sm = sm & (sm - 1)
             }
         }
 
@@ -5783,26 +6132,33 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let b_id = active_blks[bi_i]
                     let bu = b_id.to_u64()
                     let row = bu * nwords
-                    for w in 0..nwords {
-                        let bits = live_in[row + w] | live_out[row + w]
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros()
-                            let v = (w << 6) + tz
-                            if v < n && val_mark[v] != v_stamp && ty_class(f.tys[v]) == CLASS_GPR && iv_start[v] != INVALID_ID && !fused_skip[v] && !always_remat[v] && !prod_only_er[v] {
-                                val_mark[v] = v_stamp
-                                in_loop_gprs.push(v.to_u32())
-                                in_loop_uses[v] = 0
-                                in_loop_hot_uses[v] = 0
-                                in_loop_hot_call[v] = false
-                                in_loop_hot_contract_call[v] = false
-                                in_loop_cold_call[v] = false
-                                in_loop_cold_contract_call[v] = false
-                                in_loop_tls[v] = false
-                                cur_reg[v] = if locs[v].kind == LOC_REG { locs[v].reg } else { 255 }
-                                is_promoted[v] = false
-                                is_evacuated[v] = false
+                    let srow = bu * nsum
+                    for sw in 0..nsum {
+                        let sm = blk_nz_w[srow + sw]
+                        while sm != 0 {
+                            let stz = sm.trailing_zeros()
+                            let w = (sw << 6) + stz
+                            let bits = live_in[row + w] | live_out[row + w]
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros()
+                                let v = (w << 6) + tz
+                                if v < n && val_mark[v] != v_stamp && ty_class(f.tys[v]) == CLASS_GPR && iv_start[v] != INVALID_ID && !fused_skip[v] && !always_remat[v] && !prod_only_er[v] {
+                                    val_mark[v] = v_stamp
+                                    in_loop_gprs.push(v.to_u32())
+                                    in_loop_uses[v] = 0
+                                    in_loop_hot_uses[v] = 0
+                                    in_loop_hot_call[v] = false
+                                    in_loop_hot_contract_call[v] = false
+                                    in_loop_cold_call[v] = false
+                                    in_loop_cold_contract_call[v] = false
+                                    in_loop_tls[v] = false
+                                    cur_reg[v] = if locs[v].kind == LOC_REG { locs[v].reg } else { 255 }
+                                    is_promoted[v] = false
+                                    is_evacuated[v] = false
+                                }
+                                bits = bits & (bits - 1)
                             }
-                            bits = bits & (bits - 1)
+                            sm = sm & (sm - 1)
                         }
                     }
                     let blk_s = f.blocks[bu]
@@ -5891,7 +6247,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                     // Exact in-region call & TLS crossings
                     if blk_has_ret_call[bu] {
-                        for w in 0..nwords { cur_live[w] = live_out[row + w] }
+                        cur_live_load_out(mut cur_live, mut cur_nz, live_out.view_of(), blk_nz_w.view_of(), row, srow, nsum)
                         let cidx = end
                         while cidx > start {
                             cidx -= 1
@@ -5899,43 +6255,55 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             if cop == Op.Phi { break }
                             if fused_skip[cidx] || always_remat[cidx] || er_producer[cidx] != INVALID_ID { continue }
                             if f.tys[cidx] != Ty.Void && !prod_only_er[cidx] {
-                                bitset_clear(mut cur_live, 0, cidx)
+                                cur_live_clear(mut cur_live, mut cur_nz, cidx)
                             }
                             if has_er_children[cidx] {
                                 let prod_u32 = cidx.to_u32()
                                 for ek in (cidx + 1)..end {
-                                    if er_producer[ek] == prod_u32 { bitset_clear(mut cur_live, 0, ek) }
+                                    if er_producer[ek] == prod_u32 { cur_live_clear(mut cur_live, mut cur_nz, ek) }
                                 }
                             }
                             if !sib_tail_call[cidx] && inst_clobbers_caller_regs_returning(m, f, b_id, cidx, tls_syms) {
                                 if inst_is_tls_addr(f, cidx, tls_syms) {
-                                    for w in 0..nwords {
-                                        let bits = cur_live[w]
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros()
-                                            let lv = (w << 6) + tz
-                                            if lv < n && val_mark[lv] == v_stamp {
-                                                in_loop_tls[lv] = true
+                                    for sw in 0..nsum {
+                                        let sm = cur_nz[sw]
+                                        while sm != 0 {
+                                            let stz = sm.trailing_zeros()
+                                            let w = (sw << 6) + stz
+                                            let bits = cur_live[w]
+                                            while bits != 0 {
+                                                let tz = bits.trailing_zeros()
+                                                let lv = (w << 6) + tz
+                                                if lv < n && val_mark[lv] == v_stamp {
+                                                    in_loop_tls[lv] = true
+                                                }
+                                                bits = bits & (bits - 1)
                                             }
-                                            bits = bits & (bits - 1)
+                                            sm = sm & (sm - 1)
                                         }
                                     }
                                 } else {
                                     let is_cold_c = is_cold_blk[bu] || ml_cold_blk[bu] || is_cold_call_site(m, f, bu, cidx)
                                     let is_cc = call_is_contracted(m, f, cidx)
-                                    for w in 0..nwords {
-                                        let bits = cur_live[w]
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros()
-                                            let lv = (w << 6) + tz
-                                            if lv < n && val_mark[lv] == v_stamp {
-                                                if is_cold_c {
-                                                    if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
-                                                } else {
-                                                    if is_cc { in_loop_hot_contract_call[lv] = true } else { in_loop_hot_call[lv] = true }
+                                    for sw in 0..nsum {
+                                        let sm = cur_nz[sw]
+                                        while sm != 0 {
+                                            let stz = sm.trailing_zeros()
+                                            let w = (sw << 6) + stz
+                                            let bits = cur_live[w]
+                                            while bits != 0 {
+                                                let tz = bits.trailing_zeros()
+                                                let lv = (w << 6) + tz
+                                                if lv < n && val_mark[lv] == v_stamp {
+                                                    if is_cold_c {
+                                                        if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
+                                                    } else {
+                                                        if is_cc { in_loop_hot_contract_call[lv] = true } else { in_loop_hot_call[lv] = true }
+                                                    }
                                                 }
+                                                bits = bits & (bits - 1)
                                             }
-                                            bits = bits & (bits - 1)
+                                            sm = sm & (sm - 1)
                                         }
                                     }
                                 }
@@ -5949,13 +6317,14 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     if f.ops[u] != Op.ExtractResult { collect_inst_uses(f, u, mut eff_uses) }
                                 } else if remat_ptr_base[u] != INVALID_ID {
                                     let rb = remat_ptr_base[u].to_u64()
-                                    if !always_remat[rb] { let _ = bitset_set(mut cur_live, 0, rb) }
+                                    if !always_remat[rb] { cur_live_set(mut cur_live, mut cur_nz, rb) }
                                 } else if !always_remat[u] && !prod_only_er[u] {
-                                    let _ = bitset_set(mut cur_live, 0, u)
+                                    cur_live_set(mut cur_live, mut cur_nz, u)
                                 }
                                 ui += 1
                             }
                         }
+                        cur_live_reset(mut cur_live, mut cur_nz, nsum)
                     }
                 }
 
@@ -6438,15 +6807,22 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if !need_li[bi] { continue }
                 blk_live_in_start[bi] = blk_live_in_vals.len().to_u32()
                 let row = bi * nwords
-                for w in 0..nwords {
-                    let bits = live_in[row + w]
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros()
-                        let v = (w << 6) + tz
-                        if v < n {
-                            blk_live_in_vals.push(v.to_u32())
+                let srow = bi * nsum
+                for sw in 0..nsum {
+                    let sm = blk_nz_w[srow + sw]
+                    while sm != 0 {
+                        let stz = sm.trailing_zeros()
+                        let w = (sw << 6) + stz
+                        let bits = live_in[row + w]
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            let v = (w << 6) + tz
+                            if v < n {
+                                blk_live_in_vals.push(v.to_u32())
+                            }
+                            bits = bits & (bits - 1)
                         }
-                        bits = bits & (bits - 1)
+                        sm = sm & (sm - 1)
                     }
                 }
                 blk_live_in_len[bi] = blk_live_in_vals.len().to_u32() - blk_live_in_start[bi]
@@ -6494,10 +6870,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let bi = rpo[ri].to_u64()
             if !blk_has_ret_call[bi] { continue }
             let rid = if !blk_region.is_empty() { blk_region[bi].to_u64() } else { 0 }
-            let row = bi * nwords
-            for w in 0..nwords {
-                cur_live[w] = live_out[row + w]
-            }
+            cur_live_load_out(mut cur_live, mut cur_nz, live_out.view_of(), blk_nz_w.view_of(), bi * nwords, bi * nsum, nsum)
             let b = f.blocks[bi]
             let start = b.inst_start.to_u64()
             let end = start + b.inst_len.to_u64()
@@ -6509,13 +6882,13 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if fused_skip[idx] || always_remat[idx] { continue }
                 if er_producer[idx] != INVALID_ID { continue }
                 if f.tys[idx] != Ty.Void && !prod_only_er[idx] {
-                    bitset_clear(mut cur_live, 0, idx)
+                    cur_live_clear(mut cur_live, mut cur_nz, idx)
                 }
                 if has_er_children[idx] {
                     let prod_u32 = idx.to_u32()
                     for ek in (idx + 1)..end {
                         if er_producer[ek] == prod_u32 {
-                            bitset_clear(mut cur_live, 0, ek)
+                            cur_live_clear(mut cur_live, mut cur_nz, ek)
                         }
                     }
                 }
@@ -6525,48 +6898,54 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let gmask: u32 = 0
                     let fmask: u32 = 0
                     let vmask: u32 = 0
-                    for w in 0..nwords {
-                        let bits = cur_live[w]
-                        while bits != 0 {
-                            let tz = bits.trailing_zeros()
-                            let v = (w << 6) + tz
-                            if v < n {
-                                let vloc = locs[v]
-                                if rid != 0 {
-                                    let os = region_ovr_start[rid].to_u64()
-                                    let oe = os + region_ovr_len[rid].to_u64()
-                                    let vu32 = v.to_u32()
-                                    for ok in os..oe {
-                                        if region_ovr_val[ok] == vu32 {
-                                            vloc = region_ovr_loc[ok]
-                                            break
+                    for sw in 0..nsum {
+                        let sm = cur_nz[sw]
+                        while sm != 0 {
+                            let stz = sm.trailing_zeros()
+                            let w = (sw << 6) + stz
+                            let bits = cur_live[w]
+                            while bits != 0 {
+                                let tz = bits.trailing_zeros()
+                                let v = (w << 6) + tz
+                                if v < n {
+                                    let vloc = locs[v]
+                                    if rid != 0 {
+                                        let os = region_ovr_start[rid].to_u64()
+                                        let oe = os + region_ovr_len[rid].to_u64()
+                                        let vu32 = v.to_u32()
+                                        for ok in os..oe {
+                                            if region_ovr_val[ok] == vu32 {
+                                                vloc = region_ovr_loc[ok]
+                                                break
+                                            }
                                         }
                                     }
-                                }
-                                if vloc.kind == LOC_REG {
-                                    let r = vloc.reg
-                                    let ty = f.tys[v]
-                                    let cls = ty_class(ty)
-                                    if is_tls {
-                                        if cls == CLASS_GPR && r == 0 {
-                                            gmask = gmask | 1u32
-                                        }
-                                    } else if cls == CLASS_GPR && r <= 15 {
-                                        if !(is_cc && r >= 9 && r <= 15) {
-                                            gmask = gmask | (1u32 << r.to_u32())
-                                        }
-                                    } else if cls == CLASS_FPR && (r < 8 || r >= 16) {
-                                        if !(is_cc && r >= 16 && r <= 27) {
-                                            if ty == Ty.V128 {
-                                                vmask = vmask | (1u32 << r.to_u32())
-                                            } else {
-                                                fmask = fmask | (1u32 << r.to_u32())
+                                    if vloc.kind == LOC_REG {
+                                        let r = vloc.reg
+                                        let ty = f.tys[v]
+                                        let cls = ty_class(ty)
+                                        if is_tls {
+                                            if cls == CLASS_GPR && r == 0 {
+                                                gmask = gmask | 1u32
+                                            }
+                                        } else if cls == CLASS_GPR && r <= 15 {
+                                            if !(is_cc && r >= 9 && r <= 15) {
+                                                gmask = gmask | (1u32 << r.to_u32())
+                                            }
+                                        } else if cls == CLASS_FPR && (r < 8 || r >= 16) {
+                                            if !(is_cc && r >= 16 && r <= 27) {
+                                                if ty == Ty.V128 {
+                                                    vmask = vmask | (1u32 << r.to_u32())
+                                                } else {
+                                                    fmask = fmask | (1u32 << r.to_u32())
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                bits = bits & (bits - 1)
                             }
-                            bits = bits & (bits - 1)
+                            sm = sm & (sm - 1)
                         }
                     }
                     if gmask != 0 || fmask != 0 || vmask != 0 {
@@ -6594,14 +6973,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     } else if remat_ptr_base[u] != INVALID_ID {
                         let rb = remat_ptr_base[u].to_u64()
                         if !always_remat[rb] {
-                            let _ = bitset_set(mut cur_live, 0, rb)
+                            cur_live_set(mut cur_live, mut cur_nz, rb)
                         }
                     } else if !always_remat[u] && !prod_only_er[u] {
-                        let _ = bitset_set(mut cur_live, 0, u)
+                        cur_live_set(mut cur_live, mut cur_nz, u)
                     }
                     ui += 1
                 }
             }
+            cur_live_reset(mut cur_live, mut cur_nz, nsum)
         }
     }
 
@@ -7123,6 +7503,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         save_fp_lr: save_fp_lr
         has_calls: has_calls
         h3c_overlap_mismatch: h3c_overlap_mismatch
+        liveness_oracle_err: liveness_oracle_err
     }
 }
 
@@ -8470,6 +8851,9 @@ priv fn verify_locs_collide(cls_a: u8, la: ValLoc, tya: Ty, cls_b: u8, lb: ValLo
 /// operand/def validity, callee-saved coverage (global + regional), register & spill non-interference,
 /// returning call-clobber coverage, and edge-move completeness & non-collision on every CFG edge.
 pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
+    if !alloc.liveness_oracle_err.is_empty() {
+        return .Err(alloc.liveness_oracle_err.clone())
+    }
     if alloc.h3c_overlap_mismatch {
         return .Err("H3c ivs_overlap_in_ranges disagreed with ivs_overlap_in_blocks")
     }
