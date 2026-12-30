@@ -788,7 +788,7 @@ priv fn eval_int_cast(op: Op, src_ty: Ty, dst_ty: Ty, v_raw: u64) -> Option<u64>
         Op.Trunc => .Some(mask_val(v_raw, dst_ty))
         Op.ZExt => .Some(mask_val(mask_val(v_raw, src_ty), dst_ty))
         Op.SExt => .Some(mask_val(sext_val(v_raw, src_ty).to_u64(), dst_ty))
-        Op.PtrToInt | Op.IntToPtr | Op.Bitcast => .Some(mask_val(v_raw, dst_ty))
+        Op.PtrToInt | Op.IntToPtr | Op.Bitcast => .Some(mask_val(mask_val(v_raw, src_ty), dst_ty))
         _ => .None
     }
 }
@@ -10558,6 +10558,173 @@ priv fn gvn_record_known_bool(f: Func, cond_id: u32, bval: u64, depth: u32, mut 
     }
 }
 
+/// Wave K2.3a: Selective GVN `mem_entries` clobber narrowing for allowlisted non-volatile
+/// `Op.Intr` instructions (`LifetimeStart`, `LifetimeEnd`, `Memcpy`, `Memmove`, `Memset`).
+/// All other intrinsics (atomics, volatile copies/memsets, `Trap`, `A64Isb`, unknown)
+/// conservatively deactivate EVERY active non-RODATA `mem_entry` (fail-closed).
+priv fn gvn_intr_clobber_mem_entries(
+    f: Func,
+    idx: u64,
+    pd_root: [u32],
+    pd_off: [i64],
+    call_ro_non_esc: [u8],
+    mut mem_entries: Vec<MemEntry>,
+    mut mem_undo_idx: Vec<u32>,
+    mut mem_undo_prev_active: Vec<u8>
+) {
+    if mem_entries.is_empty() {
+        return
+    }
+    let n = f.ops.len()
+    let ns = f.slots.len()
+    let intr_id = f.arg0[idx]
+    let argc = f.arg1[idx].to_u64()
+    let ax = f.aux[idx].to_u64()
+    let aux_ok = f.aux[idx] != INVALID_ID && ax + argc <= f.aux_pool.len()
+
+    // mode: 0 = conservative full wipe, 1 = LifetimeStart/LifetimeEnd on direct StackSlot,
+    //       2 = non-volatile Memcpy/Memmove/Memset
+    let mode: u8 = 0
+    let target_is_slot = false
+    let target_slot: u64 = std.u64.MAX
+    let target_strict_non_esc = false
+    let target_has_const_off = false
+    let target_off: i64 = 0
+    let has_const_len = false
+    let clen: u64 = 0
+    let max_safe_len: u64 = 0x3FFF_FFFF_FFFF_FFFF
+
+    if intr_id <= ARCH_INTR_MAX && aux_ok {
+        let intr = arch_intr_from_u32(intr_id)
+        if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+            // Extract unique pointer operand (skipping optional i64 size operand).
+            let lt_ptr: u32 = INVALID_ID
+            let ptr_cnt: u64 = 0
+            for j in 0..argc {
+                let u = f.aux_pool[ax + j]
+                let uu = u.to_u64()
+                if uu < f.tys.len() && f.tys[uu] == Ty.Ptr {
+                    lt_ptr = u
+                    ptr_cnt += 1
+                }
+            }
+            if ptr_cnt == 1 && lt_ptr != INVALID_ID {
+                let lt_obj = ptr_underlying_obj(f, lt_ptr)
+                if lt_obj != INVALID_ID && lt_obj.to_u64() < n && f.ops[lt_obj.to_u64()] == Op.SlotAddr {
+                    let sid = f.arg0[lt_obj.to_u64()].to_u64()
+                    if sid < ns {
+                        mode = 1
+                        target_is_slot = true
+                        target_slot = sid
+                        target_strict_non_esc = sid < call_ro_non_esc.len() && call_ro_non_esc[sid] != 0
+                    }
+                }
+            }
+        } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && argc >= 3 {
+            if !opt_mem_intr_is_volatile(f, idx) && (f.flags[idx] & INST_ATOMIC) == 0 {
+                let dst_id = f.aux_pool[ax]
+                let len_id = f.aux_pool[ax + 2]
+                let dst_u = dst_id.to_u64()
+                let len_u = len_id.to_u64()
+                if dst_u < n && len_u < n {
+                    if f.ops[len_u] == Op.Const && ty_is_int_scalar(f.tys[len_u]) {
+                        let cidx = f.arg0[len_u].to_u64()
+                        if cidx < f.consts.len() {
+                            let v = mask_val(f.consts[cidx], f.tys[len_u])
+                            if v <= max_safe_len {
+                                has_const_len = true
+                                clen = v
+                            }
+                        }
+                    }
+                    // Non-volatile 0-byte bulk write modifies no memory.
+                    if has_const_len && clen == 0 {
+                        return
+                    }
+                    mode = 2
+                    let dst_pd_root = if dst_u < pd_root.len() { pd_root[dst_u] } else { dst_id }
+                    let dst_pd_off = if dst_u < pd_off.len() { pd_off[dst_u] } else { 0 }
+                    let dr_u = dst_pd_root.to_u64()
+                    let dst_const_slot = dr_u < n && f.ops[dr_u] == Op.SlotAddr
+                    let dst_obj = if dst_const_slot { dst_pd_root } else { ptr_underlying_obj(f, dst_id) }
+                    if dst_obj != INVALID_ID && dst_obj.to_u64() < n && f.ops[dst_obj.to_u64()] == Op.SlotAddr {
+                        let sid = f.arg0[dst_obj.to_u64()].to_u64()
+                        if sid < ns {
+                            target_is_slot = true
+                            target_slot = sid
+                            target_strict_non_esc = sid < call_ro_non_esc.len() && call_ro_non_esc[sid] != 0
+                            target_has_const_off = dst_const_slot
+                            target_off = dst_pd_off
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for mi in 0..mem_entries.len() {
+        let e = mem_entries[mi]
+        if !e.active || e.reg == REGION_RODATA {
+            continue
+        }
+        let keep_local = false
+        if mode != 0 {
+            let er_u = e.root.to_u64()
+            let e_has_const_off = er_u < n && f.ops[er_u] == Op.SlotAddr
+            let e_obj = if e_has_const_off { e.root } else { ptr_underlying_obj(f, e.root) }
+            let e_is_slot = false
+            let e_slot: u64 = std.u64.MAX
+            if e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr {
+                let esid = f.arg0[e_obj.to_u64()].to_u64()
+                if esid < ns {
+                    e_is_slot = true
+                    e_slot = esid
+                }
+            }
+
+            if mode == 1 {
+                // LifetimeStart / LifetimeEnd on direct StackSlot `target_slot`:
+                // kill all entries on `target_slot`, keep other distinct StackSlots,
+                // and keep non-slot entries ONLY if `target_slot` is strictly `call_ro_non_esc`.
+                if e_is_slot {
+                    if e_slot != target_slot {
+                        keep_local = true
+                    }
+                } else if target_strict_non_esc {
+                    keep_local = true
+                }
+            } else {
+                // mode == 2: Non-volatile Memcpy / Memmove / Memset
+                if target_is_slot {
+                    if e_is_slot {
+                        if e_slot != target_slot {
+                            keep_local = true
+                        } else if target_has_const_off && e_has_const_off && has_const_len {
+                            let e_bytes = ty_size(e.ty).to_u64()
+                            if e_bytes > 0 && const_ranges_disjoint(target_off, clen, e.off, e_bytes) {
+                                keep_local = true
+                            }
+                        }
+                    } else if target_strict_non_esc {
+                        keep_local = true
+                    }
+                } else {
+                    // Heap / param / Phi / Select / unknown destination:
+                    // keep ONLY strictly `call_ro_non_esc` StackSlot entries (store-path rule).
+                    if e_is_slot && e_slot < call_ro_non_esc.len() && call_ro_non_esc[e_slot] != 0 {
+                        keep_local = true
+                    }
+                }
+            }
+        }
+        if !keep_local {
+            mem_undo_idx.push(mi.to_u32())
+            mem_undo_prev_active.push(1)
+            mem_entries[mi].active = false
+        }
+    }
+}
+
 priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats) -> bool {
     let n = f.ops.len()
     let nb = f.blocks.len()
@@ -11041,6 +11208,10 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
             // Clobber check for calls, atomics, memory intrinsics
             let eff = inst_effects(m, f, idx)
             if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 && !op_is_terminator(op) && op != Op.Param {
+                if op == Op.Intr {
+                    gvn_intr_clobber_mem_entries(f, idx, pd_root, pd_off, slot_ro.call_ro_non_esc, mut mem_entries, mut mem_undo_idx, mut mem_undo_prev_active)
+                    continue
+                }
                 for mi in 0..mem_entries.len() {
                     if mem_entries[mi].active && mem_entries[mi].reg != REGION_RODATA {
                         // A non-escaping or call-RO-only local StackSlot cannot be clobbered by a Call!
@@ -13085,13 +13256,13 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     return idx.to_u32()
                 }
             }
-            if op == Op.PtrToInt && src_op == Op.IntToPtr && ty == Ty.I64 {
+            if op == Op.PtrToInt && src_op == Op.IntToPtr && src_ty == Ty.Ptr && ty_is_int_scalar(ty) {
                 let inner = f.arg0[a0.to_u64()]
-                if f.tys[inner.to_u64()] == Ty.I64 {
+                if f.tys[inner.to_u64()] == ty {
                     return inner
                 }
             }
-            if op == Op.IntToPtr && src_op == Op.PtrToInt {
+            if op == Op.IntToPtr && src_op == Op.PtrToInt && ty == Ty.Ptr && src_ty == Ty.I64 {
                 let inner = f.arg0[a0.to_u64()]
                 if f.tys[inner.to_u64()] == Ty.Ptr {
                     return inner

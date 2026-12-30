@@ -1326,6 +1326,149 @@ entry:
         )
         cases.append(MatrixCase(f"bitcast:{cname}", "cast", cname, is_odd, ir))
 
+    # 5g. Composed Cast Chains (AUD-040 regression class: direct cast-of-cast with NO barrier
+    #     so mid-end peephole/GVN sees the composed pair directly!)
+    # 5g-1. ptrtoint -> inttoptr (for i1, i8, i16, i32, i64, i128 + odd i24, i48)
+    for it in NATIVE_INT_TYPES + ["i24", "i48"]:
+        is_odd = is_odd_scalar(it)
+        ir_p2i_i2p = make_main_driver(
+            "",
+            f"""define internal i64 @target_p2i_i2p(ptr %p) noinline {{
+entry:
+  %iv = ptrtoint ptr %p to {it}
+  %q = inttoptr {it} %iv to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %p = inttoptr i64 %a to ptr
+  %r = call i64 @target_p2i_i2p(ptr %p)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"comp_p2i_i2p:ptr_{it}_ptr", "comp_cast", f"ptr->{it}->ptr", is_odd, ir_p2i_i2p))
+
+    # 5g-2. inttoptr -> ptrtoint (same-width + cross-width across i1, i8, i16, i32, i64, i128)
+    i2p_p2i_pairs: List[Tuple[str, str]] = [
+        ("i1", "i1"), ("i8", "i8"), ("i16", "i16"), ("i32", "i32"), ("i64", "i64"), ("i128", "i128"),
+        ("i1", "i64"), ("i8", "i64"), ("i16", "i64"), ("i32", "i64"),
+        ("i64", "i1"), ("i64", "i8"), ("i64", "i16"), ("i64", "i32"),
+        ("i8", "i32"), ("i32", "i8"), ("i16", "i32"), ("i32", "i16"),
+        ("i128", "i32"), ("i32", "i128"),
+    ]
+    for src_it, dst_it in i2p_p2i_pairs:
+        mk_a, va = emit_make_scalar(src_it, "%a", "%b", "in")
+        hs_l, hv = emit_hash_scalar(dst_it, "%res", "out")
+        ir_i2p_p2i = make_main_driver(
+            "",
+            f"""define internal {dst_it} @target_i2p_p2i({src_it} %x) noinline {{
+entry:
+  %p = inttoptr {src_it} %x to ptr
+  %r = ptrtoint ptr %p to {dst_it}
+  ret {dst_it} %r
+}}""",
+            f"""define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {{
+entry:
+{chr(10).join(mk_a)}
+  %res = call {dst_it} @target_i2p_p2i({src_it} {va})
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+        )
+        cases.append(
+            MatrixCase(f"comp_i2p_p2i:{src_it}_ptr_{dst_it}", "comp_cast", f"{src_it}->ptr->{dst_it}", False, ir_i2p_p2i)
+        )
+
+    # 5g-3. Bitcast round-trips (scalar & vector)
+    bc_roundtrips: List[Tuple[str, str, Optional[Tuple[int, str]], str, Optional[Tuple[int, str]]]] = [
+        ("f32_i32_f32", "float", None, "i32", None),
+        ("i32_f32_i32", "i32", None, "float", None),
+        ("f64_i64_f64", "double", None, "i64", None),
+        ("i64_f64_i64", "i64", None, "double", None),
+        ("v4f32_v4i32_v4f32", "<4 x float>", (4, "float"), "<4 x i32>", (4, "i32")),
+        ("v2f64_v2i64_v2f64", "<2 x double>", (2, "double"), "<2 x i64>", (2, "i64")),
+        ("v16i8_v4i32_v16i8", "<16 x i8>", (16, "i8"), "<4 x i32>", (4, "i32")),
+        ("v2i32_i64_v2i32", "<2 x i32>", (2, "i32"), "i64", None),
+        ("v4i8_i32_v4i8", "<4 x i8>", (4, "i8"), "i32", None),
+    ]
+    for rname, sty, svspec, mty, _mvspec in bc_roundtrips:
+        if svspec is not None:
+            mk_l, va = emit_make_vector(sty, svspec[0], svspec[1], "%a", "%b", "in")
+            hs_l, hv = emit_hash_vector(sty, svspec[0], svspec[1], "%res", "out")
+        else:
+            st_key = "f32" if sty == "float" else ("f64" if sty == "double" else sty)
+            mk_l, va = emit_make_scalar(st_key, "%a", "%b", "in")
+            hs_l, hv = emit_hash_scalar(st_key, "%res", "out")
+        ir_bcr = make_main_driver(
+            "",
+            f"""define internal {sty} @target_bc_rt({sty} %x) noinline {{
+entry:
+  %mid = bitcast {sty} %x to {mty}
+  %out = bitcast {mty} %mid to {sty}
+  ret {sty} %out
+}}""",
+            f"""define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {{
+entry:
+{chr(10).join(mk_l)}
+  %res = call {sty} @target_bc_rt({sty} {va})
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+        )
+        cases.append(MatrixCase(f"comp_bitcast_rt:{rname}", "comp_cast", rname, False, ir_bcr))
+
+    # 5g-4. Trunc/Ext composed integer round-trips (trunc->zext, trunc->sext, zext->trunc, sext->trunc)
+    int_rt_pairs: List[Tuple[str, str]] = [
+        ("i64", "i1"), ("i64", "i8"), ("i64", "i16"), ("i64", "i32"),
+        ("i32", "i1"), ("i32", "i8"), ("i32", "i16"), ("i16", "i8"),
+    ]
+    for wide_t, narrow_t in int_rt_pairs:
+        for ext_op in ("zext", "sext"):
+            mk_w, vw = emit_make_scalar(wide_t, "%a", "%b", "in")
+            hs_w, hw = emit_hash_scalar(wide_t, "%res", "out")
+            ir_te = make_main_driver(
+                "",
+                f"""define internal {wide_t} @target_trunc_{ext_op}({wide_t} %x) noinline {{
+entry:
+  %t = trunc {wide_t} %x to {narrow_t}
+  %e = {ext_op} {narrow_t} %t to {wide_t}
+  ret {wide_t} %e
+}}""",
+                f"""define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {{
+entry:
+{chr(10).join(mk_w)}
+  %res = call {wide_t} @target_trunc_{ext_op}({wide_t} {vw})
+{chr(10).join(hs_w)}
+  ret i64 {hw}
+}}""",
+            )
+            cases.append(
+                MatrixCase(f"comp_trunc_{ext_op}:{wide_t}_{narrow_t}_{wide_t}", "comp_cast", f"{wide_t}->{narrow_t}->{wide_t}", False, ir_te)
+            )
+
+            mk_n, vn = emit_make_scalar(narrow_t, "%a", "%b", "in")
+            hs_n, hn = emit_hash_scalar(narrow_t, "%res", "out")
+            ir_et = make_main_driver(
+                "",
+                f"""define internal {narrow_t} @target_{ext_op}_trunc({narrow_t} %x) noinline {{
+entry:
+  %e = {ext_op} {narrow_t} %x to {wide_t}
+  %t = trunc {wide_t} %e to {narrow_t}
+  ret {narrow_t} %t
+}}""",
+                f"""define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {{
+entry:
+{chr(10).join(mk_n)}
+  %res = call {narrow_t} @target_{ext_op}_trunc({narrow_t} {vn})
+{chr(10).join(hs_n)}
+  ret i64 {hn}
+}}""",
+            )
+            cases.append(
+                MatrixCase(f"comp_{ext_op}_trunc:{narrow_t}_{wide_t}_{narrow_t}", "comp_cast", f"{narrow_t}->{wide_t}->{narrow_t}", False, ir_et)
+            )
+
     # ------------------------------------------------------------------------
     # 6. GEP (base type sweep + dynamic index type sweep)
     # ------------------------------------------------------------------------

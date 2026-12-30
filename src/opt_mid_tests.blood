@@ -296,7 +296,7 @@ priv fn interp_call(m: Module, f: Func, args: Vec<u64>, mut mem: Vec<u8>, mut ca
                 Op.Trunc => { vals[idx] = interp_mask(vals[a0.to_u64()], ty) }
                 Op.ZExt => { vals[idx] = interp_mask(interp_mask(vals[a0.to_u64()], f.tys[a0.to_u64()]), ty) }
                 Op.SExt => { vals[idx] = interp_mask(interp_sext(vals[a0.to_u64()], f.tys[a0.to_u64()]).to_u64(), ty) }
-                Op.Bitcast | Op.PtrToInt | Op.IntToPtr => { vals[idx] = interp_mask(vals[a0.to_u64()], ty) }
+                Op.Bitcast | Op.PtrToInt | Op.IntToPtr => { vals[idx] = interp_mask(interp_mask(vals[a0.to_u64()], f.tys[a0.to_u64()]), ty) }
                 Op.Select => {
                     vals[idx] = if (vals[a0.to_u64()] & 1) != 0 { vals[a1.to_u64()] } else { vals[ax.to_u64()] }
                 }
@@ -10427,6 +10427,591 @@ join:
     }
     assert f2_phi_ptr == 1
 }
+
+// ============================================================================
+// Wave K2.3a: GVN ArchIntr Clobber Narrowing Soundness & Precision Tests
+// ============================================================================
+
+test "Wave K2.3a (1): lifetime_end/start kills all entries on same StackSlot across distinct SlotAddrs and offsets" {
+    // Sub-case A: two distinct SlotAddr instructions for slot 0 + redundant-looking store across lifetime restart.
+    let m = module_new()
+    let f = func_new("k23a_lt_two_slotaddrs")
+    let _ = func_add_slot(mut f, 16, 8, 0)
+    let b0 = func_add_block(mut f)
+    let p_v = func_emit(mut f, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let s_addr1 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, 0, INVALID_ID)
+    let s_addr2 = func_emit(mut f, b0, Op.SlotAddr, Ty.Ptr, 0, INVALID_ID)
+    let c8 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 8), INVALID_ID)
+    let s_off8 = func_emit(mut f, b0, Op.PtrAdd, Ty.Ptr, s_addr1, c8)
+    let c16 = func_emit(mut f, b0, Op.Const, Ty.I64, func_add_const(mut f, 16), INVALID_ID)
+    // Store v at offset 0 and offset 8 of slot 0
+    let _ = func_emit(mut f, b0, Op.Store, Ty.Void, s_addr1, p_v)
+    let _ = func_emit(mut f, b0, Op.Store, Ty.Void, s_off8, p_v)
+    // lifetime_end(16, s_addr2); lifetime_start(16, s_addr1)
+    let ax_end = f.aux_pool.len().to_u32()
+    f.aux_pool.push(c16)
+    f.aux_pool.push(s_addr2)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeEnd), 2, ax_end)
+    let ax_start = f.aux_pool.len().to_u32()
+    f.aux_pool.push(c16)
+    f.aux_pool.push(s_addr1)
+    let _ = func_emit_aux(mut f, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.LifetimeStart), 2, ax_start)
+    // Second stores of the same value MUST survive (not eliminated as redundant stores!)
+    let _ = func_emit(mut f, b0, Op.Store, Ty.Void, s_addr1, p_v)
+    let _ = func_emit(mut f, b0, Op.Store, Ty.Void, s_off8, p_v)
+    let _ = func_emit(mut f, b0, Op.Ret, Ty.Void, p_v, INVALID_ID)
+    let st = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert count_op(f, Op.Store) == 4
+    assert func_verify(f) && func_verify_ssa(f) == ""
+
+    // Sub-case B: load after lifetime_end/start MUST NOT forward stale value stored before lifetime restart.
+    let ll = """
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i64 @lt_no_forward(i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  %p8 = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 %v, ptr %p8, align 8
+  call void @llvm.lifetime.end.p0(i64 16, ptr %s)
+  call void @llvm.lifetime.start.p0(i64 16, ptr %s)
+  %r = load i64, ptr %p8, align 8
+  ret i64 %r
+}
+"""
+    let m2 = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f2 = m2.funcs[0]
+    let st2 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m2, mut f2, mut st2)
+    assert count_op(f2, Op.Load) == 1
+    assert st2.loads_forwarded == 0
+    assert func_verify(f2) && func_verify_ssa(f2) == ""
+}
+
+test "Wave K2.3a (2): lifetime_start/end on distinct StackSlot T preserves S and non-slot entries when T is call_ro_non_esc" {
+    let ll = """
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i64 @lt_distinct_slot(i64 %v, ptr %ext) {
+entry:
+  %s = alloca i64, align 8
+  %t = alloca i64, align 8
+  store i64 %v, ptr %s, align 8
+  %e1 = load i64, ptr %ext, align 8
+  call void @llvm.lifetime.start.p0(i64 8, ptr %t)
+  call void @llvm.lifetime.end.p0(i64 8, ptr %t)
+  %ls = load i64, ptr %s, align 8
+  %e2 = load i64, ptr %ext, align 8
+  %sum = add i64 %ls, %e2
+  %res = add i64 %sum, %e1
+  ret i64 %res
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let changed = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert changed
+    // Both %ls (distinct slot S) and %e2 (external ptr, T is strictly call_ro_non_esc) forward!
+    assert count_op(f, Op.Load) == 1
+    assert st.loads_forwarded == 2
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+test "Wave K2.3a (3): memcpy(select(c, S, T), src, 8) kills BOTH S and T while keeping unrelated U" {
+    let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+
+define i64 @memcpy_select(i1 %c, i64 %v1, i64 %v2, i64 %v3, ptr %src) {
+entry:
+  %s = alloca i64, align 8
+  %t = alloca i64, align 8
+  %u = alloca i64, align 8
+  store i64 %v1, ptr %s, align 8
+  store i64 %v2, ptr %t, align 8
+  store i64 %v3, ptr %u, align 8
+  %dst = select i1 %c, ptr %s, ptr %t
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+  %ls = load i64, ptr %s, align 8
+  %lt = load i64, ptr %t, align 8
+  %lu = load i64, ptr %u, align 8
+  %a = add i64 %ls, %lt
+  %b = add i64 %a, %lu
+  ret i64 %b
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let changed = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert changed
+    // S and T MUST remain loads (2 loads); only U forwards (1 forwarded).
+    assert count_op(f, Op.Load) == 2
+    assert st.loads_forwarded == 1
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+test "Wave K2.3a (4): dynamic-offset memset(S + idx, 0, 4) kills S and external loads, keeps distinct T" {
+    let ll = """
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @memset_dyn_off(i64 %idx, i64 %v1, i64 %v2, ptr %ext) {
+entry:
+  %s = alloca [16 x i8], align 8
+  %t = alloca i64, align 8
+  store i64 %v1, ptr %s, align 8
+  store i64 %v2, ptr %t, align 8
+  %e1 = load i64, ptr %ext, align 8
+  %p = getelementptr i8, ptr %s, i64 %idx
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 4, i1 false)
+  %ls = load i64, ptr %s, align 8
+  %lt = load i64, ptr %t, align 8
+  %e2 = load i64, ptr %ext, align 8
+  %a = add i64 %ls, %lt
+  %b = add i64 %a, %e1
+  %c = add i64 %b, %e2
+  ret i64 %c
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let changed = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert changed
+    // %e1, %ls, %e2 remain (3 loads); only %lt forwards (S has dynamic PtrAdd so call_ro_non_esc[S]==0)!
+    assert count_op(f, Op.Load) == 3
+    assert st.loads_forwarded == 1
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+test "Wave K2.3a (5): partial byte-range overlap at S+7 (1B) and S+4 (4B) kill i64 at S+0; S+8 (4B) keeps i64 at S+0" {
+    let ll = """
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @overlap_byte7(i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  %p7 = getelementptr inbounds i8, ptr %s, i64 7
+  call void @llvm.memset.p0.i64(ptr %p7, i8 0, i64 1, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+
+define i64 @overlap_byte4(i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  %p4 = getelementptr inbounds i8, ptr %s, i64 4
+  call void @llvm.memset.p0.i64(ptr %p4, i8 0, i64 4, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+
+define i64 @disjoint_byte8(i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  %p8 = getelementptr inbounds i8, ptr %s, i64 8
+  call void @llvm.memset.p0.i64(ptr %p8, i8 0, i64 4, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f0 = m.funcs[0]
+    let st0 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f0, mut st0)
+    assert count_op(f0, Op.Load) == 1
+    assert st0.loads_forwarded == 0
+
+    let f1 = m.funcs[1]
+    let st1 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f1, mut st1)
+    assert count_op(f1, Op.Load) == 1
+    assert st1.loads_forwarded == 0
+
+    let f2 = m.funcs[2]
+    let st2 = opt_stats_new()
+    let changed2 = run_dom_gvn_peephole_forward(m, mut f2, mut st2)
+    assert changed2
+    assert count_op(f2, Op.Load) == 0
+    assert st2.loads_forwarded == 1
+    assert func_verify(f2) && func_verify_ssa(f2) == ""
+}
+
+test "Wave K2.3a (6): overlapping memmove kills same-slot overlap, keeps disjoint range and distinct slot" {
+    let ll = """
+declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)
+
+define i64 @memmove_overlap(i64 %v) {
+entry:
+  %s = alloca [24 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  %p4 = getelementptr inbounds i8, ptr %s, i64 4
+  call void @llvm.memmove.p0.p0.i64(ptr %p4, ptr %s, i64 8, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+
+define i64 @memmove_disjoint(i64 %v) {
+entry:
+  %s = alloca [24 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  %p8 = getelementptr inbounds i8, ptr %s, i64 8
+  call void @llvm.memmove.p0.p0.i64(ptr %p8, ptr %s, i64 8, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+
+define i64 @memmove_distinct_slot(i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  %t = alloca [16 x i8], align 8
+  store i64 %v, ptr %s, align 8
+  call void @llvm.memmove.p0.p0.i64(ptr %t, ptr %s, i64 8, i1 false)
+  %r = load i64, ptr %s, align 8
+  ret i64 %r
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f0 = m.funcs[0]
+    let st0 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f0, mut st0)
+    assert count_op(f0, Op.Load) == 1
+    assert st0.loads_forwarded == 0
+
+    let f1 = m.funcs[1]
+    let st1 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f1, mut st1)
+    assert count_op(f1, Op.Load) == 0
+    assert st1.loads_forwarded == 1
+
+    let f2 = m.funcs[2]
+    let st2 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f2, mut st2)
+    assert count_op(f2, Op.Load) == 0
+    assert st2.loads_forwarded == 1
+}
+
+test "Wave K2.3a (7): dynamic-length memcpy(S, src, n) kills S and keeps distinct T" {
+    let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+
+define i64 @memcpy_dyn_len(i64 %v1, i64 %v2, ptr %src, i64 %n) {
+entry:
+  %s = alloca [32 x i8], align 8
+  %t = alloca i64, align 8
+  store i64 %v1, ptr %s, align 8
+  store i64 %v2, ptr %t, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %src, i64 %n, i1 false)
+  %ls = load i64, ptr %s, align 8
+  %lt = load i64, ptr %t, align 8
+  %r = add i64 %ls, %lt
+  ret i64 %r
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let changed = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert changed
+    // %ls MUST remain (1 load); %lt forwards!
+    assert count_op(f, Op.Load) == 1
+    assert st.loads_forwarded == 1
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+test "Wave K2.3a (8): volatile memcpy/memset performs full wipe killing even call_ro_non_esc slot T" {
+    let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @vol_memcpy(i64 %v, ptr %src) {
+entry:
+  %s = alloca i64, align 8
+  %t = alloca i64, align 8
+  store i64 %v, ptr %t, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %src, i64 8, i1 true)
+  %lt = load i64, ptr %t, align 8
+  ret i64 %lt
+}
+
+define i64 @vol_memset(i64 %v) {
+entry:
+  %s = alloca i64, align 8
+  %t = alloca i64, align 8
+  store i64 %v, ptr %t, align 8
+  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 8, i1 true)
+  %lt = load i64, ptr %t, align 8
+  ret i64 %lt
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f0 = m.funcs[0]
+    let st0 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f0, mut st0)
+    assert count_op(f0, Op.Load) == 1
+    assert st0.loads_forwarded == 0
+
+    let f1 = m.funcs[1]
+    let st1 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f1, mut st1)
+    assert count_op(f1, Op.Load) == 1
+    assert st1.loads_forwarded == 0
+
+    // Sub-case C: non-constant (dynamic) volatile flag on Memset MUST also perform full wipe!
+    let m_dyn = module_new()
+    let fd = func_new("k23a_dyn_vol_memset")
+    let _ = func_add_slot(mut fd, 8, 8, 0)
+    let _ = func_add_slot(mut fd, 8, 8, 0)
+    let b0 = func_add_block(mut fd)
+    let p_v = func_emit(mut fd, b0, Op.Param, Ty.I64, 0, INVALID_ID)
+    let p_vol = func_emit(mut fd, b0, Op.Param, Ty.Bool, 1, INVALID_ID)
+    let s_ptr = func_emit(mut fd, b0, Op.SlotAddr, Ty.Ptr, 0, INVALID_ID)
+    let t_ptr = func_emit(mut fd, b0, Op.SlotAddr, Ty.Ptr, 1, INVALID_ID)
+    let c0_i8 = func_emit(mut fd, b0, Op.Const, Ty.I8, func_add_const(mut fd, 0), INVALID_ID)
+    let c8_i64 = func_emit(mut fd, b0, Op.Const, Ty.I64, func_add_const(mut fd, 8), INVALID_ID)
+    let _ = func_emit(mut fd, b0, Op.Store, Ty.Void, t_ptr, p_v)
+    let ax = fd.aux_pool.len().to_u32()
+    fd.aux_pool.push(s_ptr)
+    fd.aux_pool.push(c0_i8)
+    fd.aux_pool.push(c8_i64)
+    fd.aux_pool.push(p_vol)
+    let _ = func_emit_aux(mut fd, b0, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
+    let lt = func_emit(mut fd, b0, Op.Load, Ty.I64, t_ptr, INVALID_ID)
+    let _ = func_emit(mut fd, b0, Op.Ret, Ty.Void, lt, INVALID_ID)
+    let stdyn = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m_dyn, mut fd, mut stdyn)
+    assert count_op(fd, Op.Load) == 1
+    assert stdyn.loads_forwarded == 0
+    assert func_verify(fd) && func_verify_ssa(fd) == ""
+}
+
+test "Wave K2.3a (9): escaped-slot lifetime restart conservatively kills external/param load" {
+    let ll = """
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+
+define i64 @escaped_slot_lt(ptr %p, ptr %escape_out) {
+entry:
+  %s = alloca i64, align 8
+  store ptr %s, ptr %escape_out, align 8
+  %v1 = load i64, ptr %p, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr %s)
+  call void @llvm.lifetime.start.p0(i64 8, ptr %s)
+  %v2 = load i64, ptr %p, align 8
+  %r = add i64 %v1, %v2
+  ret i64 %r
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    // Because %s escaped (stored to %escape_out -> call_ro_non_esc[s] == 0), %v2 MUST NOT forward to %v1!
+    assert count_op(f, Op.Load) == 2
+    assert st.loads_forwarded == 0
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+test "Wave K2.3a (10): sibling dominator-tree branches restore selective ArchIntr deactivation via undo log" {
+    let ll = """
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define i64 @dom_sibling_undo(i1 %c, i64 %v, i64 %w) {
+entry:
+  %s = alloca i64, align 8
+  %t = alloca i64, align 8
+  store i64 %v, ptr %s, align 8
+  store i64 %w, ptr %t, align 8
+  br i1 %c, label %then, label %else
+then:
+  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 8, i1 false)
+  %lt1 = load i64, ptr %s, align 8
+  %lt2 = load i64, ptr %t, align 8
+  %rt = add i64 %lt1, %lt2
+  ret i64 %rt
+else:
+  %le1 = load i64, ptr %s, align 8
+  %le2 = load i64, ptr %t, align 8
+  %re = add i64 %le1, %le2
+  ret i64 %re
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f = m.funcs[0]
+    let st = opt_stats_new()
+    let changed = run_dom_gvn_peephole_forward(m, mut f, mut st)
+    assert changed
+    // In %then: %lt1 stays (killed by memset), %lt2 forwards to %w.
+    // In %else: undo log restored %s -> BOTH %le1 and %le2 forward to %v and %w!
+    assert count_op(f, Op.Load) == 1
+    assert st.loads_forwarded == 3
+    assert func_verify(f) && func_verify_ssa(f) == ""
+}
+
+// ============================================================================
+// AUD-040: inttoptr(ptrtoint(p)) and ptrtoint(inttoptr(x)) width soundness
+// ============================================================================
+
+test "AUD-040: inttoptr(ptrtoint(p)) truncating widths i1/i8/i16/i32 must not fold; i64 folds; ptrtoint(inttoptr(x)) sound" {
+    let ll = """
+define i64 @round1(ptr %p) {
+entry:
+  %lo = ptrtoint ptr %p to i1
+  %q = inttoptr i1 %lo to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}
+define i64 @round8(ptr %p) {
+entry:
+  %lo = ptrtoint ptr %p to i8
+  %q = inttoptr i8 %lo to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}
+define i64 @round16(ptr %p) {
+entry:
+  %lo = ptrtoint ptr %p to i16
+  %q = inttoptr i16 %lo to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}
+define i64 @round32(ptr %p) {
+entry:
+  %lo = ptrtoint ptr %p to i32
+  %q = inttoptr i32 %lo to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}
+define i64 @round64(ptr %p) {
+entry:
+  %lo = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %lo to ptr
+  %r = ptrtoint ptr %q to i64
+  ret i64 %r
+}
+define i1 @i2p_p2i_i1(i1 %x) {
+entry:
+  %p = inttoptr i1 %x to ptr
+  %r = ptrtoint ptr %p to i1
+  ret i1 %r
+}
+define i8 @i2p_p2i_i8(i8 %x) {
+entry:
+  %p = inttoptr i8 %x to ptr
+  %r = ptrtoint ptr %p to i8
+  ret i8 %r
+}
+define i16 @i2p_p2i_i16(i16 %x) {
+entry:
+  %p = inttoptr i16 %x to ptr
+  %r = ptrtoint ptr %p to i16
+  ret i16 %r
+}
+define i32 @i2p_p2i_i32(i32 %x) {
+entry:
+  %p = inttoptr i32 %x to ptr
+  %r = ptrtoint ptr %p to i32
+  ret i32 %r
+}
+define i64 @i2p_p2i_i64(i64 %x) {
+entry:
+  %p = inttoptr i64 %x to ptr
+  %r = ptrtoint ptr %p to i64
+  ret i64 %r
+}
+define i64 @i2p_p2i_widen_8_64(i8 %x) {
+entry:
+  %p = inttoptr i8 %x to ptr
+  %r = ptrtoint ptr %p to i64
+  ret i64 %r
+}
+define i8 @i2p_p2i_narrow_64_8(i64 %x) {
+entry:
+  %p = inttoptr i64 %x to ptr
+  %r = ptrtoint ptr %p to i8
+  ret i8 %r
+}
+define i32 @i2p_p2i_widen_8_32(i8 %x) {
+entry:
+  %p = inttoptr i8 %x to ptr
+  %r = ptrtoint ptr %p to i32
+  ret i32 %r
+}
+define i64 @const_i2p_i8_neg1() {
+entry:
+  %p = inttoptr i8 -1 to ptr
+  %r = ptrtoint ptr %p to i64
+  ret i64 %r
+}
+"""
+    let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m_a, 3, true) is .Ok(_)
+
+    // Sub-64-bit round-trips (funcs 0..4 = round1, round8, round16, round32) MUST NOT fold inttoptr(ptrtoint(p)) -> p!
+    for fi in 0..4 {
+        assert count_op(m_a.funcs[fi], Op.IntToPtr) >= 1
+        assert count_op(m_a.funcs[fi], Op.PtrToInt) >= 2
+    }
+    // 64-bit round-trip (func 4 = round64) DOES fold inttoptr(ptrtoint(p)) -> p!
+    assert count_op(m_a.funcs[4], Op.IntToPtr) == 0
+    assert count_op(m_a.funcs[4], Op.PtrToInt) == 1
+
+    // Same-width ptrtoint(inttoptr(x)) (funcs 5..10 = i1, i8, i16, i32, i64) DO fold to x!
+    for fi in 5..10 {
+        assert count_op(m_a.funcs[fi], Op.IntToPtr) == 0
+        assert count_op(m_a.funcs[fi], Op.PtrToInt) == 0
+    }
+
+    // Mismatched-width ptrtoint(inttoptr(x)) (funcs 10..13) MUST NOT fold to x!
+    for fi in 10..13 {
+        assert count_op(m_a.funcs[fi], Op.IntToPtr) == 1
+        assert count_op(m_a.funcs[fi], Op.PtrToInt) == 1
+    }
+
+    // Behavioral equivalence on full 64-bit bit patterns!
+    let test_vals: Vec<u64> = [
+        0,
+        1,
+        0x0000_0001_6FD0_3A55,
+        0xDEAD_BEEF_CAFE_BABE,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0000,
+        0x1234_5678_9ABC_DEF1,
+    ]
+    for vi in 0..test_vals.len() {
+        let v = test_vals[vi]
+        for fi in 0..13 {
+            assert_equiv(m_b, m_a, fi, [v], [])
+        }
+    }
+    // Verify exact masked values for round1..round64 on 0x0000_0001_6FD0_3A55
+    let sample: u64 = 0x0000_0001_6FD0_3A55
+    let emem: Vec<u8> = []
+    let elog: Vec<u64> = []
+    let r1 = interp_call(m_a, m_a.funcs[0], [sample], mut emem, mut elog, 0)
+    let r8 = interp_call(m_a, m_a.funcs[1], [sample], mut emem, mut elog, 0)
+    let r16 = interp_call(m_a, m_a.funcs[2], [sample], mut emem, mut elog, 0)
+    let r32 = interp_call(m_a, m_a.funcs[3], [sample], mut emem, mut elog, 0)
+    let r64 = interp_call(m_a, m_a.funcs[4], [sample], mut emem, mut elog, 0)
+    assert r1[0] == (sample & 1)
+    assert r8[0] == (sample & 0xFF)
+    assert r16[0] == (sample & 0xFFFF)
+    assert r32[0] == (sample & 0xFFFF_FFFF)
+    assert r64[0] == sample
+
+    // Verify constant inttoptr i8 -1 -> ptr -> i64 produces 0xFF (zero-extended, not 0xFFFF_FFFF_FFFF_FFFF)
+    assert_equiv(m_b, m_a, 13, [], [])
+    let rc = interp_call(m_a, m_a.funcs[13], [], mut emem, mut elog, 0)
+    assert rc[0] == 0xFF
+}
+
 
 
 
