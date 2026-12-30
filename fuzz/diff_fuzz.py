@@ -67,6 +67,14 @@ DATA_LAYOUT = (
 )
 
 
+STRESS_REG_SCHEDULE = [4, 5, 6, 8, 10, 12, 16, 20, 25, 26]
+
+
+def stress_regs_for_seed(seed: int) -> int:
+    """Deterministically rotate --stress-regs across 4..26 per seed."""
+    return STRESS_REG_SCHEDULE[seed % len(STRESS_REG_SCHEDULE)]
+
+
 def make_rng(suite: str, seed: int) -> random.Random:
     digest = hashlib.sha256(f"oxozone-fuzz:{suite}:{seed}".encode("utf-8")).digest()
     return random.Random(int.from_bytes(digest[:8], "little"))
@@ -3823,15 +3831,16 @@ def run_c_seed(
         if not r_a_l.ok:
             return fail("oxozone_direct_ld", _format_cmd_err("oxozone direct ld", r_a_l))
 
-        # Step 3b: Candidate S6 (oxozone -O3 --verify-alloc --stress-regs 6 -c + direct ld)
-        cand_s6_o = os.path.join(td, "cand_s6.o")
-        cand_s6_exe = os.path.join(td, "cand_s6_exe")
-        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", "6", "-c", ll_path, "-o", cand_s6_o], timeout)
+        # Step 3b: Candidate Stress (oxozone -O3 --verify-alloc --stress-regs <rot> -c + direct ld)
+        sregs = stress_regs_for_seed(seed)
+        cand_s6_o = os.path.join(td, f"cand_s{sregs}.o")
+        cand_s6_exe = os.path.join(td, f"cand_s{sregs}_exe")
+        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", str(sregs), "-c", ll_path, "-o", cand_s6_o], timeout)
         if not r_s6_c.ok:
-            return fail("oxozone_compile_s6", _format_cmd_err("oxozone -O3 --verify-alloc --stress-regs 6 -c", r_s6_c))
+            return fail(f"oxozone_compile_s{sregs}", _format_cmd_err(f"oxozone -O3 --verify-alloc --stress-regs {sregs} -c", r_s6_c))
         r_s6_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_s6_o, "-o", cand_s6_exe], timeout)
         if not r_s6_l.ok:
-            return fail("oxozone_direct_ld_s6", _format_cmd_err("oxozone direct ld (stress-regs 6)", r_s6_l))
+            return fail(f"oxozone_direct_ld_s{sregs}", _format_cmd_err(f"oxozone direct ld (stress-regs {sregs})", r_s6_l))
 
         # Step 4: Candidate B (oxozone --batch --verify-alloc --lto off --direct-exe + codesign)
         cand_b_exe = os.path.join(td, "cand_b_exe")
@@ -3861,9 +3870,9 @@ def run_c_seed(
 
         e_s6 = run_exe(cand_s6_exe, timeout)
         if "POISON_MISMATCH" in e_s6.stdout:
-            return fail("poison_mismatch_s6", _format_diff("oxozone --stress-regs 6 (0x55 vs 0xAA stack poison)", e_ora, e_s6))
+            return fail(f"poison_mismatch_s{sregs}", _format_diff(f"oxozone --stress-regs {sregs} (0x55 vs 0xAA stack poison)", e_ora, e_s6))
         if e_s6.timed_out or e_s6.returncode != e_ora.returncode or e_s6.stdout != e_ora.stdout:
-            return fail("parity_s6", _format_diff("oxozone --verify-alloc --stress-regs 6", e_ora, e_s6))
+            return fail(f"parity_s{sregs}", _format_diff(f"oxozone --verify-alloc --stress-regs {sregs}", e_ora, e_s6))
 
         e_b = run_exe(cand_b_exe, timeout)
         if "POISON_MISMATCH" in e_b.stdout:
@@ -3919,15 +3928,16 @@ def run_ir_seed(
         if not r_a_l.ok:
             return fail("oxozone_direct_ld", _format_cmd_err("oxozone direct ld", r_a_l))
 
-        # Candidate S6: oxozone -O3 --verify-alloc --stress-regs 6 -c + oxozone direct ld
-        cand_s6_o = os.path.join(td, "cand_s6.o")
-        cand_s6_exe = os.path.join(td, "cand_s6_exe")
-        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", "6", "-c", ll_path, "-o", cand_s6_o], timeout)
+        # Candidate Stress: oxozone -O3 --verify-alloc --stress-regs <rot> -c + oxozone direct ld
+        sregs = stress_regs_for_seed(seed)
+        cand_s6_o = os.path.join(td, f"cand_s{sregs}.o")
+        cand_s6_exe = os.path.join(td, f"cand_s{sregs}_exe")
+        r_s6_c = run_cmd([oxozone, "-O3", "--verify-alloc", "--stress-regs", str(sregs), "-c", ll_path, "-o", cand_s6_o], timeout)
         if not r_s6_c.ok:
-            return fail("oxozone_compile_s6", _format_cmd_err("oxozone -O3 --verify-alloc --stress-regs 6 -c", r_s6_c))
+            return fail(f"oxozone_compile_s{sregs}", _format_cmd_err(f"oxozone -O3 --verify-alloc --stress-regs {sregs} -c", r_s6_c))
         r_s6_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_s6_o, "-o", cand_s6_exe], timeout)
         if not r_s6_l.ok:
-            return fail("oxozone_direct_ld_s6", _format_cmd_err("oxozone direct ld (stress-regs 6)", r_s6_l))
+            return fail(f"oxozone_direct_ld_s{sregs}", _format_cmd_err(f"oxozone direct ld (stress-regs {sregs})", r_s6_l))
 
         # Candidate B: oxozone --batch -O3 --verify-alloc --lto off --direct-exe + codesign
         cand_b_exe = os.path.join(td, "cand_b_exe")
@@ -3956,9 +3966,9 @@ def run_ir_seed(
 
         e_s6 = run_exe(cand_s6_exe, timeout)
         if "POISON_MISMATCH" in e_s6.stdout:
-            return fail("poison_mismatch_s6", _format_diff("oxozone --stress-regs 6 (0x55 vs 0xAA stack poison)", e_ora, e_s6))
+            return fail(f"poison_mismatch_s{sregs}", _format_diff(f"oxozone --stress-regs {sregs} (0x55 vs 0xAA stack poison)", e_ora, e_s6))
         if e_s6.timed_out or e_s6.returncode != e_ora.returncode or e_s6.stdout != e_ora.stdout:
-            return fail("parity_s6", _format_diff("oxozone --verify-alloc --stress-regs 6", e_ora, e_s6))
+            return fail(f"parity_s{sregs}", _format_diff(f"oxozone --verify-alloc --stress-regs {sregs}", e_ora, e_s6))
 
         e_b = run_exe(cand_b_exe, timeout)
         if "POISON_MISMATCH" in e_b.stdout:
@@ -4084,23 +4094,24 @@ def run_thinlto_seed(
         if e_b.timed_out or e_b.returncode != e_ora.returncode or e_b.stdout != e_ora.stdout:
             return fail("parity_lto_thin", _format_diff("oxozone --lto thin --direct-exe", e_ora, e_b))
 
-        # Candidate C: oxozone --batch -O3 --verify-alloc --stress-regs 6 --lto thin --direct-exe
-        cand_c_exe = os.path.join(td, "thin_prog_s6")
+        # Candidate C: oxozone --batch -O3 --verify-alloc --stress-regs <rot> --lto thin --direct-exe
+        sregs = stress_regs_for_seed(seed)
+        cand_c_exe = os.path.join(td, f"thin_prog_s{sregs}")
         r_c = run_cmd(
-            [oxozone, "--batch", "-O3", "--verify-alloc", "--stress-regs", "6", "--lto", "thin", "--direct-exe", "--jobs", "4"]
+            [oxozone, "--batch", "-O3", "--verify-alloc", "--stress-regs", str(sregs), "--lto", "thin", "--direct-exe", "--jobs", "4"]
             + extra_thin_flags
             + shard_paths
             + ["-o", cand_c_exe],
             timeout,
         )
         if not r_c.ok:
-            return fail("oxozone_lto_thin_s6", _format_cmd_err("oxozone --lto thin --stress-regs 6 --direct-exe", r_c))
+            return fail(f"oxozone_lto_thin_s{sregs}", _format_cmd_err(f"oxozone --lto thin --stress-regs {sregs} --direct-exe", r_c))
         r_cs_c = verify_codesign(cand_c_exe, timeout)
         if not r_cs_c.ok:
-            return fail("codesign_lto_thin_s6", _format_cmd_err("codesign --verify --strict (lto thin s6)", r_cs_c))
+            return fail(f"codesign_lto_thin_s{sregs}", _format_cmd_err(f"codesign --verify --strict (lto thin s{sregs})", r_cs_c))
         e_c = run_exe(cand_c_exe, timeout)
         if e_c.timed_out or e_c.returncode != e_ora.returncode or e_c.stdout != e_ora.stdout:
-            return fail("parity_lto_thin_s6", _format_diff("oxozone --lto thin --stress-regs 6 --direct-exe", e_ora, e_c))
+            return fail(f"parity_lto_thin_s{sregs}", _format_diff(f"oxozone --lto thin --stress-regs {sregs} --direct-exe", e_ora, e_c))
 
         if not keep_temp:
             shutil.rmtree(td, ignore_errors=True)
@@ -6205,10 +6216,14 @@ def extract_ir_signatures(ir_text: str) -> Tuple[collections.Counter, collection
 
 
 def check_corpus_coverage(corpus_dir: Path) -> int:
+    if not corpus_dir.is_dir():
+        print(f"[check-corpus] FAIL: corpus directory does not exist: {corpus_dir}", file=sys.stderr)
+        return 1
+
     ll_files = sorted(glob.glob(str(corpus_dir / "*" / "ir" / "*.ll")))
     if not ll_files:
-        print(f"[check-corpus] No macro IR files found under {corpus_dir}/*/ir/*.ll")
-        return 0
+        print(f"[check-corpus] FAIL: no macro IR files found under {corpus_dir}/*/ir/*.ll", file=sys.stderr)
+        return 1
 
     corpus_ops: collections.Counter = collections.Counter()
     corpus_intrs: collections.Counter = collections.Counter()
@@ -6263,7 +6278,7 @@ def check_corpus_coverage(corpus_dir: Path) -> int:
         alist = ",".join(sorted(op_apps[(op, sig)]))
         print(f"{st:8s} {cnt:9d} {op:16s} {sig:34s} {alist}")
 
-    pct = (100.0 * total_cov / total_sigs) if total_sigs else 100.0
+    pct = (100.0 * total_cov / total_sigs) if total_sigs else 0.0
     print(
         f"\nOverall Corpus Signature Coverage: {total_cov}/{total_sigs} ({pct:.1f}%) "
         f"[ops={op_covered}/{len(corpus_ops)}, intrinsics={intr_covered}/{len(corpus_intrs)}]"
@@ -6273,6 +6288,17 @@ def check_corpus_coverage(corpus_dir: Path) -> int:
         f"{len(set(fuzz_ops) - set(corpus_ops))} vector ops, "
         f"{len(set(fuzz_intrs) - set(corpus_intrs))} intrinsics"
     )
+    if total_sigs == 0:
+        print("[check-corpus] FAIL: corpus yielded 0 tracked IR signatures", file=sys.stderr)
+        return 1
+    if total_cov < total_sigs:
+        missing = total_sigs - total_cov
+        print(
+            f"[check-corpus] FAIL: {missing} corpus IR signature(s) uncovered "
+            f"({total_cov}/{total_sigs})",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -6454,7 +6480,938 @@ def run_memframe_seed(
         return fail("harness_exception", f"{type(ex).__name__}: {ex}")
 
 
-ALL_MODES = ["c99", "ir", "lto", "vector", "memframe"]
+# ============================================================================
+# Generator 6: True Structural CFG Fuzzer (`--modes structural`)
+# ============================================================================
+
+def _emit_shuffled_blocks(
+    rng: random.Random,
+    entry_lines: List[str],
+    other_blocks: List[Tuple[str, List[str]]],
+) -> str:
+    """Emit entry block first, followed by all other blocks in a per-seed random order."""
+    shuffled = list(other_blocks)
+    rng.shuffle(shuffled)
+    parts: List[str] = ["entry:"] + entry_lines
+    for lbl, lines in shuffled:
+        parts.append("")
+        parts.append(f"{lbl}:")
+        parts.extend(lines)
+    return "\n".join(parts)
+
+
+def _make_cycle_perm(rng: random.Random, n: int) -> List[int]:
+    """Build a deterministic derangement/cycle permutation of 0..n-1 with 2- and 3-cycles."""
+    idxs = list(range(n))
+    rng.shuffle(idxs)
+    perm = list(range(n))
+    # Split into a 2-cycle and remaining cycle(s) so simultaneous swaps always occur
+    if n >= 5:
+        c1 = idxs[:2]
+        c2 = idxs[2:5]
+        c3 = idxs[5:]
+        cycles = [c1, c2] + ([c3] if len(c3) >= 2 else [])
+    elif n >= 2:
+        cycles = [idxs]
+    else:
+        cycles = []
+    for cyc in cycles:
+        m = len(cyc)
+        for i in range(m):
+            perm[cyc[i]] = cyc[(i + 1) % m]
+    return perm
+
+
+def _gen_struct_random_diamonds(rng: random.Random) -> str:
+    """Randomized multi-stage diamonds, critical edges, nested diamonds, and switches."""
+    n_stages = rng.randint(3, 6)
+    k0 = s64_hex_or_dec(u64_rand(rng))
+    k1 = s64_hex_or_dec(u64_rand(rng))
+    k2 = s64_hex_or_dec(u64_rand(rng))
+    k3 = s64_hex_or_dec(u64_rand(rng))
+
+    entry_lines = [
+        f"  %e_v0 = xor i64 %s0, {k0}",
+        f"  %e_v1 = add i64 %s1, {k1}",
+        f"  %e_v2 = mul i64 %s0, {rng.randrange(3, 99, 2)}",
+        f"  %e_v3 = xor i64 %e_v1, {k2}",
+        "  %e_f0 = fadd double %d0, 1.25",
+        "  %e_f1 = fmul double %d0, 0.5",
+        "  br label %stg0",
+    ]
+    blocks: List[Tuple[str, List[str]]] = []
+    # incoming[(pred_lbl, v0, v1, v2, v3, f0, f1)]
+    incoming: List[Tuple[str, str, str, str, str, str, str]] = [
+        ("entry", "%e_v0", "%e_v1", "%e_v2", "%e_v3", "%e_f0", "%e_f1")
+    ]
+
+    for k in range(n_stages):
+        cur_lbl = f"stg{k}"
+        next_lbl = f"stg{k + 1}"
+        hdr_lines: List[str] = []
+        v0, v1, v2, v3, f0, f1 = (
+            f"%s{k}_v0", f"%s{k}_v1", f"%s{k}_v2", f"%s{k}_v3", f"%s{k}_f0", f"%s{k}_f1"
+        )
+        if len(incoming) == 1:
+            _, iv0, iv1, iv2, iv3, if0, if1 = incoming[0]
+            hdr_lines.extend([
+                f"  {v0} = add i64 {iv0}, 0",
+                f"  {v1} = add i64 {iv1}, 0",
+                f"  {v2} = add i64 {iv2}, 0",
+                f"  {v3} = add i64 {iv3}, 0",
+                f"  {f0} = fadd double {if0}, 0.0",
+                f"  {f1} = fadd double {if1}, 0.0",
+            ])
+        else:
+            for nm, idx, ty in [
+                (v0, 1, "i64"), (v1, 2, "i64"), (v2, 3, "i64"),
+                (v3, 4, "i64"), (f0, 5, "double"), (f1, 6, "double"),
+            ]:
+                arms = ", ".join(f"[ {inc[idx]}, %{inc[0]} ]" for inc in incoming)
+                hdr_lines.append(f"  {nm} = phi {ty} {arms}")
+
+        kind = rng.choice(["critical_edge", "diamond", "nested_diamond", "switch3"])
+        bit_pos = rng.randint(0, 7)
+        c_add = rng.randint(5, 999)
+        c_mul = rng.randrange(3, 63, 2)
+        next_in: List[Tuple[str, str, str, str, str, str, str]] = []
+
+        if kind == "critical_edge":
+            # Critical edge: cur_lbl branches directly to next_lbl (merge) OR side block!
+            hdr_lines.extend([
+                f"  %s{k}_sh = lshr i64 {v0}, {bit_pos}",
+                f"  %s{k}_b = and i64 %s{k}_sh, 1",
+                f"  %s{k}_c = icmp eq i64 %s{k}_b, 0",
+                f"  br i1 %s{k}_c, label %{next_lbl}, label %s{k}_side",
+            ])
+            blocks.append((cur_lbl, hdr_lines))
+            side_lbl = f"s{k}_side"
+            use_cold = rng.random() < 0.5
+            side_lines = [
+                f"  %s{k}_sv0 = xor i64 {v0}, {v2}",
+                f"  %s{k}_sv1 = add i64 {v1}, {c_add}",
+            ]
+            if use_cold:
+                side_lines.append(
+                    f"  %s{k}_call = call i64 @cold_clobber(i64 %s{k}_sv0, i64 %s{k}_sv1, i64 {v3}, double {f0}, double {f1})"
+                )
+            else:
+                side_lines.append(
+                    f"  %s{k}_call = call i64 @hot_mix(i64 %s{k}_sv0, i64 {v3}, double {f0})"
+                )
+            side_lines.extend([
+                f"  %s{k}_sv2 = xor i64 {v2}, %s{k}_call",
+                f"  %s{k}_sv3 = mul i64 {v3}, {c_mul}",
+                f"  %s{k}_sf0 = fmul double {f0}, 0.5",
+                f"  %s{k}_sf1 = fadd double %s{k}_sf0, 0.75",
+                f"  br label %{next_lbl}",
+            ])
+            blocks.append((side_lbl, side_lines))
+            next_in.append((cur_lbl, v0, v1, v2, v3, f0, f1))
+            next_in.append((side_lbl, f"%s{k}_sv0", f"%s{k}_sv1", f"%s{k}_sv2", f"%s{k}_sv3", f"%s{k}_sf0", f"%s{k}_sf1"))
+
+        elif kind == "diamond":
+            hdr_lines.extend([
+                f"  %s{k}_sh = lshr i64 {v1}, {bit_pos}",
+                f"  %s{k}_b = and i64 %s{k}_sh, 1",
+                f"  %s{k}_c = icmp ne i64 %s{k}_b, 0",
+                f"  br i1 %s{k}_c, label %s{k}_t, label %s{k}_f",
+            ])
+            blocks.append((cur_lbl, hdr_lines))
+            t_lbl, f_lbl = f"s{k}_t", f"s{k}_f"
+            t_lines = [
+                f"  %s{k}_tv0 = add i64 {v0}, {v1}",
+                f"  %s{k}_tv1 = xor i64 {v1}, {c_add}",
+                f"  %s{k}_tv2 = call i64 @hot_mix(i64 %s{k}_tv0, i64 {v2}, double {f1})",
+                f"  %s{k}_tv3 = sub i64 {v3}, %s{k}_tv1",
+                f"  %s{k}_tf0 = fmul double {f1}, 0.5",
+                f"  %s{k}_tf1 = fadd double {f0}, 0.25",
+                f"  br label %{next_lbl}",
+            ]
+            f_lines = [
+                f"  %s{k}_fv0 = mul i64 {v0}, {c_mul}",
+                f"  %s{k}_fv1 = sub i64 {v2}, {v1}",
+                f"  %s{k}_fv2 = xor i64 {v3}, {c_add}",
+                f"  %s{k}_fv3 = add i64 %s{k}_fv0, %s{k}_fv2",
+                f"  %s{k}_ff0 = fadd double {f0}, -0.5",
+                f"  %s{k}_ff1 = fmul double {f1}, 0.5",
+                f"  br label %{next_lbl}",
+            ]
+            blocks.append((t_lbl, t_lines))
+            blocks.append((f_lbl, f_lines))
+            next_in.append((t_lbl, f"%s{k}_tv0", f"%s{k}_tv1", f"%s{k}_tv2", f"%s{k}_tv3", f"%s{k}_tf0", f"%s{k}_tf1"))
+            next_in.append((f_lbl, f"%s{k}_fv0", f"%s{k}_fv1", f"%s{k}_fv2", f"%s{k}_fv3", f"%s{k}_ff0", f"%s{k}_ff1"))
+
+        elif kind == "nested_diamond":
+            hdr_lines.extend([
+                f"  %s{k}_b0 = and i64 {v2}, 1",
+                f"  %s{k}_c0 = icmp eq i64 %s{k}_b0, 0",
+                f"  br i1 %s{k}_c0, label %s{k}_na, label %s{k}_nb",
+            ])
+            blocks.append((cur_lbl, hdr_lines))
+            na_lbl, na1_lbl, nb_lbl = f"s{k}_na", f"s{k}_na1", f"s{k}_nb"
+            na_lines = [
+                f"  %s{k}_nav0 = xor i64 {v0}, {c_add}",
+                f"  %s{k}_b1 = and i64 {v3}, 2",
+                f"  %s{k}_c1 = icmp eq i64 %s{k}_b1, 0",
+                # Critical edge from nested arm directly to next_lbl!
+                f"  br i1 %s{k}_c1, label %{next_lbl}, label %{na1_lbl}",
+            ]
+            na1_lines = [
+                f"  %s{k}_na1c = call i64 @cold_clobber(i64 %s{k}_nav0, i64 {v1}, i64 {v2}, double {f0}, double {f1})",
+                f"  %s{k}_na1v1 = xor i64 {v1}, %s{k}_na1c",
+                f"  %s{k}_na1f0 = fmul double {f0}, 0.25",
+                f"  br label %{next_lbl}",
+            ]
+            nb_lines = [
+                f"  %s{k}_nbv0 = add i64 {v0}, {v3}",
+                f"  %s{k}_nbv2 = mul i64 {v2}, {c_mul}",
+                f"  %s{k}_nbf1 = fadd double {f1}, 1.5",
+                f"  br label %{next_lbl}",
+            ]
+            blocks.append((na_lbl, na_lines))
+            blocks.append((na1_lbl, na1_lines))
+            blocks.append((nb_lbl, nb_lines))
+            next_in.append((na_lbl, f"%s{k}_nav0", v1, v2, v3, f0, f1))
+            next_in.append((na1_lbl, f"%s{k}_nav0", f"%s{k}_na1v1", v2, v3, f"%s{k}_na1f0", f1))
+            next_in.append((nb_lbl, f"%s{k}_nbv0", v1, f"%s{k}_nbv2", v3, f0, f"%s{k}_nbf1"))
+
+        else:  # switch3
+            hdr_lines.extend([
+                f"  %s{k}_sw = and i64 {v3}, 3",
+                f"  switch i64 %s{k}_sw, label %s{k}_swd [",
+                f"    i64 0, label %s{k}_sw0",
+                f"    i64 1, label %s{k}_sw1",
+                f"    i64 2, label %{next_lbl}",
+                "  ]",
+            ])
+            blocks.append((cur_lbl, hdr_lines))
+            sw0, sw1, swd = f"s{k}_sw0", f"s{k}_sw1", f"s{k}_swd"
+            blocks.append((sw0, [
+                f"  %s{k}_w0 = add i64 {v0}, {c_add}",
+                f"  %s{k}_wf0 = fmul double {f0}, 0.5",
+                f"  br label %{next_lbl}",
+            ]))
+            blocks.append((sw1, [
+                f"  %s{k}_w1 = call i64 @hot_mix(i64 {v1}, i64 {v2}, double {f1})",
+                f"  %s{k}_wf1 = fadd double {f1}, -0.25",
+                f"  br label %{next_lbl}",
+            ]))
+            blocks.append((swd, [
+                f"  %s{k}_wd = xor i64 {v2}, {v3}",
+                f"  %s{k}_wd3 = add i64 {v3}, {c_mul}",
+                f"  br label %{next_lbl}",
+            ]))
+            next_in.append((cur_lbl, v0, v1, v2, v3, f0, f1))
+            next_in.append((sw0, f"%s{k}_w0", v1, v2, v3, f"%s{k}_wf0", f1))
+            next_in.append((sw1, v0, f"%s{k}_w1", v2, v3, f0, f"%s{k}_wf1"))
+            next_in.append((swd, v0, v1, f"%s{k}_wd", f"%s{k}_wd3", f0, f1))
+
+        incoming = next_in
+
+    fin_lbl = f"stg{n_stages}"
+    fin_lines: List[str] = []
+    for nm, idx, ty in [
+        ("%fin_v0", 1, "i64"), ("%fin_v1", 2, "i64"), ("%fin_v2", 3, "i64"),
+        ("%fin_v3", 4, "i64"), ("%fin_f0", 5, "double"), ("%fin_f1", 6, "double"),
+    ]:
+        arms = ", ".join(f"[ {inc[idx]}, %{inc[0]} ]" for inc in incoming)
+        fin_lines.append(f"  {nm} = phi {ty} {arms}")
+    fin_lines.extend([
+        "  %fin_fb0 = bitcast double %fin_f0 to i64",
+        "  %fin_fb1 = bitcast double %fin_f1 to i64",
+        f"  %h0 = xor i64 %fin_v0, {k3}",
+        "  %h1 = mul i64 %h0, 1099511628211",
+        "  %h2 = xor i64 %h1, %fin_v1",
+        "  %h3 = mul i64 %h2, 1099511628211",
+        "  %h4 = xor i64 %h3, %fin_v2",
+        "  %h5 = mul i64 %h4, 1099511628211",
+        "  %h6 = xor i64 %h5, %fin_v3",
+        "  %h7 = xor i64 %h6, %fin_fb0",
+        "  %h8 = mul i64 %h7, 1099511628211",
+        "  %h9 = xor i64 %h8, %fin_fb1",
+        "  ret i64 %h9",
+    ])
+    blocks.append((fin_lbl, fin_lines))
+    body = _emit_shuffled_blocks(rng, entry_lines, blocks)
+    return f"define internal i64 @test_random_diamond_cfg(i64 %s0, i64 %s1, double %d0) noinline {{\n{body}\n}}"
+
+
+def _gen_struct_phi_swap_cycles(rng: random.Random) -> str:
+    """Simultaneous GPR + FPR + V128 Phi swap cycles across critical & multi-latch backedges."""
+    n_int = rng.randint(5, 7)
+    trip_cnt = rng.randint(10, 22)
+    cold_mod = rng.randint(0, 7)
+    perm_fast = _make_cycle_perm(rng, n_int)
+    perm_alt = _make_cycle_perm(rng, n_int)
+    perm_cold = _make_cycle_perm(rng, n_int)
+
+    entry_lines: List[str] = []
+    for j in range(n_int):
+        kc = s64_hex_or_dec(u64_rand(rng))
+        entry_lines.append(f"  %init_p{j} = xor i64 %s0, {kc}")
+    entry_lines.extend([
+        "  %init_f0 = fadd double %d0, 1.0",
+        "  %init_f1 = fadd double %d1, -2.5",
+        "  %init_f2 = fmul double %d0, 0.5",
+        "  %q0a = insertelement <2 x i64> zeroinitializer, i64 %s0, i32 0",
+        "  %init_q0 = insertelement <2 x i64> %q0a, i64 %s1, i32 1",
+        "  %s0x = xor i64 %s0, -1",
+        "  %q1a = insertelement <2 x i64> zeroinitializer, i64 %s1, i32 0",
+        "  %init_q1 = insertelement <2 x i64> %q1a, i64 %s0x, i32 1",
+        "  br label %hdr",
+    ])
+
+    hdr_lines: List[str] = [
+        "  %i = phi i64 [ 0, %entry ], [ %inext, %latch_fast ], [ %inext, %latch_alt ], [ %inext, %latch_cold ]",
+    ]
+    for j in range(n_int):
+        pf = f"%p{perm_fast[j]}"
+        pa = "%alt_p0" if perm_alt[j] == 0 else f"%p{perm_alt[j]}"
+        pc = "%cold_p1" if perm_cold[j] == 1 else f"%p{perm_cold[j]}"
+        hdr_lines.append(
+            f"  %p{j} = phi i64 [ %init_p{j}, %entry ], [ {pf}, %latch_fast ], [ {pa}, %latch_alt ], [ {pc}, %latch_cold ]"
+        )
+    # 3-cycle FPR swap + 2-cycle V128 swap across all 3 backedges!
+    hdr_lines.extend([
+        "  %fp0 = phi double [ %init_f0, %entry ], [ %fp1, %latch_fast ], [ %fp2, %latch_alt ], [ %fp1, %latch_cold ]",
+        "  %fp1 = phi double [ %init_f1, %entry ], [ %fp2, %latch_fast ], [ %fp0, %latch_alt ], [ %fp2, %latch_cold ]",
+        "  %fp2 = phi double [ %init_f2, %entry ], [ %fp0, %latch_fast ], [ %fp1, %latch_alt ], [ %fp0, %latch_cold ]",
+        "  %vq0 = phi <2 x i64> [ %init_q0, %entry ], [ %vq1, %latch_fast ], [ %alt_q0, %latch_alt ], [ %vq1, %latch_cold ]",
+        "  %vq1 = phi <2 x i64> [ %init_q1, %entry ], [ %vq0, %latch_fast ], [ %vq0, %latch_alt ], [ %vq0, %latch_cold ]",
+        f"  %done = icmp uge i64 %i, {trip_cnt}",
+        "  br i1 %done, label %exit, label %body",
+    ])
+
+    body_lines = [
+        "  %inext = add i64 %i, 1",
+        "  %im = and i64 %i, 7",
+        f"  %go_cold = icmp eq i64 %im, {cold_mod}",
+        "  br i1 %go_cold, label %latch_cold, label %latch_fast",
+    ]
+    latch_fast_lines = [
+        "  %pb = and i64 %p0, 3",
+        "  %pure_swap = icmp ne i64 %pb, 0",
+        # Critical edge back to hdr with PURE simultaneous swap!
+        "  br i1 %pure_swap, label %hdr, label %latch_alt",
+    ]
+    latch_alt_lines = [
+        "  %alt_t = xor i64 %p0, %inext",
+        f"  %alt_p0 = add i64 %alt_t, {rng.randint(1, 255)}",
+        "  %alt_q0 = xor <2 x i64> %vq0, %vq1",
+        "  br label %hdr",
+    ]
+    latch_cold_lines = [
+        "  %cc = call i64 @cold_clobber(i64 %p0, i64 %p1, i64 %p2, double %fp0, double %fp1)",
+        "  %cold_p1 = xor i64 %p1, %cc",
+        "  br label %hdr",
+    ]
+
+    exit_lines: List[str] = ["  %acc0 = add i64 %p0, 0"]
+    for j in range(1, n_int):
+        exit_lines.append(f"  %am{j} = mul i64 %acc{j - 1}, 1099511628211")
+        exit_lines.append(f"  %acc{j} = xor i64 %am{j}, %p{j}")
+    last_a = f"%acc{n_int - 1}"
+    exit_lines.extend([
+        "  %fb0 = bitcast double %fp0 to i64",
+        "  %fb1 = bitcast double %fp1 to i64",
+        "  %fb2 = bitcast double %fp2 to i64",
+        "  %q0e0 = extractelement <2 x i64> %vq0, i32 0",
+        "  %q0e1 = extractelement <2 x i64> %vq0, i32 1",
+        "  %q1e0 = extractelement <2 x i64> %vq1, i32 0",
+        "  %q1e1 = extractelement <2 x i64> %vq1, i32 1",
+        f"  %t0 = xor i64 {last_a}, %fb0",
+        "  %t1 = mul i64 %t0, 1099511628211",
+        "  %t2 = xor i64 %t1, %fb1",
+        "  %t3 = xor i64 %t2, %fb2",
+        "  %t4 = mul i64 %t3, 1099511628211",
+        "  %t5 = xor i64 %t4, %q0e0",
+        "  %t6 = xor i64 %t5, %q0e1",
+        "  %t7 = mul i64 %t6, 1099511628211",
+        "  %t8 = xor i64 %t7, %q1e0",
+        "  %t9 = xor i64 %t8, %q1e1",
+        "  ret i64 %t9",
+    ])
+
+    body = _emit_shuffled_blocks(rng, entry_lines, [
+        ("hdr", hdr_lines),
+        ("body", body_lines),
+        ("latch_fast", latch_fast_lines),
+        ("latch_alt", latch_alt_lines),
+        ("latch_cold", latch_cold_lines),
+        ("exit", exit_lines),
+    ])
+    return f"define internal i64 @test_phi_swap_cycles(i64 %s0, i64 %s1, double %d0, double %d1) noinline {{\n{body}\n}}"
+
+
+def _gen_struct_multi_exit_loop(rng: random.Random) -> str:
+    """Multi-exit loop (4 exits) merging through shared critical-edge Phis with live-through invariants."""
+    trip_n = rng.randint(12, 28)
+    trig1 = rng.randint(0, 15)
+    trig2 = rng.randint(0, 31)
+    shared_exit = rng.random() < 0.7
+
+    entry_lines = [
+        f"  %inv0 = xor i64 %s0, {s64_hex_or_dec(u64_rand(rng))}",
+        f"  %inv1 = add i64 %s1, {s64_hex_or_dec(u64_rand(rng))}",
+        f"  %inv2 = mul i64 %s0, {rng.randrange(3, 97, 2)}",
+        f"  %inv3 = xor i64 %inv0, %inv1",
+        "  %invf0 = fadd double %d0, 3.25",
+        "  %invf1 = fmul double %d0, -0.5",
+        "  br label %hdr",
+    ]
+    hdr_lines = [
+        "  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]",
+        "  %acc = phi i64 [ %s0, %entry ], [ %acc_l, %latch ]",
+        "  %x = phi i64 [ %s1, %entry ], [ %nx, %latch ]",
+        "  %y = phi i64 [ %inv0, %entry ], [ %ny, %latch ]",
+        "  %f = phi double [ %d0, %entry ], [ %nf, %latch ]",
+        f"  %done = icmp uge i64 %i, {trip_n}",
+        f"  br i1 %done, label %{'exit_merge' if shared_exit else 'exit_hdr'}, label %body1",
+    ]
+    body1_lines = [
+        "  %nx0 = mul i64 %x, 6364136223846793005",
+        "  %nx = add i64 %nx0, %inv1",
+        "  %ny = xor i64 %y, %nx",
+        "  %nf0 = fmul double %f, 0.5",
+        "  %nf = fadd double %nf0, 0.125",
+        "  %m1 = and i64 %nx, 15",
+        f"  %e1 = icmp eq i64 %m1, {trig1}",
+        f"  br i1 %e1, label %{'exit_merge' if shared_exit else 'exit_b1'}, label %body2",
+    ]
+    body2_lines = [
+        "  %hm = call i64 @hot_mix(i64 %nx, i64 %ny, double %nf)",
+        "  %acc2 = xor i64 %acc, %hm",
+        "  %m2 = and i64 %hm, 31",
+        f"  %e2 = icmp eq i64 %m2, {trig2}",
+        f"  br i1 %e2, label %{'exit_merge' if shared_exit else 'exit_b2'}, label %body3",
+    ]
+    body3_lines = [
+        "  %sw = and i64 %acc2, 7",
+        "  switch i64 %sw, label %latch [",
+        f"    i64 3, label %{'exit_merge' if shared_exit else 'exit_sw'}",
+        "    i64 5, label %body_cold",
+        "  ]",
+    ]
+    body_cold_lines = [
+        "  %cc = call i64 @cold_clobber(i64 %acc2, i64 %nx, i64 %ny, double %nf, double %invf0)",
+        "  %acc_cold = xor i64 %acc2, %cc",
+        "  br label %latch",
+    ]
+    latch_lines = [
+        "  %acc_l = phi i64 [ %acc2, %body3 ], [ %acc_cold, %body_cold ]",
+        "  %inext = add i64 %i, 1",
+        "  br label %hdr",
+    ]
+
+    blocks: List[Tuple[str, List[str]]] = [
+        ("hdr", hdr_lines),
+        ("body1", body1_lines),
+        ("body2", body2_lines),
+        ("body3", body3_lines),
+        ("body_cold", body_cold_lines),
+        ("latch", latch_lines),
+    ]
+
+    if shared_exit:
+        exit_lines = [
+            "  %ex_tag = phi i64 [ 1, %hdr ], [ 2, %body1 ], [ 3, %body2 ], [ 4, %body3 ]",
+            "  %ex_val = phi i64 [ %acc, %hdr ], [ %nx, %body1 ], [ %acc2, %body2 ], [ %hm, %body3 ]",
+            "  %ex_f   = phi double [ %f, %hdr ], [ %nf, %body1 ], [ %nf, %body2 ], [ %invf1, %body3 ]",
+        ]
+    else:
+        blocks.append(("exit_hdr", ["  %eh = add i64 %acc, 11", "  br label %exit_merge"]))
+        blocks.append(("exit_b1", ["  %eb1 = xor i64 %nx, 22", "  br label %exit_merge"]))
+        blocks.append(("exit_b2", ["  %eb2 = add i64 %acc2, 33", "  br label %exit_merge"]))
+        blocks.append(("exit_sw", ["  %esw = xor i64 %hm, 44", "  br label %exit_merge"]))
+        exit_lines = [
+            "  %ex_tag = phi i64 [ 1, %exit_hdr ], [ 2, %exit_b1 ], [ 3, %exit_b2 ], [ 4, %exit_sw ]",
+            "  %ex_val = phi i64 [ %eh, %exit_hdr ], [ %eb1, %exit_b1 ], [ %eb2, %exit_b2 ], [ %esw, %exit_sw ]",
+            "  %ex_f   = phi double [ %f, %exit_hdr ], [ %nf, %exit_b1 ], [ %nf, %exit_b2 ], [ %invf1, %exit_sw ]",
+        ]
+
+    exit_lines.extend([
+        "  %fb0 = bitcast double %ex_f to i64",
+        "  %fb1 = bitcast double %invf0 to i64",
+        "  %fb2 = bitcast double %invf1 to i64",
+        "  %h0 = xor i64 %ex_val, %ex_tag",
+        "  %h1 = mul i64 %h0, 1099511628211",
+        "  %h2 = xor i64 %h1, %inv0",
+        "  %h3 = xor i64 %h2, %inv1",
+        "  %h4 = mul i64 %h3, 1099511628211",
+        "  %h5 = xor i64 %h4, %inv2",
+        "  %h6 = xor i64 %h5, %inv3",
+        "  %h7 = mul i64 %h6, 1099511628211",
+        "  %h8 = xor i64 %h7, %fb0",
+        "  %h9 = xor i64 %h8, %fb1",
+        "  %h10 = xor i64 %h9, %fb2",
+        "  ret i64 %h10",
+    ])
+    blocks.append(("exit_merge", exit_lines))
+    body = _emit_shuffled_blocks(rng, entry_lines, blocks)
+    return f"define internal i64 @test_multi_exit_loop(i64 %s0, i64 %s1, double %d0) noinline {{\n{body}\n}}"
+
+
+def _gen_struct_nested_2level_loop(rng: random.Random) -> str:
+    """Nested 2-level loop with outer live-throughs, inner Phi cycle, inner early-break, and cold call."""
+    outer_n = rng.randint(4, 8)
+    inner_n = rng.randint(5, 10)
+    brk_val = rng.randint(0, 15)
+
+    entry_lines = [
+        f"  %lt0 = xor i64 %s0, {s64_hex_or_dec(u64_rand(rng))}",
+        f"  %lt1 = add i64 %s1, {s64_hex_or_dec(u64_rand(rng))}",
+        f"  %lt2 = mul i64 %s0, {rng.randrange(3, 89, 2)}",
+        f"  %lt3 = xor i64 %lt0, %lt1",
+        f"  %lt4 = add i64 %lt1, %lt2",
+        f"  %lt5 = xor i64 %lt2, %lt3",
+        "  %ltf0 = fadd double %d0, 2.5",
+        "  %ltf1 = fadd double %d1, -1.75",
+        "  br label %outer_hdr",
+    ]
+    outer_hdr = [
+        "  %oi = phi i64 [ 0, %entry ], [ %oi_next, %outer_latch ]",
+        "  %oa = phi i64 [ %s0, %entry ], [ %oa_next, %outer_latch ]",
+        "  %ob = phi i64 [ %s1, %entry ], [ %ob_next, %outer_latch ]",
+        "  %of = phi double [ %d0, %entry ], [ %of_next, %outer_latch ]",
+        f"  %odone = icmp uge i64 %oi, {outer_n}",
+        "  br i1 %odone, label %outer_exit, label %inner_pre",
+    ]
+    inner_pre = [
+        "  %ia0 = xor i64 %oa, %oi",
+        "  %ib0 = add i64 %ob, %lt0",
+        "  %ic0 = xor i64 %ia0, %ib0",
+        "  br label %inner_hdr",
+    ]
+    inner_hdr = [
+        "  %ii = phi i64 [ 0, %inner_pre ], [ %ii_next, %inner_latch ]",
+        "  %ia = phi i64 [ %ia0, %inner_pre ], [ %ib, %inner_latch ]",
+        "  %ib = phi i64 [ %ib0, %inner_pre ], [ %ic, %inner_latch ]",
+        "  %ic = phi i64 [ %ic0, %inner_pre ], [ %ia_upd, %inner_latch ]",
+        "  %if0 = phi double [ %of, %inner_pre ], [ %if_upd, %inner_latch ]",
+        f"  %idone = icmp uge i64 %ii, {inner_n}",
+        "  br i1 %idone, label %outer_post, label %inner_body",
+    ]
+    inner_body = [
+        "  %ibit = and i64 %ia, 1",
+        "  %icond = icmp eq i64 %ibit, 0",
+        "  br i1 %icond, label %inner_t, label %inner_f",
+    ]
+    inner_t = [
+        "  %it_a = add i64 %ia, %ib",
+        "  %it_f = fmul double %if0, 0.5",
+        "  br label %inner_merge",
+    ]
+    inner_f = [
+        "  %if_a = xor i64 %ia, %ic",
+        "  %if_f = fadd double %if0, 0.25",
+        "  br label %inner_merge",
+    ]
+    inner_merge = [
+        "  %ia_upd = phi i64 [ %it_a, %inner_t ], [ %if_a, %inner_f ]",
+        "  %if_upd = phi double [ %it_f, %inner_t ], [ %if_f, %inner_f ]",
+        "  %eb_m = and i64 %ia_upd, 15",
+        f"  %eb_c = icmp eq i64 %eb_m, {brk_val}",
+        # Early break from inner loop directly into outer_post (critical edge!)
+        "  br i1 %eb_c, label %outer_post, label %inner_latch",
+    ]
+    inner_latch = [
+        "  %ii_next = add i64 %ii, 1",
+        "  br label %inner_hdr",
+    ]
+    outer_post = [
+        "  %op_a = phi i64 [ %ia, %inner_hdr ], [ %ia_upd, %inner_merge ]",
+        "  %op_b = phi i64 [ %ib, %inner_hdr ], [ %ic, %inner_merge ]",
+        "  %op_f = phi double [ %if0, %inner_hdr ], [ %if_upd, %inner_merge ]",
+        "  %hm = call i64 @hot_mix(i64 %op_a, i64 %op_b, double %op_f)",
+        "  %om = and i64 %oi, 3",
+        "  %go_ocold = icmp eq i64 %om, 3",
+        "  br i1 %go_ocold, label %outer_cold, label %outer_latch",
+    ]
+    outer_cold = [
+        "  %occ = call i64 @cold_clobber(i64 %hm, i64 %lt1, i64 %lt2, double %op_f, double %ltf0)",
+        "  %oc_a = xor i64 %hm, %occ",
+        "  br label %outer_latch",
+    ]
+    outer_latch = [
+        "  %oa_next = phi i64 [ %hm, %outer_post ], [ %oc_a, %outer_cold ]",
+        "  %ob_next = xor i64 %op_b, %oa_next",
+        "  %of_next = fmul double %op_f, 0.5",
+        "  %oi_next = add i64 %oi, 1",
+        "  br label %outer_hdr",
+    ]
+    outer_exit = [
+        "  %fb0 = bitcast double %of to i64",
+        "  %fb1 = bitcast double %ltf0 to i64",
+        "  %fb2 = bitcast double %ltf1 to i64",
+        "  %r0 = xor i64 %oa, %ob",
+        "  %r1 = mul i64 %r0, 1099511628211",
+        "  %r2 = xor i64 %r1, %lt0",
+        "  %r3 = xor i64 %r2, %lt1",
+        "  %r4 = mul i64 %r3, 1099511628211",
+        "  %r5 = xor i64 %r4, %lt2",
+        "  %r6 = xor i64 %r5, %lt3",
+        "  %r7 = mul i64 %r6, 1099511628211",
+        "  %r8 = xor i64 %r7, %lt4",
+        "  %r9 = xor i64 %r8, %lt5",
+        "  %r10 = mul i64 %r9, 1099511628211",
+        "  %r11 = xor i64 %r10, %fb0",
+        "  %r12 = xor i64 %r11, %fb1",
+        "  %r13 = xor i64 %r12, %fb2",
+        "  ret i64 %r13",
+    ]
+
+    body = _emit_shuffled_blocks(rng, entry_lines, [
+        ("outer_hdr", outer_hdr),
+        ("inner_pre", inner_pre),
+        ("inner_hdr", inner_hdr),
+        ("inner_body", inner_body),
+        ("inner_t", inner_t),
+        ("inner_f", inner_f),
+        ("inner_merge", inner_merge),
+        ("inner_latch", inner_latch),
+        ("outer_post", outer_post),
+        ("outer_cold", outer_cold),
+        ("outer_latch", outer_latch),
+        ("outer_exit", outer_exit),
+    ])
+    return f"define internal i64 @test_nested_2level_loop(i64 %s0, i64 %s1, double %d0, double %d1) noinline {{\n{body}\n}}"
+
+
+def _gen_struct_call_pressure(rng: random.Random) -> str:
+    """High live-value pressure (10..15 GPR + 4..7 FPR) across hot/cold calls & reordered switch."""
+    n_gpr = rng.randint(10, 15)
+    n_fpr = rng.randint(4, 7)
+
+    entry_lines: List[str] = []
+    for i in range(n_gpr):
+        kc = s64_hex_or_dec(u64_rand(rng))
+        entry_lines.append(f"  %g{i} = xor i64 %s{i & 1}, {kc}")
+    for i in range(n_fpr):
+        entry_lines.append(f"  %f{i} = fadd double %d0, {round((i + 1) * 0.375, 4)}")
+    entry_lines.extend([
+        "  %c0 = and i64 %s0, 1",
+        "  %b0 = icmp eq i64 %c0, 0",
+        # Critical edge into %mid_merge
+        "  br i1 %b0, label %mid_merge, label %cold_arm",
+    ])
+
+    cold_arm = [
+        f"  %cc = call i64 @cold_clobber(i64 %g0, i64 %g{n_gpr - 1}, i64 %g{n_gpr // 2}, double %f0, double %f{n_fpr - 1})",
+        "  %g0_c = xor i64 %g0, %cc",
+        "  %f0_c = fmul double %f0, 0.5",
+        "  br label %mid_merge",
+    ]
+    mid_merge = [
+        "  %mg0 = phi i64 [ %g0, %entry ], [ %g0_c, %cold_arm ]",
+        "  %mf0 = phi double [ %f0, %entry ], [ %f0_c, %cold_arm ]",
+        f"  %hc = call i64 @hot_mix(i64 %mg0, i64 %g{n_gpr - 2}, double %mf0)",
+        "  %swk = and i64 %hc, 3",
+        "  switch i64 %swk, label %arm_d [",
+        "    i64 0, label %arm_0",
+        "    i64 1, label %arm_1",
+        "    i64 2, label %arm_2",
+        "  ]",
+    ]
+    arm_0 = ["  %a0 = add i64 %hc, %g1", "  br label %fin"]
+    arm_1 = ["  %a1 = xor i64 %hc, %g2", "  br label %fin"]
+    arm_2 = ["  %a2 = sub i64 %hc, %g3", "  br label %fin"]
+    arm_d = ["  %ad = mul i64 %hc, 37", "  br label %fin"]
+
+    fin_lines = [
+        "  %sw_res = phi i64 [ %a0, %arm_0 ], [ %a1, %arm_1 ], [ %a2, %arm_2 ], [ %ad, %arm_d ]",
+        "  %acc0 = xor i64 %sw_res, %mg0",
+    ]
+    step = 0
+    for i in range(1, n_gpr):
+        fin_lines.append(f"  %m{step} = mul i64 %acc{step}, 1099511628211")
+        fin_lines.append(f"  %acc{step + 1} = xor i64 %m{step}, %g{i}")
+        step += 1
+    fin_lines.append("  %fb_mf0 = bitcast double %mf0 to i64")
+    fin_lines.append(f"  %acc{step + 1} = xor i64 %acc{step}, %fb_mf0")
+    step += 1
+    for i in range(1, n_fpr):
+        fin_lines.append(f"  %fb{i} = bitcast double %f{i} to i64")
+        fin_lines.append(f"  %m{step} = mul i64 %acc{step}, 1099511628211")
+        fin_lines.append(f"  %acc{step + 1} = xor i64 %m{step}, %fb{i}")
+        step += 1
+    fin_lines.append(f"  ret i64 %acc{step}")
+
+    body = _emit_shuffled_blocks(rng, entry_lines, [
+        ("cold_arm", cold_arm),
+        ("mid_merge", mid_merge),
+        ("arm_0", arm_0),
+        ("arm_1", arm_1),
+        ("arm_2", arm_2),
+        ("arm_d", arm_d),
+        ("fin", fin_lines),
+    ])
+    return f"define internal i64 @test_call_pressure_and_reordered_cfg(i64 %s0, i64 %s1, double %d0) noinline {{\n{body}\n}}"
+
+
+def gen_structural_program(seed: int) -> str:
+    """Generate a complete LLVM IR program with genuine per-seed structural CFG diversity."""
+    rng = make_rng("structural", seed)
+    s0 = s64_hex_or_dec(u64_rand(rng))
+    s1 = s64_hex_or_dec(u64_rand(rng))
+    d0 = f64_llvm_hex(round(rng.uniform(-64.0, 64.0), 3))
+    d1 = f64_llvm_hex(round(rng.uniform(-64.0, 64.0), 3))
+
+    ok_len, ok_lit = llvm_cstr("STRUCT_OK %016llx %016llx %016llx %016llx %016llx %016llx\n")
+    pf_len, pf_lit = llvm_cstr("POISON_MISMATCH %016llx vs %016llx\n")
+
+    fn1 = _gen_struct_random_diamonds(rng)
+    fn2 = _gen_struct_phi_swap_cycles(rng)
+    fn3 = _gen_struct_multi_exit_loop(rng)
+    fn4 = _gen_struct_nested_2level_loop(rng)
+    fn5 = _gen_struct_call_pressure(rng)
+
+    return f"""; Seed {seed} - Structural CFG Differential Fuzzer (reordered blocks, critical edges, Phi cycles, nested/multi-exit loops, hot/cold calls)
+target datalayout = "{DATA_LAYOUT}"
+target triple = "{TARGET_TRIPLE}"
+
+declare i32 @printf(ptr, ...)
+
+@.ok_fmt = private unnamed_addr constant [{ok_len} x i8] {ok_lit}
+@.pf_fmt = private unnamed_addr constant [{pf_len} x i8] {pf_lit}
+
+define internal i64 @hide_i64(i64 %x) noinline {{
+entry:
+  ret i64 %x
+}}
+
+define internal double @hide_f64(double %x) noinline {{
+entry:
+  ret double %x
+}}
+
+define internal void @poison_stack(i8 %pat) noinline {{
+entry:
+  %buf = alloca [4096 x i8], align 16
+  %p64 = zext i8 %pat to i64
+  %pat64 = mul i64 %p64, 72340172838076673
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %loop ]
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  store volatile i64 %pat64, ptr %p, align 8
+  %inext = add i64 %i, 8
+  %done = icmp uge i64 %inext, 4096
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}}
+
+define internal i64 @hot_mix(i64 %a, i64 %b, double %d) noinline {{
+entry:
+  %db = bitcast double %d to i64
+  %t0 = mul i64 %a, -4658895280553007687
+  %t1 = xor i64 %t0, %b
+  %t2 = lshr i64 %t1, 29
+  %t3 = xor i64 %t1, %t2
+  %t4 = xor i64 %t3, %db
+  ret i64 %t4
+}}
+
+define internal i64 @cold_clobber(i64 %a, i64 %b, i64 %c, double %d0, double %d1) noinline cold {{
+entry:
+  %f0 = fadd double %d0, %d1
+  %f1 = fmul double %f0, 0.5
+  %b0 = bitcast double %f1 to i64
+  %x0 = mul i64 %a, 6364136223846793005
+  %x1 = xor i64 %x0, %b
+  %x2 = add i64 %x1, %c
+  %x3 = lshr i64 %x2, 17
+  %x4 = xor i64 %x2, %x3
+  %x5 = xor i64 %x4, %b0
+  ret i64 %x5
+}}
+
+{fn1}
+
+{fn2}
+
+{fn3}
+
+{fn4}
+
+{fn5}
+
+define internal i64 @run_pass(i64 %s0, i64 %s1, double %d0, double %d1, i8 %pat, ptr %out) noinline {{
+entry:
+  call void @poison_stack(i8 %pat)
+  %r1 = call i64 @test_random_diamond_cfg(i64 %s0, i64 %s1, double %d0)
+  call void @poison_stack(i8 %pat)
+  %r2 = call i64 @test_phi_swap_cycles(i64 %r1, i64 %s1, double %d0, double %d1)
+  call void @poison_stack(i8 %pat)
+  %r3 = call i64 @test_multi_exit_loop(i64 %r2, i64 %s0, double %d1)
+  call void @poison_stack(i8 %pat)
+  %r4 = call i64 @test_nested_2level_loop(i64 %r3, i64 %r1, double %d0, double %d1)
+  call void @poison_stack(i8 %pat)
+  %r5 = call i64 @test_call_pressure_and_reordered_cfg(i64 %r4, i64 %r2, double %d0)
+
+  %p0 = getelementptr inbounds i64, ptr %out, i64 0
+  %p1 = getelementptr inbounds i64, ptr %out, i64 1
+  %p2 = getelementptr inbounds i64, ptr %out, i64 2
+  %p3 = getelementptr inbounds i64, ptr %out, i64 3
+  %p4 = getelementptr inbounds i64, ptr %out, i64 4
+  store i64 %r1, ptr %p0, align 8
+  store i64 %r2, ptr %p1, align 8
+  store i64 %r3, ptr %p2, align 8
+  store i64 %r4, ptr %p3, align 8
+  store i64 %r5, ptr %p4, align 8
+
+  %h0 = mul i64 %r1, 1099511628211
+  %h1 = xor i64 %h0, %r2
+  %h2 = mul i64 %h1, 1099511628211
+  %h3 = xor i64 %h2, %r3
+  %h4 = mul i64 %h3, 1099511628211
+  %h5 = xor i64 %h4, %r4
+  %h6 = mul i64 %h5, 1099511628211
+  %h7 = xor i64 %h6, %r5
+  ret i64 %h7
+}}
+
+define i32 @main() {{
+entry:
+  %s0 = call i64 @hide_i64(i64 {s0})
+  %s1 = call i64 @hide_i64(i64 {s1})
+  %d0 = call double @hide_f64(double {d0})
+  %d1 = call double @hide_f64(double {d1})
+  %out_a = alloca [5 x i64], align 16
+  %out_b = alloca [5 x i64], align 16
+  %ta = call i64 @run_pass(i64 %s0, i64 %s1, double %d0, double %d1, i8 85, ptr %out_a)
+  %tb = call i64 @run_pass(i64 %s0, i64 %s1, double %d0, double %d1, i8 -86, ptr %out_b)
+  %bad = icmp ne i64 %ta, %tb
+  br i1 %bad, label %pfail, label %ok
+pfail:
+  %pf = call i32 (ptr, ...) @printf(ptr @.pf_fmt, i64 %ta, i64 %tb)
+  ret i32 99
+ok:
+  %p0 = getelementptr inbounds i64, ptr %out_a, i64 0
+  %p1 = getelementptr inbounds i64, ptr %out_a, i64 1
+  %p2 = getelementptr inbounds i64, ptr %out_a, i64 2
+  %p3 = getelementptr inbounds i64, ptr %out_a, i64 3
+  %p4 = getelementptr inbounds i64, ptr %out_a, i64 4
+  %r1 = load i64, ptr %p0, align 8
+  %r2 = load i64, ptr %p1, align 8
+  %r3 = load i64, ptr %p2, align 8
+  %r4 = load i64, ptr %p3, align 8
+  %r5 = load i64, ptr %p4, align 8
+  %po = call i32 (ptr, ...) @printf(ptr @.ok_fmt, i64 %r1, i64 %r2, i64 %r3, i64 %r4, i64 %r5, i64 %ta)
+  %rc64 = and i64 %ta, 127
+  %rc = trunc i64 %rc64 to i32
+  ret i32 %rc
+}}
+"""
+
+
+def run_structural_seed(
+    seed: int,
+    oxozone: str,
+    clang: str,
+    timeout: float,
+    repro_root: Path,
+    keep_temp: bool,
+) -> SeedOutcome:
+    t0 = time.monotonic()
+    td = tempfile.mkdtemp(prefix=f"oxo-fuzz-structural-{seed}-")
+    ir_src = gen_structural_program(seed)
+    ll_path = os.path.join(td, f"seed_{seed}.ll")
+    Path(ll_path).write_text(ir_src, encoding="utf-8")
+    saved_files = {f"seed_{seed}.ll": ir_src}
+    sregs = stress_regs_for_seed(seed)
+
+    def fail(stage: str, detail: str) -> SeedOutcome:
+        rdir = save_repro(repro_root, "structural", seed, saved_files, stage, detail)
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("structural", seed, False, stage, detail, time.monotonic() - t0, rdir)
+
+    try:
+        # Oracle: clang -O3
+        oracle_exe = os.path.join(td, "oracle_exe")
+        r_ora = run_cmd([
+            clang, "-O3", "-mcpu=apple-m1", f"--target={CLANG_TARGET}",
+            "-Wno-override-module", ll_path, "-o", oracle_exe,
+        ], timeout)
+        if not r_ora.ok:
+            return fail("oracle_compile", _format_cmd_err("clang -O3", r_ora))
+
+        # Candidate O0: oxozone -O0 --verify-alloc -c + direct ld
+        cand_o0_o = os.path.join(td, "cand_o0.o")
+        cand_o0_exe = os.path.join(td, "cand_o0_exe")
+        r_o0_c = run_cmd([oxozone, "-O0", "--verify-alloc", "-c", ll_path, "-o", cand_o0_o], timeout)
+        if not r_o0_c.ok:
+            return fail("oxozone_O0_compile", _format_cmd_err("oxozone -O0 --verify-alloc -c", r_o0_c))
+        r_o0_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o0_o, "-o", cand_o0_exe], timeout)
+        if not r_o0_l.ok:
+            return fail("oxozone_O0_ld", _format_cmd_err("oxozone direct ld (-O0)", r_o0_l))
+
+        # Candidate O3: oxozone -O3 --verify-alloc -c + direct ld
+        cand_o3_o = os.path.join(td, "cand_o3.o")
+        cand_o3_exe = os.path.join(td, "cand_o3_exe")
+        r_o3_c = run_cmd([oxozone, "-O3", "--verify-alloc", "-c", ll_path, "-o", cand_o3_o], timeout)
+        if not r_o3_c.ok:
+            return fail("oxozone_O3_compile", _format_cmd_err("oxozone -O3 --verify-alloc -c", r_o3_c))
+        r_o3_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_o3_o, "-o", cand_o3_exe], timeout)
+        if not r_o3_l.ok:
+            return fail("oxozone_O3_ld", _format_cmd_err("oxozone direct ld (-O3)", r_o3_l))
+
+        # Candidate Stress: oxozone -O3 --verify-alloc --stress-regs <rot> -c + direct ld
+        cand_st_o = os.path.join(td, f"cand_s{sregs}.o")
+        cand_st_exe = os.path.join(td, f"cand_s{sregs}_exe")
+        r_st_c = run_cmd(
+            [oxozone, "-O3", "--verify-alloc", "--stress-regs", str(sregs), "-c", ll_path, "-o", cand_st_o],
+            timeout,
+        )
+        if not r_st_c.ok:
+            return fail(
+                f"oxozone_compile_s{sregs}",
+                _format_cmd_err(f"oxozone -O3 --verify-alloc --stress-regs {sregs} -c", r_st_c),
+            )
+        r_st_l = run_cmd([oxozone, f"--target={CLANG_TARGET}", cand_st_o, "-o", cand_st_exe], timeout)
+        if not r_st_l.ok:
+            return fail(f"oxozone_ld_s{sregs}", _format_cmd_err(f"oxozone direct ld (stress-regs {sregs})", r_st_l))
+
+        # Candidate Direct-Exe: oxozone --batch -O3 --verify-alloc --lto off --direct-exe + codesign
+        cand_de_exe = os.path.join(td, "cand_de_exe")
+        r_de = run_cmd([
+            oxozone, "--batch", "-O3", "--verify-alloc", "--lto", "off", "--direct-exe", "--time",
+            ll_path, "-o", cand_de_exe,
+        ], timeout)
+        if not r_de.ok:
+            return fail("oxozone_direct_exe", _format_cmd_err("oxozone --direct-exe", r_de))
+        if "direct-exe fallback" in r_de.stderr:
+            return fail("direct_exe_fallback", _format_cmd_err("unexpected direct-exe fallback", r_de))
+        r_cs = verify_codesign(cand_de_exe, timeout)
+        if not r_cs.ok:
+            return fail("codesign_direct_exe", _format_cmd_err("codesign --verify --strict", r_cs))
+
+        e_ora = run_exe(oracle_exe, timeout)
+        if e_ora.timed_out or "POISON_MISMATCH" in e_ora.stdout:
+            return fail("oracle_exec_or_poison", _format_cmd_err("oracle exec", e_ora))
+
+        for label, stg_pfx, exe_p in [
+            ("oxozone -O0", "O0", cand_o0_exe),
+            ("oxozone -O3", "O3", cand_o3_exe),
+            (f"oxozone -O3 --stress-regs {sregs}", f"s{sregs}", cand_st_exe),
+            ("oxozone -O3 --direct-exe", "direct_exe", cand_de_exe),
+        ]:
+            ev = run_exe(exe_p, timeout)
+            if "POISON_MISMATCH" in ev.stdout:
+                return fail(f"poison_mismatch_{stg_pfx}", _format_diff(f"{label} (0x55 vs 0xAA stack poison)", e_ora, ev))
+            if ev.timed_out or ev.returncode != e_ora.returncode or ev.stdout != e_ora.stdout:
+                return fail(f"parity_{stg_pfx}", _format_diff(label, e_ora, ev))
+
+        if not keep_temp:
+            shutil.rmtree(td, ignore_errors=True)
+        return SeedOutcome("structural", seed, True, elapsed_s=time.monotonic() - t0)
+    except Exception as ex:
+        return fail("harness_exception", f"{type(ex).__name__}: {ex}")
+
+
+ALL_MODES = ["c99", "ir", "lto", "vector", "memframe", "structural"]
 MODE_ALIASES = {
     "c": "c99",
     "c99": "c99",
@@ -6463,6 +7420,8 @@ MODE_ALIASES = {
     "lto": "lto",
     "vector": "vector",
     "memframe": "memframe",
+    "structural": "structural",
+    "cfg": "structural",
 }
 
 
@@ -6481,7 +7440,7 @@ def parse_modes(raw: str) -> List[str]:
             if canon not in out:
                 out.append(canon)
         else:
-            raise ValueError(f"unknown mode '{tok}' (valid: all, c99/c, ir, lto/thinlto, vector, memframe)")
+            raise ValueError(f"unknown mode '{tok}' (valid: all, c99/c, ir, lto/thinlto, vector, memframe, structural/cfg)")
     return out or list(ALL_MODES)
 
 
@@ -6491,11 +7450,11 @@ def main() -> int:
     parser.add_argument("--clang", default=shutil.which("clang") or "clang", help="Path to clang")
     parser.add_argument(
         "--modes", default=None,
-        help="Comma-separated modes to run (default: all -> c99,ir,lto,vector,memframe)",
+        help="Comma-separated modes to run (default: all -> c99,ir,lto,vector,memframe,structural)",
     )
     parser.add_argument(
         "--suite", default=None,
-        help="Backward-compatible alias for --modes (all, c/c99, ir, thinlto/lto, vector, memframe)",
+        help="Backward-compatible alias for --modes (all, c/c99, ir, thinlto/lto, vector, memframe, structural)",
     )
     parser.add_argument("--seeds", type=int, default=60, help="Number of seeds per mode (0..seeds-1)")
     parser.add_argument("--seed", type=int, default=None, help="Run a single specific seed")
@@ -6512,7 +7471,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--check-corpus", action="store_true",
-        help="Scan bench/.cache/macro_ir/*/ir/*.ll and print vector/intrinsic coverage summary",
+        help="Scan bench/.cache/macro_ir/*/ir/*.ll and fail non-zero unless 100%% of signatures are covered",
     )
     parser.add_argument(
         "--corpus-dir",
@@ -6524,7 +7483,9 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.check_corpus:
-        check_corpus_coverage(Path(args.corpus_dir))
+        cc_rc = check_corpus_coverage(Path(args.corpus_dir))
+        if cc_rc != 0:
+            return cc_rc
         if args.modes is None and args.suite is None:
             return 0
 
@@ -6565,8 +7526,10 @@ def main() -> int:
             return res
         elif suite == "vector":
             return run_vector_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
-        else:
+        elif suite == "memframe":
             return run_memframe_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
+        else:
+            return run_structural_seed(sd, args.oxo, args.clang, args.timeout, repro_root, args.keep_temp)
 
     t_start = time.monotonic()
     outcomes: List[SeedOutcome] = []

@@ -4972,6 +4972,83 @@ bb4:
     return caught, total
 
 
+# Recorded expected proof inventory floors (verified on baseline 173d8f3, timeout=5.0s, K=5).
+# Any drop below these floors or unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR fails the
+# inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
+CORPUS_PROOF_FLOORS: Dict[str, int] = {
+    "scalar_adversarial": 32,   # 32/33 (i128_mul_lshr is a known 5s Z3 BV mul timeout)
+    "bounds_relational": 10,    # 10/10 (100%)
+    "vector_adversarial": 10,   # 10/12 (2 known 5s Z3 lane/sat timeouts)
+    "bounded_loops": 7,         # 7/8 (1 known Z3 unknown on dyn_ovf)
+}
+RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
+    "random_scalar_dags": 0.90,
+    "random_vector_dags": 0.95,
+}
+INTERNAL_CATEGORIES = (
+    "scalar_adversarial",
+    "bounds_relational",
+    "vector_adversarial",
+    "bounded_loops",
+    "random_scalar_dags",
+    "random_vector_dags",
+)
+
+
+def evaluate_inventory_gate(
+    cat_results: Dict[str, List[TvResult]],
+    min_proved_override: Optional[int] = None,
+) -> List[str]:
+    """Check proof counts and unsupported/error ceilings against recorded baseline floors."""
+    regressions: List[str] = []
+    internal_proved = 0
+
+    for cat in INTERNAL_CATEGORIES:
+        rlist = cat_results.get(cat, [])
+        if not rlist:
+            continue
+        p = sum(1 for r in rlist if r.status == "PROVED")
+        un_op = sum(1 for r in rlist if r.status == "UNSUPPORTED_OP")
+        un_loop = sum(1 for r in rlist if r.status == "UNSUPPORTED_LOOP")
+        er = sum(1 for r in rlist if r.status == "ERROR")
+        internal_proved += p
+
+        if un_op > 0:
+            bad = [r.func_name for r in rlist if r.status == "UNSUPPORTED_OP"][:5]
+            regressions.append(f"{cat}: unexpected UNSUPPORTED_OP={un_op} ({', '.join(bad)})")
+        if un_loop > 0:
+            bad = [r.func_name for r in rlist if r.status == "UNSUPPORTED_LOOP"][:5]
+            regressions.append(f"{cat}: unexpected UNSUPPORTED_LOOP={un_loop} ({', '.join(bad)})")
+        if er > 0:
+            bad = [r.func_name for r in rlist if r.status == "ERROR"][:5]
+            regressions.append(f"{cat}: ERROR={er} ({', '.join(bad)})")
+
+        if cat in CORPUS_PROOF_FLOORS:
+            floor = CORPUS_PROOF_FLOORS[cat]
+            if p < floor:
+                regressions.append(
+                    f"{cat}: PROVED dropped to {p}/{len(rlist)} (expected >= {floor})"
+                )
+        elif cat in RANDOM_MIN_PROOF_RATE:
+            rate = RANDOM_MIN_PROOF_RATE[cat]
+            floor = int(len(rlist) * rate)
+            if p < floor:
+                regressions.append(
+                    f"{cat}: PROVED dropped to {p}/{len(rlist)} (expected >= {floor}, {rate*100:.0f}%)"
+                )
+
+    if min_proved_override is not None and internal_proved < min_proved_override:
+        regressions.append(
+            f"total internal PROVED={internal_proved} < --min-proved {min_proved_override}"
+        )
+
+    ext_err = sum(1 for r in cat_results.get("external_ll", []) if r.status == "ERROR")
+    if ext_err > 0:
+        regressions.append(f"external_ll: ERROR={ext_err}")
+
+    return regressions
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Alive2-style Z3 SMT Translation Validator for OxoIR")
     ap.add_argument("--oxo", "--oxozone", dest="oxo", default="/tmp/oxo", help="Path to oxo binary with --dump-opt-ir (default: /tmp/oxo)")
@@ -4986,6 +5063,18 @@ def main() -> int:
     ap.add_argument("--corpus-only", action="store_true", help="Run only the built-in corpora")
     ap.add_argument("--self-test", action="store_true", help="Run negative mutation self-tests (and corpora/seeds if --oxo exists)")
     ap.add_argument("--self-test-only", action="store_true", help="Run only negative mutation self-tests and exit")
+    ap.add_argument(
+        "--strict-inventory", dest="strict_inventory", action="store_true", default=True,
+        help="Enforce expected proof floors and zero unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR (default: on)",
+    )
+    ap.add_argument(
+        "--no-strict-inventory", dest="strict_inventory", action="store_false",
+        help="Disable proof inventory regression gate (only fail on COUNTEREXAMPLE/ERROR)",
+    )
+    ap.add_argument(
+        "--min-proved", type=int, default=None,
+        help="Optional minimum total PROVED count across built-in/generated categories",
+    )
     ap.add_argument("--verbose", action="store_true", help="Print every function result")
     args = ap.parse_args()
 
@@ -5121,7 +5210,24 @@ def main() -> int:
     if self_test_summary:
         print(f"  MUTATION_CATCH:   {self_test_summary}", flush=True)
 
-    return 1 if (self_test_failed or counts["COUNTEREXAMPLE"] > 0 or counts["ERROR"] > 0) else 0
+    inventory_regressions: List[str] = []
+    if args.strict_inventory:
+        inventory_regressions = evaluate_inventory_gate(cat_results, min_proved_override=args.min_proved)
+        if inventory_regressions:
+            print("  INVENTORY_GATE:   FAIL (regression detected)", flush=True)
+            for reg in inventory_regressions:
+                print(f"    - {reg}", flush=True)
+        else:
+            print("  INVENTORY_GATE:   PASS (all proof floors met, 0 unexpected unsup/err)", flush=True)
+
+    # Exit code separation:
+    #   1 = genuine soundness failure (COUNTEREXAMPLE or mutation self-test miss)
+    #   2 = tooling / proof-inventory regression (ERROR, unexpected UNSUPPORTED_*, or PROVED floor drop)
+    if self_test_failed or counts["COUNTEREXAMPLE"] > 0:
+        return 1
+    if counts["ERROR"] > 0 or inventory_regressions:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
