@@ -3084,6 +3084,222 @@ f_blk:
   ret i64 %r2
 }
 """,
+    # 31. Wave K2.3c-S1: sub-word overlapping integer pack/unpack across {i16, i32, i64}, Bool, non-zero offsets & straddling
+    "k23c_s1_i16_pack_unpack_copy": """
+define i16 @k23c_s1_i16_pack_unpack_copy(i8 %a, i8 %b, i1 %sel) {
+entry:
+  %s0 = alloca i16, align 1
+  %s1 = alloca i16, align 1
+  store i16 0, ptr %s0, align 1
+  store i8 %a, ptr %s0, align 1
+  %p0_1 = getelementptr inbounds i8, ptr %s0, i64 1
+  store i8 %b, ptr %p0_1, align 1
+  %w = load i16, ptr %s0, align 1
+  store i16 %w, ptr %s1, align 1
+  %x0 = load i8, ptr %s1, align 1
+  %p1_1 = getelementptr inbounds i8, ptr %s1, i64 1
+  %x1 = load i8, ptr %p1_1, align 1
+  %z0 = zext i8 %x0 to i16
+  %z1 = zext i8 %x1 to i16
+  %sh = shl i16 %z1, 8
+  %re = or i16 %z0, %sh
+  %res = select i1 %sel, i16 %w, i16 %re
+  ret i16 %res
+}
+""",
+    "k23c_s1_i32_subfields": """
+define i32 @k23c_s1_i32_subfields(i32 %init, i8 %b0, i8 %b1, i16 %h2, i1 %cond) {
+entry:
+  %s = alloca i32, align 4
+  store i32 %init, ptr %s, align 4
+  %p1 = getelementptr inbounds i8, ptr %s, i64 1
+  %p2 = getelementptr inbounds i8, ptr %s, i64 2
+  br i1 %cond, label %t, label %f
+t:
+  store i8 %b0, ptr %s, align 1
+  store i16 %h2, ptr %p2, align 2
+  br label %join
+f:
+  store i8 %b1, ptr %p1, align 1
+  br label %join
+join:
+  %w = load i32, ptr %s, align 4
+  %l1 = load i8, ptr %p1, align 1
+  %z1 = zext i8 %l1 to i32
+  %res = xor i32 %w, %z1
+  ret i32 %res
+}
+""",
+    "k23c_s1_i64_two_i32_off8": """
+define i64 @k23c_s1_i64_two_i32_off8(i64 %tag, i32 %lo, i32 %hi) {
+entry:
+  %s = alloca [16 x i8], align 8
+  store i64 %tag, ptr %s, align 8
+  %p8 = getelementptr inbounds i8, ptr %s, i64 8
+  store i64 0, ptr %p8, align 8
+  store i32 %lo, ptr %p8, align 4
+  %p12 = getelementptr inbounds i8, ptr %s, i64 12
+  store i32 %hi, ptr %p12, align 4
+  %t = load i64, ptr %s, align 8
+  %w = load i64, ptr %p8, align 1
+  %res = add i64 %t, %w
+  ret i64 %res
+}
+""",
+    "k23c_s1_bool_clear_upper7": """
+define i16 @k23c_s1_bool_clear_upper7(i16 %init, i1 %b0, i1 %b1, i1 %which) {
+entry:
+  %s = alloca i16, align 2
+  store i16 %init, ptr %s, align 2
+  %p1 = getelementptr inbounds i8, ptr %s, i64 1
+  br i1 %which, label %w0, label %w1
+w0:
+  store i1 %b0, ptr %s, align 1
+  br label %join
+w1:
+  store i1 %b1, ptr %p1, align 1
+  br label %join
+join:
+  %w = load i16, ptr %s, align 2
+  %rb0 = load i1, ptr %s, align 1
+  %rb1 = load i1, ptr %p1, align 1
+  %z0 = zext i1 %rb0 to i16
+  %z1 = zext i1 %rb1 to i16
+  %t0 = add i16 %w, %z0
+  %t1 = xor i16 %t0, %z1
+  ret i16 %t1
+}
+""",
+    "k23c_s1_i64_4field_vm_shape": """
+define i64 @k23c_s1_i64_4field_vm_shape(i8 %op, i8 %fl, i16 %imm, i32 %arg) {
+entry:
+  %s = alloca i64, align 8
+  store i64 0, ptr %s, align 8
+  store i8 %op, ptr %s, align 1
+  %p1 = getelementptr inbounds i8, ptr %s, i64 1
+  store i8 %fl, ptr %p1, align 1
+  %p2 = getelementptr inbounds i8, ptr %s, i64 2
+  store i16 %imm, ptr %p2, align 2
+  %p4 = getelementptr inbounds i8, ptr %s, i64 4
+  store i32 %arg, ptr %p4, align 4
+  %w = load i64, ptr %s, align 8
+  %e2 = load i16, ptr %p2, align 2
+  %e4 = load i32, ptr %p4, align 4
+  %z2 = zext i16 %e2 to i64
+  %z4 = zext i32 %e4 to i64
+  %r0 = xor i64 %w, %z2
+  %r1 = add i64 %r0, %z4
+  ret i64 %r1
+}
+""",
+    "k23c_s1_straddling_neg": """
+define i32 @k23c_s1_straddling_neg(i32 %a, i32 %b, i16 %c) {
+entry:
+  %s = alloca [8 x i8], align 4
+  store i32 %a, ptr %s, align 4
+  %p4 = getelementptr inbounds i8, ptr %s, i64 4
+  store i32 %b, ptr %p4, align 4
+  %p3 = getelementptr inbounds i8, ptr %s, i64 3
+  store i16 %c, ptr %p3, align 1
+  %r0 = load i32, ptr %s, align 4
+  %r1 = load i32, ptr %p4, align 4
+  %res = xor i32 %r0, %r1
+  ret i32 %res
+}
+""",
+    "k23c_s1_pure_copy_i16": """
+define i8 @k23c_s1_pure_copy_i16(i8 %a, i8 %b) {
+entry:
+  %s0 = alloca i16, align 1
+  %s1 = alloca i16, align 1
+  store i16 0, ptr %s0, align 1
+  store i8 %a, ptr %s0, align 1
+  %p0_1 = getelementptr inbounds i8, ptr %s0, i64 1
+  store i8 %b, ptr %p0_1, align 1
+  %w = load i16, ptr %s0, align 1
+  store i16 %w, ptr %s1, align 1
+  %x0 = load i8, ptr %s1, align 1
+  %p1_1 = getelementptr inbounds i8, ptr %s1, i64 1
+  %x1 = load i8, ptr %p1_1, align 1
+  %res = xor i8 %x0, %x1
+  ret i8 %res
+}
+""",
+    "k23c_s1_copy_cross_block_intervening": """
+define i16 @k23c_s1_copy_cross_block_intervening(i8 %a, i8 %b, i8 %c, i1 %cond) {
+entry:
+  %s0 = alloca i16, align 1
+  %s1 = alloca i16, align 1
+  store i16 0, ptr %s0, align 1
+  store i8 %a, ptr %s0, align 1
+  %p0_1 = getelementptr inbounds i8, ptr %s0, i64 1
+  store i8 %b, ptr %p0_1, align 1
+  %w = load i16, ptr %s0, align 1
+  store i8 %c, ptr %s0, align 1
+  br i1 %cond, label %bb1, label %bb2
+bb1:
+  store i16 %w, ptr %s1, align 1
+  br label %join
+bb2:
+  store i16 4660, ptr %s1, align 1
+  br label %join
+join:
+  %x0 = load i8, ptr %s1, align 1
+  %p1_1 = getelementptr inbounds i8, ptr %s1, i64 1
+  %x1 = load i8, ptr %p1_1, align 1
+  %y0 = load i8, ptr %s0, align 1
+  %z0 = zext i8 %x0 to i16
+  %z1 = zext i8 %x1 to i16
+  %zy = zext i8 %y0 to i16
+  %sh = shl i16 %z1, 8
+  %pk = or i16 %z0, %sh
+  %res = xor i16 %pk, %zy
+  ret i16 %res
+}
+""",
+    "k23c_s1_self_copy_i32": """
+define i32 @k23c_s1_self_copy_i32(i8 %a, i8 %b, i16 %h, i8 %clobber) {
+entry:
+  %s = alloca i32, align 4
+  store i32 0, ptr %s, align 4
+  store i8 %a, ptr %s, align 1
+  %p1 = getelementptr inbounds i8, ptr %s, i64 1
+  store i8 %b, ptr %p1, align 1
+  %p2 = getelementptr inbounds i8, ptr %s, i64 2
+  store i16 %h, ptr %p2, align 2
+  %w = load i32, ptr %s, align 4
+  store i8 %clobber, ptr %s, align 1
+  store i32 %w, ptr %s, align 4
+  %r0 = load i8, ptr %s, align 1
+  %r1 = load i8, ptr %p1, align 1
+  %r2 = load i16, ptr %p2, align 2
+  %z0 = zext i8 %r0 to i32
+  %z1 = zext i8 %r1 to i32
+  %z2 = zext i16 %r2 to i32
+  %t0 = shl i32 %z1, 8
+  %t1 = shl i32 %z2, 16
+  %t2 = or i32 %z0, %t0
+  %res = or i32 %t2, %t1
+  ret i32 %res
+}
+""",
+    "k23c_s1_i64_split_with_gaps": """
+define i8 @k23c_s1_i64_split_with_gaps(i8 %v3) {
+entry:
+  %s0 = alloca i64, align 8
+  %s1 = alloca i64, align 8
+  store i64 81985529216486895, ptr %s0, align 8
+  %p0_3 = getelementptr inbounds i8, ptr %s0, i64 3
+  store i8 %v3, ptr %p0_3, align 1
+  %w = load i64, ptr %s0, align 8
+  store i64 %w, ptr %s1, align 8
+  %p1_3 = getelementptr inbounds i8, ptr %s1, i64 3
+  %r3 = load i8, ptr %p1_3, align 1
+  %r0 = load i8, ptr %s1, align 1
+  %res = xor i8 %r3, %r0
+  ret i8 %res
+}
+""",
 }
 
 
@@ -5127,7 +5343,7 @@ bb4:
 # Any drop below these floors or unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR fails the
 # inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
 CORPUS_PROOF_FLOORS: Dict[str, int] = {
-    "scalar_adversarial": 32,   # 32/33 (i128_mul_lshr is a known 5s Z3 BV mul timeout)
+    "scalar_adversarial": 45,   # 45/46 (+10 Wave K2.3c-S1 pack/unpack & wide-copy split cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
     "bounds_relational": 10,    # 10/10 (100%)
     "vector_adversarial": 10,   # 10/12 (2 known 5s Z3 lane/sat timeouts)
     "bounded_loops": 7,         # 7/8 (1 known Z3 unknown on dyn_ovf)
