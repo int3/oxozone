@@ -2734,6 +2734,157 @@ entry:
   ret i64 %t3
 }
 """,
+    # 21d. Wave K2.1: Multi-hop chained memcpy with mismatched widths (40->40->32->4->4->2 + 32->2->2->1)
+    "k21_chained_memcpy_mismatched_widths": """
+define i64 @k21_chained_memcpy_mismatched_widths(i1 %cond, i64 %a, i64 %b, i64 %c, i64 %d, i8 %t0, i8 %t1, i16 %w2, i8 %b4, i8 %b5) {
+entry:
+  %s0 = alloca [40 x i8], align 8
+  %s1 = alloca [40 x i8], align 8
+  %s2 = alloca [40 x i8], align 8
+  %s3 = alloca [32 x i8], align 8
+  %s4 = alloca [4 x i8], align 2
+  %s5 = alloca [4 x i8], align 2
+  %s6 = alloca [2 x i8], align 2
+  %s7 = alloca [2 x i8], align 1
+  %s8 = alloca [2 x i8], align 1
+  %s9 = alloca [1 x i8], align 1
+  store i64 0, ptr %s0, align 8
+  store i8 %t0, ptr %s0, align 1
+  %p0_8 = getelementptr i8, ptr %s0, i64 8
+  store i64 %a, ptr %p0_8, align 8
+  %p0_16 = getelementptr i8, ptr %s0, i64 16
+  store i64 %b, ptr %p0_16, align 8
+  %p0_24 = getelementptr i8, ptr %s0, i64 24
+  store i64 %c, ptr %p0_24, align 8
+  %p0_32 = getelementptr i8, ptr %s0, i64 32
+  store i64 0, ptr %p0_32, align 8
+  store i8 %t1, ptr %p0_32, align 1
+  %p0_34 = getelementptr i8, ptr %s0, i64 34
+  store i16 %w2, ptr %p0_34, align 2
+  %p0_36 = getelementptr i8, ptr %s0, i64 36
+  store i8 %b4, ptr %p0_36, align 1
+  %p0_37 = getelementptr i8, ptr %s0, i64 37
+  store i8 %b5, ptr %p0_37, align 1
+  br i1 %cond, label %left, label %right
+left:
+  call void @llvm.memcpy.p0.p0.i64(ptr %s1, ptr %s0, i64 40, i1 false)
+  br label %join
+right:
+  store i64 %d, ptr %p0_24, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %s1, ptr %s0, i64 40, i1 false)
+  br label %join
+join:
+  call void @llvm.memcpy.p0.p0.i64(ptr %s2, ptr %s1, i64 40, i1 false)
+  %tag = load i8, ptr %s2, align 1
+  %s2_8 = getelementptr i8, ptr %s2, i64 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %s3, ptr %s2_8, i64 32, i1 false)
+  %s3_16 = getelementptr i8, ptr %s3, i64 16
+  %v24 = load i64, ptr %s3_16, align 8
+  %s3_24 = getelementptr i8, ptr %s3, i64 24
+  call void @llvm.memcpy.p0.p0.i64(ptr %s4, ptr %s3_24, i64 4, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %s5, ptr %s4, i64 4, i1 false)
+  %f32 = load i8, ptr %s5, align 1
+  %s5_2 = getelementptr i8, ptr %s5, i64 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %s6, ptr %s5_2, i64 2, i1 false)
+  %f34 = load i16, ptr %s6, align 2
+  %s3_28 = getelementptr i8, ptr %s3, i64 28
+  call void @llvm.memcpy.p0.p0.i64(ptr %s7, ptr %s3_28, i64 2, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %s8, ptr %s7, i64 2, i1 false)
+  %f36 = load i8, ptr %s8, align 1
+  %s8_1 = getelementptr i8, ptr %s8, i64 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %s9, ptr %s8_1, i64 1, i1 false)
+  %f37 = load i8, ptr %s9, align 1
+  %z0 = zext i8 %tag to i64
+  %z1 = zext i8 %f32 to i64
+  %z2 = zext i16 %f34 to i64
+  %z3 = zext i8 %f36 to i64
+  %z4 = zext i8 %f37 to i64
+  %r0 = xor i64 %v24, %z0
+  %r1 = add i64 %r0, %z1
+  %r2 = xor i64 %r1, %z2
+  %r3 = add i64 %r2, %z3
+  %r4 = xor i64 %r3, %z4
+  ret i64 %r4
+}
+""",
+    # 21e. Wave K2.1: Multi-hop enum copy with mixed bool/i8 tag and padding bytes (never copy through Ty.Bool!)
+    "k21_enum_bool_tag_padding_chain": """
+define i64 @k21_enum_bool_tag_padding_chain(i1 %as_bool, i8 %raw_tag, i16 %pad_hi, i64 %payload) {
+entry:
+  %a = alloca [16 x i8], align 8
+  %b = alloca [16 x i8], align 8
+  %c = alloca [16 x i8], align 8
+  store i64 0, ptr %a, align 8
+  store i8 %raw_tag, ptr %a, align 1
+  %a2 = getelementptr i8, ptr %a, i64 2
+  store i16 %pad_hi, ptr %a2, align 2
+  %a8 = getelementptr i8, ptr %a, i64 8
+  store i64 %payload, ptr %a8, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %b, ptr %a, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %c, ptr %b, i64 16, i1 false)
+  br i1 %as_bool, label %tb, label %tr
+tb:
+  %bv = load i1, ptr %c, align 1
+  %bz = zext i1 %bv to i64
+  %c8 = getelementptr i8, ptr %c, i64 8
+  %pv = load i64, ptr %c8, align 8
+  %r0 = add i64 %pv, %bz
+  ret i64 %r0
+tr:
+  %rv = load i8, ptr %c, align 1
+  %rz = zext i8 %rv to i64
+  %c2 = getelementptr i8, ptr %c, i64 2
+  %pw = load i16, ptr %c2, align 2
+  %pz = zext i16 %pw to i64
+  %sh = shl i64 %pz, 8
+  %r1 = or i64 %rz, %sh
+  ret i64 %r1
+}
+""",
+    # 21f. Wave K2.1: Promotability-gated 80B typed struct memcpy + partial overwrite + SROA
+    "k21_promotable_80b_memcpy_sroa": """
+define i64 @k21_promotable_80b_memcpy_sroa(i64 %x0, i64 %x1, i64 %x2, i64 %x3, i1 %ov) {
+entry:
+  %a = alloca [80 x i8], align 8
+  %b = alloca [80 x i8], align 8
+  store i64 %x0, ptr %a, align 8
+  %a8 = getelementptr i8, ptr %a, i64 8
+  store i64 %x1, ptr %a8, align 8
+  %a16 = getelementptr i8, ptr %a, i64 16
+  store i64 %x2, ptr %a16, align 8
+  %a24 = getelementptr i8, ptr %a, i64 24
+  store i64 %x3, ptr %a24, align 8
+  %a32 = getelementptr i8, ptr %a, i64 32
+  store i64 %x0, ptr %a32, align 8
+  %a40 = getelementptr i8, ptr %a, i64 40
+  store i64 %x1, ptr %a40, align 8
+  %a48 = getelementptr i8, ptr %a, i64 48
+  store i64 %x2, ptr %a48, align 8
+  %a56 = getelementptr i8, ptr %a, i64 56
+  store i64 %x3, ptr %a56, align 8
+  %a64 = getelementptr i8, ptr %a, i64 64
+  store i64 %x0, ptr %a64, align 8
+  %a72 = getelementptr i8, ptr %a, i64 72
+  store i64 %x1, ptr %a72, align 8
+  br i1 %ov, label %do_ov, label %skip_ov
+do_ov:
+  store i64 %x3, ptr %a40, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %b, ptr %a, i64 80, i1 false)
+  br label %done
+skip_ov:
+  call void @llvm.memcpy.p0.p0.i64(ptr %b, ptr %a, i64 80, i1 false)
+  br label %done
+done:
+  %r0 = load i64, ptr %b, align 8
+  %b40 = getelementptr i8, ptr %b, i64 40
+  %r5 = load i64, ptr %b40, align 8
+  %b72 = getelementptr i8, ptr %b, i64 72
+  %r9 = load i64, ptr %b72, align 8
+  %s0 = add i64 %r0, %r5
+  %s1 = xor i64 %s0, %r9
+  ret i64 %s1
+}
+""",
     # 22. known_bool branch folding & inverted predicates
     "known_bool_branch_fold": """
 define i64 @known_bool_branch_fold(i64 %x, i64 %y) {

@@ -92,6 +92,23 @@ pub fn verify_module_pass_invariants(m: Module, stage: str) -> Result<(), str> {
     .Ok(())
 }
 
+priv fn func_has_copy_intr(f: Func) -> bool {
+    if f.slots.is_empty() || f.ops.is_empty() {
+        return false
+    }
+    let mc_id = arch_intr_to_u32(ArchIntr.Memcpy)
+    let mm_id = arch_intr_to_u32(ArchIntr.Memmove)
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.Intr {
+            let a0 = f.arg0[i]
+            if a0 == mc_id || a0 == mm_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Optimize all functions in `m` at `level` (0..=3), optionally running full IR/SSA/CFG/use verification
 /// after every transforming pass when `verify_each == true` (zero overhead when `verify_each == false`).
 pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> Result<OptStats, str> {
@@ -115,6 +132,18 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
                 return .Err(e)
             }
         }
+        let cf_changed = if !f.is_cold && func_has_copy_intr(f) {
+            let r = run_local_copy_forward(m, mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "phase1:local_copy_forward") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
+            r
+        } else {
+            false
+        }
         let promoted = run_mem2reg_and_sroa(mut f, mut stats)
         if verify_each {
             if maybe_verify_pass(f, true, "phase1:mem2reg_and_sroa") is .Err(e) {
@@ -122,7 +151,7 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
                 return .Err(e)
             }
         }
-        if !f.is_cold && (promoted || cs_changed || level >= 2) {
+        if !f.is_cold && (promoted || cs_changed || cf_changed || level >= 2) {
             if run_cfg_cleanup_checked(mut f, mut stats, verify_each) is .Err(e) {
                 m.funcs[fi] = f
                 return .Err(e)
@@ -255,6 +284,10 @@ pub fn opt_preopt_func_light_checked(m: Module, mut f: Func, verify_each: bool) 
     maybe_verify_pass(f, verify_each, "preopt:input")?
     let _ = run_call_slot_opt(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "preopt:call_slot_opt")?
+    if !f.is_cold && func_has_copy_intr(f) {
+        let _ = run_local_copy_forward(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "preopt:local_copy_forward")?
+    }
     let _ = run_mem2reg_and_sroa(mut f, mut stats)
     maybe_verify_pass(f, verify_each, "preopt:mem2reg_and_sroa")?
     if f.is_cold {
@@ -348,6 +381,18 @@ pub fn optimize_module_thin_lto_checked(
                 return .Err(e)
             }
         }
+        let cf_changed = if !f.is_cold && func_has_copy_intr(f) {
+            let r = run_local_copy_forward(m, mut f, mut stats)
+            if verify_each {
+                if maybe_verify_pass(f, true, "thinlto:phase1:local_copy_forward") is .Err(e) {
+                    m.funcs[fi] = f
+                    return .Err(e)
+                }
+            }
+            r
+        } else {
+            false
+        }
         let promoted = run_mem2reg_and_sroa(mut f, mut stats)
         if verify_each {
             if maybe_verify_pass(f, true, "thinlto:phase1:mem2reg_and_sroa") is .Err(e) {
@@ -355,7 +400,7 @@ pub fn optimize_module_thin_lto_checked(
                 return .Err(e)
             }
         }
-        if !f.is_cold && (promoted || cs_changed || level >= 2) {
+        if !f.is_cold && (promoted || cs_changed || cf_changed || level >= 2) {
             if run_cfg_cleanup_checked(mut f, mut stats, verify_each) is .Err(e) {
                 m.funcs[fi] = f
                 return .Err(e)
@@ -446,6 +491,10 @@ pub fn optimize_func_checked(m: Module, mut f: Func, level: u8, verify_each: boo
     }
     let _ = run_call_slot_opt(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "call_slot_opt")?
+    if !f.is_cold && func_has_copy_intr(f) {
+        let _ = run_local_copy_forward(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "local_copy_forward")?
+    }
     let _ = run_mem2reg_and_sroa(mut f, mut stats)
     maybe_verify_pass(f, verify_each, "mem2reg_and_sroa")?
     if f.is_cold {
@@ -3350,11 +3399,183 @@ priv fn memcpy_convert_scalar(mut f: Func, blk: u32, val: u32, src_ty: Ty, dst_t
     val
 }
 
-/// Pre-SROA pass: expand small (`<= 64` bytes) non-volatile `Intr.Memcpy` and `Intr.Memmove`
-/// calls involving a local `StackSlot` into aligned scalar `PtrAdd` + `Load` + `Store` chunks
-/// (emitting ALL source loads strictly BEFORE ANY destination store, which preserves exact
-/// overlapping `Memmove` semantics in both directions) matching existing slot field types so
-/// `run_scalar_sroa` + `run_mem2reg` promote copied 16B/24B/32B/64B structs straight into SSA registers.
+priv fn memcpy_plan_chunks(
+    cl: u32,
+    d_sid: u32,
+    s_sid: u32,
+    d_base_off: u32,
+    s_base_off: u32,
+    d_al_base: u32,
+    s_al_base: u32,
+    d_has_f: bool,
+    s_has_f: bool,
+    fields: [Vec<SroaField>],
+    mut c_offs: Vec<u32>,
+    mut c_ltys: Vec<Ty>,
+    mut c_stys: Vec<Ty>,
+) {
+    c_offs.clear()
+    c_ltys.clear()
+    c_stys.clear()
+    let cur: u32 = 0
+    while cur < cl {
+        let d_fty: Option<Ty> = if d_has_f { memcpy_find_exact_field(fields[d_sid.to_u64()], d_base_off + cur) } else { .None }
+        let s_fty: Option<Ty> = if s_has_f { memcpy_find_exact_field(fields[s_sid.to_u64()], s_base_off + cur) } else { .None }
+
+        let chosen_lty = Ty.Void
+        let chosen_sty = Ty.Void
+        let chosen_sz: u32 = 0
+
+        // Never copy a byte chunk through `Ty.Bool` (which masks to 1 bit and would
+        // corrupt non-bool variants of tagged unions/enums sharing the same byte offset!).
+        if d_fty is .Some(dt) {
+            let dsz = ty_size(dt)
+            if dt != Ty.Bool && cur + dsz <= cl {
+                if s_fty is .Some(st) {
+                    if st != Ty.Bool && ty_size(st) == dsz {
+                        chosen_lty = st
+                        chosen_sty = dt
+                        chosen_sz = dsz
+                    } else if st == Ty.Bool && dt == Ty.I8 {
+                        chosen_lty = Ty.I8
+                        chosen_sty = Ty.I8
+                        chosen_sz = 1
+                    }
+                } else if !s_has_f || !memcpy_has_overlap_field(fields[s_sid.to_u64()], s_base_off + cur, s_base_off + cur + dsz) {
+                    chosen_lty = dt
+                    chosen_sty = dt
+                    chosen_sz = dsz
+                }
+            } else if dt == Ty.Bool && cur + 1 <= cl {
+                if s_fty is .Some(st) {
+                    if st == Ty.I8 {
+                        chosen_lty = Ty.I8
+                        chosen_sty = Ty.I8
+                        chosen_sz = 1
+                    }
+                }
+            }
+        }
+        if chosen_sz == 0 {
+            if s_fty is .Some(st) {
+                let ssz = ty_size(st)
+                if st != Ty.Bool && cur + ssz <= cl {
+                    if !d_has_f || !memcpy_has_overlap_field(fields[d_sid.to_u64()], d_base_off + cur, d_base_off + cur + ssz) {
+                        chosen_lty = st
+                        chosen_sty = st
+                        chosen_sz = ssz
+                    }
+                }
+            }
+        }
+        if chosen_sz == 0 {
+            // Find max safe span before next field on either slot
+            let lim = cl
+            if d_has_f {
+                let nd = memcpy_next_field_off(fields[d_sid.to_u64()], d_base_off + cur, d_base_off + lim)
+                if nd - d_base_off < lim { lim = nd - d_base_off }
+            }
+            if s_has_f {
+                let ns_f = memcpy_next_field_off(fields[s_sid.to_u64()], s_base_off + cur, s_base_off + lim)
+                if ns_f - s_base_off < lim { lim = ns_f - s_base_off }
+            }
+            let rem = lim - cur
+            // Align using the aligned slot's absolute offset (`d_base_off + cur`, or
+            // `s_base_off + cur`) before taking wider chunks so padding after a 1B tag
+            // (Option<i64> 16B: 1+1+2+4+8) or a copy starting at slot offset +4 never
+            // straddles an 8B boundary like +8.
+            let align_off: u32 = if d_sid != INVALID_ID && d_al_base >= 2 {
+                d_base_off + cur
+            } else if s_sid != INVALID_ID && s_al_base >= 2 {
+                s_base_off + cur
+            } else {
+                cur
+            }
+            if (align_off % 2) != 0 {
+                chosen_lty = Ty.I8
+                chosen_sty = Ty.I8
+                chosen_sz = 1
+            } else if (align_off % 4) != 0 && rem >= 2 {
+                chosen_lty = Ty.I16
+                chosen_sty = Ty.I16
+                chosen_sz = 2
+            } else if (align_off % 8) != 0 && rem >= 4 {
+                chosen_lty = Ty.I32
+                chosen_sty = Ty.I32
+                chosen_sz = 4
+            } else if rem >= 8 {
+                chosen_lty = Ty.I64
+                chosen_sty = Ty.I64
+                chosen_sz = 8
+            } else if rem >= 4 {
+                chosen_lty = Ty.I32
+                chosen_sty = Ty.I32
+                chosen_sz = 4
+            } else if rem >= 2 {
+                chosen_lty = Ty.I16
+                chosen_sty = Ty.I16
+                chosen_sz = 2
+            } else {
+                chosen_lty = Ty.I8
+                chosen_sty = Ty.I8
+                chosen_sz = 1
+            }
+        }
+
+        c_offs.push(cur)
+        c_ltys.push(chosen_lty)
+        c_stys.push(chosen_sty)
+        cur += chosen_sz
+    }
+}
+
+priv fn sroa_sim_add_field(mut flist: Vec<SroaField>, off: u32, ty: Ty, slot_size: u32) -> bool {
+    let sz = ty_size(ty)
+    if !ty_is_promotable_mem(ty) || off + sz > slot_size {
+        return false
+    }
+    for i in 0..flist.len() {
+        let fo = flist[i].off
+        let ft = flist[i].ty
+        let fsz = ty_size(ft)
+        if fo == off {
+            if ft == ty {
+                return true
+            }
+            if (off % 8) == 0 && off + 8 <= slot_size {
+                if (ft == Ty.I64 && ty_is_narrow_int(ty)) || (ty == Ty.I64 && ty_is_narrow_int(ft)) {
+                    for j in 0..flist.len() {
+                        if j != i {
+                            let jo = flist[j].off
+                            let jsz = ty_size(flist[j].ty)
+                            if jo < off + 8 && off < jo + jsz {
+                                return false
+                            }
+                        }
+                    }
+                    flist[i].ty = Ty.I64
+                    return true
+                }
+            }
+            return false
+        }
+        if fo < off + sz && off < fo + fsz {
+            return false
+        }
+    }
+    if flist.len() >= 16 {
+        return false
+    }
+    flist.push(SroaField { off: off, ty: ty, sub_slot: INVALID_ID })
+    true
+}
+
+/// Pre-SROA pass: expand small (`<= 64` bytes, or `65..128` bytes when promotability-gated to
+/// `<= 16` scalar SROA fields) non-volatile `Intr.Memcpy` and `Intr.Memmove` calls involving a
+/// local `StackSlot` into aligned scalar `PtrAdd` + `Load` + `Store` chunks (emitting ALL source
+/// loads strictly BEFORE ANY destination store, preserving exact overlapping `Memmove` semantics
+/// in both directions) matching fixpoint-propagated slot field types so `run_scalar_sroa` +
+/// `run_mem2reg` promote copied structs straight into SSA registers.
 priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     let ns = f.slots.len()
     let n = f.ops.len()
@@ -3378,6 +3599,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     let ptr_slot = Vec.filled<u32>(n, INVALID_ID)
     let ptr_off = Vec.filled<u32>(n, 0)
     let slot_escaped = Vec.filled<u8>(ns, 0)
+    let slot_sroa_bad = Vec.filled<u8>(ns, 0)
     for i in 0..n {
         if f.ops[i] == Op.SlotAddr {
             ptr_slot[i] = f.arg0[i]
@@ -3433,6 +3655,8 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let sz = ty_size(ty)
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
                         sroa_record_field(mut fields[s], mut field_conflict, s, off, ty)
+                    } else {
+                        slot_sroa_bad[s] = 1
                     }
                 }
             }
@@ -3450,6 +3674,8 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let sz = ty_size(ty)
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
                         sroa_record_field(mut fields[s], mut field_conflict, s, off, ty)
+                    } else {
+                        slot_sroa_bad[s] = 1
                     }
                 }
             }
@@ -3492,7 +3718,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let ok_mc = false
                     if (d_sid != INVALID_ID || s_sid != INVALID_ID) && f.ops[len] == Op.Const && f.ops[vol] == Op.Const && f.consts[f.arg0[vol].to_u64()] == 0 {
                         let c_len = f.consts[f.arg0[len].to_u64()]
-                        if c_len <= 64 {
+                        if c_len <= 128 {
                             let cl = c_len.to_u32()
                             let d_ok = d_sid == INVALID_ID || (ptr_off[dst].to_u64() + c_len <= f.slots[d_sid.to_u64()].size.to_u64())
                             let s_ok = s_sid == INVALID_ID || (ptr_off[src].to_u64() + c_len <= f.slots[s_sid.to_u64()].size.to_u64())
@@ -3537,6 +3763,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     let expand_flag = Vec.filled<u8>(n, 0)
     let expand_len = Vec.filled<u32>(n, 0)
     let expand_cnt: u64 = 0
+    let has_large_cand = false
     for ci in 0..cand_mc.len() {
         let mi = cand_mc[ci].to_u64()
         let cl = cand_len[ci]
@@ -3577,58 +3804,198 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
             expand_flag[mi] = 1
             expand_len[mi] = cl
             expand_cnt += 1
+            if cl > 64 {
+                has_large_cand = true
+            }
+        } else {
+            if d_sid != INVALID_ID { slot_sroa_bad[d_sid.to_u64()] = 1 }
+            if s_sid != INVALID_ID { slot_sroa_bad[s_sid.to_u64()] = 1 }
         }
     }
     if expand_cnt == 0 {
         return false
     }
 
-    // 4. Propagate known scalar fields across slot-to-slot memcpys (2 passes) so chained copies
-    //    (e.g. s1 -> s2 -> s3) all use identical field types for SROA!
-    for _p in 0..2 {
-        for ci in 0..cand_mc.len() {
-            let mi = cand_mc[ci].to_u64()
-            if expand_flag[mi] == 0 {
-                continue
-            }
-            let cl = expand_len[mi]
-            let ax = f.aux[mi].to_u64()
-            let dst = f.aux_pool[ax].to_u64()
-            let src = f.aux_pool[ax + 1].to_u64()
-            let d_sid = ptr_slot[dst]
-            let s_sid = ptr_slot[src]
-            if d_sid != INVALID_ID && s_sid != INVALID_ID && d_sid != s_sid {
-                let ds = d_sid.to_u64()
-                let ss = s_sid.to_u64()
-                let d_off = ptr_off[dst]
-                let s_off = ptr_off[src]
-                if field_conflict[ss] == 0 && field_conflict[ds] == 0 {
-                    // Copy fields from src -> dst if dst has no conflicting/overlapping field
-                    for k in 0..fields[ss].len() {
-                        let sf = fields[ss][k]
-                        let sz = ty_size(sf.ty)
-                        if sf.off >= s_off && sf.off + sz <= s_off + cl {
-                            let rel = sf.off - s_off
-                            let d_target = d_off + rel
-                            if !memcpy_has_overlap_field(fields[ds], d_target, d_target + sz) {
-                                sroa_record_field(mut fields[ds], mut field_conflict, ds, d_target, sf.ty)
+    // Save pre-propagation direct fields ONLY when 65..128B candidates exist for exact promotability check.
+    let orig_fields: Vec<Vec<SroaField>> = []
+    if has_large_cand {
+        for s in 0..ns {
+            orig_fields.push(fields[s].clone())
+        }
+    }
+
+    // 4. Propagate known scalar fields across slot-to-slot memcpys to bounded fixpoint (max 16 rounds
+    //    with bidirectional forward+reverse sweeps) so multi-hop chains (e.g. 40->40->32->4->2->1)
+    //    converge to identical non-conflicting field types for SROA without corrupting `field_conflict`.
+    let ncand = cand_mc.len()
+    for _p in 0..16 {
+        let prop_changed = false
+        for pass_dir in 0..2 {
+            for ci_raw in 0..ncand {
+                let ci = if pass_dir == 0 { ci_raw } else { ncand - 1 - ci_raw }
+                let mi = cand_mc[ci].to_u64()
+                if expand_flag[mi] == 0 {
+                    continue
+                }
+                let cl = expand_len[mi]
+                let ax = f.aux[mi].to_u64()
+                let dst = f.aux_pool[ax].to_u64()
+                let src = f.aux_pool[ax + 1].to_u64()
+                let d_sid = ptr_slot[dst]
+                let s_sid = ptr_slot[src]
+                if d_sid != INVALID_ID && s_sid != INVALID_ID && d_sid != s_sid {
+                    let ds = d_sid.to_u64()
+                    let ss = s_sid.to_u64()
+                    let d_off = ptr_off[dst]
+                    let s_off = ptr_off[src]
+                    if field_conflict[ss] == 0 && field_conflict[ds] == 0 {
+                        // Copy fields from src -> dst if dst has no conflicting/overlapping field and fits <= 16
+                        for k in 0..fields[ss].len() {
+                            let sf = fields[ss][k]
+                            let sz = ty_size(sf.ty)
+                            if sf.off >= s_off && sf.off + sz <= s_off + cl {
+                                let d_target = d_off + (sf.off - s_off)
+                                if !memcpy_has_overlap_field(fields[ds], d_target, d_target + sz) {
+                                    if fields[ds].len() < 16 {
+                                        fields[ds].push(SroaField { off: d_target, ty: sf.ty, sub_slot: INVALID_ID })
+                                        prop_changed = true
+                                    }
+                                }
                             }
                         }
-                    }
-                    // Copy fields from dst -> src if src has no conflicting/overlapping field
-                    for k in 0..fields[ds].len() {
-                        let df = fields[ds][k]
-                        let sz = ty_size(df.ty)
-                        if df.off >= d_off && df.off + sz <= d_off + cl {
-                            let rel = df.off - d_off
-                            let s_target = s_off + rel
-                            if !memcpy_has_overlap_field(fields[ss], s_target, s_target + sz) {
-                                sroa_record_field(mut fields[ss], mut field_conflict, ss, s_target, df.ty)
+                        // Copy fields from dst -> src if src has no conflicting/overlapping field and fits <= 16
+                        for k in 0..fields[ds].len() {
+                            let df = fields[ds][k]
+                            let sz = ty_size(df.ty)
+                            if df.off >= d_off && df.off + sz <= d_off + cl {
+                                let s_target = s_off + (df.off - d_off)
+                                if !memcpy_has_overlap_field(fields[ss], s_target, s_target + sz) {
+                                    if fields[ss].len() < 16 {
+                                        fields[ss].push(SroaField { off: s_target, ty: df.ty, sub_slot: INVALID_ID })
+                                        prop_changed = true
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        if !prop_changed {
+            break
+        }
+    }
+
+    // 4.5. Promotability-gated filter for 65..128B local copies:
+    //      Only expand a 65..128B copy when at least one non-escaping local endpoint has typed
+    //      scalar fields AND the expanded chunks keep that endpoint strictly SROA-promotable
+    //      (<= 16 non-overlapping / enum-normalizable fields, zero remaining unexpanded memcpys).
+    let c_offs: Vec<u32> = []
+    let c_ltys: Vec<Ty> = []
+    let c_stys: Vec<Ty> = []
+    if has_large_cand {
+        let slot_can_promo = Vec.filled<u8>(ns, 0)
+        for s in 0..ns {
+            if slot_escaped[s] == 0 && slot_sroa_bad[s] == 0 && field_conflict[s] == 0 && !fields[s].is_empty() && fields[s].len() <= 16 {
+                slot_can_promo[s] = 1
+            }
+        }
+        for _g in 0..4 {
+            let sim_fields: Vec<Vec<SroaField>> = []
+            let sim_ok = Vec.filled<u8>(ns, 0)
+            for s in 0..ns {
+                if slot_can_promo[s] != 0 {
+                    sim_fields.push(orig_fields[s].clone())
+                    sim_ok[s] = 1
+                } else {
+                    sim_fields.push([])
+                }
+            }
+            for ci in 0..ncand {
+                let mi = cand_mc[ci].to_u64()
+                if expand_flag[mi] == 0 {
+                    continue
+                }
+                let cl = expand_len[mi]
+                if cl == 0 {
+                    continue
+                }
+                let ax = f.aux[mi].to_u64()
+                let dst = f.aux_pool[ax].to_u64()
+                let src = f.aux_pool[ax + 1].to_u64()
+                let d_sid = ptr_slot[dst]
+                let s_sid = ptr_slot[src]
+                let d_base_off = ptr_off[dst]
+                let s_base_off = ptr_off[src]
+                if d_sid != INVALID_ID && d_sid == s_sid && d_base_off == s_base_off {
+                    continue
+                }
+                let d_check = d_sid != INVALID_ID && sim_ok[d_sid.to_u64()] != 0
+                let s_check = s_sid != INVALID_ID && sim_ok[s_sid.to_u64()] != 0
+                if !d_check && !s_check {
+                    continue
+                }
+                let d_al_base = if d_sid != INVALID_ID { f.slots[d_sid.to_u64()].align.to_u32() } else { 1 }
+                let s_al_base = if s_sid != INVALID_ID { f.slots[s_sid.to_u64()].align.to_u32() } else { 1 }
+                let d_has_f = d_sid != INVALID_ID && field_conflict[d_sid.to_u64()] == 0
+                let s_has_f = s_sid != INVALID_ID && field_conflict[s_sid.to_u64()] == 0
+                memcpy_plan_chunks(
+                    cl, d_sid, s_sid, d_base_off, s_base_off, d_al_base, s_al_base,
+                    d_has_f, s_has_f, fields.view_of(), mut c_offs, mut c_ltys, mut c_stys,
+                )
+                if d_check {
+                    let ds = d_sid.to_u64()
+                    let dsz = f.slots[ds].size
+                    for ck in 0..c_offs.len() {
+                        if !sroa_sim_add_field(mut sim_fields[ds], d_base_off + c_offs[ck], c_stys[ck], dsz) {
+                            sim_ok[ds] = 0
+                            break
+                        }
+                    }
+                }
+                if s_check {
+                    let ss = s_sid.to_u64()
+                    let ssz = f.slots[ss].size
+                    for ck in 0..c_offs.len() {
+                        if !sroa_sim_add_field(mut sim_fields[ss], s_base_off + c_offs[ck], c_ltys[ck], ssz) {
+                            sim_ok[ss] = 0
+                            break
+                        }
+                    }
+                }
+            }
+            for s in 0..ns {
+                if slot_can_promo[s] != 0 && (sim_ok[s] == 0 || sim_fields[s].is_empty() || sim_fields[s].len() > 16) {
+                    slot_can_promo[s] = 0
+                }
+            }
+            let rejected_any = false
+            for ci in 0..ncand {
+                let mi = cand_mc[ci].to_u64()
+                if expand_flag[mi] == 0 || expand_len[mi] <= 64 {
+                    continue
+                }
+                let ax = f.aux[mi].to_u64()
+                let dst = f.aux_pool[ax].to_u64()
+                let src = f.aux_pool[ax + 1].to_u64()
+                let d_sid = ptr_slot[dst]
+                let s_sid = ptr_slot[src]
+                let d_prom = d_sid != INVALID_ID && slot_can_promo[d_sid.to_u64()] != 0
+                let s_prom = s_sid != INVALID_ID && slot_can_promo[s_sid.to_u64()] != 0
+                if !d_prom && !s_prom {
+                    expand_flag[mi] = 0
+                    expand_cnt -= 1
+                    if d_sid != INVALID_ID { slot_can_promo[d_sid.to_u64()] = 0 }
+                    if s_sid != INVALID_ID { slot_can_promo[s_sid.to_u64()] = 0 }
+                    rejected_any = true
+                }
+            }
+            if !rejected_any {
+                break
+            }
+        }
+        if expand_cnt == 0 {
+            return false
         }
     }
 
@@ -3677,108 +4044,11 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
             let d_has_f = d_sid != INVALID_ID && field_conflict[d_sid.to_u64()] == 0
             let s_has_f = s_sid != INVALID_ID && field_conflict[s_sid.to_u64()] == 0
 
-            // Plan chunks [rel_off, load_ty, store_ty, size]
-            let c_offs: Vec<u32> = []
-            let c_ltys: Vec<Ty> = []
-            let c_stys: Vec<Ty> = []
-            let cur: u32 = 0
-            while cur < cl {
-                let d_fty: Option<Ty> = if d_has_f { memcpy_find_exact_field(fields[d_sid.to_u64()], d_base_off + cur) } else { .None }
-                let s_fty: Option<Ty> = if s_has_f { memcpy_find_exact_field(fields[s_sid.to_u64()], s_base_off + cur) } else { .None }
-
-                let chosen_lty = Ty.Void
-                let chosen_sty = Ty.Void
-                let chosen_sz: u32 = 0
-
-                // Never copy a byte chunk through `Ty.Bool` (which masks to 1 bit and would
-                // corrupt non-bool variants of tagged unions/enums sharing the same byte offset!).
-                if d_fty is .Some(dt) {
-                    let dsz = ty_size(dt)
-                    if dt != Ty.Bool && cur + dsz <= cl {
-                        if s_fty is .Some(st) {
-                            if st != Ty.Bool && ty_size(st) == dsz {
-                                chosen_lty = st
-                                chosen_sty = dt
-                                chosen_sz = dsz
-                            }
-                        } else if !s_has_f || !memcpy_has_overlap_field(fields[s_sid.to_u64()], s_base_off + cur, s_base_off + cur + dsz) {
-                            chosen_lty = dt
-                            chosen_sty = dt
-                            chosen_sz = dsz
-                        }
-                    }
-                }
-                if chosen_sz == 0 {
-                    if s_fty is .Some(st) {
-                        let ssz = ty_size(st)
-                        if st != Ty.Bool && cur + ssz <= cl {
-                            if !d_has_f || !memcpy_has_overlap_field(fields[d_sid.to_u64()], d_base_off + cur, d_base_off + cur + ssz) {
-                                chosen_lty = st
-                                chosen_sty = st
-                                chosen_sz = ssz
-                            }
-                        }
-                    }
-                }
-                if chosen_sz == 0 {
-                    // Find max safe span before next field on either slot
-                    let lim = cl
-                    if d_has_f {
-                        let nd = memcpy_next_field_off(fields[d_sid.to_u64()], d_base_off + cur, d_base_off + lim)
-                        if nd - d_base_off < lim { lim = nd - d_base_off }
-                    }
-                    if s_has_f {
-                        let ns_f = memcpy_next_field_off(fields[s_sid.to_u64()], s_base_off + cur, s_base_off + lim)
-                        if ns_f - s_base_off < lim { lim = ns_f - s_base_off }
-                    }
-                    let rem = lim - cur
-                    // Align using the aligned slot's absolute offset (`d_base_off + cur`, or
-                    // `s_base_off + cur`) before taking wider chunks so padding after a 1B tag
-                    // (Option<i64> 16B: 1+1+2+4+8) or a copy starting at slot offset +4 never
-                    // straddles an 8B boundary like +8.
-                    let align_off: u32 = if d_sid != INVALID_ID && d_al_base >= 2 {
-                        d_base_off + cur
-                    } else if s_sid != INVALID_ID && s_al_base >= 2 {
-                        s_base_off + cur
-                    } else {
-                        cur
-                    }
-                    if (align_off % 2) != 0 {
-                        chosen_lty = Ty.I8
-                        chosen_sty = Ty.I8
-                        chosen_sz = 1
-                    } else if (align_off % 4) != 0 && rem >= 2 {
-                        chosen_lty = Ty.I16
-                        chosen_sty = Ty.I16
-                        chosen_sz = 2
-                    } else if (align_off % 8) != 0 && rem >= 4 {
-                        chosen_lty = Ty.I32
-                        chosen_sty = Ty.I32
-                        chosen_sz = 4
-                    } else if rem >= 8 {
-                        chosen_lty = Ty.I64
-                        chosen_sty = Ty.I64
-                        chosen_sz = 8
-                    } else if rem >= 4 {
-                        chosen_lty = Ty.I32
-                        chosen_sty = Ty.I32
-                        chosen_sz = 4
-                    } else if rem >= 2 {
-                        chosen_lty = Ty.I16
-                        chosen_sty = Ty.I16
-                        chosen_sz = 2
-                    } else {
-                        chosen_lty = Ty.I8
-                        chosen_sty = Ty.I8
-                        chosen_sz = 1
-                    }
-                }
-
-                c_offs.push(cur)
-                c_ltys.push(chosen_lty)
-                c_stys.push(chosen_sty)
-                cur += chosen_sz
-            }
+            // Plan chunks [rel_off, load_ty, store_ty]
+            memcpy_plan_chunks(
+                cl, d_sid, s_sid, d_base_off, s_base_off, d_al_base, s_al_base,
+                d_has_f, s_has_f, fields.view_of(), mut c_offs, mut c_ltys, mut c_stys,
+            )
 
             // Emit ALL loads (+ conversions) first
             let loaded_vals: Vec<u32> = Vec.with_capacity<u32>(c_offs.len())
@@ -5978,6 +6248,9 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
             if per_fn_inlines > 0 {
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
                 let _ = run_call_slot_opt(m, mut caller, mut stats)
+                if !caller.is_cold && func_has_copy_intr(caller) {
+                    let _ = run_local_copy_forward(m, mut caller, mut stats)
+                }
                 let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
@@ -5985,6 +6258,9 @@ priv fn inline_module(mut m: Module, mut stats: OptStats) {
                 let _ = run_cfg_cleanup(mut caller, mut stats)
                 let _ = run_dce(m, mut caller, mut stats)
                 if did_specialize && !caller.slots.is_empty() {
+                    if !caller.is_cold && func_has_copy_intr(caller) {
+                        let _ = run_local_copy_forward(m, mut caller, mut stats)
+                    }
                     let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 }
                 // Always refresh `fn_cost[fi]` immediately so later callers in the same round
@@ -6587,6 +6863,9 @@ priv fn inline_module_with_hints(
             if per_fn_inlines > 0 {
                 let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
                 let _ = run_call_slot_opt(m, mut caller, mut stats)
+                if !caller.is_cold && func_has_copy_intr(caller) {
+                    let _ = run_local_copy_forward(m, mut caller, mut stats)
+                }
                 let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 if did_specialize {
                     let _ = run_sccp(m, mut caller, mut stats)
@@ -6594,6 +6873,9 @@ priv fn inline_module_with_hints(
                 let _ = run_cfg_cleanup(mut caller, mut stats)
                 let _ = run_dce(m, mut caller, mut stats)
                 if did_specialize && !caller.slots.is_empty() {
+                    if !caller.is_cold && func_has_copy_intr(caller) {
+                        let _ = run_local_copy_forward(m, mut caller, mut stats)
+                    }
                     let _ = run_mem2reg_and_sroa(mut caller, mut stats)
                 }
                 // Always refresh `fn_cost[fi]` & cached `cold_blks` immediately so later callers in the same round
@@ -7728,6 +8010,7 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
         return .Ok(false)
     }
     let last_changed = false
+    let sroa_rerun_done = false
     for _round in 0..max_rounds {
         let changed = false
         if run_sccp(m, mut f, mut stats) {
@@ -7750,11 +8033,13 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:jump_threading")?
-        if run_local_copy_forward(m, mut f, mut stats) {
+        let lcf_ch = run_local_copy_forward(m, mut f, mut stats)
+        if lcf_ch {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:local_copy_forward")?
-        if run_call_slot_opt(m, mut f, mut stats) {
+        let cso_ch = run_call_slot_opt(m, mut f, mut stats)
+        if cso_ch {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:call_slot_opt")?
@@ -7770,6 +8055,15 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
+        if !sroa_rerun_done && !f.slots.is_empty() && (lcf_ch || cso_ch) {
+            sroa_rerun_done = true
+            if run_mem2reg_and_sroa(mut f, mut stats) {
+                changed = true
+                maybe_verify_pass(f, verify_each, "super:mem2reg_and_sroa")?
+                let _ = run_dce(m, mut f, mut stats)
+                maybe_verify_pass(f, verify_each, "super:post_sroa_dce")?
+            }
+        }
         last_changed = changed
         if !changed {
             break
