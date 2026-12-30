@@ -8824,6 +8824,29 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                 continue
             }
             if op == Op.CondBr {
+                // Canonicalize `CondBr(Xor(inner, 1), t, f)` -> `CondBr(inner, f, t)` (eliminates Bool NOT!)
+                let c0 = f.arg0[idx].to_u64()
+                if f.ops[c0] == Op.Xor && f.tys[c0] == Ty.Bool && (f.aux[c0] == INVALID_ID || f.aux[c0] == 0) {
+                    let xa0 = resolve_fwd(mut val_fwd, f.arg0[c0])
+                    let xa1 = resolve_fwd(mut val_fwd, f.arg1[c0])
+                    let inner: u32 = INVALID_ID
+                    if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+                        inner = xa0
+                    } else if f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+                        inner = xa1
+                    }
+                    if inner != INVALID_ID {
+                        let old_t = f.arg1[idx]
+                        let old_f = f.aux[idx]
+                        f.arg0[idx] = inner
+                        f.arg1[idx] = old_f
+                        f.aux[idx] = old_t
+                        f.blocks[bi].succ0 = old_f
+                        f.blocks[bi].succ1 = old_t
+                        stats.insts_folded += 1
+                        changed = true
+                    }
+                }
                 let c = f.arg0[idx].to_u64()
                 if c < known_bool.len() && known_bool[c] != 0 && f.ops[c] != Op.Const {
                     let c_id = if known_bool[c] == 2 {
@@ -10868,6 +10891,32 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                         f.aux[idx] = INVALID_ID
                         return idx.to_u32()
                     }
+                    if ty == Ty.Bool && ((c1_ok && c1 == 1) || (c0_ok && c0 == 1)) {
+                        let inner_id = if c1_ok && c1 == 1 { a0 } else { a1 }
+                        let iu = inner_id.to_u64()
+                        // Double negation: `Xor(Xor(y, 1), 1) -> y`
+                        if f.ops[iu] == Op.Xor && f.tys[iu] == Ty.Bool && (f.aux[iu] == INVALID_ID || f.aux[iu] == 0) {
+                            let ia0 = resolve_fwd(mut val_fwd, f.arg0[iu])
+                            let ia1 = resolve_fwd(mut val_fwd, f.arg1[iu])
+                            if f.ops[ia1.to_u64()] == Op.Const && (f.consts[f.arg0[ia1.to_u64()].to_u64()] & 1) == 1 {
+                                return ia0
+                            }
+                            if f.ops[ia0.to_u64()] == Op.Const && (f.consts[f.arg0[ia0.to_u64()].to_u64()] & 1) == 1 {
+                                return ia1
+                            }
+                        }
+                        // Inverted comparison: `Xor(ICmp(pred, x, y), 1) -> ICmp(invert(pred), x, y)`
+                        if f.ops[iu] == Op.ICmp && f.tys[iu] == Ty.Bool && (f.aux[iu] >> 8) == 0 {
+                            let ix = resolve_fwd(mut val_fwd, f.arg0[iu])
+                            let iy = resolve_fwd(mut val_fwd, f.arg1[iu])
+                            let inv_pred = invert_icmp_pred(icmp_pred_from_u32(f.aux[iu] & 255))
+                            f.ops[idx] = Op.ICmp
+                            f.arg0[idx] = ix
+                            f.arg1[idx] = iy
+                            f.aux[idx] = icmp_pred_to_u32(inv_pred)
+                            return idx.to_u32()
+                        }
+                    }
                 }
                 Op.Shl | Op.LShr | Op.AShr => {
                     if c1_ok && c1 == 0 { return a0 }
@@ -10883,6 +10932,24 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
             }
             if a1 == ax {
                 return a1
+            }
+            // `Select(Xor(c, 1), a, b) -> Select(c, b, a)`
+            let c0 = a0.to_u64()
+            if f.tys[c0] == Ty.Bool && f.ops[c0] == Op.Xor && (f.aux[c0] == INVALID_ID || f.aux[c0] == 0) {
+                let xa0 = resolve_fwd(mut val_fwd, f.arg0[c0])
+                let xa1 = resolve_fwd(mut val_fwd, f.arg1[c0])
+                if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+                    f.arg0[idx] = xa0
+                    f.arg1[idx] = ax
+                    f.aux[idx] = a1
+                    return idx.to_u32()
+                }
+                if f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+                    f.arg0[idx] = xa1
+                    f.arg1[idx] = ax
+                    f.aux[idx] = a1
+                    return idx.to_u32()
+                }
             }
             if ty == Ty.V128 && f.ops[a0.to_u64()] == Op.VConst && f.tys[a0.to_u64()] == Ty.V128 {
                 let vi = f.arg0[a0.to_u64()].to_u64()
@@ -12051,6 +12118,476 @@ priv fn try_if_convert(mut f: Func, cfg: CfgInfo, mut stats: OptStats) -> bool {
     false
 }
 
+/// Check if block `b` contains ONLY side-effect-free pure metadata/constants and ends with `Op.Unreachable`.
+/// Strictly rejects `Op.Intr(Trap)` or any call/store/load so observable trapping defaults are NEVER folded!
+priv fn is_pure_unreachable_blk(f: Func, b: u32) -> bool {
+    let blk = f.blocks[b.to_u64()]
+    if blk.inst_len == 0 { return false }
+    let start = blk.inst_start.to_u64()
+    let end = start + blk.inst_len.to_u64()
+    let term = end - 1
+    if f.ops[term] != Op.Unreachable { return false }
+    for idx in start..term {
+        let op = f.ops[idx]
+        let ok = op == Op.Const || op == Op.FConst || op == Op.VConst
+            || (op == Op.Intr && (
+                arch_intr_from_u32(f.arg0[idx]) == ArchIntr.LifetimeStart
+                || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.LifetimeEnd
+                || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume
+            ))
+        if !ok { return false }
+    }
+    true
+}
+
+/// Check if block `b` contains ONLY side-effect-free pure metadata/constants (no Phis, no calls/traps)
+/// and ends with single-value `Op.Ret(Const)` of integer type `I8/I16/I32/I64`.
+/// Returns `.Some((rty, masked_val))`.
+priv fn match_pure_ret_int_const_blk(f: Func, b: u32) -> Option<(Ty, u64)> {
+    let blk = f.blocks[b.to_u64()]
+    if blk.inst_len == 0 { return .None }
+    let start = blk.inst_start.to_u64()
+    let end = start + blk.inst_len.to_u64()
+    let term = end - 1
+    if f.ops[term] != Op.Ret { return .None }
+    let ra0 = f.arg0[term]
+    let ra1 = f.arg1[term]
+    if ra0 == INVALID_ID || (ra1 != INVALID_ID && ra1 != 1) { return .None }
+    let ru = ra0.to_u64()
+    if f.ops[ru] != Op.Const { return .None }
+    let rty = f.tys[ru]
+    if rty != Ty.I8 && rty != Ty.I16 && rty != Ty.I32 && rty != Ty.I64 { return .None }
+    for idx in start..term {
+        let op = f.ops[idx]
+        let ok = op == Op.Const || op == Op.FConst || op == Op.VConst
+            || (op == Op.Intr && (
+                arch_intr_from_u32(f.arg0[idx]) == ArchIntr.LifetimeStart
+                || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.LifetimeEnd
+                || arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume
+            ))
+        if !ok { return .None }
+    }
+    let rv = mask_val(f.consts[f.arg0[ru].to_u64()], rty)
+    .Some((rty, rv))
+}
+
+/// Check if block `b` is a pure single-branch block `Br(J)` (no side effects; allows `Const`/metadata
+/// when `!cfg_dominates(cfg, b, J)` so dropped constants can NEVER have outside SSA uses) whose ONLY
+/// predecessor in `cfg` is `h`. Returns `.Some(J)`.
+priv fn match_empty_br_blk_from(f: Func, cfg: CfgInfo, h: u32, b: u32) -> Option<u32> {
+    if b == 0 || b == h { return .None }
+    let bi = b.to_u64()
+    let p0 = cfg.pred_off[bi].to_u64()
+    let p1 = cfg.pred_off[bi + 1].to_u64()
+    if p0 == p1 { return .None }
+    for pi in p0..p1 {
+        if cfg.pred_flat[pi] != h { return .None }
+    }
+    let blk = f.blocks[bi]
+    if blk.inst_len == 0 { return .None }
+    let start = blk.inst_start.to_u64()
+    let end = start + blk.inst_len.to_u64()
+    let term = end - 1
+    if f.ops[term] != Op.Br { return .None }
+    let dst = f.arg0[term]
+    let allow_consts = !cfg_dominates(cfg, b, dst)
+    for idx in start..term {
+        let op = f.ops[idx]
+        let ok = (allow_consts && (op == Op.Const || op == Op.FConst || op == Op.VConst))
+            || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume)
+        if !ok { return .None }
+    }
+    .Some(dst)
+}
+
+/// Lookup constant incoming value from predecessor `pred` in single `Phi` `pid`.
+priv fn phi_const_from_pred(f: Func, pid: u64, pred: u32, rty: Ty) -> Option<u64> {
+    let np = f.arg0[pid].to_u64()
+    let ax = f.aux[pid].to_u64()
+    let found: u32 = INVALID_ID
+    let cnt: u32 = 0
+    for k in 0..np {
+        if f.aux_pool[ax + k * 2] == pred {
+            found = f.aux_pool[ax + k * 2 + 1]
+            cnt += 1
+        }
+    }
+    if cnt != 1 || found == INVALID_ID { return .None }
+    let fu = found.to_u64()
+    if f.ops[fu] != Op.Const { return .None }
+    .Some(mask_val(f.consts[f.arg0[fu].to_u64()], rty))
+}
+
+/// Fold dense small `Op.Switch(x, def_blk, cases)` (`2..=8` cases, integer `x` of `I8/I16/I32/I64`)
+/// whose cases satisfy an affine law `r_i == b`, `r_i == b + c_i`, or `r_i == b - c_i` (mod `2^w`):
+/// - Form A: all cases end in `Ret Const(r_i)`.
+/// - Form B: all cases are empty `Br J` blocks feeding a single integer `Phi` in `J` with `Const(r_i)`.
+/// - If `def_blk` is `Op.Unreachable` (NEVER `Trap`!): emit branchless arithmetic + `Ret`/`Br J`.
+/// - If `def_blk` is a reachable constant block AND cases form a contiguous dense range `[lo, hi]`:
+///   emit `in_range = (x - lo) u<= (hi - lo)` + `Select(in_range, affine_val, r_def)`.
+priv fn try_fold_affine_switch(mut f: Func, cfg: CfgInfo, mut stats: OptStats) -> bool {
+    let nb_cur = f.blocks.len()
+    for ri in 0..cfg.rpo.len() {
+        let h = cfg.rpo[ri]
+        let hi = h.to_u64()
+        let hb = f.blocks[hi]
+        if hb.inst_len == 0 { continue }
+        let term = (hb.inst_start + hb.inst_len - 1).to_u64()
+        if f.ops[term] != Op.Switch { continue }
+
+        let x = f.arg0[term]
+        let def_blk = f.arg1[term]
+        let xty = f.tys[x.to_u64()]
+        if xty != Ty.I8 && xty != Ty.I16 && xty != Ty.I32 && xty != Ty.I64 { continue }
+        let ax = f.aux[term].to_u64()
+        let ncases = f.aux_pool[ax].to_u64()
+        if ncases < 2 || ncases > 8 { continue }
+        if def_blk == h || def_blk == 0 { continue }
+
+        // Collect distinct masked case keys & targets
+        let keys: Vec<u64> = []
+        let tgts: Vec<u32> = []
+        let dup_or_bad = false
+        let lo: u64 = std.u64.MAX
+        let hi_k: u64 = 0
+        for k in 0..ncases {
+            let cidx = f.aux_pool[ax + 1 + k * 2]
+            let tgt = f.aux_pool[ax + 1 + k * 2 + 1]
+            if tgt == h || tgt == 0 {
+                dup_or_bad = true
+                break
+            }
+            let ck = mask_val(f.consts[cidx.to_u64()], xty)
+            for j in 0..keys.len() {
+                if keys[j] == ck {
+                    dup_or_bad = true
+                    break
+                }
+            }
+            if dup_or_bad { break }
+            if ck < lo { lo = ck }
+            if ck > hi_k { hi_k = ck }
+            keys.push(ck)
+            tgts.push(tgt)
+        }
+        if dup_or_bad { continue }
+        let is_contiguous = hi_k >= lo && (hi_k - lo) == (ncases - 1)
+
+        // Try Form A (direct `Ret Const(r_i)`) first, then Form B (`Br J` + single Phi)
+        let matched_form: u8 = 0 // 1 = Form A (Ret), 2 = Form B (Br J)
+        let rty: Ty = Ty.Void
+        let rvals: Vec<u64> = []
+        let def_is_unreach = false
+        let r_def: u64 = 0
+        let join_blk: u32 = INVALID_ID
+        let join_phi: u64 = 0
+        let def_is_join_direct = false
+
+        // --- Check Form A ---
+        if match_pure_ret_int_const_blk(f, tgts[0]) is .Some((rt0, rv0)) {
+            let ok_a = true
+            let tmp_r: Vec<u64> = [rv0]
+            for k in 1..ncases {
+                if match_pure_ret_int_const_blk(f, tgts[k]) is .Some((rtk, rvk)) {
+                    if rtk != rt0 {
+                        ok_a = false
+                        break
+                    }
+                    tmp_r.push(rvk)
+                } else {
+                    ok_a = false
+                    break
+                }
+            }
+            if ok_a {
+                if is_pure_unreachable_blk(f, def_blk) {
+                    matched_form = 1
+                    rty = rt0
+                    rvals = tmp_r
+                    def_is_unreach = true
+                } else if is_contiguous {
+                    if match_pure_ret_int_const_blk(f, def_blk) is .Some((rtd, rvd)) {
+                        if rtd == rt0 {
+                            matched_form = 1
+                            rty = rt0
+                            rvals = tmp_r
+                            def_is_unreach = false
+                            r_def = rvd
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Check Form B (`Br J` + single integer Phi in J) ---
+        if matched_form == 0 {
+            if match_empty_br_blk_from(f, cfg, h, tgts[0]) is .Some(j0) {
+                if j0 != h && j0 != 0 {
+                    let jb = f.blocks[j0.to_u64()]
+                    let jstart = jb.inst_start.to_u64()
+                    let jend = jstart + jb.inst_len.to_u64()
+                    let phi_cnt: u64 = 0
+                    let phi_idx: u64 = 0
+                    for jx in jstart..jend {
+                        if f.ops[jx] == Op.Phi {
+                            phi_cnt += 1
+                            phi_idx = jx
+                        }
+                    }
+                    let has_single_phi = phi_cnt == 1
+                    if has_single_phi {
+                        let pt = f.tys[phi_idx]
+                        if pt == Ty.I8 || pt == Ty.I16 || pt == Ty.I32 || pt == Ty.I64 {
+                            let ok_b = true
+                            let tmp_r: Vec<u64> = []
+                            for k in 0..ncases {
+                                if match_empty_br_blk_from(f, cfg, h, tgts[k]) is .Some(jk) {
+                                    if jk != j0 {
+                                        ok_b = false
+                                        break
+                                    }
+                                    if phi_const_from_pred(f, phi_idx, tgts[k], pt) is .Some(rvk) {
+                                        tmp_r.push(rvk)
+                                    } else {
+                                        ok_b = false
+                                        break
+                                    }
+                                } else {
+                                    ok_b = false
+                                    break
+                                }
+                            }
+                            if ok_b {
+                                let h_is_pred_j = cfg_is_pred(cfg, h, j0)
+                                if !h_is_pred_j && def_blk != j0 && is_pure_unreachable_blk(f, def_blk) {
+                                    matched_form = 2
+                                    rty = pt
+                                    rvals = tmp_r
+                                    def_is_unreach = true
+                                    join_blk = j0
+                                    join_phi = phi_idx
+                                } else if is_contiguous {
+                                    if def_blk == j0 {
+                                        if phi_const_from_pred(f, phi_idx, h, pt) is .Some(rvd) {
+                                            matched_form = 2
+                                            rty = pt
+                                            rvals = tmp_r
+                                            def_is_unreach = false
+                                            r_def = rvd
+                                            join_blk = j0
+                                            join_phi = phi_idx
+                                            def_is_join_direct = true
+                                        }
+                                    } else if !h_is_pred_j {
+                                        if match_empty_br_blk_from(f, cfg, h, def_blk) is .Some(jd) {
+                                            if jd == j0 {
+                                                if phi_const_from_pred(f, phi_idx, def_blk, pt) is .Some(rvd) {
+                                                    matched_form = 2
+                                                    rty = pt
+                                                    rvals = tmp_r
+                                                    def_is_unreach = false
+                                                    r_def = rvd
+                                                    join_blk = j0
+                                                    join_phi = phi_idx
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if matched_form == 0 { continue }
+
+        // Check affine law: a == 0 (all equal), a == +1 (r_i == b + c_i), or a == -1 (r_i == b - c_i) in rty
+        let law_kind: u8 = 0 // 1 = const (a=0), 2 = add (a=+1), 3 = sub (a=-1)
+        let law_b: u64 = 0
+
+        let all_eq = for k in 1..ncases {
+            if rvals[k] != rvals[0] { break false }
+        } else {
+            true
+        }
+        if all_eq {
+            law_kind = 1
+            law_b = rvals[0]
+        } else {
+            let k0_r = mask_val(keys[0], rty)
+            let b_plus = mask_val(wrap_sub_u64(rvals[0], k0_r), rty)
+            let ok_plus = for k in 1..ncases {
+                let kk_r = mask_val(keys[k], rty)
+                if mask_val(wrap_add_u64(b_plus, kk_r), rty) != rvals[k] { break false }
+            } else {
+                true
+            }
+            if ok_plus {
+                law_kind = 2
+                law_b = b_plus
+            } else {
+                let b_minus = mask_val(wrap_add_u64(rvals[0], k0_r), rty)
+                let ok_minus = for k in 1..ncases {
+                    let kk_r = mask_val(keys[k], rty)
+                    if mask_val(wrap_sub_u64(b_minus, kk_r), rty) != rvals[k] { break false }
+                } else {
+                    true
+                }
+                if ok_minus {
+                    law_kind = 3
+                    law_b = b_minus
+                }
+            }
+        }
+        if law_kind == 0 { continue }
+
+        // Rewrite block `h`!
+        let blk_insts = extract_blk_insts(f)
+        let blk_keep = Vec.filled<u8>(nb_cur, 1)
+        let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
+
+        // Drop old `Op.Switch` terminator
+        let old_term = blk_insts[hi][blk_insts[hi].len() - 1]
+        f.flags[old_term.to_u64()] = f.flags[old_term.to_u64()] | INST_DEAD
+        let _ = blk_insts[hi].pop() catch { NotFound { .. } => 0 }
+
+        // Helper closure-free constant emitter into block `h`
+        let xw = ty_bit_width(xty)
+        let rw = ty_bit_width(rty)
+        let xv: u32 = x
+        if law_kind != 1 {
+            if xw < rw {
+                let z = raw_emit(mut f, h, Op.ZExt, rty, x, INVALID_ID, 0)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(z)
+                xv = z
+            } else if xw > rw {
+                let tr = raw_emit(mut f, h, Op.Trunc, rty, x, INVALID_ID, 0)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(tr)
+                xv = tr
+            }
+        }
+
+        let affine_val: u32 = if law_kind == 1 {
+            let ci = func_add_const(mut f, law_b)
+            let c = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(c)
+            c
+        } else if law_kind == 2 {
+            if law_b == 0 {
+                xv
+            } else {
+                let ci = func_add_const(mut f, law_b)
+                let cb = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(cb)
+                let add_id = raw_emit(mut f, h, Op.Add, rty, xv, cb, 0)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(add_id)
+                add_id
+            }
+        } else {
+            let ci = func_add_const(mut f, law_b)
+            let cb = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(cb)
+            let sub_id = raw_emit(mut f, h, Op.Sub, rty, cb, xv, 0)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(sub_id)
+            sub_id
+        }
+
+        let final_val: u32 = if def_is_unreach || (law_kind == 1 && law_b == r_def) {
+            affine_val
+        } else {
+            // Range check in `xty`: `in_range = (x - lo) u<= (hi_k - lo)`
+            let span = hi_k - lo
+            let cmp_lhs: u32 = if lo == 0 {
+                x
+            } else {
+                let clo_i = func_add_const(mut f, lo)
+                let clo = raw_emit(mut f, h, Op.Const, xty, clo_i, INVALID_ID, INVALID_ID)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(clo)
+                let sub_x = raw_emit(mut f, h, Op.Sub, xty, x, clo, 0)
+                val_fwd.push(INVALID_ID)
+                blk_insts[hi].push(sub_x)
+                sub_x
+            }
+            let cspan_i = func_add_const(mut f, span)
+            let cspan = raw_emit(mut f, h, Op.Const, xty, cspan_i, INVALID_ID, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(cspan)
+            let in_range = raw_emit(mut f, h, Op.ICmp, Ty.Bool, cmp_lhs, cspan, icmp_pred_to_u32(ICmpPred.Ule))
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(in_range)
+
+            let cdef_i = func_add_const(mut f, r_def)
+            let cdef = raw_emit(mut f, h, Op.Const, rty, cdef_i, INVALID_ID, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(cdef)
+            let sel = raw_emit(mut f, h, Op.Select, rty, in_range, affine_val, cdef)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(sel)
+            sel
+        }
+
+        if matched_form == 1 {
+            let new_ret = raw_emit(mut f, h, Op.Ret, Ty.Void, final_val, 1, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(new_ret)
+        } else {
+            // Form B: drop empty case blocks (and def_blk if it was an empty Br J block), update J's Phi, emit `Br J`!
+            for k in 0..ncases {
+                blk_keep[tgts[k].to_u64()] = 0
+            }
+            if !def_is_unreach && !def_is_join_direct {
+                blk_keep[def_blk.to_u64()] = 0
+            }
+            let np = f.arg0[join_phi].to_u64()
+            let pax = f.aux[join_phi].to_u64()
+            let nax = f.aux_pool.len().to_u32()
+            let new_np: u32 = 0
+            for j in 0..np {
+                let pb = f.aux_pool[pax + j * 2]
+                let pv = f.aux_pool[pax + j * 2 + 1]
+                if pb != h && blk_keep[pb.to_u64()] != 0 {
+                    f.aux_pool.push(pb)
+                    f.aux_pool.push(pv)
+                    new_np += 1
+                }
+            }
+            if new_np == 0 {
+                // `h` is now the sole predecessor of `J` -> fold Phi directly!
+                val_fwd[join_phi] = final_val
+                f.flags[join_phi] = f.flags[join_phi] | INST_DEAD
+            } else {
+                f.aux_pool.push(h)
+                f.aux_pool.push(final_val)
+                new_np += 1
+                f.arg0[join_phi] = new_np
+                f.aux[join_phi] = nax
+            }
+            let new_br = raw_emit(mut f, h, Op.Br, Ty.Void, join_blk, INVALID_ID, INVALID_ID)
+            val_fwd.push(INVALID_ID)
+            blk_insts[hi].push(new_br)
+        }
+
+        let old_nb = f.blocks.len()
+        compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        if f.blocks.len() < old_nb {
+            stats.blocks_removed += old_nb - f.blocks.len()
+        }
+        stats.insts_folded += 1
+        return true
+    }
+    false
+}
+
 priv fn run_cfg_cleanup(mut f: Func, mut stats: OptStats) -> bool {
     run_cfg_cleanup_impl(mut f, true, mut stats)
 }
@@ -12097,6 +12634,23 @@ priv fn run_cfg_cleanup_impl(mut f: Func, allow_if_convert: bool, mut stats: Opt
                     f.blocks[b].succ1 = INVALID_ID
                     phi_remove_pred(mut f, dropped, b.to_u32())
                     iter_changed = true
+                } else if f.ops[cond_id] == Op.Xor && f.tys[cond_id] == Ty.Bool && (f.aux[cond_id] == INVALID_ID || f.aux[cond_id] == 0) {
+                    let xa0 = f.arg0[cond_id]
+                    let xa1 = f.arg1[cond_id]
+                    let inner: u32 = INVALID_ID
+                    if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+                        inner = xa0
+                    } else if f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+                        inner = xa1
+                    }
+                    if inner != INVALID_ID {
+                        f.arg0[term] = inner
+                        f.arg1[term] = fl
+                        f.aux[term] = t
+                        f.blocks[b].succ0 = fl
+                        f.blocks[b].succ1 = t
+                        iter_changed = true
+                    }
                 }
             } else if op == Op.Switch {
                 let def_b = f.arg1[term]
@@ -12143,6 +12697,12 @@ priv fn run_cfg_cleanup_impl(mut f: Func, allow_if_convert: bool, mut stats: Opt
 
         // 2b. Multi-Phi Side-Effect-Free If-Conversion (triangles & diamonds, <= 6 pure ops, <= 6 Phis)
         if allow_if_convert && !iter_changed && try_if_convert(mut f, cfg, mut stats) {
+            any_changed = true
+            continue
+        }
+
+        // 2c. Dense Small Affine Switch -> Arithmetic (+ unsigned range Select if default is reachable)
+        if allow_if_convert && !iter_changed && try_fold_affine_switch(mut f, cfg, mut stats) {
             any_changed = true
             continue
         }

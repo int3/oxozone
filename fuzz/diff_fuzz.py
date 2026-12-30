@@ -2205,6 +2205,186 @@ exit:
   ret i64 %f4
 }}
 
+define i64 @j32_fuzz_callee(i64 %a, i64 %b, i32 %w0, i32 %w1) noinline {{
+entry:
+  %e0 = zext i32 %w0 to i64
+  %e1 = sext i32 %w1 to i64
+  %s0 = mul i64 %a, 13
+  %s1 = xor i64 %s0, %b
+  %s2 = add i64 %s1, %e0
+  %s3 = xor i64 %s2, %e1
+  ret i64 %s3
+}}
+
+define i64 @j32_fuzz_affine_sw(i8 %x) noinline {{
+entry:
+  switch i8 %x, label %def [
+    i8 0, label %c0
+    i8 1, label %c1
+    i8 2, label %c2
+    i8 3, label %c3
+  ]
+c0:
+  ret i64 13
+c1:
+  ret i64 12
+c2:
+  ret i64 11
+c3:
+  ret i64 10
+def:
+  ret i64 -7
+}}
+
+define i64 @j32_fuzz_bitmask_sw(i64 %x) noinline {{
+entry:
+  switch i64 %x, label %def [
+    i64 100, label %hot1
+    i64 200, label %hot2
+    i64 10, label %cluster
+    i64 12, label %cluster
+    i64 17, label %cluster
+    i64 33, label %cluster
+    i64 73, label %cluster
+  ]
+hot1:
+  ret i64 101
+hot2:
+  ret i64 202
+cluster:
+  ret i64 55
+def:
+  ret i64 9
+}}
+
+; Wave J3-2 Adversarial (Opus C1/C2/H1/H2/M7 closure):
+; 1) Cross-block 2-deep shift-count peeling (And + ZExt in block A, 12 live values, shifts in block B)
+; 2) Bitmask + dominant-cluster + affine switches (negative, in-range, out-of-range, >63 inputs)
+; 3) TBZ/TBNZ on bits 0, 31, 32, and 63
+; 4) Adjacent scalar LDP/STP pairs (I64, I32, F64, F32) immediately followed by call checking reg_copy_of after LDP W!
+define i64 @test_wave_j3_2_adversarial(i64 %seed) noinline {{
+entry:
+  %buf64 = alloca [2 x i64], align 8
+  %buf32 = alloca [2 x i32], align 4
+  %buff = alloca [2 x float], align 4
+  %bufd = alloca [2 x double], align 8
+  %n_raw = trunc i64 %seed to i8
+  %n_mask = and i8 %n_raw, 63
+  %n_ext = zext i8 %n_mask to i64
+  %l0 = add i64 %seed, {rng.randint(1, 99)}
+  %l1 = xor i64 %seed, {rng.randint(100, 999)}
+  %l2 = mul i64 %l0, 3
+  %l3 = add i64 %l1, %l2
+  %l4 = xor i64 %l3, {rng.randint(1000, 9999)}
+  %l5 = add i64 %l4, %l0
+  %l6 = sub i64 %l5, %l1
+  %l7 = xor i64 %l6, %l2
+  %l8 = add i64 %l7, %l3
+  %l9 = xor i64 %l8, %l4
+  %l10 = add i64 %l9, %l5
+  %l11 = xor i64 %l10, %l6
+  ; Store adjacent I64, I32, F32, F64 pairs (STP X/W/S/D)
+  store i64 %l0, ptr %buf64, align 8
+  %p64_1 = getelementptr i8, ptr %buf64, i64 8
+  store i64 %l1, ptr %p64_1, align 8
+  %w0_in = trunc i64 %l2 to i32
+  %w1_in = trunc i64 %l3 to i32
+  store i32 %w0_in, ptr %buf32, align 4
+  %p32_1 = getelementptr i8, ptr %buf32, i64 4
+  store i32 %w1_in, ptr %p32_1, align 4
+  %f0_in = sitofp i32 %w0_in to float
+  %f1_in = sitofp i32 %w1_in to float
+  store float %f0_in, ptr %buff, align 4
+  %pf_1 = getelementptr i8, ptr %buff, i64 4
+  store float %f1_in, ptr %pf_1, align 4
+  %d0_in = sitofp i64 %l4 to double
+  %d1_in = sitofp i64 %l5 to double
+  store double %d0_in, ptr %bufd, align 8
+  %pd_1 = getelementptr i8, ptr %bufd, i64 8
+  store double %d1_in, ptr %pd_1, align 8
+  ; TBZ/TBNZ bit 0
+  %b0m = and i64 %seed, 1
+  %b0z = icmp eq i64 %b0m, 0
+  br i1 %b0z, label %tb31_a, label %tb31_b
+
+tb31_a:
+  %sh_a0 = shl i64 %l0, %n_ext
+  %sh_a1 = lshr i64 %l11, %n_ext
+  %sh_a2 = ashr i64 %l7, %n_ext
+  %mix_a = xor i64 %sh_a0, %sh_a1
+  %mix_a2 = add i64 %mix_a, %sh_a2
+  %b31m = and i64 %l2, 2147483648
+  %b31z = icmp eq i64 %b31m, 0
+  br i1 %b31z, label %tb32, label %tb63
+
+tb31_b:
+  %sh_b0 = shl i64 %l1, %n_ext
+  %sh_b1 = lshr i64 %l10, %n_ext
+  %sh_b2 = ashr i64 %l8, %n_ext
+  %mix_b = xor i64 %sh_b0, %sh_b1
+  %mix_b2 = add i64 %mix_b, %sh_b2
+  %b31mb = and i64 %l3, 2147483648
+  %b31zb = icmp ne i64 %b31mb, 0
+  br i1 %b31zb, label %tb32, label %tb63
+
+tb32:
+  %m32 = phi i64 [ %mix_a2, %tb31_a ], [ %mix_b2, %tb31_b ]
+  %b32m = and i64 %l4, 4294967296
+  %b32z = icmp eq i64 %b32m, 0
+  br i1 %b32z, label %join_tb, label %tb63
+
+tb63:
+  %m63 = phi i64 [ %mix_a2, %tb31_a ], [ %mix_b2, %tb31_b ], [ %m32, %tb32 ]
+  %b63m = and i64 %l5, -9223372036854775808
+  %b63z = icmp eq i64 %b63m, 0
+  br i1 %b63z, label %join_tb, label %tb63_alt
+
+tb63_alt:
+  %m63_alt = xor i64 %m63, 305419896
+  br label %join_tb
+
+join_tb:
+  %tb_acc = phi i64 [ %m32, %tb32 ], [ %m63, %tb63 ], [ %m63_alt, %tb63_alt ]
+  ; Reload adjacent pairs (LDP X/W/S/D) immediately before a call checking reg_copy_of after LDP W!
+  %r64_0 = load i64, ptr %buf64, align 8
+  %r64_1 = load i64, ptr %p64_1, align 8
+  %r32_0 = load i32, ptr %buf32, align 4
+  %r32_1 = load i32, ptr %p32_1, align 4
+  %rf_0 = load float, ptr %buff, align 4
+  %rf_1 = load float, ptr %pf_1, align 4
+  %rd_0 = load double, ptr %bufd, align 8
+  %rd_1 = load double, ptr %pd_1, align 8
+  %c_res = call i64 @j32_fuzz_callee(i64 %seed, i64 %r64_0, i32 %r32_0, i32 %r32_1)
+  %rf_sum = fadd float %rf_0, %rf_1
+  %rf_i = bitcast float %rf_sum to i32
+  %rf_e = zext i32 %rf_i to i64
+  %rd_sum = fadd double %rd_0, %rd_1
+  %rd_i = bitcast double %rd_sum to i64
+  ; Affine + bitmask switches across negative, in-range, out-of-range, and >63 keys
+  %sw_a0 = call i64 @j32_fuzz_affine_sw(i8 %n_raw)
+  %sw_a1 = call i64 @j32_fuzz_affine_sw(i8 2)
+  %sw_a2 = call i64 @j32_fuzz_affine_sw(i8 9)
+  %sw_b0 = call i64 @j32_fuzz_bitmask_sw(i64 %seed)
+  %sw_b1 = call i64 @j32_fuzz_bitmask_sw(i64 -5)
+  %sw_b2 = call i64 @j32_fuzz_bitmask_sw(i64 33)
+  %sw_b3 = call i64 @j32_fuzz_bitmask_sw(i64 74)
+  %sw_b4 = call i64 @j32_fuzz_bitmask_sw(i64 100)
+  %p0 = xor i64 %tb_acc, %c_res
+  %p1 = add i64 %p0, %r64_1
+  %p2 = xor i64 %p1, %rf_e
+  %p3 = add i64 %p2, %rd_i
+  %p4 = xor i64 %p3, %sw_a0
+  %p5 = add i64 %p4, %sw_a1
+  %p6 = xor i64 %p5, %sw_a2
+  %p7 = add i64 %p6, %sw_b0
+  %p8 = xor i64 %p7, %sw_b1
+  %p9 = add i64 %p8, %sw_b2
+  %p10 = xor i64 %p9, %sw_b3
+  %p11 = add i64 %p10, %sw_b4
+  %p12 = xor i64 %p11, %l9
+  ret i64 %p12
+}}
+
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
@@ -2227,10 +2407,13 @@ entry:
   %r8a = call i64 @test_wave_j2_adversarial(i64 %r7a)
   call void @poison_stack(i8 85)
   %r9a = call i64 @test_wave_j3_nested_region_tls(i64 %r8a)
+  call void @poison_stack(i8 85)
+  %r10a = call i64 @test_wave_j3_2_adversarial(i64 %r9a)
   %r5a_t = xor i64 %r5a_raw, %r6a
   %r5a_t2 = xor i64 %r5a_t, %r7a
   %r5a_t3 = xor i64 %r5a_t2, %r8a
-  %r5a = xor i64 %r5a_t3, %r9a
+  %r5a_t4 = xor i64 %r5a_t3, %r9a
+  %r5a = xor i64 %r5a_t4, %r10a
 
   ; Pass B: 0xAA stack poisoning before every test function
   call void @poison_stack(i8 -86)
@@ -2251,10 +2434,13 @@ entry:
   %r8b = call i64 @test_wave_j2_adversarial(i64 %r7b)
   call void @poison_stack(i8 -86)
   %r9b = call i64 @test_wave_j3_nested_region_tls(i64 %r8b)
+  call void @poison_stack(i8 -86)
+  %r10b = call i64 @test_wave_j3_2_adversarial(i64 %r9b)
   %r5b_t = xor i64 %r5b_raw, %r6b
   %r5b_t2 = xor i64 %r5b_t, %r7b
   %r5b_t3 = xor i64 %r5b_t2, %r8b
-  %r5b = xor i64 %r5b_t3, %r9b
+  %r5b_t4 = xor i64 %r5b_t3, %r9b
+  %r5b = xor i64 %r5b_t4, %r10b
 
   %d1 = xor i64 %r1a, %r1b
   %d2 = xor i64 %r2a, %r2b

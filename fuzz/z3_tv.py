@@ -2877,6 +2877,62 @@ define i64 @sdiv_srem_pow2(i64 %x, i32 %y) {
   ret i64 %res
 }
 """,
+    # 29. Wave J3-2: flip_ord switch-to-arithmetic (unreachable default + reachable default)
+    "j32_flip_ord_unreach": """
+define i8 @j32_flip_ord_unreach(i8 %x) {
+entry:
+  switch i8 %x, label %bad [
+    i8 0, label %c0
+    i8 1, label %c1
+    i8 2, label %c2
+  ]
+c0:
+  ret i8 2
+c1:
+  ret i8 1
+c2:
+  ret i8 0
+bad:
+  unreachable
+}
+""",
+    "j32_dense_switch_default": """
+define i32 @j32_dense_switch_default(i32 %x) {
+entry:
+  switch i32 %x, label %def [
+    i32 5, label %c5
+    i32 6, label %c6
+    i32 7, label %c7
+  ]
+c5:
+  ret i32 15
+c6:
+  ret i32 16
+c7:
+  ret i32 17
+def:
+  ret i32 99
+}
+""",
+    # 30. Wave J3-2: Xor(ICmp, 1) + double negation + Select/CondBr swap
+    "j32_xor_icmp_bool_folds": """
+define i64 @j32_xor_icmp_bool_folds(i64 %a, i64 %b, i1 %flag) {
+entry:
+  %n1 = xor i1 %flag, true
+  %n2 = xor i1 %n1, true
+  %c = icmp slt i64 %a, %b
+  %nc = xor i1 %c, true
+  %sel = select i1 %n1, i64 111, i64 222
+  br i1 %nc, label %t_blk, label %f_blk
+t_blk:
+  %z = zext i1 %n2 to i64
+  %r1 = add i64 %sel, %z
+  ret i64 %r1
+f_blk:
+  %r2 = sub i64 %sel, %a
+  ret i64 %r2
+}
+""",
 }
 
 
