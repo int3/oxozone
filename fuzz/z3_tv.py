@@ -3300,6 +3300,225 @@ entry:
   ret i8 %res
 }
 """,
+    # 32. Wave K2.3b: Cascaded icmp.eq/ne chain -> Op.Switch + cluster split + soundness guards
+    "k23b_json_delim_chain_phi": """
+define i64 @k23b_json_delim_chain_phi(i8 %c, i64 %a, i64 %b) {
+entry:
+  %c0 = icmp eq i8 %c, 44
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %c, 125
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %c, 93
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i8 %c, 32
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i8 %c, 10
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i8 %c, 13
+  br i1 %c5, label %hit, label %b6
+b6:
+  %c6 = icmp ne i8 %c, 9
+  br i1 %c6, label %dot_chk, label %hit
+dot_chk:
+  %c7 = icmp eq i8 %c, 46
+  br i1 %c7, label %dot_hit, label %miss
+dot_hit:
+  %dval = add i64 %a, 77
+  br label %hit
+hit:
+  %p1 = phi i64 [ %a, %entry ], [ %a, %b1 ], [ %a, %b2 ], [ %a, %b3 ], [ %a, %b4 ], [ %a, %b5 ], [ %a, %b6 ], [ %dval, %dot_hit ]
+  %p2 = phi i64 [ %b, %entry ], [ %b, %b1 ], [ %b, %b2 ], [ %b, %b3 ], [ %b, %b4 ], [ %b, %b5 ], [ %b, %b6 ], [ %a, %dot_hit ]
+  %s = add i64 %p1, %p2
+  ret i64 %s
+miss:
+  %m = xor i64 %a, %b
+  ret i64 %m
+}
+""",
+    "k23b_i8_highbit_cluster": """
+define i64 @k23b_i8_highbit_cluster(i8 %x) {
+entry:
+  %c0 = icmp eq i8 %x, -128
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %x, -127
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %x, -123
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i8 %x, -119
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i8 %x, -2
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp ne i8 %x, -1
+  br i1 %c5, label %miss, label %hit
+hit:
+  ret i64 111
+miss:
+  ret i64 222
+}
+""",
+    "k23b_i16_highbit_cluster": """
+define i64 @k23b_i16_highbit_cluster(i16 %x) {
+entry:
+  %c0 = icmp eq i16 %x, -32768
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i16 %x, -32767
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i16 %x, -32752
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i16 %x, -16
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i16 %x, -1
+  br i1 %c4, label %hit, label %miss
+hit:
+  ret i64 333
+miss:
+  ret i64 444
+}
+""",
+    "k23b_dup_key_chain": """
+define i64 @k23b_dup_key_chain(i8 %x) {
+entry:
+  %c0 = icmp eq i8 %x, 10
+  br i1 %c0, label %first, label %b1
+b1:
+  %c1 = icmp eq i8 %x, 11
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %x, 12
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i8 %x, 13
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i8 %x, 14
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i8 %x, 10
+  br i1 %c5, label %late_dead, label %miss
+first:
+  ret i64 1000
+hit:
+  ret i64 2000
+late_dead:
+  ret i64 9999
+miss:
+  ret i64 3000
+}
+""",
+    "k23b_conflicting_phi_nofold": """
+define i64 @k23b_conflicting_phi_nofold(i8 %x, i64 %a, i64 %b) {
+entry:
+  %c0 = icmp eq i8 %x, 10
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %x, 11
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %x, 12
+  br i1 %c2, label %hit, label %miss
+hit:
+  %p = phi i64 [ %a, %entry ], [ %b, %b1 ], [ %a, %b2 ]
+  ret i64 %p
+miss:
+  ret i64 0
+}
+""",
+    "k23b_i32_highbit_cluster": """
+define i64 @k23b_i32_highbit_cluster(i32 %x) {
+entry:
+  %c0 = icmp eq i32 %x, -2147483648
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i32 %x, -2147483646
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i32 %x, -2147483633
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i32 %x, -2147483600
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i32 %x, -100
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp ne i32 %x, -1
+  br i1 %c5, label %miss, label %hit
+hit:
+  ret i64 555
+miss:
+  ret i64 666
+}
+""",
+    "k23b_i64_u64max_cluster": """
+define i64 @k23b_i64_u64max_cluster(i64 %x, i64 %d) {
+entry:
+  %c0 = icmp eq i64 %x, -64
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i64 %x, -61
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i64 %x, -32
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i64 %x, -1
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i64 %x, 42
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i64 %x, 100000
+  br i1 %c5, label %hit, label %b6
+b6:
+  %c6 = icmp ne i64 %x, -9223372036854775808
+  br i1 %c6, label %miss, label %hit
+hit:
+  %q1 = udiv i64 770, %d
+  ret i64 %q1
+miss:
+  %q2 = udiv i64 880, %d
+  ret i64 %q2
+}
+""",
+    "k23b_dup_key_reachable_phi": """
+define i64 @k23b_dup_key_reachable_phi(i8 %x, i1 %alt, i64 %a, i64 %b) {
+entry:
+  br i1 %alt, label %t_dup, label %c0_blk
+c0_blk:
+  %c0 = icmp eq i8 %x, 10
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %x, 11
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %x, 10
+  br i1 %c2, label %t_dup, label %b3
+b3:
+  %c3 = icmp eq i8 %x, 12
+  br i1 %c3, label %hit, label %miss
+t_dup:
+  %p = phi i64 [ %a, %entry ], [ %b, %b2 ]
+  ret i64 %p
+hit:
+  ret i64 1111
+miss:
+  ret i64 2222
+}
+""",
 }
 
 

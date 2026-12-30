@@ -2073,6 +2073,358 @@ entry:
         )
         cases.append(MatrixCase(f"intr_uadd_sat:{vname}", "intrinsic", vname, True, ir))
 
+    # 12. Wave K2.3b: High-bit i8 / i16 / i32 / i64 switch & compare-chain cluster split
+    # Exhaustive 256-byte i8 differential test covering BOTH JSON delimiters and high-bit >= 0x80 keys.
+    ir_sw_i8 = make_main_driver(
+        "",
+        """define internal i64 @target_sw_i8_json(i8 %c) noinline {
+entry:
+  %c0 = icmp eq i8 %c, 44
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %c, 125
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %c, 93
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i8 %c, 32
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i8 %c, 10
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i8 %c, 13
+  br i1 %c5, label %hit, label %b6
+b6:
+  %c6 = icmp eq i8 %c, 9
+  br i1 %c6, label %hit, label %miss
+hit:
+  ret i64 1
+miss:
+  ret i64 0
+}
+
+define internal i64 @target_sw_i8_highbit(i8 %c) noinline {
+entry:
+  %c0 = icmp eq i8 %c, -128
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i8 %c, -127
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i8 %c, -123
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i8 %c, -119
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i8 %c, -2
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp ne i8 %c, -1
+  br i1 %c5, label %miss, label %hit
+hit:
+  ret i64 1
+miss:
+  ret i64 0
+}""",
+        """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 1469598103934665603, %entry ], [ %acc3, %loop ]
+  %c = trunc i64 %i to i8
+  %r1 = call i64 @target_sw_i8_json(i8 %c)
+  %r2 = call i64 @target_sw_i8_highbit(i8 %c)
+  %mix = shl i64 %r2, 1
+  %bit = or i64 %r1, %mix
+  %v = add i64 %i, %bit
+  %acc1 = xor i64 %acc, %v
+  %acc2 = mul i64 %acc1, 1099511628211
+  %acc3 = xor i64 %acc2, %bit
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 256
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %acc3
+}""",
+    )
+    cases.append(MatrixCase("switch_cluster_highbit:i8", "switch", "i8", False, ir_sw_i8))
+
+    ir_sw_i16 = make_main_driver(
+        "",
+        """define internal i64 @target_sw_i16_highbit(i16 %x) noinline {
+entry:
+  %c0 = icmp eq i16 %x, -32768
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i16 %x, -32767
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i16 %x, -32752
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i16 %x, -16
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i16 %x, -1
+  br i1 %c4, label %hit, label %miss
+hit:
+  ret i64 1
+miss:
+  ret i64 0
+}""",
+        """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 1469598103934665603, %entry ], [ %acc2, %loop ]
+  %c0 = trunc i64 %i to i16
+  %c1 = add i16 %c0, -32800
+  %r0 = call i64 @target_sw_i16_highbit(i16 %c0)
+  %r1 = call i64 @target_sw_i16_highbit(i16 %c1)
+  %c2 = sub i16 0, %c0
+  %r2 = call i64 @target_sw_i16_highbit(i16 %c2)
+  %m1 = shl i64 %r1, 1
+  %m2 = shl i64 %r2, 2
+  %bits = or i64 %r0, %m1
+  %bits2 = or i64 %bits, %m2
+  %acc1 = xor i64 %acc, %bits2
+  %acc2 = mul i64 %acc1, 1099511628211
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 256
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %acc2
+}""",
+    )
+    cases.append(MatrixCase("switch_cluster_highbit:i16", "switch", "i16", False, ir_sw_i16))
+
+    ir_sw_i32 = make_main_driver(
+        "",
+        """define internal i64 @target_sw_i32_highbit_sparse(i32 %x, i64 %d) noinline {
+entry:
+  %c0 = icmp eq i32 %x, -2147483648
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i32 %x, -2147483646
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i32 %x, -2147483633
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i32 %x, -2147483600
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i32 %x, -100
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp ne i32 %x, -1
+  br i1 %c5, label %miss, label %hit
+hit:
+  %q1 = udiv i64 110, %d
+  ret i64 %q1
+miss:
+  %q2 = udiv i64 220, %d
+  ret i64 %q2
+}
+
+define internal i64 @target_sw_i32_highbit_contig(i32 %x, i64 %d) noinline {
+entry:
+  %c0 = icmp eq i32 %x, -2147483648
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i32 %x, -2147483647
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i32 %x, -2147483646
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i32 %x, -2147483645
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i32 %x, 7
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i32 %x, -1
+  br i1 %c5, label %hit, label %miss
+hit:
+  %q1 = udiv i64 330, %d
+  ret i64 %q1
+miss:
+  %q2 = udiv i64 440, %d
+  ret i64 %q2
+}""",
+        """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %d0 = and i64 %a, 7
+  %d = add i64 %d0, 3
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 1469598103934665603, %entry ], [ %acc2, %loop ]
+  %x0 = trunc i64 %i to i32
+  %x1 = add i32 %x0, -2147483660
+  %x2 = sub i32 0, %x0
+  %r0 = call i64 @target_sw_i32_highbit_sparse(i32 %x0, i64 %d)
+  %r1 = call i64 @target_sw_i32_highbit_sparse(i32 %x1, i64 %d)
+  %r2 = call i64 @target_sw_i32_highbit_sparse(i32 %x2, i64 %d)
+  %r3 = call i64 @target_sw_i32_highbit_contig(i32 %x0, i64 %d)
+  %r4 = call i64 @target_sw_i32_highbit_contig(i32 %x1, i64 %d)
+  %r5 = call i64 @target_sw_i32_highbit_contig(i32 %x2, i64 %d)
+  %m1 = shl i64 %r1, 1
+  %m2 = shl i64 %r2, 2
+  %m3 = shl i64 %r3, 3
+  %m4 = shl i64 %r4, 4
+  %m5 = shl i64 %r5, 5
+  %b01 = or i64 %r0, %m1
+  %b23 = or i64 %m2, %m3
+  %b45 = or i64 %m4, %m5
+  %b03 = or i64 %b01, %b23
+  %bits = or i64 %b03, %b45
+  %acc1 = xor i64 %acc, %bits
+  %acc2 = mul i64 %acc1, 1099511628211
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 128
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %acc2
+}""",
+    )
+    cases.append(MatrixCase("switch_cluster_highbit:i32", "switch", "i32", False, ir_sw_i32))
+
+    ir_sw_i64 = make_main_driver(
+        "",
+        """define internal i64 @target_sw_i64_u64max_sparse(i64 %x, i64 %d) noinline {
+entry:
+  %c0 = icmp eq i64 %x, -64
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i64 %x, -61
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i64 %x, -32
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i64 %x, -1
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i64 %x, 42
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i64 %x, 100000
+  br i1 %c5, label %hit, label %b6
+b6:
+  %c6 = icmp ne i64 %x, -9223372036854775808
+  br i1 %c6, label %miss, label %hit
+hit:
+  %q1 = udiv i64 110, %d
+  ret i64 %q1
+miss:
+  %q2 = udiv i64 220, %d
+  ret i64 %q2
+}
+
+define internal i64 @target_sw_i64_u64max_contig(i64 %x, i64 %d) noinline {
+entry:
+  %c0 = icmp eq i64 %x, -4
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i64 %x, -3
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i64 %x, -2
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i64 %x, -1
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i64 %x, 7
+  br i1 %c4, label %hit, label %b5
+b5:
+  %c5 = icmp eq i64 %x, 42
+  br i1 %c5, label %hit, label %b6
+b6:
+  %c6 = icmp eq i64 %x, -9223372036854775808
+  br i1 %c6, label %hit, label %miss
+hit:
+  %q1 = udiv i64 330, %d
+  ret i64 %q1
+miss:
+  %q2 = udiv i64 440, %d
+  ret i64 %q2
+}
+
+define internal i64 @target_sw_i64_dom_highbit(i64 %x, i64 %d) noinline {
+entry:
+  %c0 = icmp eq i64 %x, -10
+  br i1 %c0, label %hit, label %b1
+b1:
+  %c1 = icmp eq i64 %x, -8
+  br i1 %c1, label %hit, label %b2
+b2:
+  %c2 = icmp eq i64 %x, -5
+  br i1 %c2, label %hit, label %b3
+b3:
+  %c3 = icmp eq i64 %x, -1
+  br i1 %c3, label %hit, label %b4
+b4:
+  %c4 = icmp eq i64 %x, -9223372036854775808
+  br i1 %c4, label %alt, label %miss
+hit:
+  %q1 = udiv i64 550, %d
+  ret i64 %q1
+alt:
+  %q2 = udiv i64 660, %d
+  ret i64 %q2
+miss:
+  %q3 = udiv i64 770, %d
+  ret i64 %q3
+}""",
+        """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %d0 = and i64 %a, 7
+  %d = add i64 %d0, 3
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 1469598103934665603, %entry ], [ %acc2, %loop ]
+  %x0 = sub i64 %i, 80
+  %x1 = add i64 %i, 99990
+  %x2 = add i64 %i, -9223372036854775810
+  %r0 = call i64 @target_sw_i64_u64max_sparse(i64 %x0, i64 %d)
+  %r1 = call i64 @target_sw_i64_u64max_sparse(i64 %x1, i64 %d)
+  %r2 = call i64 @target_sw_i64_u64max_sparse(i64 %x2, i64 %d)
+  %r3 = call i64 @target_sw_i64_u64max_contig(i64 %x0, i64 %d)
+  %r4 = call i64 @target_sw_i64_u64max_contig(i64 %x2, i64 %d)
+  %r5 = call i64 @target_sw_i64_dom_highbit(i64 %x0, i64 %d)
+  %r6 = call i64 @target_sw_i64_dom_highbit(i64 %x2, i64 %d)
+  %m1 = shl i64 %r1, 1
+  %m2 = shl i64 %r2, 2
+  %m3 = shl i64 %r3, 3
+  %m4 = shl i64 %r4, 4
+  %m5 = shl i64 %r5, 5
+  %m6 = shl i64 %r6, 7
+  %b01 = or i64 %r0, %m1
+  %b23 = or i64 %m2, %m3
+  %b45 = or i64 %m4, %m5
+  %b03 = or i64 %b01, %b23
+  %b05 = or i64 %b03, %b45
+  %bits = or i64 %b05, %m6
+  %acc1 = xor i64 %acc, %bits
+  %acc2 = mul i64 %acc1, 1099511628211
+  %next = add i64 %i, 1
+  %done = icmp eq i64 %next, 140
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %acc2
+}""",
+    )
+    cases.append(MatrixCase("switch_cluster_highbit:i64", "switch", "i64", False, ir_sw_i64))
+
     return cases
 
 
