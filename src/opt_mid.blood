@@ -15319,6 +15319,263 @@ priv fn emit_b0_const(mut f: Func, ty: Ty, val: u64, mut val_fwd: Vec<u32>, mut 
     id
 }
 
+priv fn emit_b0_vconst(mut f: Func, w0: u64, w1: u64, lanes: u32, mut val_fwd: Vec<u32>, mut extra_b0: Vec<u32>) -> u32 {
+    let vi = func_add_vconst(mut f, w0, w1, 0, 0, false)
+    let id = raw_emit(mut f, 0, Op.VConst, Ty.V128, vi, lanes, INVALID_ID)
+    while val_fwd.len() <= id.to_u64() {
+        val_fwd.push(INVALID_ID)
+    }
+    extra_b0.push(id)
+    id
+}
+
+priv fn elem_mask_u64(eb: u32) -> u64 {
+    match eb {
+        8 => 0xFF
+        16 => 0xFFFF
+        32 => 0xFFFF_FFFF
+        64 => 0xFFFF_FFFF_FFFF_FFFF
+        _ => 0
+    }
+}
+
+priv fn elem_half_u64(eb: u32) -> u64 {
+    match eb {
+        8 => 0x80
+        16 => 0x8000
+        32 => 0x8000_0000
+        64 => 0x8000_0000_0000_0000
+        _ => 0
+    }
+}
+
+/// If `id` is a `Ty.V128` `Op.VConst` whose `128 / eb` lanes are all identical, return that lane's masked value.
+priv fn vconst_uniform_lane(f: Func, id: u32, eb: u32) -> Option<u64> {
+    let mask = elem_mask_u64(eb)
+    if mask == 0 || id == INVALID_ID {
+        return .None
+    }
+    let idx = id.to_u64()
+    if idx >= f.ops.len() || f.ops[idx] != Op.VConst || f.tys[idx] != Ty.V128 {
+        return .None
+    }
+    let vi = f.arg0[idx].to_u64()
+    if vi + 1 >= f.vconsts.len() {
+        return .None
+    }
+    let w0 = f.vconsts[vi]
+    let w1 = f.vconsts[vi + 1]
+    let lane0 = w0 & mask
+    let (sw0, sw1) = splat_vconst128_words(lane0, eb)
+    if w0 == sw0 && w1 == sw1 {
+        .Some(lane0)
+    } else {
+        .None
+    }
+}
+
+/// Exact bit-vector identity for bit-width `eb` in {8, 16, 32, 64} with sign-bit boundary `H = 2^(eb-1)`:
+/// For any unsigned constant `C` with `0 <= C < H` and `K = H - C`:
+///   - `((x - C) mod 2^eb) >=u K` (or `>u (K - 1)`)  <=>  `x <s C`
+///   - `((x - C) mod 2^eb) <u  K` (or `<=u (K - 1)`) <=>  `x >=s C`
+/// Returns the equivalent signed predicate (`Slt` or `Sge`) on `(x, C)` if exact.
+priv fn match_unsigned_sub_range_to_signed(pred: ICmpPred, k_raw: u64, c_raw: u64, eb: u32) -> Option<ICmpPred> {
+    let mask = elem_mask_u64(eb)
+    let half = elem_half_u64(eb)
+    if mask == 0 {
+        return .None
+    }
+    let c = c_raw & mask
+    let k = k_raw & mask
+    if c >= half {
+        return .None
+    }
+    let (is_ge, k_norm) = match pred {
+        ICmpPred.Uge => (true, k)
+        ICmpPred.Ugt => {
+            if k == mask { return .None }
+            (true, k + 1)
+        }
+        ICmpPred.Ult => (false, k)
+        ICmpPred.Ule => {
+            if k == mask { return .None }
+            (false, k + 1)
+        }
+        _ => { return .None }
+    }
+    if k_norm == half - c {
+        .Some(if is_ge { ICmpPred.Slt } else { ICmpPred.Sge })
+    } else {
+        .None
+    }
+}
+
+/// Fold `V128` `(x - C) >=u (H - C)` -> `x <s C` (and duals / `Add(x, -C)` / `C == 0` / commuted operands).
+priv fn try_fold_vec_sub_icmp_to_signed(
+    mut f: Func,
+    idx: u64,
+    a0: u32,
+    a1: u32,
+    pred_in: ICmpPred,
+    eb: u32,
+    mut val_fwd: Vec<u32>,
+    mut extra_b0: Vec<u32>,
+) -> u32 {
+    if f.tys[a0.to_u64()] != Ty.V128 || f.tys[a1.to_u64()] != Ty.V128 {
+        return INVALID_ID
+    }
+    let lhs: u32 = INVALID_ID
+    let k_val: u64 = 0
+    let pred = pred_in
+    if vconst_uniform_lane(f, a1, eb) is .Some(kv) {
+        lhs = a0
+        k_val = kv
+    } else if vconst_uniform_lane(f, a0, eb) is .Some(kv) {
+        lhs = a1
+        k_val = kv
+        pred = flip_icmp_pred(pred_in)
+    } else {
+        return INVALID_ID
+    }
+    if pred != ICmpPred.Uge && pred != ICmpPred.Ugt && pred != ICmpPred.Ult && pred != ICmpPred.Ule {
+        return INVALID_ID
+    }
+    let mask = elem_mask_u64(eb)
+    let lu = lhs.to_u64()
+    let lop = f.ops[lu]
+    // Case 1: lhs is V128 Sub(x, C) or Add(x, -C) with matching lane width `eb`
+    if (lop == Op.Sub || lop == Op.Add) && f.tys[lu] == Ty.V128 && f.aux[lu] == eb {
+        let sa0 = resolve_fwd(mut val_fwd, f.arg0[lu])
+        let sa1 = resolve_fwd(mut val_fwd, f.arg1[lu])
+        if lop == Op.Sub {
+            if vconst_uniform_lane(f, sa1, eb) is .Some(cv) && f.tys[sa0.to_u64()] == Ty.V128 {
+                if match_unsigned_sub_range_to_signed(pred, k_val, cv, eb) is .Some(new_pred) {
+                    f.arg0[idx] = sa0
+                    f.arg1[idx] = sa1
+                    f.aux[idx] = icmp_pred_to_u32(new_pred) | (eb << 8)
+                    return idx.to_u32()
+                }
+            }
+        } else {
+            let x_id: u32 = INVALID_ID
+            let d_val: u64 = 0
+            if vconst_uniform_lane(f, sa1, eb) is .Some(dv) && f.tys[sa0.to_u64()] == Ty.V128 {
+                x_id = sa0
+                d_val = dv
+            } else if vconst_uniform_lane(f, sa0, eb) is .Some(dv) && f.tys[sa1.to_u64()] == Ty.V128 {
+                x_id = sa1
+                d_val = dv
+            }
+            if x_id != INVALID_ID {
+                let cv = wrap_sub_u64(0, d_val) & mask
+                if match_unsigned_sub_range_to_signed(pred, k_val, cv, eb) is .Some(new_pred) {
+                    let (w0, w1) = splat_vconst128_words(cv, eb)
+                    let c_id = emit_b0_vconst(mut f, w0, w1, 128 / eb, mut val_fwd, mut extra_b0)
+                    f.arg0[idx] = x_id
+                    f.arg1[idx] = c_id
+                    f.aux[idx] = icmp_pred_to_u32(new_pred) | (eb << 8)
+                    return idx.to_u32()
+                }
+            }
+        }
+    }
+    // Case 2: boundary C == 0 (`x >=u H` -> `x <s 0`, `x <u H` -> `x >=s 0`, etc.)
+    if match_unsigned_sub_range_to_signed(pred, k_val, 0, eb) is .Some(new_pred) {
+        let c0_id = emit_b0_vconst(mut f, 0, 0, 128 / eb, mut val_fwd, mut extra_b0)
+        f.arg0[idx] = lhs
+        f.arg1[idx] = c0_id
+        f.aux[idx] = icmp_pred_to_u32(new_pred) | (eb << 8)
+        return idx.to_u32()
+    }
+    INVALID_ID
+}
+
+/// Fold scalar `i8/i16/i32/i64` `(x - C) >=u (H - C)` -> `x <s C` (and duals / `Add(x, -C)` / `C == 0` / commuted operands).
+priv fn try_fold_scalar_sub_icmp_to_signed(
+    mut f: Func,
+    idx: u64,
+    a0: u32,
+    a1: u32,
+    pred_in: ICmpPred,
+    mut val_fwd: Vec<u32>,
+    mut extra_b0: Vec<u32>,
+) -> u32 {
+    let cmp_ty = f.tys[a0.to_u64()]
+    if cmp_ty != Ty.I8 && cmp_ty != Ty.I16 && cmp_ty != Ty.I32 && cmp_ty != Ty.I64 {
+        return INVALID_ID
+    }
+    if f.tys[a1.to_u64()] != cmp_ty {
+        return INVALID_ID
+    }
+    let eb = ty_bit_width(cmp_ty).to_u32()
+    let mask = elem_mask_u64(eb)
+    let lhs: u32 = INVALID_ID
+    let k_val: u64 = 0
+    let pred = pred_in
+    if f.ops[a1.to_u64()] == Op.Const {
+        lhs = a0
+        k_val = mask_val(f.consts[f.arg0[a1.to_u64()].to_u64()], cmp_ty)
+    } else if f.ops[a0.to_u64()] == Op.Const {
+        lhs = a1
+        k_val = mask_val(f.consts[f.arg0[a0.to_u64()].to_u64()], cmp_ty)
+        pred = flip_icmp_pred(pred_in)
+    } else {
+        return INVALID_ID
+    }
+    if pred != ICmpPred.Uge && pred != ICmpPred.Ugt && pred != ICmpPred.Ult && pred != ICmpPred.Ule {
+        return INVALID_ID
+    }
+    let lu = lhs.to_u64()
+    let lop = f.ops[lu]
+    if (lop == Op.Sub || lop == Op.Add) && f.tys[lu] == cmp_ty && (f.aux[lu] == INVALID_ID || f.aux[lu] == 0) {
+        let sa0 = resolve_fwd(mut val_fwd, f.arg0[lu])
+        let sa1 = resolve_fwd(mut val_fwd, f.arg1[lu])
+        if lop == Op.Sub {
+            if f.ops[sa1.to_u64()] == Op.Const && f.tys[sa0.to_u64()] == cmp_ty {
+                let cv = mask_val(f.consts[f.arg0[sa1.to_u64()].to_u64()], cmp_ty)
+                if match_unsigned_sub_range_to_signed(pred, k_val, cv, eb) is .Some(new_pred) {
+                    f.arg0[idx] = sa0
+                    f.arg1[idx] = sa1
+                    f.aux[idx] = icmp_pred_to_u32(new_pred)
+                    return idx.to_u32()
+                }
+            }
+        } else {
+            let x_id: u32 = INVALID_ID
+            let d_val: u64 = 0
+            if f.ops[sa1.to_u64()] == Op.Const && f.tys[sa0.to_u64()] == cmp_ty {
+                x_id = sa0
+                d_val = mask_val(f.consts[f.arg0[sa1.to_u64()].to_u64()], cmp_ty)
+            } else if f.ops[sa0.to_u64()] == Op.Const && f.tys[sa1.to_u64()] == cmp_ty {
+                x_id = sa1
+                d_val = mask_val(f.consts[f.arg0[sa0.to_u64()].to_u64()], cmp_ty)
+            }
+            if x_id != INVALID_ID {
+                let cv = wrap_sub_u64(0, d_val) & mask
+                if match_unsigned_sub_range_to_signed(pred, k_val, cv, eb) is .Some(new_pred) {
+                    let c_id = emit_b0_const(mut f, cmp_ty, cv, mut val_fwd, mut extra_b0)
+                    f.arg0[idx] = x_id
+                    f.arg1[idx] = c_id
+                    f.aux[idx] = icmp_pred_to_u32(new_pred)
+                    return idx.to_u32()
+                }
+            }
+        }
+    }
+    // Boundary C == 0: `x >=u H` -> `x <s 0`, `x <u H` -> `x >=s 0` (and `Ugt`/`Ule` duals).
+    // Only beneficial on I32/I64 where H = 2^(W-1) does not fit in AArch64 CMP imm12 (saves MOVZ);
+    // on I8/I16, unsigned `cmp w, #128` is already 1 inst on zero-extended bytes whereas signed
+    // forces an extra `sxtb`/`sxth` before `cmp w, #0`.
+    if (cmp_ty == Ty.I32 || cmp_ty == Ty.I64) && match_unsigned_sub_range_to_signed(pred, k_val, 0, eb) is .Some(new_pred) {
+        let c0_id = emit_b0_const(mut f, cmp_ty, 0, mut val_fwd, mut extra_b0)
+        f.arg0[idx] = lhs
+        f.arg1[idx] = c0_id
+        f.aux[idx] = icmp_pred_to_u32(new_pred)
+        return idx.to_u32()
+    }
+    INVALID_ID
+}
+
 /// Peephole algebraic simplification & strength reduction.
 priv fn try_fold_rotate_right(mut f: Func, idx: u64, ty: Ty, a0: u32, a1: u32, mut val_fwd: Vec<u32>) -> u32 {
     if ty != Ty.I32 && ty != Ty.I64 {
@@ -16059,10 +16316,14 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
             INVALID_ID
         }
         Op.ICmp => {
-            if ty != Ty.Bool || ((ax >> 8) & 0xff) != 0 {
+            let eb = (ax >> 8) & 0xff
+            let pred = icmp_pred_from_u32(ax & 255)
+            if ty == Ty.V128 && (eb == 8 || eb == 16 || eb == 32 || eb == 64) {
+                return try_fold_vec_sub_icmp_to_signed(mut f, idx, a0, a1, pred, eb, mut val_fwd, mut extra_b0)
+            }
+            if ty != Ty.Bool || eb != 0 {
                 return INVALID_ID
             }
-            let pred = icmp_pred_from_u32(ax & 255)
             if a0 == a1 {
                 let ci = func_add_const(mut f, icmp_self_result(pred))
                 f.ops[idx] = Op.Const
@@ -16106,7 +16367,7 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
                     return idx.to_u32()
                 }
             }
-            INVALID_ID
+            try_fold_scalar_sub_icmp_to_signed(mut f, idx, a0, a1, pred, mut val_fwd, mut extra_b0)
         }
         Op.Trunc | Op.ZExt | Op.SExt | Op.Bitcast | Op.PtrToInt | Op.IntToPtr => {
             let src_ty = f.tys[a0.to_u64()]

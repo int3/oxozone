@@ -3642,6 +3642,78 @@ entry:
   ret i64 %r
 }
 """,
+    # Rung 9: Signed-range unsigned-sub-compare peephole (scalar i8/i16/i32/i64 + boundary C=0 + Add)
+    "r9_scalar_sub_cmp_all_widths": """
+define i64 @r9_scalar_sub_cmp_all_widths(i8 %a, i16 %b, i32 %c, i64 %d) {
+  %s0 = sub i8 %a, 32
+  %p0 = icmp uge i8 %s0, 96
+  %s1 = add i8 %a, -1
+  %p1 = icmp ugt i8 %s1, 126
+  %p2 = icmp uge i8 %a, 128
+  %s3 = sub i16 %b, 100
+  %p3 = icmp ult i16 %s3, 32668
+  %s4 = add i32 -32, %c
+  %p4 = icmp ule i32 %s4, 2147483615
+  %s5 = sub i64 %d, 32
+  %p5 = icmp ule i64 9223372036854775776, %s5
+  %z0 = zext i1 %p0 to i64
+  %z1 = zext i1 %p1 to i64
+  %z2 = zext i1 %p2 to i64
+  %z3 = zext i1 %p3 to i64
+  %z4 = zext i1 %p4 to i64
+  %z5 = zext i1 %p5 to i64
+  %t0 = shl i64 %z1, 1
+  %t1 = shl i64 %z2, 2
+  %t2 = shl i64 %z3, 3
+  %t3 = shl i64 %z4, 4
+  %t4 = shl i64 %z5, 5
+  %r0 = or i64 %z0, %t0
+  %r1 = or i64 %r0, %t1
+  %r2 = or i64 %r1, %t2
+  %r3 = or i64 %r2, %t3
+  %r4 = or i64 %r3, %t4
+  ret i64 %r4
+}
+""",
+    "r9_scalar_sub_cmp_negatives": """
+define i64 @r9_scalar_sub_cmp_negatives(i8 %a, i32 %c, i64 %d) {
+  %s0 = sub i8 %a, 32
+  %p0 = icmp uge i8 %s0, 95
+  %s1 = sub i8 %a, 160
+  %p1 = icmp uge i8 %s1, 96
+  %s2 = sub i8 32, %a
+  %p2 = icmp uge i8 %s2, 96
+  %s3 = sub i32 %c, 2147483648
+  %p3 = icmp ult i32 %s3, 1
+  %p4 = icmp uge i8 %s0, 0
+  %p5 = icmp ult i8 %s0, 0
+  %p6 = icmp ugt i8 %s0, 255
+  %p7 = icmp ule i64 %d, -1
+  %z0 = zext i1 %p0 to i64
+  %z1 = zext i1 %p1 to i64
+  %z2 = zext i1 %p2 to i64
+  %z3 = zext i1 %p3 to i64
+  %z4 = zext i1 %p4 to i64
+  %z5 = zext i1 %p5 to i64
+  %z6 = zext i1 %p6 to i64
+  %z7 = zext i1 %p7 to i64
+  %t1 = shl i64 %z1, 1
+  %t2 = shl i64 %z2, 2
+  %t3 = shl i64 %z3, 3
+  %t4 = shl i64 %z4, 4
+  %t5 = shl i64 %z5, 5
+  %t6 = shl i64 %z6, 6
+  %t7 = shl i64 %z7, 7
+  %r0 = or i64 %z0, %t1
+  %r1 = or i64 %r0, %t2
+  %r2 = or i64 %r1, %t3
+  %r3 = or i64 %r2, %t4
+  %r4 = or i64 %r3, %t5
+  %r5 = or i64 %r4, %t6
+  %r6 = or i64 %r5, %t7
+  ret i64 %r6
+}
+""",
 }
 
 
@@ -4888,6 +4960,83 @@ define <16 x i8> @k23e1_vec_vshuffle_last_lane_neg(<16 x i8> %a, <16 x i8> %b, i
   ret <16 x i8> %res
 }
 """,
+    # 15. Rung 9: exact bjq stop_at_32 V128 <16 x i8> (v - 32) >=u 96 -> v <s 32 + duals
+    "r9_vec_stop_at_32_v16i8": """
+define <16 x i8> @r9_vec_stop_at_32_v16i8(<16 x i8> %v) {
+  %s = sub <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %c0 = icmp uge <16 x i8> %s, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96>
+  %c1 = icmp eq <16 x i8> %v, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %c2 = icmp eq <16 x i8> %v, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %z0 = zext <16 x i1> %c0 to <16 x i8>
+  %z1 = zext <16 x i1> %c1 to <16 x i8>
+  %z2 = zext <16 x i1> %c2 to <16 x i8>
+  %o0 = or <16 x i8> %z0, %z1
+  %o1 = or <16 x i8> %o0, %z2
+  %tr = trunc <16 x i8> %o1 to <16 x i1>
+  %se = sext <16 x i1> %tr to <16 x i8>
+  ret <16 x i8> %se
+}
+""",
+    # 16. Rung 9: V128 <8 x i16> Add(v, -100) + Add(-100, v) + C=0 + right-const Ule + strict Ugt
+    "r9_vec_sub_cmp_v8i16": """
+define <8 x i16> @r9_vec_sub_cmp_v8i16(<8 x i16> %v) {
+  %a0 = add <8 x i16> %v, <i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100>
+  %c0 = icmp ult <8 x i16> %a0, <i16 32668, i16 32668, i16 32668, i16 32668, i16 32668, i16 32668, i16 32668, i16 32668>
+  %a1 = add <8 x i16> <i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100, i16 -100>, %v
+  %c1 = icmp ule <8 x i16> %a1, <i16 32667, i16 32667, i16 32667, i16 32667, i16 32667, i16 32667, i16 32667, i16 32667>
+  %c2 = icmp uge <8 x i16> %v, <i16 32768, i16 32768, i16 32768, i16 32768, i16 32768, i16 32768, i16 32768, i16 32768>
+  %s0 = sext <8 x i1> %c0 to <8 x i16>
+  %s1 = sext <8 x i1> %c1 to <8 x i16>
+  %s2 = sext <8 x i1> %c2 to <8 x i16>
+  %r0 = xor <8 x i16> %s0, %s1
+  %r = xor <8 x i16> %r0, %s2
+  ret <8 x i16> %r
+}
+""",
+    # 17. Rung 9: V128 <4 x i32> + <2 x i64> signed-range folds
+    "r9_vec_sub_cmp_v4i32_v2i64": """
+define <4 x i32> @r9_vec_sub_cmp_v4i32_v2i64(<4 x i32> %a, <2 x i64> %b) {
+  %sa = sub <4 x i32> %a, <i32 32, i32 32, i32 32, i32 32>
+  %ca = icmp ule <4 x i32> <i32 2147483616, i32 2147483616, i32 2147483616, i32 2147483616>, %sa
+  %ma = sext <4 x i1> %ca to <4 x i32>
+  %sb = sub <2 x i64> %b, <i64 1, i64 1>
+  %cb = icmp ugt <2 x i64> %sb, <i64 9223372036854775806, i64 9223372036854775806>
+  %mb = sext <2 x i1> %cb to <2 x i64>
+  %bc = bitcast <2 x i64> %mb to <4 x i32>
+  %r = xor <4 x i32> %ma, %bc
+  ret <4 x i32> %r
+}
+""",
+    # 18. Rung 9 negative: non-uniform VConst (low & high 64b, C & K) + C+K != H + C >= H + lane-width mismatch
+    "r9_vec_sub_cmp_negatives": """
+define <16 x i8> @r9_vec_sub_cmp_negatives(<16 x i8> %v) {
+  %s0 = sub <16 x i8> %v, <i8 32, i8 33, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %c0 = icmp uge <16 x i8> %s0, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96>
+  %s1 = sub <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %c1 = icmp uge <16 x i8> %s1, <i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95, i8 95>
+  %s2 = sub <16 x i8> %v, <i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160, i8 160>
+  %c2 = icmp uge <16 x i8> %s2, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96>
+  %s3 = sub <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 33>
+  %c3 = icmp uge <16 x i8> %s3, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96>
+  %c4 = icmp uge <16 x i8> %s1, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 95>
+  %v32 = bitcast <16 x i8> %v to <4 x i32>
+  %s5 = sub <4 x i32> %v32, <i32 538976288, i32 538976288, i32 538976288, i32 538976288>
+  %b5 = bitcast <4 x i32> %s5 to <16 x i8>
+  %c5 = icmp uge <16 x i8> %b5, <i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96, i8 96>
+  %m0 = sext <16 x i1> %c0 to <16 x i8>
+  %m1 = sext <16 x i1> %c1 to <16 x i8>
+  %m2 = sext <16 x i1> %c2 to <16 x i8>
+  %m3 = sext <16 x i1> %c3 to <16 x i8>
+  %m4 = sext <16 x i1> %c4 to <16 x i8>
+  %m5 = sext <16 x i1> %c5 to <16 x i8>
+  %t0 = xor <16 x i8> %m0, %m1
+  %t1 = xor <16 x i8> %t0, %m2
+  %t2 = xor <16 x i8> %t1, %m3
+  %t3 = xor <16 x i8> %t2, %m4
+  %t4 = xor <16 x i8> %t3, %m5
+  ret <16 x i8> %t4
+}
+""",
 }
 
 LOOP_CORPUS: Dict[str, str] = {
@@ -6030,9 +6179,9 @@ bb0:
 # Any drop below these floors or unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR fails the
 # inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
 CORPUS_PROOF_FLOORS: Dict[str, int] = {
-    "scalar_adversarial": 45,   # 45/46 (+10 Wave K2.3c-S1 pack/unpack & wide-copy split cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
+    "scalar_adversarial": 47,   # 47/48 (+2 Rung 9 signed-range sub-cmp cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
     "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
-    "vector_adversarial": 12,   # 12/14 (+2 Wave K2.3e-1 Vector GVN cases; 2 known 5s Z3 lane/sat timeouts)
+    "vector_adversarial": 16,   # 16/18 (+4 Rung 9 V128 signed-range sub-cmp cases; 2 known 5s Z3 lane/sat timeouts)
     "bounded_loops": 7,         # 7/8 (1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
