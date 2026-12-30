@@ -709,12 +709,14 @@ priv struct Interval {
     crosses_call: bool
     crosses_std_call: bool
     crosses_contract_call: bool
+    crosses_tls: bool
     remat_fallback: bool
     remat_cost: u8
     hint_reg: u8 // 255 = no hint
     weight: u64
     call_cross_weight: u64
     std_call_cross_weight: u64
+    tls_cross_weight: u64
 }
 
 @derive(Copy, Eq)
@@ -776,6 +778,29 @@ priv struct FuncAlloc {
     out_arg_size: u64
     save_fp_lr: bool              // true when has_calls || uses_frame_addr
     has_calls: bool
+}
+
+/// Look up effective `ValLoc` of `v` in region `rid` (0 = global `locs[v]`, else sparse override slice).
+priv fn loc_in_region_id(
+    rid: u32,
+    v: u32,
+    locs: [ValLoc],
+    ovr_starts: [u32],
+    ovr_lens: [u32],
+    ovr_vals: [u32],
+    ovr_locs: [ValLoc],
+) -> ValLoc {
+    let ru = rid.to_u64()
+    if ru != 0 && ru < ovr_starts.len() {
+        let os = ovr_starts[ru].to_u64()
+        let oe = os + ovr_lens[ru].to_u64()
+        for ok in os..oe {
+            if ovr_vals[ok] == v {
+                return ovr_locs[ok]
+            }
+        }
+    }
+    locs[v.to_u64()]
 }
 
 /// Effective `ValLoc` of SSA value `val` inside block `blk` (checks sparse region override slice).
@@ -1551,10 +1576,26 @@ priv fn call_is_contracted(m: Module, f: Func, idx: u64) -> bool {
     sid < m.sigs.len() && m.sigs[sid].cc_contract != CC_STANDARD
 }
 
+/// True iff instruction `idx` resolves a Darwin thread-local address via `_tlv_get_addr`.
+/// Darwin ARM64 `_tlv_get_addr` clobbers ONLY `{X0, X16, X17, LR, NZCV}` and preserves
+/// `X1..X15`, `X19..X29`, and full 128-bit `Q0..Q31`.
+priv fn inst_is_tls_addr(f: Func, idx: u64, tls_syms: Set<str>) -> bool {
+    match f.ops[idx] {
+        Op.TlsAddr => true
+        Op.GlobalAddr => tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()])
+        Op.Intr => arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr
+        _ => false
+    }
+}
+
 /// True iff instruction `idx` in `blk` is a returning clobbering call that clobbers the
-/// Wave I1 contract-preserved set (`X9..X15` and `Q16..Q27`) — i.e. any non-contracted returning call.
+/// Wave I1 contract-preserved set (`X9..X15` and `Q16..Q27`) — i.e. any non-contracted returning call
+/// other than Darwin `_tlv_get_addr` (which preserves all of `X1..X15` and `Q0..Q31`).
 priv fn inst_clobbers_contract_regs_returning(m: Module, f: Func, blk: u32, idx: u64, tls_syms: Set<str>) -> bool {
     if !inst_clobbers_caller_regs_returning(m, f, blk, idx, tls_syms) {
+        return false
+    }
+    if inst_is_tls_addr(f, idx, tls_syms) {
         return false
     }
     !call_is_contracted(m, f, idx)
@@ -1587,26 +1628,47 @@ priv fn popcount_u32(v_in: u32) -> u64 {
 /// Call-save split cost of placing interval `iv` (class `cls`) into physical register `r`.
 /// - `X19..X28` (GPR) and `D8..D15` (non-V128 FPR): 0 (AAPCS64 callee-saved).
 /// - `X9..X15` (GPR) and `Q16..Q27` (scalar FPR OR `V128`!): `std_call_cross_weight * 2`
-///   (0 if `iv` only crosses Wave I1 contracted calls!).
-/// - `X0..X8` (GPR) and `V0..V7` / `V8..V15` V128: `call_cross_weight * 2`.
+///   (0 if `iv` only crosses Wave I1 contracted calls or Darwin `_tlv_get_addr`!).
+/// - `X0..X8` (GPR) and `V0..V7` / `V8..V15` V128: `call_cross_weight * 2`
+///   (plus `tls_cross_weight * 2` for `X0` when crossing Darwin `_tlv_get_addr`!).
 priv fn interval_reg_split_cost(iv: Interval, cls: u8, r: u8) -> u64 {
-    if !iv.crosses_call { return 0 }
-    if cls == CLASS_GPR {
-        if r >= 19 && r <= 28 { return 0 }
-        if r >= 9 && r <= 15 { return iv.std_call_cross_weight * 2 }
-        return iv.call_cross_weight * 2
+    let base: u64 = if !iv.crosses_call {
+        0
+    } else if cls == CLASS_GPR {
+        if r >= 19 && r <= 28 { 0 }
+        else if r >= 9 && r <= 15 { iv.std_call_cross_weight * 2 }
+        else { iv.call_cross_weight * 2 }
+    } else {
+        if r >= 8 && r <= 15 && iv.ty != Ty.V128 { 0 }
+        else if r >= 16 && r <= 27 { iv.std_call_cross_weight * 2 }
+        else { iv.call_cross_weight * 2 }
     }
-    if r >= 8 && r <= 15 && iv.ty != Ty.V128 { return 0 }
-    if r >= 16 && r <= 27 { return iv.std_call_cross_weight * 2 }
-    iv.call_cross_weight * 2
+    if cls == CLASS_GPR && r == 0 && iv.crosses_tls {
+        base + iv.tls_cross_weight * 2
+    } else {
+        base
+    }
+}
+
+/// Effective weight of a rematerializable value (`remat_fallback == true`).
+/// Strictly `< weight` for all `weight >= 1` so remat constants/addresses can never outrank
+/// or evict an equal-or-higher-weight non-rematerializable variable:
+/// - `remat_cost <= 1` -> `0`
+/// - `remat_cost == 2` -> `weight / 2`
+/// - `remat_cost >= 3` -> `(weight * 3) / 4`
+priv fn remat_base_weight(weight: u64, remat_cost: u8) -> u64 {
+    if remat_cost <= 1 { return 0 }
+    if remat_cost == 2 {
+        return weight / 2
+    }
+    (weight / 4) * 3 + ((weight & 3) * 3) / 4
 }
 
 priv fn interval_callee_benefit(iv: Interval) -> u64 {
     if !iv.crosses_std_call || iv.ty == Ty.V128 { return 0 }
     if iv.remat_fallback {
-        if iv.remat_cost <= 1 { return 0 }
-        let rc: u64 = if iv.remat_cost > 3 { 3 } else { iv.remat_cost.to_u64() }
-        let eff_w = (iv.weight * rc) / 2
+        let eff_w = remat_base_weight(iv.weight, iv.remat_cost)
+        if eff_w == 0 { return 0 }
         let split_c = iv.std_call_cross_weight * 2
         return if split_c < eff_w { split_c } else { eff_w }
     }
@@ -1618,12 +1680,11 @@ priv fn interval_evict_cost_for_reg(a: Interval, cls: u8, r: u8) -> u64 {
     let sc = interval_reg_split_cost(a, cls, r)
     if a.remat_fallback {
         if a.remat_cost <= 1 { return 0 }
-        let rc: u64 = if a.remat_cost > 3 { 3 } else { a.remat_cost.to_u64() }
-        let base_w = (a.weight * rc) / 2
+        let base_w = remat_base_weight(a.weight, a.remat_cost)
         if sc > 0 {
-            return if base_w > sc { base_w - sc } else { 1 }
+            return if base_w > sc { base_w - sc } else if base_w > 0 { 1 } else { 0 }
         }
-        return if base_w > 0 { base_w } else { 1 }
+        return base_w
     }
     if sc > 0 {
         if a.weight > sc { a.weight - sc } else { 1 }
@@ -2726,10 +2787,16 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     // to their predecessor, while `FuncAlloc.rpo = layout_rpo` sinks cold/trap blocks to the end!
     let rpo = dfs_rpo
 
+    let rpo_pos_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    for ri in 0..rpo.len() {
+        rpo_pos_blk[rpo[ri].to_u64()] = ri.to_u32()
+    }
+
     // 1. Count SSA uses, max loop depth, non-fusible loop const uses, and loop-weighted use counts.
     let use_count: Vec<u32> = Vec.filled(n, 0)
     let max_loop_depth: Vec<u8> = Vec.filled(n, 0)
     let val_weight: Vec<u64> = Vec.filled(n, 0)
+    let is_loop_phi: Vec<bool> = Vec.filled(n, false)
     let has_nonfusible_loop_use: Vec<bool> = Vec.filled(n, false)
     let tmp_uses: Vec<u32> = []
     for ri in 0..rpo.len() {
@@ -2752,20 +2819,31 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             if bd > max_loop_depth[idx] { max_loop_depth[idx] = bd }
             let op = f.ops[idx]
             if op == Op.Phi {
-                if bd > 0 { val_weight[idx] += bmult * 2 }
                 let pc = f.arg0[idx].to_u64()
                 let ax = f.aux[idx].to_u64()
+                let has_back = false
                 for k in 0..pc {
                     let pb = f.aux_pool[ax + k * 2]
                     let pbu = pb.to_u64()
                     let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
                     if pbu < nb && blk_in_rpo[pbu] {
+                        if rpo_pos_blk[pbu] >= rpo_pos_blk[bi] {
+                            has_back = true
+                        }
                         use_count[pv] += 1
                         let pd: u8 = if is_cold_blk[pbu] { 0 } else { blk_loop_depth[pbu] }
                         let eff_d = if pd > bd { pd } else { bd }
                         if eff_d > max_loop_depth[pv] { max_loop_depth[pv] = eff_d }
                         let pm = depth_weight_mult(eff_d)
                         val_weight[pv] += if ml_cold_blk[pbu] || ml_cold_blk[bi] { if pm >= 4 { pm / 4 } else { 1 } } else { pm }
+                    }
+                }
+                if bd > 0 {
+                    if has_back {
+                        is_loop_phi[idx] = true
+                        val_weight[idx] += bmult * 4
+                    } else {
+                        val_weight[idx] += bmult * 2
                     }
                 }
             } else {
@@ -3682,14 +3760,17 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     }
 
     // 4b. Exact bitset backward liveness sweep for `val_crosses_call`, `val_crosses_std_call`,
-    // `val_crosses_contract_call`, and their exact loop-weighted crossing weights!
+    // `val_crosses_contract_call`, `val_crosses_tls`, and their exact loop-weighted crossing weights!
     // Only values actually in the live bitset right AFTER a returning clobbering call are marked;
-    // cold `noreturn` trap calls NEVER poison hot caller-saved registers!
+    // cold `noreturn` trap calls NEVER poison hot caller-saved registers, and Darwin `_tlv_get_addr`
+    // only marks `val_crosses_tls` (clobbering only X0, preserving X1..X15 and Q0..Q31)!
     let val_crosses_call: Vec<bool> = Vec.filled(n, false)
     let val_crosses_std_call: Vec<bool> = Vec.filled(n, false)
     let val_crosses_contract_call: Vec<bool> = Vec.filled(n, false)
+    let val_crosses_tls: Vec<bool> = Vec.filled(n, false)
     let val_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let val_std_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
+    let val_tls_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let cur_live: Vec<u64> = Vec.filled(nwords, 0)
     for ri in 0..rpo.len() {
         let bi = rpo[ri].to_u64()
@@ -3720,31 +3801,47 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                 }
             }
-            // Mark every value live right AFTER this returning clobbering call!
+            // Mark every value live right AFTER this returning clobbering call / TLS lookup!
             if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
-                let is_cc = call_is_contracted(m, f, idx)
+                let is_tls = inst_is_tls_addr(f, idx, tls_syms)
                 let call_w: u64 = if is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx) {
                     1
                 } else {
                     let w = depth_weight_mult(blk_loop_depth[bi])
                     if ml_cold_blk[bi] && w > 2 { 2 } else { w }
                 }
-                for w in 0..nwords {
-                    let bits = cur_live[w]
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros()
-                        let v = (w << 6) + tz
-                        if v < n {
-                            val_crosses_call[v] = true
-                            val_call_cross_weight[v] += call_w
-                            if is_cc {
-                                val_crosses_contract_call[v] = true
-                            } else {
-                                val_crosses_std_call[v] = true
-                                val_std_call_cross_weight[v] += call_w
+                if is_tls {
+                    for w in 0..nwords {
+                        let bits = cur_live[w]
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            let v = (w << 6) + tz
+                            if v < n {
+                                val_crosses_tls[v] = true
+                                val_tls_cross_weight[v] += call_w
                             }
+                            bits = bits & (bits - 1)
                         }
-                        bits = bits & (bits - 1)
+                    }
+                } else {
+                    let is_cc = call_is_contracted(m, f, idx)
+                    for w in 0..nwords {
+                        let bits = cur_live[w]
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            let v = (w << 6) + tz
+                            if v < n {
+                                val_crosses_call[v] = true
+                                val_call_cross_weight[v] += call_w
+                                if is_cc {
+                                    val_crosses_contract_call[v] = true
+                                } else {
+                                    val_crosses_std_call[v] = true
+                                    val_std_call_cross_weight[v] += call_w
+                                }
+                            }
+                            bits = bits & (bits - 1)
+                        }
                     }
                 }
             }
@@ -3952,12 +4049,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let copy_src_partner: Vec<u32> = Vec.filled(n, INVALID_ID)
     let src_hint0: Vec<u32> = Vec.filled(n, INVALID_ID)
     let src_hint1: Vec<u32> = Vec.filled(n, INVALID_ID)
-    let rpo_pos_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
-    for ri in 0..rpo.len() {
-        rpo_pos_blk[rpo[ri].to_u64()] = ri.to_u32()
-    }
 
-    // Param ABI hints
+    // Param ABI hints (suppress X0 hint if param crosses Darwin `_tlv_get_addr`!)
     let param_tys_for_abi: Vec<Ty> = []
     let param_insts_for_abi: Vec<u32> = []
     if nb > 0 {
@@ -3984,7 +4077,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let (in_arg_abi, _) = compute_arg_abi(param_tys_for_abi.view_of(), f.is_fastcc, fn_sret, fn_vararg, param_tys_for_abi.len())
     for k in 0..param_insts_for_abi.len() {
         if in_arg_abi[k].is_reg {
-            reg_hints[param_insts_for_abi[k].to_u64()] = in_arg_abi[k].reg
+            let pid = param_insts_for_abi[k].to_u64()
+            let r = in_arg_abi[k].reg
+            if !(ty_class(f.tys[pid]) == CLASS_GPR && r == 0 && val_crosses_tls[pid]) {
+                reg_hints[pid] = r
+            }
         }
     }
 
@@ -4044,7 +4141,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     for k in 0..rvals.len() {
                         let rv = rvals[k].to_u64()
                         if rabi[k].is_reg && reg_hints[rv] == 255 && !val_crosses_call[rv] {
-                            reg_hints[rv] = rabi[k].reg
+                            let rr = rabi[k].reg
+                            if !(ty_class(f.tys[rv]) == CLASS_GPR && rr == 0 && val_crosses_tls[rv]) {
+                                reg_hints[rv] = rr
+                            }
                         }
                     }
                 }
@@ -4069,7 +4169,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         if alocs[k].is_reg {
                             let av = f.aux_pool[arg_base + k].to_u64()
                             if reg_hints[av] == 255 && !val_crosses_call[av] && !always_remat[av] && !fused_skip[av] {
-                                reg_hints[av] = alocs[k].reg
+                                let ar = alocs[k].reg
+                                if !(ty_class(f.tys[av]) == CLASS_GPR && ar == 0 && val_crosses_tls[av]) {
+                                    reg_hints[av] = ar
+                                }
                             }
                         }
                     }
@@ -4085,7 +4188,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                     let rabi = compute_ret_abi(ret_tys.view_of())
                     if !prod_only_er[idx] && rabi.len() > 0 && rabi[0].is_reg && reg_hints[idx] == 255 && !val_crosses_call[idx] {
-                        reg_hints[idx] = rabi[0].reg
+                        let r0 = rabi[0].reg
+                        if !(ty_class(f.tys[idx]) == CLASS_GPR && r0 == 0 && val_crosses_tls[idx]) {
+                            reg_hints[idx] = r0
+                        }
                     }
                     if has_er_children[idx] {
                         let prod_u32 = idx.to_u32()
@@ -4093,11 +4199,18 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             if er_producer[ek] == prod_u32 && !fused_skip[ek] && !val_crosses_call[ek] && reg_hints[ek] == 255 {
                                 let ridx = f.arg1[ek].to_u64()
                                 if ridx < rabi.len() && rabi[ridx].is_reg {
-                                    reg_hints[ek] = rabi[ridx].reg
+                                    let rr = rabi[ridx].reg
+                                    if !(ty_class(f.tys[ek]) == CLASS_GPR && rr == 0 && val_crosses_tls[ek]) {
+                                        reg_hints[ek] = rr
+                                    }
                                 }
                             }
                         }
                     }
+                }
+            } else if inst_is_tls_addr(f, idx, tls_syms) {
+                if reg_hints[idx] == 255 && !val_crosses_call[idx] && !val_crosses_tls[idx] {
+                    reg_hints[idx] = 0
                 }
             } else if op == Op.Select && (f.tys[idx] == Ty.I32 || f.tys[idx] == Ty.I64) {
                 let a1 = f.arg1[idx]
@@ -4173,7 +4286,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         if phi_out_partner[idx] != INVALID_ID && reg_hints[idx] != 255 {
             let p = phi_out_partner[idx].to_u64()
             if reg_hints[p] == 255 && !val_crosses_call[p] {
-                reg_hints[p] = reg_hints[idx]
+                let hr = reg_hints[idx]
+                if !(ty_class(f.tys[p]) == CLASS_GPR && hr == 0 && val_crosses_tls[p]) {
+                    reg_hints[p] = hr
+                }
             }
         }
     }
@@ -4182,6 +4298,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let gpr_ivs: Vec<Interval> = []
     let fpr_ivs: Vec<Interval> = []
     let spill_items: Vec<SpillItem> = []
+    let is_tiny_gpr: Vec<bool> = Vec.filled(n, false)
 
     for idx in 0..n {
         if iv_start[idx] == INVALID_ID || fused_skip[idx] || always_remat[idx] || prod_only_er[idx] { continue }
@@ -4195,11 +4312,19 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             continue
         }
         let w = val_weight[idx]
-        if cls == CLASS_GPR && !val_crosses_call[idx] && !remat_fallback[idx] && val_seg_cnt[idx] <= 1 && en >= st && (en - st) <= 4 {
+        if cls == CLASS_GPR && !is_loop_phi[idx] && !val_crosses_call[idx] && !remat_fallback[idx] && val_seg_cnt[idx] <= 1 && en >= st && (en - st) <= 4 {
             let def_b = f.inst_block[idx].to_u64()
             if def_b < nb && st >= blk_start_pos[def_b] && en <= blk_end_pos[def_b] {
-                let bm = depth_weight_mult(max_loop_depth[idx])
-                let tiny_floor = bm * 4
+                is_tiny_gpr[idx] = true
+                let bm_raw = depth_weight_mult(max_loop_depth[idx])
+                let bm: u64 = if is_cold_blk[def_b] {
+                    1
+                } else if ml_cold_blk[def_b] {
+                    if bm_raw >= 4 { bm_raw / 4 } else { 1 }
+                } else {
+                    bm_raw
+                }
+                let tiny_floor = bm * 3
                 let w2 = w * 2
                 w = if w2 > tiny_floor { w2 } else { tiny_floor }
             }
@@ -4215,12 +4340,14 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             crosses_call: val_crosses_call[idx]
             crosses_std_call: val_crosses_std_call[idx]
             crosses_contract_call: val_crosses_contract_call[idx]
+            crosses_tls: val_crosses_tls[idx]
             remat_fallback: remat_fallback[idx]
             remat_cost: remat_cost[idx]
             hint_reg: reg_hints[idx]
             weight: w
             call_cross_weight: val_call_cross_weight[idx]
             std_call_cross_weight: val_std_call_cross_weight[idx]
+            tls_cross_weight: val_tls_cross_weight[idx]
         }
         if cls == CLASS_GPR {
             gpr_ivs.push(iv)
@@ -4353,15 +4480,26 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         if sh1 != INVALID_ID && locs[sh1.to_u64()].kind == LOC_REG {
             cand_regs[5] = locs[sh1.to_u64()].reg
         }
+        let cold_std_only = iv.crosses_std_call && !has_returns_twice && iv.std_call_cross_weight <= 2
+        let cheap_remat = iv.remat_fallback && (iv.remat_cost <= 1 || max_loop_depth[iid] == 0)
         for ci in 0u64..6 {
             let hr = cand_regs[ci]
             if hr == 255 { continue }
+            if iv.crosses_tls && hr == 0 { continue }
             if (allowed_gpr_mask & (1u32 << hr.to_u32())) == 0 { continue }
             if (blocked_mask & (1u32 << hr.to_u32())) != 0 { continue }
             if iv.crosses_std_call {
                 if hr >= 19 && hr <= 28 {
-                    chosen = hr
-                    break
+                    if !cold_std_only || (used_callee_gpr_mask & (1u32 << hr.to_u32())) != 0 {
+                        chosen = hr
+                        break
+                    }
+                } else if cold_std_only && !cheap_remat && hr <= 15 {
+                    let hsc = interval_reg_split_cost(iv, CLASS_GPR, hr)
+                    if (ci == 3 && hsc <= 4) || hsc < 4 {
+                        chosen = hr
+                        break
+                    }
                 }
             } else if contract_only {
                 if hr >= 9 && hr <= 15 {
@@ -4387,6 +4525,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         if chosen == 255 && !iv.crosses_call {
             for k in 0..n_gpr_caller {
                 let r = gpr_caller_order[k]
+                if iv.crosses_tls && r == 0 { continue }
                 if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     chosen = r
                     break
@@ -4401,6 +4540,29 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     break
                 }
             }
+        } else if chosen == 255 && cold_std_only && !cheap_remat {
+            // Wave J3-1: if an ALREADY-OPENED callee-saved reg X19..X28 is free (0 prologue cost AND
+            // 0 call-save cost!), reuse it; otherwise prefer a free caller-saved reg (`sc < 4`, strictly
+            // cheaper than opening a brand-new unused X19..X28 with prologue+epilogue cost >= 4)!
+            for k in 0..n_gpr_callee {
+                let r = gpr_callee_order[k]
+                let rbit = 1u32 << r.to_u32()
+                if (used_callee_gpr_mask & rbit) != 0 && (blocked_mask & rbit) == 0 {
+                    chosen = r
+                    break
+                }
+            }
+            if chosen == 255 {
+                for k in 0..n_gpr_caller {
+                    let r = gpr_split_order[k]
+                    if iv.crosses_tls && r == 0 { continue }
+                    if (blocked_mask & (1u32 << r.to_u32())) != 0 { continue }
+                    if interval_reg_split_cost(iv, CLASS_GPR, r) < 4 {
+                        chosen = r
+                        break
+                    }
+                }
+            }
         }
         if chosen == 255 {
             for k in 0..n_gpr_callee {
@@ -4408,7 +4570,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if (blocked_mask & (1u32 << r.to_u32())) == 0 {
                     // Cheap remat_fallback (1-insn const or non-loop) must not open a fresh callee-saved reg;
                     // expensive loop remat_fallback (remat_cost >= 2, max_loop_depth > 0) MAY allocate one!
-                    if iv.remat_fallback && (iv.remat_cost <= 1 || max_loop_depth[iid] == 0) && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 {
+                    if cheap_remat && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 {
                         continue
                     }
                     chosen = r
@@ -4423,7 +4585,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << chosen.to_u32())
             }
             gpr_active.push(iv)
-        } else if iv.remat_fallback && (iv.remat_cost <= 1 || max_loop_depth[iid] == 0) {
+        } else if cheap_remat {
             // Cheap or non-loop rematerializable value falls back directly to LOC_REMAT (0 spill traffic!)
             locs[iid] = loc_remat(iv.inst)
         } else {
@@ -4432,7 +4594,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let split_cost_lo = iv.call_cross_weight * 2
             let can_split_hi = !has_returns_twice && iv.crosses_std_call && split_cost_hi < iv_eff_weight
             let can_split_lo = !has_returns_twice && iv.crosses_call && split_cost_lo < iv_eff_weight
-            // Check if a free caller-saved GPR exists for cold-call splitting (prefer Phi/copy hint in X9..X15, else X9..X15, X8, X7..X0)
+            let can_split_tls = !has_returns_twice && iv.crosses_tls && !iv.crosses_call && (iv.tls_cross_weight * 2) < iv_eff_weight
+            // Check if a free caller-saved GPR exists for cold-call/TLS splitting (prefer Phi/copy hint in X9..X15, else X9..X15, X8, X7..X0)
             let free_split_r: u8 = 255
             if can_split_hi || can_split_lo {
                 if can_split_hi {
@@ -4448,13 +4611,21 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     for k in 0..n_gpr_caller {
                         let r = gpr_split_order[k]
                         if (blocked_mask & (1u32 << r.to_u32())) != 0 { continue }
-                        let ok_r = if r >= 9 && r <= 15 { can_split_hi } else { can_split_lo }
+                        let ok_r = if r >= 9 && r <= 15 {
+                            can_split_hi
+                        } else if r == 0 && iv.crosses_tls {
+                            interval_reg_split_cost(iv, CLASS_GPR, 0) < iv_eff_weight
+                        } else {
+                            can_split_lo
+                        }
                         if ok_r {
                             free_split_r = r
                             break
                         }
                     }
                 }
+            } else if can_split_tls && (allowed_gpr_mask & 1u32) != 0 && (blocked_mask & 1u32) == 0 {
+                free_split_r = 0
             }
             let free_split_cost: u64 = if free_split_r != 255 {
                 interval_reg_split_cost(iv, CLASS_GPR, free_split_r)
@@ -4468,6 +4639,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let best_weight: u64 = iv_eff_weight
             let best_end: u32 = iv.end
             let iv_depth = max_loop_depth[iid]
+            let is_tiny_iv = is_tiny_gpr[iid]
             let n_legal: u64 = if !iv.crosses_call || contract_only || ((can_split_hi || can_split_lo) && free_split_r == 255) {
                 n_gpr_total
             } else {
@@ -4488,14 +4660,21 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let cnt: u32 = 0
                 let max_e: u32 = 0
                 let max_occ_d: u8 = 0
+                let occ_has_deeper_phi = false
+                let occ_has_same_or_deeper_phi = false
                 for ai in 0..gpr_active.len() {
                     let a = gpr_active[ai]
-                    if locs[a.inst.to_u64()].reg == r {
+                    let au = a.inst.to_u64()
+                    if locs[au].reg == r {
                         total_w += interval_evict_cost_for_reg(a, CLASS_GPR, r)
                         if !(a.remat_fallback && a.remat_cost <= 1) {
                             all_remat = false
-                            let ad = max_loop_depth[a.inst.to_u64()]
+                            let ad = max_loop_depth[au]
                             if ad > max_occ_d { max_occ_d = ad }
+                            if is_loop_phi[au] {
+                                if ad > iv_depth { occ_has_deeper_phi = true }
+                                if ad >= iv_depth { occ_has_same_or_deeper_phi = true }
+                            }
                         }
                         cnt += 1
                         if a.end > max_e { max_e = a.end }
@@ -4503,20 +4682,28 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 }
                 for ii in 0..gpr_inactive.len() {
                     let a = gpr_inactive[ii]
-                    if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                    let au = a.inst.to_u64()
+                    if locs[au].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
                         total_w += interval_evict_cost_for_reg(a, CLASS_GPR, r)
                         if !(a.remat_fallback && a.remat_cost <= 1) {
                             all_remat = false
-                            let ad = max_loop_depth[a.inst.to_u64()]
+                            let ad = max_loop_depth[au]
                             if ad > max_occ_d { max_occ_d = ad }
+                            if is_loop_phi[au] {
+                                if ad > iv_depth { occ_has_deeper_phi = true }
+                                if ad >= iv_depth { occ_has_same_or_deeper_phi = true }
+                            }
                         }
                         cnt += 1
                         if a.end > max_e { max_e = a.end }
                     }
                 }
                 if cnt == 0 { continue }
-                // Never allow a depth-0 value to evict a hot loop value!
+                // Never allow a depth-0 value to evict a hot loop value, a lower-depth value to evict
+                // a deeper loop-header Phi, or a 1-block tiny temp to evict a same/deeper loop-header Phi!
                 if !all_remat && iv_depth == 0 && max_occ_d > 0 { continue }
+                if !all_remat && occ_has_deeper_phi { continue }
+                if !all_remat && is_tiny_iv && occ_has_same_or_deeper_phi { continue }
                 let eff_cost = (if all_remat { 0u64 } else { total_w }) + iv_sc
                 let eff_all_remat = all_remat && iv_sc == 0
                 let can_evict = eff_all_remat
@@ -4847,28 +5034,34 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let cnt: u32 = 0
                 let max_e: u32 = 0
                 let max_occ_d: u8 = 0
+                let occ_has_deeper_phi = false
                 for ai in 0..fpr_active.len() {
                     let a = fpr_active[ai]
-                    if locs[a.inst.to_u64()].reg == r {
+                    let au = a.inst.to_u64()
+                    if locs[au].reg == r {
                         total_w += interval_evict_cost_for_reg(a, CLASS_FPR, r)
-                        let ad = max_loop_depth[a.inst.to_u64()]
+                        let ad = max_loop_depth[au]
                         if ad > max_occ_d { max_occ_d = ad }
+                        if is_loop_phi[au] && ad > iv_depth { occ_has_deeper_phi = true }
                         cnt += 1
                         if a.end > max_e { max_e = a.end }
                     }
                 }
                 for ii in 0..fpr_inactive.len() {
                     let a = fpr_inactive[ii]
-                    if locs[a.inst.to_u64()].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                    let au = a.inst.to_u64()
+                    if locs[au].reg == r && ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
                         total_w += interval_evict_cost_for_reg(a, CLASS_FPR, r)
-                        let ad = max_loop_depth[a.inst.to_u64()]
+                        let ad = max_loop_depth[au]
                         if ad > max_occ_d { max_occ_d = ad }
+                        if is_loop_phi[au] && ad > iv_depth { occ_has_deeper_phi = true }
                         cnt += 1
                         if a.end > max_e { max_e = a.end }
                     }
                 }
                 if cnt == 0 { continue }
                 if iv_depth == 0 && max_occ_d > 0 { continue }
+                if occ_has_deeper_phi { continue }
                 let eff_cost = total_w + iv_sc
                 let can_evict = eff_cost < iv.weight
                     || (iv_sc == 0 && cnt == 1 && eff_cost == iv.weight && max_e > iv.end)
@@ -4991,6 +5184,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
 
         let reg_blk_id: Vec<u32> = Vec.filled(nb, 0)
+        let is_valid_innermost: Vec<bool> = Vec.filled(nb, false)
         let ovr_starts: Vec<u32> = []
         let ovr_lens: Vec<u32> = []
         let ovr_vals: Vec<u32> = []
@@ -5001,6 +5195,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let val_evac_id: Vec<u32> = Vec.filled(n, INVALID_ID)
         let loop_mark: Vec<u32> = Vec.filled(nb, 0)
         let l_stamp: u32 = 0
+        let shell_mark: Vec<u32> = Vec.filled(nb, 0)
+        let s_stamp: u32 = 0
         let val_mark: Vec<u32> = Vec.filled(n, 0)
         let v_stamp: u32 = 0
         let in_loop_uses: Vec<u32> = Vec.filled(n, 0)
@@ -5009,474 +5205,790 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let in_loop_hot_contract_call: Vec<bool> = Vec.filled(n, false)
         let in_loop_cold_call: Vec<bool> = Vec.filled(n, false)
         let in_loop_cold_contract_call: Vec<bool> = Vec.filled(n, false)
+        let in_loop_tls: Vec<bool> = Vec.filled(n, false)
         let cur_reg: Vec<u8> = Vec.filled(n, 255)
         let is_promoted: Vec<bool> = Vec.filled(n, false)
         let is_evacuated: Vec<bool> = Vec.filled(n, false)
         let bfs_wl: Vec<u32> = []
-        let loop_blks: Vec<u32> = []
+        let full_blks: Vec<u32> = []
+        let active_blks: Vec<u32> = []
         let in_loop_gprs: Vec<u32> = []
-        let exit_blks: Vec<u32> = []
+        let in_edges: Vec<(u32, u32, u32)> = []   // (pred_blk, entry_blk_in_shell, pred_rid)
+        let out_edges: Vec<(u32, u32, u32)> = []  // (exit_blk_in_shell, succ_blk, succ_rid)
+        let adj_inner_rids: Vec<u32> = []
 
+        // Collect all natural loop headers and process deepest-first (reverse RPO tie-break):
+        // Pass 0: Innermost loops (`<= 256` blocks, `<= 8` GPRs).
+        // Pass 1: Outer loop shells (depth 2, `shell_blks = full_loop_blks \ inner_regions`,
+        //         preserving inner regions with 8x outer<->inner boundary cost & inner-reg affinity!).
+        let dom_hdrs: Vec<u32> = []
         for ri in 0..rpo.len() {
             let h = rpo[ri]
-            let hu = h.to_u64()
-            if h == 0 || !is_dom_hdr[hu] || reg_blk_id[hu] != 0 { continue }
-
-            // Collect natural loop body L(h) via backward BFS from all latches stopping at h
-            l_stamp += 1
-            loop_blks.clear()
-            bfs_wl.clear()
-            loop_mark[hu] = l_stamp
-            loop_blks.push(h)
-            let too_big = false
-            for li in 0..hdr_latches[hu].len() {
-                let lat = hdr_latches[hu][li]
-                let lu = lat.to_u64()
-                if loop_mark[lu] != l_stamp {
-                    loop_mark[lu] = l_stamp
-                    loop_blks.push(lat)
-                    bfs_wl.push(lat)
-                    if loop_blks.len() > 64 { too_big = true; break }
-                }
+            if h != 0 && is_dom_hdr[h.to_u64()] {
+                dom_hdrs.push(h)
             }
-            while !too_big && !bfs_wl.is_empty() {
-                let cur = bfs_wl.pop() catch { NotFound => 0 }
-                let ps = preds[cur.to_u64()]
-                for pi in 0..ps.len() {
-                    let p = ps[pi]
-                    let pu = p.to_u64()
-                    if loop_mark[pu] != l_stamp {
-                        loop_mark[pu] = l_stamp
-                        loop_blks.push(p)
-                        bfs_wl.push(p)
-                        if loop_blks.len() > 64 { too_big = true; break }
+        }
+        dom_hdrs.sort_by { a, b =>
+            let da = blk_loop_depth[a.to_u64()]
+            let db = blk_loop_depth[b.to_u64()]
+            if da > db { .Less } else if da < db { .Greater }
+            else {
+                let pa = rpo_pos_blk[a.to_u64()]
+                let pb = rpo_pos_blk[b.to_u64()]
+                if pa > pb { .Less } else if pa < pb { .Greater } else { .Equal }
+            }
+        }
+
+        for pass_idx in 0u8..2 {
+            let is_pass2 = pass_idx == 1
+            for hi in 0..dom_hdrs.len() {
+                let h = dom_hdrs[hi]
+                let hu = h.to_u64()
+                if reg_blk_id[hu] != 0 { continue }
+
+                // Collect natural loop body L(h) via backward BFS from all latches stopping at h (cap 256 blocks)
+                l_stamp += 1
+                full_blks.clear()
+                bfs_wl.clear()
+                loop_mark[hu] = l_stamp
+                full_blks.push(h)
+                let too_big = false
+                for li in 0..hdr_latches[hu].len() {
+                    let lat = hdr_latches[hu][li]
+                    let lu = lat.to_u64()
+                    if loop_mark[lu] != l_stamp {
+                        loop_mark[lu] = l_stamp
+                        full_blks.push(lat)
+                        bfs_wl.push(lat)
+                        if full_blks.len() > 256 { too_big = true; break }
                     }
                 }
-            }
-            if too_big { continue }
-
-            // Validate: innermost, single-entry (reducible), pairwise disjoint, legal edge terminators
-            let loop_ok = true
-            let n_entry_preds: u64 = 0
-            let n_hot_entry_preds: u64 = 0
-            let h_preds = preds[hu]
-            for pi in 0..h_preds.len() {
-                let p = h_preds[pi]
-                let pu = p.to_u64()
-                if loop_mark[pu] != l_stamp {
-                    n_entry_preds += 1
-                    if !is_cold_blk[pu] { n_hot_entry_preds += 1 }
-                    let pb = f.blocks[pu]
-                    if pb.inst_len == 0 { loop_ok = false; break }
-                    let pterm = f.ops[(pb.inst_start + pb.inst_len - 1).to_u64()]
-                    if pterm != Op.Br && pterm != Op.CondBr && pterm != Op.Switch { loop_ok = false; break }
+                while !too_big && !bfs_wl.is_empty() {
+                    let cur = bfs_wl.pop() catch { NotFound => 0 }
+                    let ps = preds[cur.to_u64()]
+                    for pi in 0..ps.len() {
+                        let p = ps[pi]
+                        let pu = p.to_u64()
+                        if loop_mark[pu] != l_stamp {
+                            loop_mark[pu] = l_stamp
+                            full_blks.push(p)
+                            bfs_wl.push(p)
+                            if full_blks.len() > 256 { too_big = true; break }
+                        }
+                    }
                 }
-            }
-            if !loop_ok || n_entry_preds == 0 { continue }
+                if too_big { continue }
 
-            exit_blks.clear()
-            for bi_i in 0..loop_blks.len() {
-                let b_id = loop_blks[bi_i]
-                let bu = b_id.to_u64()
-                if reg_blk_id[bu] != 0 { loop_ok = false; break }
-                if b_id != h {
-                    if is_dom_hdr[bu] { loop_ok = false; break }
+                // Validate single-entry reducibility against `loop_mark` (full loop body!)
+                let loop_ok = true
+                let n_full_entry_preds: u64 = 0
+                let h_preds = preds[hu]
+                for pi in 0..h_preds.len() {
+                    if loop_mark[h_preds[pi].to_u64()] != l_stamp {
+                        n_full_entry_preds += 1
+                    }
+                }
+                if n_full_entry_preds == 0 { continue }
+
+                for bi_i in 0..full_blks.len() {
+                    let b_id = full_blks[bi_i]
+                    let bu = b_id.to_u64()
+                    if !is_pass2 && reg_blk_id[bu] != 0 { loop_ok = false; break }
+                    if b_id != h {
+                        if !is_pass2 && is_dom_hdr[bu] { loop_ok = false; break }
+                        let bps = preds[bu]
+                        for pi in 0..bps.len() {
+                            if loop_mark[bps[pi].to_u64()] != l_stamp {
+                                loop_ok = false
+                                break
+                            }
+                        }
+                        if !loop_ok { break }
+                    }
+                }
+                if !loop_ok { continue }
+
+                // Form `active_blks` (`full_blks` in Pass 1; unassigned outer shell `reg_blk_id[b] == 0` in Pass 2)
+                s_stamp += 1
+                active_blks.clear()
+                if !is_pass2 {
+                    for bi_i in 0..full_blks.len() {
+                        let b_id = full_blks[bi_i]
+                        shell_mark[b_id.to_u64()] = s_stamp
+                        active_blks.push(b_id)
+                    }
+                } else {
+                    for bi_i in 0..full_blks.len() {
+                        let b_id = full_blks[bi_i]
+                        let bu = b_id.to_u64()
+                        if reg_blk_id[bu] == 0 {
+                            if b_id != h && is_dom_hdr[bu] && !is_valid_innermost[bu] {
+                                loop_ok = false
+                                break
+                            }
+                            shell_mark[bu] = s_stamp
+                            active_blks.push(b_id)
+                        }
+                    }
+                    if !loop_ok || active_blks.is_empty() { continue }
+                }
+
+                // Validate legal boundary terminators (`Br`/`CondBr`/`Switch`) on EVERY edge crossing
+                // `active_blks` boundary and collect `in_edges`, `out_edges`, and `adj_inner_rids`.
+                in_edges.clear()
+                out_edges.clear()
+                adj_inner_rids.clear()
+                for bi_i in 0..active_blks.len() {
+                    let b_id = active_blks[bi_i]
+                    let bu = b_id.to_u64()
                     let bps = preds[bu]
                     for pi in 0..bps.len() {
-                        if loop_mark[bps[pi].to_u64()] != l_stamp {
-                            loop_ok = false
-                            break
+                        let p = bps[pi]
+                        let pu = p.to_u64()
+                        if shell_mark[pu] != s_stamp {
+                            let pb = f.blocks[pu]
+                            if pb.inst_len == 0 { loop_ok = false; break }
+                            let pterm = f.ops[(pb.inst_start + pb.inst_len - 1).to_u64()]
+                            if pterm != Op.Br && pterm != Op.CondBr && pterm != Op.Switch { loop_ok = false; break }
+                            let prid = reg_blk_id[pu]
+                            in_edges.push((p, b_id, prid))
+                            if prid != 0 && !adj_inner_rids.contains(prid) {
+                                adj_inner_rids.push(prid)
+                            }
+                        }
+                    }
+                    if !loop_ok { break }
+                    let sc = succs_cache[bu]
+                    for si in 0..sc.len() {
+                        let s = sc[si]
+                        let su = s.to_u64()
+                        if su < nb && blk_in_rpo[su] && shell_mark[su] != s_stamp {
+                            let bblk = f.blocks[bu]
+                            if bblk.inst_len == 0 { loop_ok = false; break }
+                            let bterm = f.ops[(bblk.inst_start + bblk.inst_len - 1).to_u64()]
+                            if bterm != Op.Br && bterm != Op.CondBr && bterm != Op.Switch { loop_ok = false; break }
+                            let srid = reg_blk_id[su]
+                            out_edges.push((b_id, s, srid))
+                            if srid != 0 && !adj_inner_rids.contains(srid) {
+                                adj_inner_rids.push(srid)
+                            }
                         }
                     }
                     if !loop_ok { break }
                 }
-                let sc = succs_cache[bu]
-                for si in 0..sc.len() {
-                    let s = sc[si]
-                    let su = s.to_u64()
-                    if su < nb && blk_in_rpo[su] && loop_mark[su] != l_stamp {
-                        exit_blks.push(s)
-                        let bblk = f.blocks[bu]
-                        if bblk.inst_len == 0 { loop_ok = false; break }
-                        let bterm = f.ops[(bblk.inst_start + bblk.inst_len - 1).to_u64()]
-                        if bterm != Op.Br && bterm != Op.CondBr && bterm != Op.Switch { loop_ok = false; break }
-                    }
+                if !loop_ok { continue }
+                if !is_pass2 {
+                    is_valid_innermost[hu] = true
                 }
-                if !loop_ok { break }
-            }
-            if !loop_ok { continue }
 
-            // Collect all GPR values live or defined anywhere in L + exact in-loop uses & calls
-            v_stamp += 1
-            in_loop_gprs.clear()
-            for bi_i in 0..loop_blks.len() {
-                let b_id = loop_blks[bi_i]
-                let bu = b_id.to_u64()
-                let row = bu * nwords
-                for w in 0..nwords {
-                    let bits = live_in[row + w] | live_out[row + w]
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros()
-                        let v = (w << 6) + tz
-                        if v < n && val_mark[v] != v_stamp && ty_class(f.tys[v]) == CLASS_GPR && iv_start[v] != INVALID_ID && !fused_skip[v] && !always_remat[v] && !prod_only_er[v] {
-                            val_mark[v] = v_stamp
-                            in_loop_gprs.push(v.to_u32())
-                            in_loop_uses[v] = 0
-                            in_loop_hot_uses[v] = 0
-                            in_loop_hot_call[v] = false
-                            in_loop_hot_contract_call[v] = false
-                            in_loop_cold_call[v] = false
-                            in_loop_cold_contract_call[v] = false
-                            cur_reg[v] = if locs[v].kind == LOC_REG { locs[v].reg } else { 255 }
-                            is_promoted[v] = false
-                            is_evacuated[v] = false
-                        }
-                        bits = bits & (bits - 1)
-                    }
-                }
-                let blk_s = f.blocks[bu]
-                let start = blk_s.inst_start.to_u64()
-                let end = start + blk_s.inst_len.to_u64()
-                let blk_hot = !is_cold_blk[bu] && !ml_cold_blk[bu]
-                for idx in start..end {
-                    if f.tys[idx] != Ty.Void && ty_class(f.tys[idx]) == CLASS_GPR && iv_start[idx] != INVALID_ID && !fused_skip[idx] && !always_remat[idx] && !prod_only_er[idx] {
-                        if val_mark[idx] != v_stamp {
-                            val_mark[idx] = v_stamp
-                            in_loop_gprs.push(idx.to_u32())
-                            in_loop_uses[idx] = 0
-                            in_loop_hot_uses[idx] = 0
-                            in_loop_hot_call[idx] = false
-                            in_loop_hot_contract_call[idx] = false
-                            in_loop_cold_call[idx] = false
-                            in_loop_cold_contract_call[idx] = false
-                            cur_reg[idx] = if locs[idx].kind == LOC_REG { locs[idx].reg } else { 255 }
-                            is_promoted[idx] = false
-                            is_evacuated[idx] = false
+                // Collect all GPR values live or defined anywhere in `active_blks` + exact in-region uses, calls, & TLS
+                v_stamp += 1
+                in_loop_gprs.clear()
+                for bi_i in 0..active_blks.len() {
+                    let b_id = active_blks[bi_i]
+                    let bu = b_id.to_u64()
+                    let row = bu * nwords
+                    for w in 0..nwords {
+                        let bits = live_in[row + w] | live_out[row + w]
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros()
+                            let v = (w << 6) + tz
+                            if v < n && val_mark[v] != v_stamp && ty_class(f.tys[v]) == CLASS_GPR && iv_start[v] != INVALID_ID && !fused_skip[v] && !always_remat[v] && !prod_only_er[v] {
+                                val_mark[v] = v_stamp
+                                in_loop_gprs.push(v.to_u32())
+                                in_loop_uses[v] = 0
+                                in_loop_hot_uses[v] = 0
+                                in_loop_hot_call[v] = false
+                                in_loop_hot_contract_call[v] = false
+                                in_loop_cold_call[v] = false
+                                in_loop_cold_contract_call[v] = false
+                                in_loop_tls[v] = false
+                                cur_reg[v] = if locs[v].kind == LOC_REG { locs[v].reg } else { 255 }
+                                is_promoted[v] = false
+                                is_evacuated[v] = false
+                            }
+                            bits = bits & (bits - 1)
                         }
                     }
-                    let op = f.ops[idx]
-                    if op == Op.Phi {
-                        let pc = f.arg0[idx].to_u64()
-                        let ax = f.aux[idx].to_u64()
-                        for k in 0..pc {
-                            let pb = f.aux_pool[ax + k * 2].to_u64()
-                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
-                            if pb < nb && loop_mark[pb] == l_stamp && ty_class(f.tys[pv]) == CLASS_GPR && iv_start[pv] != INVALID_ID && !always_remat[pv] && !fused_skip[pv] && !prod_only_er[pv] {
-                                if val_mark[pv] != v_stamp {
-                                    val_mark[pv] = v_stamp
-                                    in_loop_gprs.push(pv.to_u32())
-                                    in_loop_uses[pv] = 0
-                                    in_loop_hot_uses[pv] = 0
-                                    in_loop_hot_call[pv] = false
-                                    in_loop_hot_contract_call[pv] = false
-                                    in_loop_cold_call[pv] = false
-                                    in_loop_cold_contract_call[pv] = false
-                                    cur_reg[pv] = if locs[pv].kind == LOC_REG { locs[pv].reg } else { 255 }
-                                    is_promoted[pv] = false
-                                    is_evacuated[pv] = false
-                                }
-                                in_loop_uses[pv] += 1
-                                if !is_cold_blk[pb] && !ml_cold_blk[pb] { in_loop_hot_uses[pv] += 1 }
+                    let blk_s = f.blocks[bu]
+                    let start = blk_s.inst_start.to_u64()
+                    let end = start + blk_s.inst_len.to_u64()
+                    let blk_hot = !is_cold_blk[bu] && !ml_cold_blk[bu]
+                    for idx in start..end {
+                        if f.tys[idx] != Ty.Void && ty_class(f.tys[idx]) == CLASS_GPR && iv_start[idx] != INVALID_ID && !fused_skip[idx] && !always_remat[idx] && !prod_only_er[idx] {
+                            if val_mark[idx] != v_stamp {
+                                val_mark[idx] = v_stamp
+                                in_loop_gprs.push(idx.to_u32())
+                                in_loop_uses[idx] = 0
+                                in_loop_hot_uses[idx] = 0
+                                in_loop_hot_call[idx] = false
+                                in_loop_hot_contract_call[idx] = false
+                                in_loop_cold_call[idx] = false
+                                in_loop_cold_contract_call[idx] = false
+                                in_loop_tls[idx] = false
+                                cur_reg[idx] = if locs[idx].kind == LOC_REG { locs[idx].reg } else { 255 }
+                                is_promoted[idx] = false
+                                is_evacuated[idx] = false
                             }
                         }
-                        continue
-                    }
-                    if fused_skip[idx] || always_remat[idx] || er_producer[idx] != INVALID_ID { continue }
-                    eff_uses.clear()
-                    collect_root_eff_uses(f, idx, fused_skip.view_of(), mut eff_uses)
-                    let ui: u64 = 0
-                    while ui < eff_uses.len() {
-                        let u = eff_uses[ui].to_u64()
-                        if fused_skip[u] {
-                            if f.ops[u] != Op.ExtractResult {
-                                collect_inst_uses(f, u, mut eff_uses)
-                            }
-                        } else {
-                            let ru = if remat_ptr_base[u] != INVALID_ID { remat_ptr_base[u].to_u64() } else { u }
-                            if ty_class(f.tys[ru]) == CLASS_GPR && iv_start[ru] != INVALID_ID && !always_remat[ru] && !prod_only_er[ru] {
-                                if val_mark[ru] != v_stamp {
-                                    val_mark[ru] = v_stamp
-                                    in_loop_gprs.push(ru.to_u32())
-                                    in_loop_uses[ru] = 0
-                                    in_loop_hot_uses[ru] = 0
-                                    in_loop_hot_call[ru] = false
-                                    in_loop_hot_contract_call[ru] = false
-                                    in_loop_cold_call[ru] = false
-                                    in_loop_cold_contract_call[ru] = false
-                                    cur_reg[ru] = if locs[ru].kind == LOC_REG { locs[ru].reg } else { 255 }
-                                    is_promoted[ru] = false
-                                    is_evacuated[ru] = false
-                                }
-                                in_loop_uses[ru] += 1
-                                if blk_hot { in_loop_hot_uses[ru] += 1 }
-                            }
-                        }
-                        ui += 1
-                    }
-                }
-                // Exact in-loop call crossings
-                if blk_has_ret_call[bu] {
-                    for w in 0..nwords { cur_live[w] = live_out[row + w] }
-                    let cidx = end
-                    while cidx > start {
-                        cidx -= 1
-                        let cop = f.ops[cidx]
-                        if cop == Op.Phi { break }
-                        if fused_skip[cidx] || always_remat[cidx] || er_producer[cidx] != INVALID_ID { continue }
-                        if f.tys[cidx] != Ty.Void && !prod_only_er[cidx] {
-                            bitset_clear(mut cur_live, 0, cidx)
-                        }
-                        if has_er_children[cidx] {
-                            let prod_u32 = cidx.to_u32()
-                            for ek in (cidx + 1)..end {
-                                if er_producer[ek] == prod_u32 { bitset_clear(mut cur_live, 0, ek) }
-                            }
-                        }
-                        if !sib_tail_call[cidx] && inst_clobbers_caller_regs_returning(m, f, b_id, cidx, tls_syms) {
-                            let is_cold_c = is_cold_blk[bu] || ml_cold_blk[bu] || is_cold_call_site(m, f, bu, cidx)
-                            let is_cc = call_is_contracted(m, f, cidx)
-                            for w in 0..nwords {
-                                let bits = cur_live[w]
-                                while bits != 0 {
-                                    let tz = bits.trailing_zeros()
-                                    let lv = (w << 6) + tz
-                                    if lv < n && val_mark[lv] == v_stamp {
-                                        if is_cold_c {
-                                            if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
-                                        } else {
-                                            if is_cc { in_loop_hot_contract_call[lv] = true } else { in_loop_hot_call[lv] = true }
-                                        }
+                        let op = f.ops[idx]
+                        if op == Op.Phi {
+                            // Mandatory Detail #1: Phi incoming check uses `shell_mark[pb] == s_stamp`!
+                            let pc = f.arg0[idx].to_u64()
+                            let ax = f.aux[idx].to_u64()
+                            for k in 0..pc {
+                                let pb = f.aux_pool[ax + k * 2].to_u64()
+                                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                                if pb < nb && shell_mark[pb] == s_stamp && ty_class(f.tys[pv]) == CLASS_GPR && iv_start[pv] != INVALID_ID && !always_remat[pv] && !fused_skip[pv] && !prod_only_er[pv] {
+                                    if val_mark[pv] != v_stamp {
+                                        val_mark[pv] = v_stamp
+                                        in_loop_gprs.push(pv.to_u32())
+                                        in_loop_uses[pv] = 0
+                                        in_loop_hot_uses[pv] = 0
+                                        in_loop_hot_call[pv] = false
+                                        in_loop_hot_contract_call[pv] = false
+                                        in_loop_cold_call[pv] = false
+                                        in_loop_cold_contract_call[pv] = false
+                                        in_loop_tls[pv] = false
+                                        cur_reg[pv] = if locs[pv].kind == LOC_REG { locs[pv].reg } else { 255 }
+                                        is_promoted[pv] = false
+                                        is_evacuated[pv] = false
                                     }
-                                    bits = bits & (bits - 1)
+                                    in_loop_uses[pv] += 1
+                                    if !is_cold_blk[pb] && !ml_cold_blk[pb] { in_loop_hot_uses[pv] += 1 }
                                 }
                             }
+                            continue
                         }
+                        if fused_skip[idx] || always_remat[idx] || er_producer[idx] != INVALID_ID { continue }
                         eff_uses.clear()
-                        collect_root_eff_uses(f, cidx, fused_skip.view_of(), mut eff_uses)
+                        collect_root_eff_uses(f, idx, fused_skip.view_of(), mut eff_uses)
                         let ui: u64 = 0
                         while ui < eff_uses.len() {
                             let u = eff_uses[ui].to_u64()
                             if fused_skip[u] {
-                                if f.ops[u] != Op.ExtractResult { collect_inst_uses(f, u, mut eff_uses) }
-                            } else if remat_ptr_base[u] != INVALID_ID {
-                                let rb = remat_ptr_base[u].to_u64()
-                                if !always_remat[rb] { let _ = bitset_set(mut cur_live, 0, rb) }
-                            } else if !always_remat[u] && !prod_only_er[u] {
-                                let _ = bitset_set(mut cur_live, 0, u)
+                                if f.ops[u] != Op.ExtractResult {
+                                    collect_inst_uses(f, u, mut eff_uses)
+                                }
+                            } else {
+                                let ru = if remat_ptr_base[u] != INVALID_ID { remat_ptr_base[u].to_u64() } else { u }
+                                if ty_class(f.tys[ru]) == CLASS_GPR && iv_start[ru] != INVALID_ID && !always_remat[ru] && !prod_only_er[ru] {
+                                    if val_mark[ru] != v_stamp {
+                                        val_mark[ru] = v_stamp
+                                        in_loop_gprs.push(ru.to_u32())
+                                        in_loop_uses[ru] = 0
+                                        in_loop_hot_uses[ru] = 0
+                                        in_loop_hot_call[ru] = false
+                                        in_loop_hot_contract_call[ru] = false
+                                        in_loop_cold_call[ru] = false
+                                        in_loop_cold_contract_call[ru] = false
+                                        in_loop_tls[ru] = false
+                                        cur_reg[ru] = if locs[ru].kind == LOC_REG { locs[ru].reg } else { 255 }
+                                        is_promoted[ru] = false
+                                        is_evacuated[ru] = false
+                                    }
+                                    in_loop_uses[ru] += 1
+                                    if blk_hot { in_loop_hot_uses[ru] += 1 }
+                                }
                             }
                             ui += 1
                         }
                     }
-                }
-            }
-
-            // Gather promotion candidates (LOC_SPILL or expensive LOC_REMAT with remat_cost >= 2)
-            let cands: Vec<(u64, u32)> = []
-            for gi in 0..in_loop_gprs.len() {
-                let v_u32 = in_loop_gprs[gi]
-                let v = v_u32.to_u64()
-                let is_sp = locs[v].kind == LOC_SPILL
-                let is_rm = locs[v].kind == LOC_REMAT && remat_fallback[v] && remat_cost[v] >= 2
-                if !is_sp && !is_rm { continue }
-                if in_loop_hot_uses[v] == 0 { continue }
-                let def_in_l = loop_mark[f.inst_block[v].to_u64()] == l_stamp
-                if !def_in_l && !bitset_has(live_in.view_of(), hu * nwords, v) { continue }
-                let per_iter: u64 = if is_sp {
-                    let hd: u64 = if def_in_l && !is_cold_blk[f.inst_block[v].to_u64()] { 1 } else { 0 }
-                    2 * (in_loop_hot_uses[v].to_u64() + hd)
-                } else {
-                    let rc = remat_cost[v].to_u64()
-                    if def_in_l {
-                        if in_loop_hot_uses[v] > 1 { rc * (in_loop_hot_uses[v].to_u64() - 1) } else { 0 }
-                    } else {
-                        rc * in_loop_hot_uses[v].to_u64()
-                    }
-                }
-                if per_iter > 0 {
-                    cands.push((per_iter, v_u32))
-                }
-            }
-            if cands.is_empty() { continue }
-            cands.sort_by { a, b =>
-                let (sa, va) = a
-                let (sb, vb) = b
-                if sa > sb { .Less } else if sa < sb { .Greater }
-                else if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
-            }
-
-            let cur_ovr_vals: Vec<u32> = []
-            let cur_ovr_locs: Vec<ValLoc> = []
-            let promoted_cnt: u32 = 0
-            let eff_entry_preds: u64 = if n_hot_entry_preds > 0 { n_hot_entry_preds } else { 1 }
-
-            for ci in 0..cands.len() {
-                if promoted_cnt >= 4 { break }
-                let (per_iter, v_u32) = cands[ci]
-                let v = v_u32.to_u64()
-                let is_sp = locs[v].kind == LOC_SPILL
-                let def_in_l = loop_mark[f.inst_block[v].to_u64()] == l_stamp
-                let saved_cost = per_iter * 8
-
-                // Boundary cost for `v` itself
-                let v_entry_cost: u64 = if !def_in_l {
-                    eff_entry_preds * (if is_sp { 2u64 } else { remat_cost[v].to_u64() })
-                } else {
-                    0
-                }
-                let v_exit_cost: u64 = if is_sp {
-                    let live_ex: u64 = 0
-                    for ei in 0..exit_blks.len() {
-                        let ex = exit_blks[ei].to_u64()
-                        if !is_cold_blk[ex] && bitset_has(live_in.view_of(), ex * nwords, v) {
-                            live_ex += 1
-                        }
-                    }
-                    live_ex * 2
-                } else {
-                    0
-                }
-                let v_base_bcost = v_entry_cost + v_exit_cost
-
-                // Build candidate legal GPR order for `v`
-                let cand_r_list: Vec<u8> = []
-                if in_loop_hot_call[v] {
-                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
-                } else if in_loop_hot_contract_call[v] {
-                    // Wave I1: X9..X15 are zero-cost across hot contracted calls (no std calls in L)!
-                    for k in 0..n_gpr_caller {
-                        let r = gpr_caller_order[k]
-                        if r >= 9 && r <= 15 { cand_r_list.push(r) }
-                    }
-                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
-                } else if in_loop_cold_call[v] {
-                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
-                    for k in 0..n_gpr_caller { cand_r_list.push(gpr_split_order[k]) }
-                } else if in_loop_cold_contract_call[v] {
-                    for k in 0..n_gpr_caller {
-                        let r = gpr_caller_order[k]
-                        if r >= 9 && r <= 15 { cand_r_list.push(r) }
-                    }
-                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
-                    for k in 0..n_gpr_caller {
-                        let r = gpr_split_order[k]
-                        if r < 9 { cand_r_list.push(r) }
-                    }
-                } else {
-                    for k in 0..n_gpr_caller { cand_r_list.push(gpr_caller_order[k]) }
-                    for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
-                }
-
-                let best_r: u8 = 255
-                let best_evac: u32 = INVALID_ID
-                let best_bcost: u64 = std.u64.MAX
-
-                for rki in 0..cand_r_list.len() {
-                    let r = cand_r_list[rki]
-                    let cold_split_extra: u64 = if in_loop_cold_call[v] && r <= 15 {
-                        2u64
-                    } else if in_loop_cold_contract_call[v] && r < 9 {
-                        2u64
-                    } else {
-                        0u64
-                    }
-                    let extra_cost: u64 = (if r >= 19 && r <= 28 && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 { 4u64 } else { 0 })
-                        + cold_split_extra
-
-                    // Count conflicting GPR occupants currently assigned `r` inside L
-                    let conf_cnt: u32 = 0
-                    let sole_conf: u32 = INVALID_ID
-                    for gi in 0..in_loop_gprs.len() {
-                        let w_u32 = in_loop_gprs[gi]
-                        let w = w_u32.to_u64()
-                        if w == v || cur_reg[w] != r { continue }
-                        if ivs_overlap_in_blocks(
-                            iv_seg_off[v],
-                            val_seg_cnt[v],
-                            iv_seg_off[w],
-                            val_seg_cnt[w],
-                            loop_blks.view_of(),
-                            blk_start_pos.view_of(),
-                            blk_end_pos.view_of(),
-                            seg_starts.view_of(),
-                            seg_ends.view_of(),
-                        ) {
-                            conf_cnt += 1
-                            sole_conf = w_u32
-                            if conf_cnt > 1 { break }
-                        }
-                    }
-
-                    if conf_cnt == 0 {
-                        // Tier 1: Free register inside L!
-                        let tot_bcost = v_base_bcost + extra_cost
-                        if tot_bcost < best_bcost || (tot_bcost == best_bcost && best_evac != INVALID_ID) {
-                            best_r = r
-                            best_evac = INVALID_ID
-                            best_bcost = tot_bcost
-                        }
-                    } else if conf_cnt == 1 {
-                        // Tier 2: Check if sole conflicting occupant `u` is cold live-through (0 defs, 0 uses in L!)
-                        let u = sole_conf.to_u64()
-                        let u_def_in_l = loop_mark[f.inst_block[u].to_u64()] == l_stamp
-                        if locs[u].kind == LOC_REG && !is_promoted[u] && !is_evacuated[u]
-                            && !u_def_in_l && in_loop_uses[u] == 0
-                            && bitset_has(live_in.view_of(), hu * nwords, u)
-                        {
-                            let u_exits: u64 = 0
-                            for ei in 0..exit_blks.len() {
-                                let ex = exit_blks[ei].to_u64()
-                                if !is_cold_blk[ex] && bitset_has(live_in.view_of(), ex * nwords, u) {
-                                    u_exits += 1
+                    // Exact in-region call & TLS crossings
+                    if blk_has_ret_call[bu] {
+                        for w in 0..nwords { cur_live[w] = live_out[row + w] }
+                        let cidx = end
+                        while cidx > start {
+                            cidx -= 1
+                            let cop = f.ops[cidx]
+                            if cop == Op.Phi { break }
+                            if fused_skip[cidx] || always_remat[cidx] || er_producer[cidx] != INVALID_ID { continue }
+                            if f.tys[cidx] != Ty.Void && !prod_only_er[cidx] {
+                                bitset_clear(mut cur_live, 0, cidx)
+                            }
+                            if has_er_children[cidx] {
+                                let prod_u32 = cidx.to_u32()
+                                for ek in (cidx + 1)..end {
+                                    if er_producer[ek] == prod_u32 { bitset_clear(mut cur_live, 0, ek) }
                                 }
                             }
-                            let u_bcost = eff_entry_preds * 2 + u_exits * 2
-                            let tot_bcost = v_base_bcost + u_bcost + extra_cost
-                            if tot_bcost < best_bcost {
-                                best_r = r
-                                best_evac = sole_conf
-                                best_bcost = tot_bcost
+                            if !sib_tail_call[cidx] && inst_clobbers_caller_regs_returning(m, f, b_id, cidx, tls_syms) {
+                                if inst_is_tls_addr(f, cidx, tls_syms) {
+                                    for w in 0..nwords {
+                                        let bits = cur_live[w]
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros()
+                                            let lv = (w << 6) + tz
+                                            if lv < n && val_mark[lv] == v_stamp {
+                                                in_loop_tls[lv] = true
+                                            }
+                                            bits = bits & (bits - 1)
+                                        }
+                                    }
+                                } else {
+                                    let is_cold_c = is_cold_blk[bu] || ml_cold_blk[bu] || is_cold_call_site(m, f, bu, cidx)
+                                    let is_cc = call_is_contracted(m, f, cidx)
+                                    for w in 0..nwords {
+                                        let bits = cur_live[w]
+                                        while bits != 0 {
+                                            let tz = bits.trailing_zeros()
+                                            let lv = (w << 6) + tz
+                                            if lv < n && val_mark[lv] == v_stamp {
+                                                if is_cold_c {
+                                                    if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
+                                                } else {
+                                                    if is_cc { in_loop_hot_contract_call[lv] = true } else { in_loop_hot_call[lv] = true }
+                                                }
+                                            }
+                                            bits = bits & (bits - 1)
+                                        }
+                                    }
+                                }
+                            }
+                            eff_uses.clear()
+                            collect_root_eff_uses(f, cidx, fused_skip.view_of(), mut eff_uses)
+                            let ui: u64 = 0
+                            while ui < eff_uses.len() {
+                                let u = eff_uses[ui].to_u64()
+                                if fused_skip[u] {
+                                    if f.ops[u] != Op.ExtractResult { collect_inst_uses(f, u, mut eff_uses) }
+                                } else if remat_ptr_base[u] != INVALID_ID {
+                                    let rb = remat_ptr_base[u].to_u64()
+                                    if !always_remat[rb] { let _ = bitset_set(mut cur_live, 0, rb) }
+                                } else if !always_remat[u] && !prod_only_er[u] {
+                                    let _ = bitset_set(mut cur_live, 0, u)
+                                }
+                                ui += 1
                             }
                         }
                     }
                 }
 
-                // Require saved_cost > boundary_cost * 1.25
-                if best_r != 255 && saved_cost * 4 > best_bcost * 5 {
-                    if best_evac != INVALID_ID {
-                        let eu = best_evac.to_u64()
-                        let eid = val_evac_id[eu]
-                        if eid == INVALID_ID {
-                            eid = num_evac_slots.to_u32()
-                            val_evac_id[eu] = eid
-                            num_evac_slots += 1
+                // LOW #7: Include outgoing Phi incoming uses from `active_blks` into successor headers
+                // (especially outer-to-inner header Phis) so values feeding an inner-header Phi
+                // are not misclassified as 0-use live-through and needlessly evacuated!
+                for ei in 0..out_edges.len() {
+                    let (ob, s, srid) = out_edges[ei]
+                    let sb = f.blocks[s.to_u64()]
+                    let s_start = sb.inst_start.to_u64()
+                    let s_end = s_start + sb.inst_len.to_u64()
+                    let edge_hot = srid != 0 && !is_cold_blk[ob.to_u64()] && !ml_cold_blk[ob.to_u64()]
+                    for pidx in s_start..s_end {
+                        if f.ops[pidx] != Op.Phi { break }
+                        let pc = f.arg0[pidx].to_u64()
+                        let ax = f.aux[pidx].to_u64()
+                        for k in 0..pc {
+                            let pb = f.aux_pool[ax + k * 2]
+                            if pb == ob {
+                                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                                if ty_class(f.tys[pv]) == CLASS_GPR && iv_start[pv] != INVALID_ID && !always_remat[pv] && !fused_skip[pv] && !prod_only_er[pv] {
+                                    if val_mark[pv] != v_stamp {
+                                        val_mark[pv] = v_stamp
+                                        in_loop_gprs.push(pv.to_u32())
+                                        in_loop_uses[pv] = 0
+                                        in_loop_hot_uses[pv] = 0
+                                        in_loop_hot_call[pv] = false
+                                        in_loop_hot_contract_call[pv] = false
+                                        in_loop_cold_call[pv] = false
+                                        in_loop_cold_contract_call[pv] = false
+                                        in_loop_tls[pv] = false
+                                        cur_reg[pv] = if locs[pv].kind == LOC_REG { locs[pv].reg } else { 255 }
+                                        is_promoted[pv] = false
+                                        is_evacuated[pv] = false
+                                    }
+                                    in_loop_uses[pv] += 1
+                                    if edge_hot { in_loop_hot_uses[pv] += 1 }
+                                }
+                                break
+                            }
                         }
-                        cur_reg[eu] = 255
-                        is_evacuated[eu] = true
-                        cur_ovr_vals.push(best_evac)
-                        // Negative placeholder patched to real stack offset in Step 8!
-                        cur_ovr_locs.push(loc_spill(-(eid.to_i64() + 1)))
                     }
-                    cur_reg[v] = best_r
-                    is_promoted[v] = true
-                    if best_r >= 19 && best_r <= 28 {
-                        used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << best_r.to_u32())
-                    }
-                    cur_ovr_vals.push(v_u32)
-                    cur_ovr_locs.push(loc_reg(best_r))
-                    promoted_cnt += 1
                 }
-            }
 
-            if promoted_cnt > 0 {
-                let rid = ovr_starts.len().to_u32()
-                ovr_starts.push(ovr_vals.len().to_u32())
-                ovr_lens.push(cur_ovr_vals.len().to_u32())
-                for oi in 0..cur_ovr_vals.len() {
-                    ovr_vals.push(cur_ovr_vals[oi])
-                    ovr_locs.push(cur_ovr_locs[oi])
+                // Gather promotion candidates (LOC_SPILL or expensive LOC_REMAT with remat_cost >= 2)
+                let cands: Vec<(u64, u32)> = []
+                for gi in 0..in_loop_gprs.len() {
+                    let v_u32 = in_loop_gprs[gi]
+                    let v = v_u32.to_u64()
+                    let is_sp = locs[v].kind == LOC_SPILL
+                    let is_rm = locs[v].kind == LOC_REMAT && remat_fallback[v] && remat_cost[v] >= 2
+                    if !is_sp && !is_rm { continue }
+                    if in_loop_hot_uses[v] == 0 { continue }
+                    // Mandatory Detail #2: `def_in_l` uses `shell_mark`; allow `!def_in_l` live-in at `h`
+                    // OR at any `shell_b` receiving an edge from an inner region `rid_inner`!
+                    let def_in_l = shell_mark[f.inst_block[v].to_u64()] == s_stamp
+                    if !def_in_l {
+                        let live_at_entry = bitset_has(live_in.view_of(), hu * nwords, v)
+                        if !live_at_entry {
+                            for ei in 0..in_edges.len() {
+                                let (_, eb, prid) = in_edges[ei]
+                                if prid != 0 && bitset_has(live_in.view_of(), eb.to_u64() * nwords, v) {
+                                    live_at_entry = true
+                                    break
+                                }
+                            }
+                        }
+                        if !live_at_entry { continue }
+                    }
+                    let per_iter: u64 = if is_sp {
+                        let hd: u64 = if def_in_l && !is_cold_blk[f.inst_block[v].to_u64()] { 1 } else { 0 }
+                        2 * (in_loop_hot_uses[v].to_u64() + hd)
+                    } else {
+                        let rc = remat_cost[v].to_u64()
+                        if def_in_l {
+                            if in_loop_hot_uses[v] > 1 { rc * (in_loop_hot_uses[v].to_u64() - 1) } else { 0 }
+                        } else {
+                            rc * in_loop_hot_uses[v].to_u64()
+                        }
+                    }
+                    if per_iter > 0 {
+                        cands.push((per_iter, v_u32))
+                    }
                 }
-                for bi_i in 0..loop_blks.len() {
-                    reg_blk_id[loop_blks[bi_i].to_u64()] = rid
+                if cands.is_empty() { continue }
+                cands.sort_by { a, b =>
+                    let (sa, va) = a
+                    let (sb, vb) = b
+                    if sa > sb { .Less } else if sa < sb { .Greater }
+                    else if va < vb { .Less } else if va > vb { .Greater } else { .Equal }
+                }
+
+                let cur_ovr_vals: Vec<u32> = []
+                let cur_ovr_locs: Vec<ValLoc> = []
+                let promoted_cnt: u32 = 0
+
+                for ci in 0..cands.len() {
+                    if promoted_cnt >= 8 { break }
+                    let (per_iter, v_u32) = cands[ci]
+                    let v = v_u32.to_u64()
+                    let is_sp = locs[v].kind == LOC_SPILL
+                    let def_in_l = shell_mark[f.inst_block[v].to_u64()] == s_stamp
+                    let saved_cost = per_iter * 8
+                    let v_tls = in_loop_tls[v]
+
+                    // Build candidate legal GPR order for `v` (suppressing X0 when `in_loop_tls[v]`)
+                    let cand_r_list: Vec<u8> = []
+                    if in_loop_hot_call[v] {
+                        for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                    } else if in_loop_hot_contract_call[v] {
+                        for k in 0..n_gpr_caller {
+                            let r = gpr_caller_order[k]
+                            if r >= 9 && r <= 15 { cand_r_list.push(r) }
+                        }
+                        for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                    } else if in_loop_cold_call[v] {
+                        for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                        for k in 0..n_gpr_caller {
+                            let r = gpr_split_order[k]
+                            if !(v_tls && r == 0) { cand_r_list.push(r) }
+                        }
+                    } else if in_loop_cold_contract_call[v] {
+                        for k in 0..n_gpr_caller {
+                            let r = gpr_caller_order[k]
+                            if r >= 9 && r <= 15 { cand_r_list.push(r) }
+                        }
+                        for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                        for k in 0..n_gpr_caller {
+                            let r = gpr_split_order[k]
+                            if r < 9 && !(v_tls && r == 0) { cand_r_list.push(r) }
+                        }
+                    } else {
+                        for k in 0..n_gpr_caller {
+                            let r = gpr_caller_order[k]
+                            if !(v_tls && r == 0) { cand_r_list.push(r) }
+                        }
+                        for k in 0..n_gpr_callee { cand_r_list.push(gpr_callee_order[k]) }
+                    }
+
+                    // Mandatory Detail #4: Inner-region register affinity!
+                    // If `v` was already promoted to `r_in` in an adjacent `rid_inner`, try `r_in` FIRST
+                    // so `rid_outer <-> rid_inner` emits 0 transition moves!
+                    if !adj_inner_rids.is_empty() {
+                        for ai in 0..adj_inner_rids.len() {
+                            let iloc = loc_in_region_id(
+                                adj_inner_rids[ai],
+                                v_u32,
+                                locs.view_of(),
+                                ovr_starts.view_of(),
+                                ovr_lens.view_of(),
+                                ovr_vals.view_of(),
+                                ovr_locs.view_of(),
+                            )
+                            if iloc.kind == LOC_REG {
+                                let r_in = iloc.reg
+                                let pos: u64 = cand_r_list.len()
+                                for rki in 0..cand_r_list.len() {
+                                    if cand_r_list[rki] == r_in {
+                                        pos = rki
+                                        break
+                                    }
+                                }
+                                if pos < cand_r_list.len() && pos > 0 {
+                                    let shift = pos
+                                    while shift > 0 {
+                                        cand_r_list[shift] = cand_r_list[shift - 1]
+                                        shift -= 1
+                                    }
+                                    cand_r_list[0] = r_in
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    // Mandatory Detail #3: Precompute `base_v_bcost` and per-register exact-match savings
+                    // ONCE per candidate `v` (O(in_edges + out_edges) instead of per-reg!) with weight 1
+                    // for `0 <-> rid_outer`, weight 8 for `rid_outer <-> rid_inner` when locations differ,
+                    // and 0 when `loc_in_outer(v) == loc_in_inner(v)`!
+                    let base_v_bcost: u64 = 0
+                    let outer_in_cost: u64 = 0
+                    let reg_match_save: [u64; 32] = [0; 32]
+                    let has_inner_adj = !adj_inner_rids.is_empty()
+                    for ei in 0..in_edges.len() {
+                        let (p, eb, prid) = in_edges[ei]
+                        if bitset_has(live_in.view_of(), eb.to_u64() * nwords, v) {
+                            let sloc = if prid == 0 {
+                                locs[v]
+                            } else {
+                                loc_in_region_id(
+                                    prid,
+                                    v_u32,
+                                    locs.view_of(),
+                                    ovr_starts.view_of(),
+                                    ovr_lens.view_of(),
+                                    ovr_vals.view_of(),
+                                    ovr_locs.view_of(),
+                                )
+                            }
+                            let unit: u64 = if sloc.kind == LOC_REG {
+                                1u64
+                            } else if sloc.kind == LOC_SPILL {
+                                2u64
+                            } else {
+                                remat_cost[v].to_u64()
+                            }
+                            let ew: u64 = if prid == 0 {
+                                if is_cold_blk[p.to_u64()] { 0u64 } else { 1u64 }
+                            } else {
+                                if is_cold_blk[p.to_u64()] || is_cold_blk[eb.to_u64()] { 1u64 } else { 8u64 }
+                            }
+                            let ec = ew * unit
+                            base_v_bcost += ec
+                            if prid == 0 { outer_in_cost += ec }
+                            if sloc.kind == LOC_REG && sloc.reg < 32 {
+                                reg_match_save[sloc.reg.to_u64()] += ec
+                            }
+                        }
+                    }
+                    if !def_in_l && outer_in_cost == 0 && bitset_has(live_in.view_of(), hu * nwords, v) {
+                        base_v_bcost += if is_sp { 2u64 } else { remat_cost[v].to_u64() }
+                    }
+                    for ei in 0..out_edges.len() {
+                        let (ob, s, srid) = out_edges[ei]
+                        if bitset_has(live_in.view_of(), s.to_u64() * nwords, v) {
+                            let dloc = if srid == 0 {
+                                locs[v]
+                            } else {
+                                loc_in_region_id(
+                                    srid,
+                                    v_u32,
+                                    locs.view_of(),
+                                    ovr_starts.view_of(),
+                                    ovr_lens.view_of(),
+                                    ovr_vals.view_of(),
+                                    ovr_locs.view_of(),
+                                )
+                            }
+                            if dloc.kind != LOC_REMAT {
+                                let unit: u64 = if dloc.kind == LOC_REG { 1u64 } else { 2u64 }
+                                let ew: u64 = if srid == 0 {
+                                    if is_cold_blk[s.to_u64()] { 0u64 } else { 1u64 }
+                                } else {
+                                    if is_cold_blk[ob.to_u64()] || is_cold_blk[s.to_u64()] { 1u64 } else { 8u64 }
+                                }
+                                let ec = ew * unit
+                                base_v_bcost += ec
+                                if dloc.kind == LOC_REG && dloc.reg < 32 {
+                                    reg_match_save[dloc.reg.to_u64()] += ec
+                                }
+                            }
+                        }
+                    }
+
+                    let best_r: u8 = 255
+                    let best_evac: u32 = INVALID_ID
+                    let best_bcost: u64 = std.u64.MAX
+
+                    for rki in 0..cand_r_list.len() {
+                        let r = cand_r_list[rki]
+                        let cold_split_extra: u64 = if in_loop_cold_call[v] && r <= 15 {
+                            2u64
+                        } else if in_loop_cold_contract_call[v] && r < 9 {
+                            2u64
+                        } else {
+                            0u64
+                        }
+                        let extra_cost: u64 = (if r >= 19 && r <= 28 && (used_callee_gpr_mask & (1u32 << r.to_u32())) == 0 { 4u64 } else { 0 })
+                            + cold_split_extra
+                        let v_bcost: u64 = if has_inner_adj && r < 32 {
+                            base_v_bcost - reg_match_save[r.to_u64()]
+                        } else {
+                            base_v_bcost
+                        }
+
+                        // Count conflicting GPR occupants currently assigned `r` strictly inside `active_blks`
+                        let conf_cnt: u32 = 0
+                        let sole_conf: u32 = INVALID_ID
+                        for gi in 0..in_loop_gprs.len() {
+                            let w_u32 = in_loop_gprs[gi]
+                            let w = w_u32.to_u64()
+                            if w == v || cur_reg[w] != r { continue }
+                            if ivs_overlap_in_blocks(
+                                iv_seg_off[v],
+                                val_seg_cnt[v],
+                                iv_seg_off[w],
+                                val_seg_cnt[w],
+                                active_blks.view_of(),
+                                blk_start_pos.view_of(),
+                                blk_end_pos.view_of(),
+                                seg_starts.view_of(),
+                                seg_ends.view_of(),
+                            ) {
+                                conf_cnt += 1
+                                sole_conf = w_u32
+                                if conf_cnt > 1 { break }
+                            }
+                        }
+
+                        if conf_cnt == 0 {
+                            // Tier 1: Free register inside `active_blks`!
+                            let tot_bcost = v_bcost + extra_cost
+                            if tot_bcost < best_bcost || (tot_bcost == best_bcost && best_evac != INVALID_ID) {
+                                best_r = r
+                                best_evac = INVALID_ID
+                                best_bcost = tot_bcost
+                            }
+                        } else if conf_cnt == 1 {
+                            // Tier 2: Check if sole conflicting occupant `u` is cold live-through
+                            // (0 defs, 0 uses strictly inside `active_blks`!)
+                            let u = sole_conf.to_u64()
+                            let u_def_in_l = shell_mark[f.inst_block[u].to_u64()] == s_stamp
+                            if locs[u].kind == LOC_REG && !is_promoted[u] && !is_evacuated[u]
+                                && !u_def_in_l && in_loop_uses[u] == 0
+                            {
+                                let u_live_entry = bitset_has(live_in.view_of(), hu * nwords, u)
+                                if !u_live_entry {
+                                    for ei in 0..in_edges.len() {
+                                        let (_, eb, prid) = in_edges[ei]
+                                        if prid != 0 && bitset_has(live_in.view_of(), eb.to_u64() * nwords, u) {
+                                            u_live_entry = true
+                                            break
+                                        }
+                                    }
+                                }
+                                if u_live_entry {
+                                    let u_bcost: u64 = 0
+                                    let u_outer_in: u64 = 0
+                                    for ei in 0..in_edges.len() {
+                                        let (p, eb, prid) = in_edges[ei]
+                                        if bitset_has(live_in.view_of(), eb.to_u64() * nwords, u) {
+                                            let sloc = loc_in_region_id(
+                                                prid,
+                                                sole_conf,
+                                                locs.view_of(),
+                                                ovr_starts.view_of(),
+                                                ovr_lens.view_of(),
+                                                ovr_vals.view_of(),
+                                                ovr_locs.view_of(),
+                                            )
+                                            // 0 cost if `u` is ALSO evacuated to its shared evac slot in `prid`!
+                                            if sloc.kind != LOC_SPILL {
+                                                let ew: u64 = if prid == 0 {
+                                                    if is_cold_blk[p.to_u64()] { 0u64 } else { 1u64 }
+                                                } else {
+                                                    if is_cold_blk[p.to_u64()] || is_cold_blk[eb.to_u64()] { 1u64 } else { 8u64 }
+                                                }
+                                                let ec = ew * 2
+                                                u_bcost += ec
+                                                if prid == 0 { u_outer_in += ec }
+                                            }
+                                        }
+                                    }
+                                    if bitset_has(live_in.view_of(), hu * nwords, u) && u_outer_in == 0 {
+                                        u_bcost += 2
+                                    }
+                                    for ei in 0..out_edges.len() {
+                                        let (ob, s, srid) = out_edges[ei]
+                                        if bitset_has(live_in.view_of(), s.to_u64() * nwords, u) {
+                                            let dloc = loc_in_region_id(
+                                                srid,
+                                                sole_conf,
+                                                locs.view_of(),
+                                                ovr_starts.view_of(),
+                                                ovr_lens.view_of(),
+                                                ovr_vals.view_of(),
+                                                ovr_locs.view_of(),
+                                            )
+                                            if dloc.kind != LOC_SPILL {
+                                                let ew: u64 = if srid == 0 {
+                                                    if is_cold_blk[s.to_u64()] { 0u64 } else { 1u64 }
+                                                } else {
+                                                    if is_cold_blk[ob.to_u64()] || is_cold_blk[s.to_u64()] { 1u64 } else { 8u64 }
+                                                }
+                                                u_bcost += ew * 2
+                                            }
+                                        }
+                                    }
+                                    let tot_bcost = v_bcost + u_bcost + extra_cost
+                                    if tot_bcost < best_bcost {
+                                        best_r = r
+                                        best_evac = sole_conf
+                                        best_bcost = tot_bcost
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Require saved_cost > boundary_cost * 1.25
+                    if best_r != 255 && saved_cost * 4 > best_bcost * 5 {
+                        if best_evac != INVALID_ID {
+                            let eu = best_evac.to_u64()
+                            let eid = val_evac_id[eu]
+                            if eid == INVALID_ID {
+                                eid = num_evac_slots.to_u32()
+                                val_evac_id[eu] = eid
+                                num_evac_slots += 1
+                            }
+                            cur_reg[eu] = 255
+                            is_evacuated[eu] = true
+                            cur_ovr_vals.push(best_evac)
+                            // Negative placeholder patched to real stack offset in Step 8!
+                            cur_ovr_locs.push(loc_spill(-(eid.to_i64() + 1)))
+                        }
+                        cur_reg[v] = best_r
+                        is_promoted[v] = true
+                        if best_r >= 19 && best_r <= 28 {
+                            used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << best_r.to_u32())
+                        }
+                        cur_ovr_vals.push(v_u32)
+                        cur_ovr_locs.push(loc_reg(best_r))
+                        promoted_cnt += 1
+                    }
+                }
+
+                if promoted_cnt > 0 {
+                    let rid = ovr_starts.len().to_u32()
+                    ovr_starts.push(ovr_vals.len().to_u32())
+                    ovr_lens.push(cur_ovr_vals.len().to_u32())
+                    for oi in 0..cur_ovr_vals.len() {
+                        ovr_vals.push(cur_ovr_vals[oi])
+                        ovr_locs.push(cur_ovr_locs[oi])
+                    }
+                    // Assign `reg_blk_id` ONLY for `active_blks` (inner regions keep their own `rid_inner`!)
+                    for bi_i in 0..active_blks.len() {
+                        reg_blk_id[active_blks[bi_i].to_u64()] = rid
+                    }
                 }
             }
         }
@@ -5524,12 +6036,16 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     }
 
     // 7b. Exact per-call-site live caller-saved register bitmasks (checking BOTH global locs AND
-    // H3c regional overrides, so any caller-saved value live across a cold call is saved/restored!).
+    // H3c regional overrides, so any caller-saved value live across a cold call — or X0 live across
+    // Darwin `_tlv_get_addr` — is saved/restored!).
     let any_caller_call_save = for v in 0..n {
-        if val_crosses_call[v] && locs[v].kind == LOC_REG {
+        if locs[v].kind == LOC_REG {
             let r = locs[v].reg
             let cls = ty_class(f.tys[v])
-            if (cls == CLASS_GPR && r <= 15) || (cls == CLASS_FPR && (r < 8 || r >= 16)) {
+            if val_crosses_call[v] && ((cls == CLASS_GPR && r <= 15) || (cls == CLASS_FPR && (r < 8 || r >= 16))) {
+                break true
+            }
+            if val_crosses_tls[v] && cls == CLASS_GPR && r == 0 {
                 break true
             }
         }
@@ -5540,9 +6056,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         for ok in 0..region_ovr_val.len() {
             let v = region_ovr_val[ok].to_u64()
             let oloc = region_ovr_loc[ok]
-            if val_crosses_call[v] && oloc.kind == LOC_REG && ty_class(f.tys[v]) == CLASS_GPR && oloc.reg <= 15 {
-                any_caller_call_save = true
-                break
+            if oloc.kind == LOC_REG && ty_class(f.tys[v]) == CLASS_GPR {
+                if (val_crosses_call[v] && oloc.reg <= 15) || (val_crosses_tls[v] && oloc.reg == 0) {
+                    any_caller_call_save = true
+                    break
+                }
             }
         }
     }
@@ -5583,7 +6101,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                 }
                 if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
-                    let is_cc = call_is_contracted(m, f, idx)
+                    let is_tls = inst_is_tls_addr(f, idx, tls_syms)
+                    let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
                     let gmask: u32 = 0
                     let fmask: u32 = 0
                     let vmask: u32 = 0
@@ -5609,7 +6128,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     let r = vloc.reg
                                     let ty = f.tys[v]
                                     let cls = ty_class(ty)
-                                    if cls == CLASS_GPR && r <= 15 {
+                                    if is_tls {
+                                        if cls == CLASS_GPR && r == 0 {
+                                            gmask = gmask | 1u32
+                                        }
+                                    } else if cls == CLASS_GPR && r <= 15 {
                                         if !(is_cc && r >= 9 && r <= 15) {
                                             gmask = gmask | (1u32 << r.to_u32())
                                         }
@@ -7174,9 +7697,12 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             }
 
             // Check #4: Returning clobbering call must save every live clobbered register
-            // (exact per-callsite clobber mask: excludes X9..X15 & Q16..Q27 for Wave I1 contracted calls!).
-            if !alloc.sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi_u32, idx, tls_syms) {
-                let is_cc = call_is_contracted(m, f, idx)
+            // (exact per-callsite clobber mask: excludes X9..X15 & Q16..Q27 for Wave I1 contracted calls,
+            // and checks ONLY X0 for Darwin `_tlv_get_addr` which preserves X1..X15 and Q0..Q31!).
+            // Run unconditionally on `inst_is_tls_addr` as well so TLS X0 checks are never skipped.
+            let is_tls = inst_is_tls_addr(f, idx, tls_syms)
+            if !alloc.sib_tail_call[idx] && (is_tls || inst_clobbers_caller_regs_returning(m, f, bi_u32, idx, tls_syms)) {
+                let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
                 let gmask: u32 = 0
                 let fmask: u32 = 0
                 let vmask: u32 = 0
@@ -7186,25 +7712,32 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     fmask = alloc.call_save_fpr_mask[ci]
                     vmask = alloc.call_save_v128_mask[ci]
                 }
-                for r in 0u64..16 {
-                    if is_cc && r >= 9 && r <= 15 { continue }
-                    let lv = gpr_owner[r]
-                    if lv != INVALID_ID && (gmask & (1u32 << r.to_u32())) == 0 {
-                        return .Err("bb${bi_u32} call %v${idx}: live caller GPR x${r} (%v${lv}) missing from call_save_gpr_mask")
+                if is_tls {
+                    let lv = gpr_owner[0]
+                    if lv != INVALID_ID && (gmask & 1u32) == 0 {
+                        return .Err("bb${bi_u32} tls %v${idx}: live GPR x0 (%v${lv}) missing from call_save_gpr_mask")
                     }
-                }
-                for r in 0u64..32 {
-                    let lv = fpr_owner[r]
-                    if lv == INVALID_ID { continue }
-                    if is_cc && r >= 16 && r <= 27 { continue }
-                    let rbit = 1u32 << r.to_u32()
-                    if f.tys[lv.to_u64()] == Ty.V128 {
-                        if (vmask & rbit) == 0 {
-                            return .Err("bb${bi_u32} call %v${idx}: live V128 q${r} (%v${lv}) missing from call_save_v128_mask")
+                } else {
+                    for r in 0u64..16 {
+                        if is_cc && r >= 9 && r <= 15 { continue }
+                        let lv = gpr_owner[r]
+                        if lv != INVALID_ID && (gmask & (1u32 << r.to_u32())) == 0 {
+                            return .Err("bb${bi_u32} call %v${idx}: live caller GPR x${r} (%v${lv}) missing from call_save_gpr_mask")
                         }
-                    } else if r < 8 || r >= 16 {
-                        if (fmask & rbit) == 0 {
-                            return .Err("bb${bi_u32} call %v${idx}: live caller FPR d${r} (%v${lv}) missing from call_save_fpr_mask")
+                    }
+                    for r in 0u64..32 {
+                        let lv = fpr_owner[r]
+                        if lv == INVALID_ID { continue }
+                        if is_cc && r >= 16 && r <= 27 { continue }
+                        let rbit = 1u32 << r.to_u32()
+                        if f.tys[lv.to_u64()] == Ty.V128 {
+                            if (vmask & rbit) == 0 {
+                                return .Err("bb${bi_u32} call %v${idx}: live V128 q${r} (%v${lv}) missing from call_save_v128_mask")
+                            }
+                        } else if r < 8 || r >= 16 {
+                            if (fmask & rbit) == 0 {
+                                return .Err("bb${bi_u32} call %v${idx}: live caller FPR d${r} (%v${lv}) missing from call_save_fpr_mask")
+                            }
                         }
                     }
                 }
@@ -8046,19 +8579,22 @@ priv fn emit_sym_addr(mut ec: EmitCtx, rd: u8, sym_name: str, local_syms: Set<st
 }
 
 /// Emit macOS ARM64 TLV resolution:
-/// `ADRP X0, sym@TLVPPAGE; LDR X0, [X0, sym@TLVPPAGEOFF]; LDR X8, [X0]; BLR X8` -> moves `X0` to `rd`.
+/// `ADRP X0, sym@TLVPPAGE; LDR X0, [X0, sym@TLVPPAGEOFF]; LDR X16, [X0]; BLR X16` -> moves `X0` to `rd`.
+/// Uses `SCRATCH0` (`X16`) so `X1..X15` (all preserved by Darwin `_tlv_get_addr`) remain untouched!
 priv fn emit_tls_addr_into(mut ec: EmitCtx, rd: u8, sym_name: str) {
+    sc_clear(mut ec)
     let off0 = codebuf_len(ec.cb).to_u32()
     emit_adrp(mut ec.cb, X0)
     let off1 = codebuf_len(ec.cb).to_u32()
     emit_ldr(mut ec.cb, true, X0, X0, 0)
     ec.relocs.push(PendingReloc { offset: off0, sym_name: sym_name.clone(), kind: .TlvpLoadPage21, addend: 0 })
     ec.relocs.push(PendingReloc { offset: off1, sym_name: sym_name.clone(), kind: .TlvpLoadPageOff12, addend: 0 })
-    emit_ldr(mut ec.cb, true, X8, X0, 0)
-    emit_blr(mut ec.cb, X8)
+    emit_ldr(mut ec.cb, true, SCRATCH0, X0, 0)
+    emit_blr(mut ec.cb, SCRATCH0)
     if rd != X0 {
         emit_mov_reg(mut ec.cb, true, rd, X0)
     }
+    sc_clear(mut ec)
 }
 
 /// True iff 128-bit constant `(w0, w1)` can be materialized in 1 single NEON `MOVI` instruction.
@@ -10039,6 +10575,7 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                     emit_tls_addr_into(mut ec, rd, sname)
                     commit_gpr(mut ec, alloc, id, rd)
                     emit_call_restore_after(mut ec.cb, alloc, idx)
+                    sc_clear(mut ec)
                 } else {
                     let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
                     if rd != ra { emit_mov_reg(mut ec.cb, true, rd, ra) }
@@ -10841,7 +11378,10 @@ priv fn emit_block(
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 emit_sym_addr(mut ec, rd, sname, local_syms, tls_syms)
                 commit_gpr(mut ec, alloc, id, rd)
-                if is_tls { emit_call_restore_after(mut ec.cb, alloc, idx) }
+                if is_tls {
+                    emit_call_restore_after(mut ec.cb, alloc, idx)
+                    sc_clear(mut ec)
+                }
             }
             Op.TlsAddr => {
                 let sname = f.sym_names[a0.to_u64()]
@@ -10850,6 +11390,7 @@ priv fn emit_block(
                 emit_tls_addr_into(mut ec, rd, sname)
                 commit_gpr(mut ec, alloc, id, rd)
                 emit_call_restore_after(mut ec.cb, alloc, idx)
+                sc_clear(mut ec)
             }
             Op.PtrAdd => {
                 let lk = alloc.locs[idx].kind
@@ -13689,11 +14230,28 @@ pub fn verify_cc_contract_machine_code_with_ranges(
         return .Ok(())
     }
 
-    // Index relocations by byte offset for O(1) lookup at `BL` / `B`.
+    // Index relocations by byte offset for O(1) lookup at `BL` / `B` and Darwin TLV sequences.
+    // Reject duplicate relocations at the same byte offset!
+    let seen_reloc_off: Set<u32> = Set.new()
     let reloc_by_off: Map<u32, str> = Map.new()
+    let tlvp_page21_by_off: Map<u32, str> = Map.new()
+    let tlvp_pageoff12_by_off: Map<u32, str> = Map.new()
     for ri in 0..relocs.len() {
-        if relocs[ri].kind == .Branch26 {
-            reloc_by_off.insert(relocs[ri].offset, relocs[ri].sym_name.clone())
+        let roff = relocs[ri].offset
+        if !seen_reloc_off.insert(roff) {
+            return .Err("verify_cc_contract @${f.name}: duplicate reloc at +0x${roff}")
+        }
+        let rk = relocs[ri].kind
+        if rk == .Branch26 {
+            reloc_by_off.insert(roff, relocs[ri].sym_name.clone())
+        } else if rk == .TlvpLoadPage21 {
+            if relocs[ri].addend == 0 {
+                tlvp_page21_by_off.insert(roff, relocs[ri].sym_name.clone())
+            }
+        } else if rk == .TlvpLoadPageOff12 {
+            if relocs[ri].addend == 0 {
+                tlvp_pageoff12_by_off.insert(roff, relocs[ri].sym_name.clone())
+            }
         }
     }
     // Index sigs by name for O(1) `is_noreturn` / `cc_contract` lookup.
@@ -13752,6 +14310,7 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     let has_ret_std_call = false
     let exit_sites: Vec<u64> = [] // instruction indices of every RET and contracted tail-call B
     let internal_branches: Vec<(u64, u64)> = [] // (src_insn_idx, tgt_insn_idx)
+    let tlv_interior_insns: Vec<u64> = [] // interior insn indices of recognized Darwin TLV sequences
 
     // Determine whether IR contains any self-loop block (the only legitimate source of a 1-insn `B #0`).
     let has_self_loop_blk = for bi in 0..f.blocks.len() {
@@ -13828,7 +14387,37 @@ pub fn verify_cc_contract_machine_code_with_ranges(
                 if f.cc_contract == CC_LEAF_NARROW {
                     return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal returning BLR")
                 }
-                has_ret_std_call = true
+                // Recognize exact 4-insn Darwin `_tlv_get_addr` sequence (preserves X1..X15 & Q0..Q31):
+                // `ADRP X0, sym@TLVPPAGE; LDR X0, [X0, sym@TLVPPAGEOFF]; LDR X16, [X0]; BLR X16`
+                let exp_blr_x16: u32 = 0xD63F_0000 | (SCRATCH0.to_u32() << 5)
+                let exp_ldr_x16_x0: u32 = 0xF940_0000 | SCRATCH0.to_u32()
+                let is_darwin_tlv = false
+                if insn == exp_blr_x16 && ii >= 3 {
+                    let o0 = (ii - 3) * 4
+                    let o1 = (ii - 2) * 4
+                    let o2 = (ii - 1) * 4
+                    if !cc_in_ranges(o0, data_ranges) && !cc_in_ranges(o1, data_ranges) && !cc_in_ranges(o2, data_ranges) {
+                        let w0 = cc_read_u32_le(code, o0)
+                        let w1 = cc_read_u32_le(code, o1)
+                        let w2 = cc_read_u32_le(code, o2)
+                        let is_adrp_x0 = w0 == 0x9000_0000
+                        let is_ldr_x0_x0 = w1 == 0xF940_0000
+                        if is_adrp_x0 && is_ldr_x0_x0 && w2 == exp_ldr_x16_x0 {
+                            if tlvp_page21_by_off.lookup(o0.to_u32()) is .Some(s0)
+                                && tlvp_pageoff12_by_off.lookup(o1.to_u32()) is .Some(s1)
+                                && s0 == s1 && !s0.is_empty()
+                            {
+                                is_darwin_tlv = true
+                                tlv_interior_insns.push(ii - 2)
+                                tlv_interior_insns.push(ii - 1)
+                                tlv_interior_insns.push(ii)
+                            }
+                        }
+                    }
+                }
+                if !is_darwin_tlv {
+                    has_ret_std_call = true
+                }
             }
         } else if kind == 4 {
             // B imm26 — check whether internal branch or external tail call!
@@ -13921,6 +14510,12 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     for bi in 0..internal_branches.len() {
         let (_src_ii, tgt_ii) = internal_branches[bi]
         is_branch_target[tgt_ii] = true
+    }
+    for ti in 0..tlv_interior_insns.len() {
+        let tii = tlv_interior_insns[ti]
+        if is_branch_target[tii] {
+            return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${tii * 4}: internal branch targets interior of Darwin TLV sequence")
+        }
     }
 
     // 4. Verify EVERY exit (`RET` or contracted tail-call `B`):

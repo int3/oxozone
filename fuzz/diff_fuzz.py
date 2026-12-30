@@ -1140,6 +1140,10 @@ declare {{ i8, i1 }} @llvm.usub.with.overflow.i8(i8, i8)
 declare {{ i8, i1 }} @llvm.ssub.with.overflow.i8(i8, i8)
 declare {{ i8, i1 }} @llvm.umul.with.overflow.i8(i8, i8)
 declare {{ i8, i1 }} @llvm.smul.with.overflow.i8(i8, i8)
+declare ptr @llvm.threadlocal.address.p0(ptr)
+
+@fuzz_tls_a = thread_local global i64 17, align 8
+@fuzz_tls_b = thread_local global i64 31, align 8
 
 @.fmt = private unnamed_addr constant [{ir_fmt_len} x i8] {ir_fmt_lit}, align 1
 @.pfmt = private unnamed_addr constant [{ir_pfmt_len} x i8] {ir_pfmt_lit}, align 1
@@ -2049,6 +2053,158 @@ entry:
   ret i64 %t4
 }}
 
+; Wave J3-1: Randomized depth-2/3 nested loop with inner side exit straight to region 0,
+; high live-value count (12 competing GPRs + live V128), outer<->inner register swap Phis,
+; and Darwin TLS (`Op.GlobalAddr` + `Op.TlsAddr`) inside the loop!
+define internal i64 @test_wave_j3_nested_region_tls(i64 %seed) noinline {{
+entry:
+  %arr = alloca [12 x i64], align 16
+  %init_b = xor i64 %seed, {rng.randint(1000, 99999)}
+  store i64 %seed, ptr @fuzz_tls_a, align 8
+  store i64 %init_b, ptr @fuzz_tls_b, align 8
+  %k0 = add i64 %seed, {rng.randint(1, 97)}
+  %k1 = xor i64 %k0, {rng.randint(101, 997)}
+  %k2 = add i64 %k1, {rng.randint(3, 89)}
+  %k3 = xor i64 %k2, {rng.randint(103, 991)}
+  %k4 = add i64 %k3, {rng.randint(5, 83)}
+  %k5 = xor i64 %k4, {rng.randint(107, 983)}
+  %k6 = add i64 %k5, {rng.randint(7, 79)}
+  %k7 = xor i64 %k6, {rng.randint(109, 977)}
+  %k8 = add i64 %k7, {rng.randint(11, 73)}
+  %k9 = xor i64 %k8, {rng.randint(113, 971)}
+  %k10 = add i64 %k9, {rng.randint(13, 71)}
+  %k11 = xor i64 %k10, {rng.randint(127, 967)}
+  %ap0 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 0
+  store volatile i64 %k0, ptr %ap0, align 8
+  %ap1 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 1
+  store volatile i64 %k1, ptr %ap1, align 8
+  %ap2 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 2
+  store volatile i64 %k2, ptr %ap2, align 8
+  %ap3 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 3
+  store volatile i64 %k3, ptr %ap3, align 8
+  %ap4 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 4
+  store volatile i64 %k4, ptr %ap4, align 8
+  %ap5 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 5
+  store volatile i64 %k5, ptr %ap5, align 8
+  %ap6 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 6
+  store volatile i64 %k6, ptr %ap6, align 8
+  %ap7 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 7
+  store volatile i64 %k7, ptr %ap7, align 8
+  %ap8 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 8
+  store volatile i64 %k8, ptr %ap8, align 8
+  %ap9 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 9
+  store volatile i64 %k9, ptr %ap9, align 8
+  %ap10 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 10
+  store volatile i64 %k10, ptr %ap10, align 8
+  %ap11 = getelementptr inbounds [12 x i64], ptr %arr, i64 0, i64 11
+  store volatile i64 %k11, ptr %ap11, align 8
+  %v0 = load volatile i64, ptr %ap0, align 8
+  %v1 = load volatile i64, ptr %ap1, align 8
+  %v2 = load volatile i64, ptr %ap2, align 8
+  %v3 = load volatile i64, ptr %ap3, align 8
+  %v4 = load volatile i64, ptr %ap4, align 8
+  %v5 = load volatile i64, ptr %ap5, align 8
+  %v6 = load volatile i64, ptr %ap6, align 8
+  %v7 = load volatile i64, ptr %ap7, align 8
+  %v8 = load volatile i64, ptr %ap8, align 8
+  %v9 = load volatile i64, ptr %ap9, align 8
+  %v10 = load volatile i64, ptr %ap10, align 8
+  %v11 = load volatile i64, ptr %ap11, align 8
+  %vq0 = insertelement <2 x i64> undef, i64 %v0, i32 0
+  %vq = insertelement <2 x i64> %vq0, i64 %v1, i32 1
+  br label %outer_hdr
+
+outer_hdr:
+  %oi = phi i64 [ 0, %entry ], [ %oi_next, %outer_latch ]
+  %oacc = phi i64 [ %seed, %entry ], [ %oacc_next, %outer_latch ]
+  %sw_a = phi i64 [ %v8, %entry ], [ %sw_b_next, %outer_latch ]
+  %sw_b = phi i64 [ %v9, %entry ], [ %sw_a_next, %outer_latch ]
+  %shell_v0 = add i64 %oi, %sw_a
+  %shell_v = xor i64 %shell_v0, %v10
+  %u0 = add i64 %oacc, %shell_v
+  %u1 = xor i64 %u0, %sw_b
+  %u2 = add i64 %u1, %v11
+  %u3 = xor i64 %u2, %shell_v
+  %u4 = add i64 %u3, %v8
+  br label %mid_hdr
+
+mid_hdr:
+  %mi = phi i64 [ 0, %outer_hdr ], [ %mi_next, %mid_latch ]
+  %macc = phi i64 [ %u4, %outer_hdr ], [ %macc_next, %mid_latch ]
+  %ma = phi i64 [ %sw_b, %outer_hdr ], [ %mb_in, %mid_latch ]
+  %mb = phi i64 [ %sw_a, %outer_hdr ], [ %ma_in, %mid_latch ]
+  %m0 = add i64 %macc, %v4
+  %m1 = xor i64 %m0, %v5
+  %m2 = add i64 %m1, %v6
+  %m3 = xor i64 %m2, %v7
+  br label %inner_hdr
+
+inner_hdr:
+  %ii = phi i64 [ 0, %mid_hdr ], [ %ii_next, %inner_cont ]
+  %iacc = phi i64 [ %m3, %mid_hdr ], [ %iacc2, %inner_cont ]
+  %ia = phi i64 [ %ma, %mid_hdr ], [ %ib_s, %inner_cont ]
+  %ib = phi i64 [ %mb, %mid_hdr ], [ %ia_s, %inner_cont ]
+  %x0 = add i64 %iacc, %v0
+  %x1 = xor i64 %x0, %v1
+  %x2 = add i64 %x1, %v2
+  %x3 = xor i64 %x2, %v3
+  %x4 = add i64 %x3, %shell_v
+  %x5 = xor i64 %x4, %ia
+  %x6 = add i64 %x5, %ib
+  ; Both Darwin TLS forms inside inner loop with high GPR + V128 liveness!
+  %ta = load i64, ptr @fuzz_tls_a, align 8
+  %ta2 = add i64 %ta, %x6
+  store i64 %ta2, ptr @fuzz_tls_a, align 8
+  %ptb = call ptr @llvm.threadlocal.address.p0(ptr @fuzz_tls_b)
+  %tb = load i64, ptr %ptb, align 8
+  %tb2 = xor i64 %tb, %shell_v
+  store i64 %tb2, ptr %ptb, align 8
+  %x7 = add i64 %x6, %ta2
+  %x8 = xor i64 %x7, %tb2
+  %ia_s = add i64 %ia, %v0
+  %ib_s = xor i64 %ib, %v1
+  ; Randomized inner side exit straight to region 0 (`%exit`)!
+  %tag0 = add i64 %oi, %mi
+  %tag1 = add i64 %tag0, %ii
+  %do_side = icmp eq i64 %tag1, {rng.randint(3, 9)}
+  br i1 %do_side, label %exit, label %inner_cont
+
+inner_cont:
+  %iacc2 = add i64 %x8, %ii
+  %ii_next = add i64 %ii, 1
+  %id = icmp eq i64 %ii_next, {rng.randint(3, 6)}
+  br i1 %id, label %mid_latch, label %inner_hdr
+
+mid_latch:
+  %ma_in = add i64 %ia_s, %v6
+  %mb_in = xor i64 %ib_s, %v7
+  %macc_next = add i64 %iacc2, %v4
+  %mi_next = add i64 %mi, 1
+  %md = icmp eq i64 %mi_next, {rng.randint(2, 4) if (seed & 1) else 1}
+  br i1 %md, label %outer_latch, label %mid_hdr
+
+outer_latch:
+  %sw_a_next = add i64 %ma_in, %shell_v
+  %sw_b_next = xor i64 %mb_in, %v10
+  %oacc_next = add i64 %macc_next, %v11
+  %oi_next = add i64 %oi, 1
+  %od = icmp eq i64 %oi_next, {rng.randint(3, 6)}
+  br i1 %od, label %exit, label %outer_hdr
+
+exit:
+  %fin_acc = phi i64 [ %x8, %inner_hdr ], [ %oacc_next, %outer_latch ]
+  %fin_sv = phi i64 [ %shell_v, %inner_hdr ], [ %shell_v, %outer_latch ]
+  %fin_sw = phi i64 [ %ia_s, %inner_hdr ], [ %sw_a_next, %outer_latch ]
+  %vlo = extractelement <2 x i64> %vq, i32 0
+  %vhi = extractelement <2 x i64> %vq, i32 1
+  %f0 = add i64 %fin_acc, %fin_sv
+  %f1 = xor i64 %f0, %fin_sw
+  %f2 = add i64 %f1, %vlo
+  %f3 = xor i64 %f2, %vhi
+  %f4 = add i64 %f3, %v11
+  ret i64 %f4
+}}
+
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
@@ -2069,9 +2225,12 @@ entry:
   %r7a = call i64 @test_high_pressure_regalloc_loops(i64 %r6a)
   call void @poison_stack(i8 85)
   %r8a = call i64 @test_wave_j2_adversarial(i64 %r7a)
+  call void @poison_stack(i8 85)
+  %r9a = call i64 @test_wave_j3_nested_region_tls(i64 %r8a)
   %r5a_t = xor i64 %r5a_raw, %r6a
   %r5a_t2 = xor i64 %r5a_t, %r7a
-  %r5a = xor i64 %r5a_t2, %r8a
+  %r5a_t3 = xor i64 %r5a_t2, %r8a
+  %r5a = xor i64 %r5a_t3, %r9a
 
   ; Pass B: 0xAA stack poisoning before every test function
   call void @poison_stack(i8 -86)
@@ -2090,9 +2249,12 @@ entry:
   %r7b = call i64 @test_high_pressure_regalloc_loops(i64 %r6b)
   call void @poison_stack(i8 -86)
   %r8b = call i64 @test_wave_j2_adversarial(i64 %r7b)
+  call void @poison_stack(i8 -86)
+  %r9b = call i64 @test_wave_j3_nested_region_tls(i64 %r8b)
   %r5b_t = xor i64 %r5b_raw, %r6b
   %r5b_t2 = xor i64 %r5b_t, %r7b
-  %r5b = xor i64 %r5b_t2, %r8b
+  %r5b_t3 = xor i64 %r5b_t2, %r8b
+  %r5b = xor i64 %r5b_t3, %r9b
 
   %d1 = xor i64 %r1a, %r1b
   %d2 = xor i64 %r2a, %r2b
