@@ -11828,6 +11828,7 @@ priv struct MemEntry {
     pub val: u32
     pub active: bool
     pub sole_slot_store: bool
+    pub is_imm_param: bool
 }
 
 // ============================================================================
@@ -13151,50 +13152,57 @@ priv fn gvn_intr_clobber_mem_entries(
         }
         let keep_local = false
         if mode != 0 {
-            let er_u = e.root.to_u64()
-            let e_has_const_off = er_u < n && f.ops[er_u] == Op.SlotAddr
-            let e_obj = if e_has_const_off { e.root } else { ptr_underlying_obj(f, e.root) }
-            let e_is_slot = false
-            let e_slot: u64 = std.u64.MAX
-            if e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr {
-                let esid = f.arg0[e_obj.to_u64()].to_u64()
-                if esid < ns {
-                    e_is_slot = true
-                    e_slot = esid
-                }
-            }
-
-            if mode == 1 {
-                // LifetimeStart / LifetimeEnd on direct StackSlot `target_slot`:
-                // kill all entries on `target_slot`, keep other distinct StackSlots,
-                // and keep non-slot entries ONLY if `target_slot` is strictly `call_ro_non_esc`.
-                if e_is_slot {
-                    if e_slot != target_slot {
-                        keep_local = true
-                    }
-                } else if target_strict_non_esc {
-                    keep_local = true
-                }
+            if e.is_imm_param {
+                // Non-volatile, non-atomic Lifetime* / Memcpy / Memmove / Memset cannot modify
+                // an immutable (`noalias && readonly`) parameter object; `mode == 0` (volatile,
+                // atomic, sync, or unknown intrinsic) still invalidates `is_imm_param`.
+                keep_local = true
             } else {
-                // mode == 2: Non-volatile Memcpy / Memmove / Memset
-                if target_is_slot {
+                let er_u = e.root.to_u64()
+                let e_has_const_off = er_u < n && f.ops[er_u] == Op.SlotAddr
+                let e_obj = if e_has_const_off { e.root } else { ptr_underlying_obj(f, e.root) }
+                let e_is_slot = false
+                let e_slot: u64 = std.u64.MAX
+                if e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr {
+                    let esid = f.arg0[e_obj.to_u64()].to_u64()
+                    if esid < ns {
+                        e_is_slot = true
+                        e_slot = esid
+                    }
+                }
+
+                if mode == 1 {
+                    // LifetimeStart / LifetimeEnd on direct StackSlot `target_slot`:
+                    // kill all entries on `target_slot`, keep other distinct StackSlots,
+                    // and keep non-slot entries ONLY if `target_slot` is strictly `call_ro_non_esc`.
                     if e_is_slot {
                         if e_slot != target_slot {
                             keep_local = true
-                        } else if target_has_const_off && e_has_const_off && has_const_len {
-                            let e_bytes = ty_size(e.ty).to_u64()
-                            if e_bytes > 0 && const_ranges_disjoint(target_off, clen, e.off, e_bytes) {
-                                keep_local = true
-                            }
                         }
                     } else if target_strict_non_esc {
                         keep_local = true
                     }
                 } else {
-                    // Heap / param / Phi / Select / unknown destination:
-                    // keep ONLY strictly `call_ro_non_esc` StackSlot entries (store-path rule).
-                    if e_is_slot && e_slot < call_ro_non_esc.len() && call_ro_non_esc[e_slot] != 0 {
-                        keep_local = true
+                    // mode == 2: Non-volatile Memcpy / Memmove / Memset
+                    if target_is_slot {
+                        if e_is_slot {
+                            if e_slot != target_slot {
+                                keep_local = true
+                            } else if target_has_const_off && e_has_const_off && has_const_len {
+                                let e_bytes = ty_size(e.ty).to_u64()
+                                if e_bytes > 0 && const_ranges_disjoint(target_off, clen, e.off, e_bytes) {
+                                    keep_local = true
+                                }
+                            }
+                        } else if target_strict_non_esc {
+                            keep_local = true
+                        }
+                    } else {
+                        // Heap / param / Phi / Select / unknown destination:
+                        // keep ONLY strictly `call_ro_non_esc` StackSlot entries (store-path rule).
+                        if e_is_slot && e_slot < call_ro_non_esc.len() && call_ro_non_esc[e_slot] != 0 {
+                            keep_local = true
+                        }
                     }
                 }
             }
@@ -13250,6 +13258,12 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
     } else {
         0
     }
+    let readonly_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].arg_readonly_mask
+    } else {
+        0
+    }
+    let imm_param_mask: u64 = noalias_mask & readonly_mask
     let local_nocap_mask: u64 = if noalias_mask != 0 {
         opt_compute_local_nocap_mask(m, f)
     } else {
@@ -13393,10 +13407,15 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
 
         // If `b` is a join block (pred_count != 1 and b != 0), deactivate all non-RODATA mem entries
         // EXCEPT sole-writer stores on call-RO non-escaping slots (whose dominating store is proven
-        // to be the ONLY write to that byte range in the entire function!).
+        // to be the ONLY write to that byte range in the entire function!) and `is_imm_param` loads
+        // rooted at a `noalias && readonly` parameter.
         if bi != 0 && pcnt != 1 {
             for mi in 0..mem_entries.len() {
-                if mem_entries[mi].active && mem_entries[mi].reg != REGION_RODATA && !mem_entries[mi].sole_slot_store {
+                if mem_entries[mi].active
+                    && mem_entries[mi].reg != REGION_RODATA
+                    && !mem_entries[mi].sole_slot_store
+                    && !mem_entries[mi].is_imm_param
+                {
                     mem_undo_idx.push(mi.to_u32())
                     mem_undo_prev_active.push(1)
                     mem_entries[mi].active = false
@@ -13621,6 +13640,20 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                     changed = true
                 } else if mem_entries.len() < 128 {
                     let eff_reg = if (flg & INST_INVARIANT) != 0 { REGION_RODATA } else { reg }
+                    let is_imm_p = false
+                    if imm_param_mask != 0 && eff_reg != REGION_RODATA {
+                        let uobj = ptr_underlying_obj(f, p_root)
+                        if uobj != INVALID_ID
+                            && uobj.to_u64() < f.ops.len()
+                            && f.ops[uobj.to_u64()] == Op.Param
+                            && f.tys[uobj.to_u64()] == Ty.Ptr
+                        {
+                            let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                            if p_ord < 64 && (imm_param_mask & (1u64 << p_ord)) != 0 {
+                                is_imm_p = true
+                            }
+                        }
+                    }
                     mem_entries.push(MemEntry {
                         ptr: ptr
                         root: p_root
@@ -13631,6 +13664,7 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                         val: idx.to_u32()
                         active: true
                         sole_slot_store: false
+                        is_imm_param: is_imm_p
                     })
                 }
                 continue
@@ -13677,7 +13711,7 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                 let pr_sid: u64 = if pr_is_slot { f.arg0[pr_u].to_u64() } else { std.u64.MAX }
                 for mi in 0..mem_entries.len() {
                     let e = mem_entries[mi]
-                    if e.active && e.reg != REGION_RODATA {
+                    if e.active && e.reg != REGION_RODATA && !e.is_imm_param {
                         let disj = mem_roots_disjoint_ex(f, p_root, p_off, vty, reg, scp, e.root, e.off, e.ty, e.reg, e.scope, noalias_mask, local_nocap_mask)
                         if !disj {
                             let er_u = e.root.to_u64()
@@ -13711,6 +13745,7 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                         val: val
                         active: true
                         sole_slot_store: is_sole
+                        is_imm_param: false
                     })
                 }
                 continue
@@ -13728,11 +13763,15 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                         // A non-escaping or call-RO-only local StackSlot cannot be clobbered by a Call!
                         let keep_local = false
                         if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
-                            let r_u = mem_entries[mi].root.to_u64()
-                            if f.ops[r_u] == Op.SlotAddr {
-                                let sid = f.arg0[r_u].to_u64()
-                                if sid < f.slots.len() && (!f.slots[sid].escaped || (sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0)) {
-                                    keep_local = true
+                            if mem_entries[mi].is_imm_param && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                                keep_local = true
+                            } else {
+                                let r_u = mem_entries[mi].root.to_u64()
+                                if f.ops[r_u] == Op.SlotAddr {
+                                    let sid = f.arg0[r_u].to_u64()
+                                    if sid < f.slots.len() && (!f.slots[sid].escaped || (sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0)) {
+                                        keep_local = true
+                                    }
                                 }
                             }
                         }
@@ -13803,7 +13842,7 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                         p0 = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, pa_tag, ptr_ttag, base, oy, f.aux[idx], 0)
                         rem_off = ox
                     }
-                    if p0 != INVALID_ID && p0 != GVN_KNOWN_FALSE && p0 != GVN_KNOWN_TRUE {
+                    if p0 != INVALID_ID && p0 != GVN_KNOWN_FALSE && p0 != GVN_KNOWN_TRUE && f.inst_block[p0.to_u64()] == b {
                         let orig_off = f.arg1[idx]
                         f.arg0[idx] = p0
                         f.arg1[idx] = rem_off
@@ -26096,9 +26135,225 @@ priv fn thread_update_dst_phis_sym(
     }
 }
 
+priv fn thread_same_val(f: Func, a: u32, b: u32) -> bool {
+    if a == b {
+        return true
+    }
+    let ai = a.to_u64()
+    let bi = b.to_u64()
+    let n = f.ops.len()
+    if ai >= n || bi >= n || f.tys[ai] != f.tys[bi] {
+        return false
+    }
+    if f.ops[ai] == Op.Const && f.ops[bi] == Op.Const && ty_is_int_or_ptr(f.tys[ai]) {
+        let ca = mask_val(f.consts[f.arg0[ai].to_u64()], f.tys[ai])
+        let cb = mask_val(f.consts[f.arg0[bi].to_u64()], f.tys[bi])
+        return ca == cb
+    }
+    false
+}
+
+/// Returns `1` if `known_id == known_val` proves `target_id == true`, `0` if it proves
+/// `target_id == false`, or `-1` if unknown.
+priv fn thread_bool_fact_implies(f: Func, known_id: u32, known_val: bool, target_id: u32, depth: u32) -> i8 {
+    if depth >= 4 {
+        return -1
+    }
+    if known_id == target_id {
+        return if known_val { 1 } else { 0 }
+    }
+    let ki = known_id.to_u64()
+    let ti = target_id.to_u64()
+    let n = f.ops.len()
+    if ki >= n || ti >= n {
+        return -1
+    }
+    // Unwrap Bool Xor(x, 1) on target
+    if f.ops[ti] == Op.Xor && f.tys[ti] == Ty.Bool && (f.aux[ti] == INVALID_ID || f.aux[ti] == 0) {
+        let xa0 = f.arg0[ti]
+        let xa1 = f.arg1[ti]
+        if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+            let sub = thread_bool_fact_implies(f, known_id, known_val, xa0, depth + 1)
+            if sub >= 0 {
+                return 1 - sub
+            }
+        } else if f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+            let sub = thread_bool_fact_implies(f, known_id, known_val, xa1, depth + 1)
+            if sub >= 0 {
+                return 1 - sub
+            }
+        }
+    }
+    // Unwrap Bool Xor(x, 1) on known
+    if f.ops[ki] == Op.Xor && f.tys[ki] == Ty.Bool && (f.aux[ki] == INVALID_ID || f.aux[ki] == 0) {
+        let xa0 = f.arg0[ki]
+        let xa1 = f.arg1[ki]
+        if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+            return thread_bool_fact_implies(f, xa0, !known_val, target_id, depth + 1)
+        } else if f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+            return thread_bool_fact_implies(f, xa1, !known_val, target_id, depth + 1)
+        }
+    }
+    // Scalar ICmp identity or exact predicate negation
+    if f.ops[ki] == Op.ICmp && f.ops[ti] == Op.ICmp
+        && ((f.aux[ki] >> 8) & 0xff) == 0 && ((f.aux[ti] >> 8) & 0xff) == 0
+    {
+        let ka0 = f.arg0[ki]
+        let ka1 = f.arg1[ki]
+        let ta0 = f.arg0[ti]
+        let ta1 = f.arg1[ti]
+        let kp = icmp_pred_from_u32(f.aux[ki] & 255)
+        let tp = icmp_pred_from_u32(f.aux[ti] & 255)
+        if thread_same_val(f, ka0, ta0) && thread_same_val(f, ka1, ta1) {
+            if kp == tp {
+                return if known_val { 1 } else { 0 }
+            }
+            if invert_icmp_pred(kp) == tp {
+                return if known_val { 0 } else { 1 }
+            }
+        } else if thread_same_val(f, ka0, ta1) && thread_same_val(f, ka1, ta0) {
+            let fkp = flip_icmp_pred(kp)
+            if fkp == tp {
+                return if known_val { 1 } else { 0 }
+            }
+            if invert_icmp_pred(fkp) == tp {
+                return if known_val { 0 } else { 1 }
+            }
+        }
+    }
+    // Decompose And / Or / logical Select on known
+    if known_val && f.ops[ki] == Op.And && f.tys[ki] == Ty.Bool && (f.aux[ki] == INVALID_ID || f.aux[ki] == 0) {
+        let r0 = thread_bool_fact_implies(f, f.arg0[ki], true, target_id, depth + 1)
+        if r0 >= 0 {
+            return r0
+        }
+        return thread_bool_fact_implies(f, f.arg1[ki], true, target_id, depth + 1)
+    }
+    if !known_val && f.ops[ki] == Op.Or && f.tys[ki] == Ty.Bool && (f.aux[ki] == INVALID_ID || f.aux[ki] == 0) {
+        let r0 = thread_bool_fact_implies(f, f.arg0[ki], false, target_id, depth + 1)
+        if r0 >= 0 {
+            return r0
+        }
+        return thread_bool_fact_implies(f, f.arg1[ki], false, target_id, depth + 1)
+    }
+    if f.ops[ki] == Op.Select && f.tys[ki] == Ty.Bool {
+        let sc = f.arg0[ki]
+        let st_id = f.arg1[ki]
+        let sf_id = f.aux[ki]
+        let stu = st_id.to_u64()
+        let sfu = sf_id.to_u64()
+        if stu < n && sfu < n && f.tys[sc.to_u64()] == Ty.Bool && f.tys[stu] == Ty.Bool && f.tys[sfu] == Ty.Bool {
+            let t_const = f.ops[stu] == Op.Const
+            let f_const = f.ops[sfu] == Op.Const
+            let t_bit: u64 = if t_const { f.consts[f.arg0[stu].to_u64()] & 1 } else { 2 }
+            let f_bit: u64 = if f_const { f.consts[f.arg0[sfu].to_u64()] & 1 } else { 2 }
+            if !(t_const && f_const && t_bit == f_bit) {
+                if known_val {
+                    if f_const && f_bit == 0 {
+                        let r0 = thread_bool_fact_implies(f, sc, true, target_id, depth + 1)
+                        if r0 >= 0 { return r0 }
+                        return thread_bool_fact_implies(f, st_id, true, target_id, depth + 1)
+                    } else if t_const && t_bit == 0 {
+                        let r0 = thread_bool_fact_implies(f, sc, false, target_id, depth + 1)
+                        if r0 >= 0 { return r0 }
+                        return thread_bool_fact_implies(f, sf_id, true, target_id, depth + 1)
+                    }
+                } else {
+                    if t_const && t_bit == 1 {
+                        let r0 = thread_bool_fact_implies(f, sc, false, target_id, depth + 1)
+                        if r0 >= 0 { return r0 }
+                        return thread_bool_fact_implies(f, sf_id, false, target_id, depth + 1)
+                    } else if f_const && f_bit == 1 {
+                        let r0 = thread_bool_fact_implies(f, sc, true, target_id, depth + 1)
+                        if r0 >= 0 { return r0 }
+                        return thread_bool_fact_implies(f, st_id, false, target_id, depth + 1)
+                    }
+                }
+            }
+        }
+    }
+    -1
+}
+
+/// Prove whether `cond_id` is statically `true` (`1`) or `false` (`0`) along edge `p_blk -> j_blk`
+/// using `p_blk`'s own conditional branch terminator and strictly-dominating ancestor branch edges
+/// along the `idom` chain of `p_blk`. Returns `-1` if not proven.
+priv fn thread_edge_implies_cond(
+    f: Func,
+    cfg: CfgInfo,
+    blk_touched: [u8],
+    p_blk: u32,
+    j_blk: u32,
+    cond_id: u32,
+) -> i8 {
+    // 1. Direct edge from `p_blk`'s own CondBr terminator
+    let pb = f.blocks[p_blk.to_u64()]
+    if pb.inst_len > 0 {
+        let pterm = (pb.inst_start + pb.inst_len - 1).to_u64()
+        if f.ops[pterm] == Op.CondBr {
+            let tb = f.arg1[pterm]
+            let fb = f.aux[pterm]
+            if tb != fb {
+                if tb == j_blk {
+                    let r = thread_bool_fact_implies(f, f.arg0[pterm], true, cond_id, 0)
+                    if r >= 0 {
+                        return r
+                    }
+                } else if fb == j_blk {
+                    let r = thread_bool_fact_implies(f, f.arg0[pterm], false, cond_id, 0)
+                    if r >= 0 {
+                        return r
+                    }
+                }
+            }
+        }
+    }
+    // 2. Dominating ancestor CondBr edges along `idom` chain of `p_blk`
+    let cur = p_blk
+    for _step in 0..16 {
+        let ci = cur.to_u64()
+        if ci == 0 || ci >= blk_touched.len() || blk_touched[ci] != 0 {
+            break
+        }
+        let d = cfg.idom[ci]
+        if d == INVALID_ID || d == cur {
+            break
+        }
+        let db = f.blocks[d.to_u64()]
+        if db.inst_len > 0 {
+            let dterm = (db.inst_start + db.inst_len - 1).to_u64()
+            if f.ops[dterm] == Op.CondBr {
+                let tb = f.arg1[dterm]
+                let fb = f.aux[dterm]
+                if tb != fb && (cur == tb || cur == fb) {
+                    let cp0 = cfg.pred_off[ci].to_u64()
+                    let cp1 = cfg.pred_off[ci + 1].to_u64()
+                    let edge_doms = for pi in cp0..cp1 {
+                        let pr = cfg.pred_flat[pi]
+                        if pr != d && !cfg_dominates(cfg, cur, pr) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if edge_doms {
+                        let r = thread_bool_fact_implies(f, f.arg0[dterm], cur == tb, cond_id, 0)
+                        if r >= 0 {
+                            return r
+                        }
+                    }
+                }
+            }
+        }
+        cur = d
+    }
+    -1
+}
+
 /// Thread short-circuit boolean-diamond & Phi-switched join blocks (including blocks with pure
-/// `Op.Const` literals and 1-2 `Op.Select`s driven by the Phi), and fold 2-pred `Phi(Bool)`
-/// diamonds (`[1, P1], [0, P2]` -> direct `c` or `Xor(c, 1)`).
+/// `Op.Const` literals and 1-2 `Op.Select`s driven by the Phi), 0-Phi branch-only/single-ICmp
+/// join blocks whose condition is proven along incoming predecessor edges, and fold 2-pred
+/// `Phi(Bool)` diamonds (`[1, P1], [0, P2]` -> direct `c` or `Xor(c, 1)`).
 priv fn run_jump_threading(mut f: Func, mut stats: OptStats) -> bool {
     let any_changed = false
 
@@ -26188,7 +26443,7 @@ priv fn run_jump_threading(mut f: Func, mut stats: OptStats) -> bool {
                 continue
             }
             let jb = f.blocks[ji]
-            if jb.inst_len < 2 {
+            if jb.inst_len == 0 {
                 continue
             }
             let start = jb.inst_start.to_u64()
@@ -26229,6 +26484,96 @@ priv fn run_jump_threading(mut f: Func, mut stats: OptStats) -> bool {
                 phi_end += 1
             }
             if phi_end == start {
+                // Wave K2.3e-2: Dedicated 0-Phi Branch-Only / Pure-Single-Cond Jump Threading.
+                // Never touches `cond_id - start` (which would underflow when `cond_id` is defined outside J).
+                if top != Op.CondBr {
+                    continue
+                }
+                let cond_id = f.arg0[term]
+                let cond_u = cond_id.to_u64()
+                if cond_u >= n || f.tys[cond_u] != Ty.Bool {
+                    continue
+                }
+                let z_body_ok = true
+                let z_pure_cnt: u64 = 0
+                let z_consts: Vec<u32> = []
+                for idx in start..term {
+                    if (f.flags[idx] & INST_DEAD) != 0 {
+                        continue
+                    }
+                    let mop = f.ops[idx]
+                    if mop == Op.Const {
+                        z_consts.push(idx.to_u32())
+                        continue
+                    }
+                    if mop == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume {
+                        continue
+                    }
+                    let is_pure_cond = bad_out_use[idx] == 0 && (
+                        (mop == Op.ICmp && ((f.aux[idx] >> 8) & 0xff) == 0)
+                        || (mop == Op.Xor && f.tys[idx] == Ty.Bool && (f.aux[idx] == INVALID_ID || f.aux[idx] == 0))
+                    )
+                    if !is_pure_cond || z_pure_cnt >= 4 {
+                        z_body_ok = false
+                        break
+                    }
+                    z_pure_cnt += 1
+                }
+                if !z_body_ok {
+                    continue
+                }
+                let z_len = term - start
+                let z_sym_val = Vec.filled<u32>(z_len, INVALID_ID)
+                for ck in 0..z_consts.len() {
+                    let cid = z_consts[ck]
+                    z_sym_val[cid.to_u64() - start] = cid
+                }
+                let z_preds: Vec<u32> = []
+                for pi in p0..p1 {
+                    let pr = cfg.pred_flat[pi]
+                    if pr != j_blk && !z_preds.contains(pr) {
+                        z_preds.push(pr)
+                    }
+                }
+                let z_threaded = false
+                for k in 0..z_preds.len() {
+                    let p_blk = z_preds[k]
+                    if blk_touched[p_blk.to_u64()] != 0 {
+                        continue
+                    }
+                    let res = thread_edge_implies_cond(f, cfg, blk_touched.view_of(), p_blk, j_blk, cond_id)
+                    if res < 0 {
+                        continue
+                    }
+                    let dst_blk = if res == 1 { f.arg1[term] } else { f.aux[term] }
+                    if dst_blk == INVALID_ID || dst_blk == j_blk || blk_touched[dst_blk.to_u64()] != 0 {
+                        continue
+                    }
+                    if dst_blk == p_blk && block_has_phi(f, dst_blk.to_u64()) {
+                        continue
+                    }
+                    if !thread_redirect_phi_safe_sym(f, cfg, p_blk, j_blk, dst_blk, start, z_sym_val.view_of()) {
+                        continue
+                    }
+                    if redirect_pred_edge(mut f, p_blk, j_blk, dst_blk) {
+                        thread_update_dst_phis_sym(mut f, p_blk, j_blk, dst_blk, start, z_sym_val.view_of())
+                        blk_touched[p_blk.to_u64()] = 1
+                        blk_touched[dst_blk.to_u64()] = 1
+                        z_threaded = true
+                        round_threaded = true
+                        stats.insts_folded += 1
+                    }
+                }
+                if z_threaded {
+                    blk_touched[ji] = 1
+                    for ck in 0..z_consts.len() {
+                        let cid = z_consts[ck]
+                        if const_hoisted[cid.to_u64()] == 0 {
+                            const_hoisted[cid.to_u64()] = 1
+                            hoisted_consts.push(cid)
+                        }
+                    }
+                }
                 continue
             }
 

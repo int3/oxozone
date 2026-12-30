@@ -13263,6 +13263,405 @@ entry:
     }
 }
 
+// ============================================================================
+// Wave K2.3e-2: `noalias && readonly` Immutable-Param GVN Survival (G2)
+//               + Branch-Only 0-Phi Jump-Threading (JT)
+// ============================================================================
+
+test "Wave K2.3e-2 G2 (1): noalias+readonly param survives join, store, memcpy, and call receiving itself" {
+    let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @ext_observe(ptr)
+
+define i64 @nr_survives_join_and_call(ptr noalias readonly %p, ptr %other, i64 %idx, i1 %c) {
+entry:
+  %gep = getelementptr i8, ptr %p, i64 %idx
+  %v0 = load i8, ptr %gep, align 1
+  br i1 %c, label %left, label %right
+left:
+  store i64 99, ptr %other, align 8
+  call void @ext_observe(ptr %p)
+  br label %join
+right:
+  call void @llvm.memcpy.p0.p0.i64(ptr %other, ptr %p, i64 8, i1 false)
+  br label %join
+join:
+  %gep2 = getelementptr i8, ptr %p, i64 %idx
+  %v1 = load i8, ptr %gep2, align 1
+  call void @ext_observe(ptr %p)
+  %v2 = load i8, ptr %gep, align 1
+  %z0 = zext i8 %v0 to i64
+  %z1 = zext i8 %v1 to i64
+  %z2 = zext i8 %v2 to i64
+  %s0 = add i64 %z0, %z1
+  %s1 = add i64 %s0, %z2
+  ret i64 %s1
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert (m.sigs[m.funcs[0].sig_id.to_u64()].arg_noalias_mask & 1u64) == 1
+    assert (m.sigs[m.funcs[0].sig_id.to_u64()].arg_readonly_mask & 1u64) == 1
+    assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+    // All 3 loads from `noalias readonly` %p at dynamic offset %idx collapse to 1!
+    assert count_op(m.funcs[0], Op.Load) == 1
+
+    let copts = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: false, verify_each: true }
+    assert compile_module_to_compiled_unit_checked(m, 0, "nr_pos", copts) is .Ok(_)
+}
+
+test "Wave K2.3e-2 G2 (2): negative soundness guards (noalias-only, readonly-only, loaded ptr, Select/Phi mix, volatile/atomic/fence)" {
+    let ll = """
+declare void @ext_clobber()
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+; 1. noalias-only (NOT readonly): sibling branch writes through %p -> MUST NOT forward across join!
+define i64 @neg_noalias_only_join(ptr noalias %p, i1 %c) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  br i1 %c, label %w, label %join
+w:
+  store i64 777, ptr %p, align 8
+  br label %join
+join:
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+; 2. readonly-only (NOT noalias): %q may alias %p -> MUST NOT forward across store to %q!
+define i64 @neg_readonly_only_alias(ptr readonly %p, ptr %q) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  store i64 888, ptr %q, align 8
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+; 3. Pointer loaded OUT of noalias readonly buffer -> points to distinct mutable object, MUST NOT survive call!
+define i64 @neg_loaded_inner_ptr(ptr noalias readonly %p) {
+entry:
+  %inner = load ptr, ptr %p, align 8
+  %v0 = load i64, ptr %inner, align 8
+  call void @ext_clobber()
+  %v1 = load i64, ptr %inner, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+; 4. Select(c, p_nr, q) mixed pointer -> MUST NOT survive call!
+define i64 @neg_select_mixed_ptr(ptr noalias readonly %p, ptr %q, i1 %c) {
+entry:
+  %sel = select i1 %c, ptr %p, ptr %q
+  %v0 = load i64, ptr %sel, align 8
+  call void @ext_clobber()
+  %v1 = load i64, ptr %sel, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+; 5. Phi([p_nr, %a], [q, %b]) mixed pointer -> MUST NOT survive call!
+define i64 @neg_phi_mixed_ptr(ptr noalias readonly %p, ptr %q, i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %m
+b:
+  br label %m
+m:
+  %mp = phi ptr [ %p, %a ], [ %q, %b ]
+  %v0 = load i64, ptr %mp, align 8
+  call void @ext_clobber()
+  %v1 = load i64, ptr %mp, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+; 6. Synchronization barriers MUST invalidate `is_imm_param` (fail-closed!)
+define i64 @neg_fence_invalidates(ptr noalias readonly %p) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  fence seq_cst
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+define i64 @neg_volatile_load_invalidates(ptr noalias readonly %p, ptr %vol) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  %vt = load volatile i64, ptr %vol, align 8
+  %v1 = load i64, ptr %p, align 8
+  %s0 = add i64 %v0, %v1
+  %s1 = add i64 %s0, %vt
+  ret i64 %s1
+}
+
+define i64 @neg_volatile_store_invalidates(ptr noalias readonly %p, ptr %vol) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  store volatile i64 1, ptr %vol, align 8
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+
+define i64 @neg_atomic_rmw_invalidates(ptr noalias readonly %p, ptr %atm) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  %old = atomicrmw add ptr %atm, i64 1 seq_cst, align 8
+  %v1 = load i64, ptr %p, align 8
+  %s0 = add i64 %v0, %v1
+  %s1 = add i64 %s0, %old
+  ret i64 %s1
+}
+
+define i64 @neg_volatile_memcpy_invalidates(ptr noalias readonly %p, ptr %dst, ptr %src) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 true)
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+"""
+    let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m_a, 3, true) is .Ok(_)
+
+    // 1. noalias-only across join: both loads survive, and interpreter returns 10 + 777 = 787 when c=1!
+    assert count_op(m_a.funcs[0], Op.Load) == 2
+    let mem0 = Vec.filled<u8>(16, 0)
+    mem_write_le(mut mem0, 0, 10, 8)
+    assert_equiv(m_b, m_a, 0, [0, 1], mem0)
+    assert run_interp(m_a, 0, [0, 1], mem0).ret_vals[0] == 787
+
+    // 2. readonly-only with aliased store: both loads survive, interpreter with p==q returns 10 + 888 = 898!
+    assert count_op(m_a.funcs[1], Op.Load) == 2
+    assert_equiv(m_b, m_a, 1, [0, 0], mem0)
+    assert run_interp(m_a, 1, [0, 0], mem0).ret_vals[0] == 898
+
+    // 3. loaded inner pointer: 1 outer load + 2 inner loads = 3 loads!
+    assert count_op(m_a.funcs[2], Op.Load) == 3
+
+    // 4 & 5. Select / Phi mixed pointer: 2 loads survive!
+    assert count_op(m_a.funcs[3], Op.Load) == 2
+    assert count_op(m_a.funcs[4], Op.Load) == 2
+
+    // 6..10. Barriers invalidate is_imm_param: both loads of %p survive!
+    assert count_op(m_a.funcs[5], Op.Load) == 2 // fence
+    assert count_op(m_a.funcs[6], Op.Load) == 3 // volatile load + 2 %p loads
+    assert count_op(m_a.funcs[7], Op.Load) == 2 // volatile store
+    assert count_op(m_a.funcs[8], Op.Load) == 2 // atomicrmw
+    assert count_op(m_a.funcs[9], Op.Load) == 2 // volatile memcpy
+
+    // 11. Sig verification & declare/define readonly mismatch isolation
+    let bad_ro = sig_new("bad_ro")
+    bad_ro.param_tys.push(Ty.I64)
+    bad_ro.arg_readonly_mask = 1
+    assert sig_verify_detail(bad_ro).contains("arg_readonly_mask")
+
+    let ll_decl_mismatch = """
+declare void @ext_clobber()
+declare i64 @ro_mismatch(ptr noalias readonly %p)
+define i64 @ro_mismatch(ptr noalias %p) {
+entry:
+  %v0 = load i64, ptr %p, align 8
+  call void @ext_clobber()
+  %v1 = load i64, ptr %p, align 8
+  %s = add i64 %v0, %v1
+  ret i64 %s
+}
+"""
+    let md = parse_llvm_ir(ll_decl_mismatch) catch { ParseError { .. } => { assert false; module_new() } }
+    assert md.sigs[md.funcs[0].sig_id.to_u64()].arg_readonly_mask == 0
+    assert optimize_module_checked(mut md, 3, true) is .Ok(_)
+    assert count_op(md.funcs[0], Op.Load) == 2
+}
+
+test "Wave K2.3e-2 JT (1): 0-Phi branch-only & single-ICmp+assume jump-threading with Phi repair" {
+    // 1. skip_scalar_fast shape: 1-inst 0-Phi join block `join` re-testing loop guard `%lt`!
+    let ll_scalar = """
+define i64 @jt_skip_scalar_shape(ptr noalias readonly %s, i64 %n, i64 %start) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %inext, %step ]
+  %lt = icmp ult i64 %i, %n
+  br i1 %lt, label %body, label %join
+body:
+  %p1 = getelementptr i8, ptr %s, i64 %i
+  %b1 = load i8, ptr %p1, align 1
+  %d = sub i8 %b1, 48
+  %is_dig = icmp ule i8 %d, 9
+  br i1 %is_dig, label %step, label %join
+step:
+  %inext = add i64 %i, 1
+  br label %hdr
+join:
+  br i1 %lt, label %check_delim, label %eof
+check_delim:
+  %p2 = getelementptr i8, ptr %s, i64 %i
+  %b2 = load i8, ptr %p2, align 1
+  %is_comma = icmp eq i8 %b2, 44
+  br i1 %is_comma, label %ret_ok, label %ret_err
+eof:
+  ret i64 999
+ret_ok:
+  ret i64 %i
+ret_err:
+  ret i64 0
+}
+"""
+    let ms_b = parse_llvm_ir(ll_scalar) catch { ParseError { .. } => { assert false; module_new() } }
+    let ms_a = parse_llvm_ir(ll_scalar) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut ms_a, 3, true) is .Ok(_)
+    // Threading `hdr->eof` and `body->check_delim` deletes `join` and forwards `%b2 -> %b1` (1 load total)!
+    assert count_op(ms_a.funcs[0], Op.Load) == 1
+    assert count_op(ms_a.funcs[0], Op.CondBr) == 3
+
+    let buf = Vec.filled<u8>(16, 0)
+    // "123,x"
+    buf[0] = 49; buf[1] = 50; buf[2] = 51; buf[3] = 44; buf[4] = 120
+    assert_equiv(ms_b, ms_a, 0, [0, 5, 0], buf) // hits comma at i=3
+    assert_equiv(ms_b, ms_a, 0, [0, 3, 0], buf) // hits eof (999)
+    assert_equiv(ms_b, ms_a, 0, [0, 5, 4], buf) // hits 'x' -> 0
+
+    // 2. walk_trie/skip_ws_track shape: 0-Phi join block with `assume` + inverted `icmp.uge` + Phi repair at %exit!
+    let ll_ws = """
+declare void @llvm.assume(i1)
+
+define i64 @jt_skip_ws_shape(ptr noalias readonly %s, i64 %n, i64 %pos) {
+entry:
+  %lt = icmp ult i64 %pos, %n
+  br i1 %lt, label %fast, label %slow_join
+fast:
+  %p1 = getelementptr i8, ptr %s, i64 %pos
+  %b1 = load i8, ptr %p1, align 1
+  %gt = icmp ugt i8 %b1, 32
+  br i1 %gt, label %done, label %slow_join
+slow_join:
+  %le_max = icmp ule i64 %n, 9223372036854775807
+  call void @llvm.assume(i1 %le_max)
+  %ge = icmp uge i64 %pos, %n
+  br i1 %ge, label %exit, label %slow_body
+slow_body:
+  %p2 = getelementptr i8, ptr %s, i64 %pos
+  %b2 = load i8, ptr %p2, align 1
+  %is_sp = icmp eq i8 %b2, 32
+  %p_inc = add i64 %pos, 1
+  %next = select i1 %is_sp, i64 %p_inc, i64 %pos
+  br label %exit
+exit:
+  %res = phi i64 [ %pos, %slow_join ], [ %next, %slow_body ]
+  br label %done
+done:
+  %out = phi i64 [ %pos, %fast ], [ %res, %exit ]
+  ret i64 %out
+}
+"""
+    let mw_b = parse_llvm_ir(ll_ws) catch { ParseError { .. } => { assert false; module_new() } }
+    let mw_a = parse_llvm_ir(ll_ws) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut mw_a, 3, true) is .Ok(_)
+    // Threading `entry->exit` and `fast->slow_body` deletes `slow_join` and forwards `%b2 -> %b1` (1 load)!
+    assert count_op(mw_a.funcs[0], Op.Load) == 1
+
+    let buf_ws = Vec.filled<u8>(8, 0)
+    buf_ws[0] = 32; buf_ws[1] = 65; buf_ws[2] = 10
+    assert_equiv(mw_b, mw_a, 0, [0, 3, 0], buf_ws) // space -> 1
+    assert_equiv(mw_b, mw_a, 0, [0, 3, 1], buf_ws) // 'A' -> 1
+    assert_equiv(mw_b, mw_a, 0, [0, 3, 2], buf_ws) // '\n' -> 2
+    assert_equiv(mw_b, mw_a, 0, [0, 3, 3], buf_ws) // eof -> 3
+
+    let copts = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: false, verify_each: true }
+    assert compile_module_to_compiled_unit_checked(ms_a, 0, "jt_scalar", copts) is .Ok(_)
+    assert compile_module_to_compiled_unit_checked(mw_a, 0, "jt_ws", copts) is .Ok(_)
+}
+
+test "Wave K2.3e-2 JT (2): negative guards (conflicting Phi edge, loop-header join, live J-def used in T)" {
+    let ll = """
+; 1. Conflicting existing predecessor edge `entry -> target` (Phi wants 10 from entry, 20 from join)!
+;    Threading `entry -> join -> target` MUST BE REJECTED because target's Phi already has [10, %entry] != 20!
+define i64 @jt_neg_conflicting_phi(i1 %c, i1 %d) {
+entry:
+  br i1 %c, label %mid, label %join
+mid:
+  br i1 %d, label %target, label %join
+join:
+  br i1 %c, label %target, label %other
+target:
+  %r = phi i64 [ 10, %mid ], [ 20, %join ]
+  ret i64 %r
+other:
+  ret i64 30
+}
+
+; 2. Loop-header 0-Phi join block: MUST NOT thread through a loop header!
+define i64 @jt_neg_loop_header(i1 %c, i64 %n) {
+entry:
+  br i1 %c, label %hdr, label %alt
+alt:
+  br label %hdr
+hdr:
+  br i1 %c, label %body, label %exit
+body:
+  br label %hdr
+exit:
+  ret i64 %n
+}
+
+; 3. Value defined in 0-Phi join block `join` (`%cmp`) used in `target`'s Phi AND directly in `target`!
+define i64 @jt_neg_j_def_used_in_target(i64 %x, i64 %y, i1 %d) {
+entry:
+  %lt = icmp ult i64 %x, %y
+  br i1 %lt, label %side, label %join
+side:
+  br i1 %d, label %other, label %join
+join:
+  %ge = icmp uge i64 %x, %y
+  br i1 %ge, label %target, label %other
+target:
+  %p = phi i1 [ %ge, %join ]
+  %z1 = zext i1 %p to i64
+  %z2 = zext i1 %ge to i64
+  %sum = add i64 %z1, %z2
+  ret i64 %sum
+other:
+  ret i64 7
+}
+"""
+    let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m_a, 3, true) is .Ok(_)
+
+    // Case 1: verify exact equivalence for all (c, d) combinations!
+    // Notably (c=1, d=0): entry->mid->join->target returns 20; (c=1, d=1): entry->mid->target returns 10!
+    for c in 0u64..2 {
+        for d in 0u64..2 {
+            assert_equiv(m_b, m_a, 0, [c, d], [])
+        }
+    }
+    assert run_interp(m_a, 0, [1, 1], []).ret_vals[0] == 10
+    assert run_interp(m_a, 0, [1, 0], []).ret_vals[0] == 20
+    assert run_interp(m_a, 0, [0, 0], []).ret_vals[0] == 30
+
+    // Case 2: loop header (c=0 exits cleanly with %n)
+    assert_equiv(m_b, m_a, 1, [0, 42], [])
+
+    // Case 3: J-def used in target (x=5, y=3 => ge=1 => returns 2; x=1, y=5, d=0 => ge=0 => returns 7)
+    assert_equiv(m_b, m_a, 2, [5, 3, 0], [])
+    assert_equiv(m_b, m_a, 2, [1, 5, 0], [])
+    assert_equiv(m_b, m_a, 2, [1, 5, 1], [])
+    assert run_interp(m_a, 2, [5, 3, 0], []).ret_vals[0] == 2
+    assert run_interp(m_a, 2, [1, 5, 0], []).ret_vals[0] == 7
+
+    let copts = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: false, verify_each: true }
+    for fi in 0..3 {
+        assert compile_module_to_compiled_unit_checked(m_a, fi.to_u32(), "jt_neg_${fi}", copts) is .Ok(_)
+    }
+}
+
+
 
 
 
