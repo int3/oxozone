@@ -767,6 +767,7 @@ priv struct FuncAlloc {
     out_arg_size: u64
     save_fp_lr: bool              // true when has_calls || uses_frame_addr
     has_calls: bool
+    h3c_overlap_mismatch: bool    // verify_alloc cross-check for ivs_overlap_in_ranges
 }
 
 /// Look up effective `ValLoc` of `v` in region `rid` (0 = global `locs[v]`, else sparse override slice).
@@ -2855,6 +2856,103 @@ priv fn dom_dominates(a: u32, b: u32, idom: [u32]) -> bool {
         cur = next
     }
     cur == a
+}
+
+/// Sort active block half-open DFS position ranges `[blk_start_pos[b], blk_end_pos[b])`
+/// and coalesce adjacent/overlapping ranges while strictly preserving holes (e.g. inner loop regions).
+priv fn build_sorted_coalesced_blk_ranges(
+    blks: [u32],
+    blk_start_pos: [u32],
+    blk_end_pos: [u32],
+    mut raw_ranges: Vec<(u32, u32)>,
+    mut out_starts: Vec<u32>,
+    mut out_ends: Vec<u32>,
+) {
+    raw_ranges.clear()
+    out_starts.clear()
+    out_ends.clear()
+    for i in 0..blks.len() {
+        let bu = blks[i].to_u64()
+        let rs = blk_start_pos[bu]
+        let re = blk_end_pos[bu]
+        if rs < re {
+            raw_ranges.push((rs, re))
+        }
+    }
+    if raw_ranges.is_empty() { return }
+    raw_ranges.sort_by { a, b =>
+        let (sa, ea) = a
+        let (sb, eb) = b
+        if sa < sb { .Less } else if sa > sb { .Greater }
+        else if ea < eb { .Less } else if ea > eb { .Greater } else { .Equal }
+    }
+    let (cur_s, cur_e) = raw_ranges[0]
+    for i in 1..raw_ranges.len() {
+        let (ns, ne) = raw_ranges[i]
+        if ns <= cur_e {
+            if ne > cur_e { cur_e = ne }
+        } else {
+            out_starts.push(cur_s)
+            out_ends.push(cur_e)
+            cur_s = ns
+            cur_e = ne
+        }
+    }
+    out_starts.push(cur_s)
+    out_ends.push(cur_e)
+}
+
+/// True iff live segments of `a` and `b` overlap inside ANY coalesced half-open range
+/// `[range_starts[k], range_ends[k])` (strictly sorted, non-overlapping, preserving holes).
+/// Runs in `O(A + B + R)` via three-pointer monotonic cursor intersection.
+priv fn ivs_overlap_in_ranges(
+    a_off: u32,
+    a_len: u32,
+    b_off: u32,
+    b_len: u32,
+    range_starts: [u32],
+    range_ends: [u32],
+    seg_starts: [u32],
+    seg_ends: [u32],
+) -> bool {
+    let rlen = range_starts.len()
+    if a_len == 0 || b_len == 0 || rlen == 0 { return false }
+    let ao = a_off.to_u64()
+    let al = a_len.to_u64()
+    let bo = b_off.to_u64()
+    let bl = b_len.to_u64()
+    let a_min = seg_starts[ao]
+    let a_max = seg_ends[ao + al - 1]
+    let b_min = seg_starts[bo]
+    let b_max = seg_ends[bo + bl - 1]
+    if a_max <= b_min || b_max <= a_min { return false }
+    let r_min = range_starts[0]
+    let r_max = range_ends[rlen - 1]
+    if a_max <= r_min || a_min >= r_max || b_max <= r_min || b_min >= r_max { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    let k: u64 = 0
+    while i < al && j < bl && k < rlen {
+        let sa = seg_starts[ao + i]
+        let ea = seg_ends[ao + i]
+        let sb = seg_starts[bo + j]
+        let eb = seg_ends[bo + j]
+        let rs = range_starts[k]
+        let re = range_ends[k]
+        let lo = if sa > sb { sa } else { sb }
+        if rs > lo { lo = rs }
+        let hi = if ea < eb { ea } else { eb }
+        if re < hi { hi = re }
+        if lo < hi { return true }
+        if ea <= eb && ea <= re {
+            i += 1
+        } else if eb <= re {
+            j += 1
+        } else {
+            k += 1
+        }
+    }
+    false
 }
 
 /// True iff live segments of `a` and `b` overlap inside ANY block `bi in loop_blks`.
@@ -5420,6 +5518,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let blk_live_in_len: Vec<u32> = []
     let blk_live_in_vals: Vec<u32> = []
     let num_evac_slots: u64 = 0
+    let h3c_overlap_mismatch = false
 
     let has_loop_gpr_pressure = if has_returns_twice || nb < 2 {
         false
@@ -5498,6 +5597,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let in_edges: Vec<(u32, u32, u32)> = []   // (pred_blk, entry_blk_in_shell, pred_rid)
         let out_edges: Vec<(u32, u32, u32)> = []  // (exit_blk_in_shell, succ_blk, succ_rid)
         let adj_inner_rids: Vec<u32> = []
+        let reg_raw_ranges: Vec<(u32, u32)> = []
+        let reg_range_starts: Vec<u32> = []
+        let reg_range_ends: Vec<u32> = []
 
         // Collect all natural loop headers and process deepest-first (reverse RPO tie-break):
         // Pass 0: Innermost loops (`<= 256` blocks, `<= 8` GPRs).
@@ -5928,6 +6030,14 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                 }
                 if cands.is_empty() { continue }
+                build_sorted_coalesced_blk_ranges(
+                    active_blks.view_of(),
+                    blk_start_pos.view_of(),
+                    blk_end_pos.view_of(),
+                    mut reg_raw_ranges,
+                    mut reg_range_starts,
+                    mut reg_range_ends,
+                )
                 cands.sort_by { a, b =>
                     let (sa, va) = a
                     let (sb, vb) = b
@@ -6125,17 +6235,33 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             let w_u32 = in_loop_gprs[gi]
                             let w = w_u32.to_u64()
                             if w == v || cur_reg[w] != r { continue }
-                            if ivs_overlap_in_blocks(
+                            let ov = ivs_overlap_in_ranges(
                                 iv_seg_off[v],
                                 val_seg_cnt[v],
                                 iv_seg_off[w],
                                 val_seg_cnt[w],
-                                active_blks.view_of(),
-                                blk_start_pos.view_of(),
-                                blk_end_pos.view_of(),
+                                reg_range_starts.view_of(),
+                                reg_range_ends.view_of(),
                                 seg_starts.view_of(),
                                 seg_ends.view_of(),
-                            ) {
+                            )
+                            if opts.verify_alloc {
+                                let ov_ref = ivs_overlap_in_blocks(
+                                    iv_seg_off[v],
+                                    val_seg_cnt[v],
+                                    iv_seg_off[w],
+                                    val_seg_cnt[w],
+                                    active_blks.view_of(),
+                                    blk_start_pos.view_of(),
+                                    blk_end_pos.view_of(),
+                                    seg_starts.view_of(),
+                                    seg_ends.view_of(),
+                                )
+                                if ov != ov_ref {
+                                    h3c_overlap_mismatch = true
+                                }
+                            }
+                            if ov {
                                 conf_cnt += 1
                                 sole_conf = w_u32
                                 if conf_cnt > 1 { break }
@@ -6985,6 +7111,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         out_arg_size: max_out_arg_size
         save_fp_lr: save_fp_lr
         has_calls: has_calls
+        h3c_overlap_mismatch: h3c_overlap_mismatch
     }
 }
 
@@ -8332,6 +8459,9 @@ priv fn verify_locs_collide(cls_a: u8, la: ValLoc, tya: Ty, cls_b: u8, lb: ValLo
 /// operand/def validity, callee-saved coverage (global + regional), register & spill non-interference,
 /// returning call-clobber coverage, and edge-move completeness & non-collision on every CFG edge.
 pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
+    if alloc.h3c_overlap_mismatch {
+        return .Err("H3c ivs_overlap_in_ranges disagreed with ivs_overlap_in_blocks")
+    }
     let n = f.ops.len()
     let nb = f.blocks.len()
     if nb == 0 || n == 0 {
