@@ -534,11 +534,6 @@ priv fn emit_store_v256(mut cb: CodeBuf, vlo: u8, vhi: u8, base: u8, off: i64, a
     }
 }
 
-/// Extended-register addressing `option` field values for AArch64 loads/stores & `ADD (ext)`.
-priv const EXT_UXTW: u8 = 2
-priv const EXT_UXTX: u8 = 3
-priv const EXT_SXTW: u8 = 6
-
 /// `ADD Xd, Xn, Wm/Xm, <UXTW|UXTX|SXTW> #shift` (`shift` in 0..4; `Rn=31` is `SP`!)
 priv fn emit_add_ext_reg(mut cb: CodeBuf, rd: u8, rn: u8, rm: u8, ext_opt: u8, shift: u8) {
     assert shift <= 4
@@ -1367,38 +1362,240 @@ priv fn compute_rpo(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>,
         }
     }
 
-    // Bottom-tested loop layout (layout-only; leaves `dfs_rpo` untouched for liveness & regalloc!):
-    // For a simple natural loop `(H, L)` where header `H != 0` ends in `CondBr` to `(L, exit)`,
-    // latch `L` has only 1 reachable predecessor (`H`), no Phis, and ends in `Br(H)`, place `L`
-    // immediately BEFORE `H` so `L` falls straight through into `H` (0 unconditional backedge `b`)!
-    let li: u64 = 1
-    while li + 1 < layout_rpo.len() {
-        let h = layout_rpo[li]
-        let l = layout_rpo[li + 1]
-        let hu = h.to_u64()
-        let lu = l.to_u64()
-        let can_swap = h != 0 && l != 0 && !is_cold_blk[hu] && !ml_cold_blk[hu] && !is_cold_blk[lu] && !ml_cold_blk[lu] && pred_cnt[lu] == 1
-        if can_swap {
-            let hb = f.blocks[hu]
-            let lb = f.blocks[lu]
-            if hb.inst_len > 0 && lb.inst_len > 0 {
-                let h_term = (hb.inst_start + hb.inst_len - 1).to_u64()
-                let l_start = lb.inst_start.to_u64()
-                let l_term = (lb.inst_start + lb.inst_len - 1).to_u64()
-                let l_ok = f.ops[l_start] != Op.Phi && f.ops[l_term] == Op.Br && f.arg0[l_term] == h
-                if l_ok && f.ops[h_term] == Op.CondBr {
-                    let t = f.arg1[h_term]
-                    let fl = f.aux[h_term]
-                    if (t == l && fl != l && fl != h) || (fl == l && t != l && t != h) {
-                        layout_rpo[li] = l
-                        layout_rpo[li + 1] = h
-                        li += 2
-                        continue
-                    }
+    // Wave K1.1: Generalized bottom-tested multi-block loop layout (layout-only; leaves `dfs_rpo`
+    // untouched for liveness, live intervals, and loop-region splitting!):
+    // For a small contiguous natural loop `[H, B1, ..., L]` (`H != 0`) with a single hot backedge
+    // `L -> H` where `L` ends in unconditional `Op.Br(H)` and `H` ends in `Op.CondBr(body_entry, normal_exit)`:
+    // place `[B1, ..., L, H]` followed directly by `normal_exit` (sinking up to 4 intervening out-of-loop
+    // early-return/exit blocks out of the fallthrough when safe), so BOTH `L -> H` and `H -> normal_exit`
+    // fall straight through with ZERO unconditional backedge `b` per iteration!
+    let n_lay = layout_rpo.len()
+    if has_loop && n_lay >= 3 {
+        let pos: Vec<u32> = Vec.filled(nb, INVALID_ID)
+        for ri in 0..n_lay {
+            pos[layout_rpo[ri].to_u64()] = ri.to_u32()
+        }
+        // Count hot (non-cold) backedges `u -> h` where `pos[u] >= pos[h]`.
+        let hot_be_cnt: Vec<u32> = Vec.filled(nb, 0)
+        let hot_be_src: Vec<u32> = Vec.filled(nb, INVALID_ID)
+        for ri in 0..n_lay {
+            let u = layout_rpo[ri]
+            let uu = u.to_u64()
+            if is_cold_blk[uu] || ml_cold_blk[uu] { continue }
+            let sc = succs_cache[uu]
+            for si in 0..sc.len() {
+                let h = sc[si]
+                let hu = h.to_u64()
+                if hu < nb && pos[hu] != INVALID_ID && pos[hu] <= ri.to_u32() {
+                    hot_be_cnt[hu] += 1
+                    hot_be_src[hu] = u
                 }
             }
         }
-        li += 1
+        let locked_blk: Vec<bool> = Vec.filled(nb, false)
+        let sunk_hot: Vec<u32> = []
+        let gap_idxs: Vec<u64> = []
+        let rot_idxs: Vec<u64> = []
+        let rot_blks: Vec<u32> = []
+        // Scan backwards (innermost loops first!) strictly stopping before entry block `hi == 0`.
+        let hi = n_lay - 1
+        while hi > 0 {
+            let h = layout_rpo[hi]
+            if h == INVALID_ID || h == 0 {
+                hi -= 1
+                continue
+            }
+            let hu = h.to_u64()
+            if is_cold_blk[hu] || ml_cold_blk[hu] || blk_loop_depth[hu] == 0 || hot_be_cnt[hu] != 1 {
+                hi -= 1
+                continue
+            }
+            let l = hot_be_src[hu]
+            let lu = l.to_u64()
+            if l == INVALID_ID || l == h || l == 0 || is_cold_blk[lu] || ml_cold_blk[lu] {
+                hi -= 1
+                continue
+            }
+            let li_u32 = pos[lu]
+            if li_u32 == INVALID_ID || li_u32.to_u64() <= hi {
+                hi -= 1
+                continue
+            }
+            let li = li_u32.to_u64()
+            if layout_rpo[li] != l {
+                hi -= 1
+                continue
+            }
+            let hb = f.blocks[hu]
+            let lb = f.blocks[lu]
+            if hb.inst_len == 0 || lb.inst_len == 0 {
+                hi -= 1
+                continue
+            }
+            let h_term = (hb.inst_start + hb.inst_len - 1).to_u64()
+            let l_term = (lb.inst_start + lb.inst_len - 1).to_u64()
+            if f.ops[l_term] != Op.Br || f.arg0[l_term] != h || f.ops[h_term] != Op.CondBr {
+                hi -= 1
+                continue
+            }
+            let t_blk = f.arg1[h_term]
+            let f_blk = f.aux[h_term]
+            if t_blk == f_blk || t_blk == h || f_blk == h {
+                hi -= 1
+                continue
+            }
+            let tu = t_blk.to_u64()
+            let fu = f_blk.to_u64()
+            if tu >= nb || fu >= nb || pos[tu] == INVALID_ID || pos[fu] == INVALID_ID {
+                hi -= 1
+                continue
+            }
+            let t_pos = pos[tu].to_u64()
+            let f_pos = pos[fu].to_u64()
+            let t_in = t_pos > hi && t_pos <= li
+            let f_in = f_pos > hi && f_pos <= li
+            if t_in == f_in {
+                hi -= 1
+                continue
+            }
+            let body_entry = if t_in { t_blk } else { f_blk }
+            let normal_exit = if t_in { f_blk } else { t_blk }
+            let be_u = body_entry.to_u64()
+            let ne_u = normal_exit.to_u64()
+            let ei = pos[ne_u].to_u64()
+            if ei <= li {
+                hi -= 1
+                continue
+            }
+            // Ensure `H -> body_entry` has NO Phi edge moves / inner-header region boundary
+            // (so the backward conditional branch never needs an out-of-line trampoline!).
+            let be_blk = f.blocks[be_u]
+            if is_loop_hdr[be_u] || (be_blk.inst_len > 0 && f.ops[be_blk.inst_start.to_u64()] == Op.Phi) {
+                hi -= 1
+                continue
+            }
+            // Verify every live block in `[hi..=li]` is a hot loop block within the 32-block cap.
+            let h_depth = blk_loop_depth[hu]
+            rot_idxs.clear()
+            rot_blks.clear()
+            let body_ok = true
+            for k in hi..=li {
+                let bk = layout_rpo[k]
+                if bk == INVALID_ID { continue }
+                let bku = bk.to_u64()
+                if bk == 0 || is_cold_blk[bku] || ml_cold_blk[bku] || blk_loop_depth[bku] < h_depth {
+                    body_ok = false
+                    break
+                }
+                rot_idxs.push(k)
+                rot_blks.push(bk)
+                if rot_idxs.len() > 32 {
+                    body_ok = false
+                    break
+                }
+            }
+            if !body_ok || rot_idxs.len() < 2 {
+                hi -= 1
+                continue
+            }
+            // Check fallthrough from rotated `H` (at `li`) to `normal_exit` (at `ei`):
+            // either `normal_exit` is already the very next live block after `li`, or at most 4
+            // out-of-loop unlocked hot blocks (e.g. early returns) intervene and can be safely sunk.
+            gap_idxs.clear()
+            let gap_ok = true
+            for k in (li + 1)..ei {
+                let gk = layout_rpo[k]
+                if gk == INVALID_ID { continue }
+                let gku = gk.to_u64()
+                if gk == 0 || is_cold_blk[gku] || ml_cold_blk[gku] || locked_blk[gku] || is_loop_hdr[gku] || blk_loop_depth[gku] != 0 || blk_loop_depth[gku] >= h_depth {
+                    gap_ok = false
+                    break
+                }
+                gap_idxs.push(k)
+                if gap_idxs.len() > 4 {
+                    gap_ok = false
+                    break
+                }
+            }
+            if !gap_ok {
+                hi -= 1
+                continue
+            }
+            if !gap_idxs.is_empty() {
+                if is_cold_blk[ne_u] || ml_cold_blk[ne_u] {
+                    hi -= 1
+                    continue
+                }
+                // Verify the last intervening block does NOT fall through into `normal_exit`.
+                let last_g = layout_rpo[gap_idxs[gap_idxs.len() - 1]].to_u64()
+                if succs_cache[last_g].contains(normal_exit) {
+                    hi -= 1
+                    continue
+                }
+                // Tombstone and queue intervening early exits in original relative order.
+                for gi in 0..gap_idxs.len() {
+                    let gpos = gap_idxs[gi]
+                    let gblk = layout_rpo[gpos]
+                    sunk_hot.push(gblk)
+                    layout_rpo[gpos] = INVALID_ID
+                    pos[gblk.to_u64()] = INVALID_ID
+                }
+            }
+            // Rotate `[H, B1, ..., L]` -> `[B1, ..., L, H]` in place across `rot_idxs`!
+            let rlen = rot_idxs.len()
+            for rj in 0..(rlen - 1) {
+                let nb_blk = rot_blks[rj + 1]
+                let dst_i = rot_idxs[rj]
+                layout_rpo[dst_i] = nb_blk
+                pos[nb_blk.to_u64()] = dst_i.to_u32()
+            }
+            let h_dst = rot_idxs[rlen - 1]
+            layout_rpo[h_dst] = h
+            pos[hu] = h_dst.to_u32()
+            locked_blk[ne_u] = true
+            hi -= 1
+        }
+        // Single O(N) compaction pass if any intervening early-exit blocks were sunk.
+        if !sunk_hot.is_empty() {
+            let compacted: Vec<u32> = Vec.with_capacity(n_lay)
+            let hot_end: u64 = 0
+            let seen_cold = false
+            for ri in 0..n_lay {
+                let b = layout_rpo[ri]
+                if b == INVALID_ID { continue }
+                let bu = b.to_u64()
+                if !seen_cold && (is_cold_blk[bu] || ml_cold_blk[bu]) {
+                    seen_cold = true
+                    hot_end = compacted.len()
+                }
+                compacted.push(b)
+            }
+            if !seen_cold {
+                hot_end = compacted.len()
+            }
+            let insert_at_hot_end = hot_end == compacted.len()
+                || (hot_end > 0 && !succs_cache[compacted[hot_end - 1].to_u64()].contains(compacted[hot_end]))
+            let final_rpo: Vec<u32> = Vec.with_capacity(n_lay)
+            if insert_at_hot_end {
+                for ri in 0..hot_end {
+                    final_rpo.push(compacted[ri])
+                }
+                for si in 0..sunk_hot.len() {
+                    final_rpo.push(sunk_hot[si])
+                }
+                for ri in hot_end..compacted.len() {
+                    final_rpo.push(compacted[ri])
+                }
+            } else {
+                for ri in 0..compacted.len() {
+                    final_rpo.push(compacted[ri])
+                }
+                for si in 0..sunk_hot.len() {
+                    final_rpo.push(sunk_hot[si])
+                }
+            }
+            layout_rpo = final_rpo
+        }
     }
 
     (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, is_cold_blk, ml_cold_blk)
@@ -1468,14 +1665,22 @@ priv fn collect_inst_uses(f: Func, idx: u64, mut out: Vec<u32>) {
     }
 }
 
+priv fn has_native_int_suffix(nm: str, prefix: str) -> bool {
+    if !nm.starts_with(prefix) { return false }
+    let nlen = nm.len()
+    let plen = prefix.len()
+    (nlen == plen + 1 && (nm.ends_with("1") || nm.ends_with("8")))
+        || (nlen == plen + 2 && (nm.ends_with("16") || nm.ends_with("32") || nm.ends_with("64")))
+}
+
 priv fn is_inline_llvm_call(m: Module, sig_id: u32) -> bool {
     if sig_id.to_u64() >= m.sigs.len() { return false }
     let nm = m.sigs[sig_id.to_u64()].name
-    nm.starts_with("llvm.umin.i") || nm.starts_with("llvm.umax.i")
-        || nm.starts_with("llvm.smin.i") || nm.starts_with("llvm.smax.i")
-        || nm.starts_with("llvm.uadd.sat.i") || nm.starts_with("llvm.usub.sat.i")
-        || nm.starts_with("llvm.sadd.sat.i") || nm.starts_with("llvm.ssub.sat.i")
-        || nm.starts_with("llvm.abs.i") || nm.starts_with("llvm.bitreverse.i")
+    has_native_int_suffix(nm, "llvm.umin.i") || has_native_int_suffix(nm, "llvm.umax.i")
+        || has_native_int_suffix(nm, "llvm.smin.i") || has_native_int_suffix(nm, "llvm.smax.i")
+        || has_native_int_suffix(nm, "llvm.uadd.sat.i") || has_native_int_suffix(nm, "llvm.usub.sat.i")
+        || has_native_int_suffix(nm, "llvm.sadd.sat.i") || has_native_int_suffix(nm, "llvm.ssub.sat.i")
+        || has_native_int_suffix(nm, "llvm.abs.i") || has_native_int_suffix(nm, "llvm.bitreverse.i")
         || nm == "llvm.fabs.f32" || nm == "llvm.fabs.f64"
         || nm == "llvm.sqrt.f32" || nm == "llvm.sqrt.f64"
         || nm == "llvm.floor.f32" || nm == "llvm.floor.f64"
@@ -8237,6 +8442,16 @@ priv fn emit_scalar_icmp_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncA
     }
 
     let is_signed = pred == ICmpPred.Sgt || pred == ICmpPred.Sge || pred == ICmpPred.Slt || pred == ICmpPred.Sle
+    // Wave K1.1: For unsigned/eq `i8`/`i16` reg-reg compare where `rhs` is already zero-extended
+    // and `lhs` is not, commute so `lhs` needs 0 extends and `rhs` fuses into `CMP Wn, Wm, UXTB/UXTH`!
+    if !is_signed && (ty == Ty.I8 || ty == Ty.I16) && f.ops[rhs.to_u64()] != Op.Const {
+        if !is_already_zext(m, f, lhs.to_u64(), ty) && is_already_zext(m, f, rhs.to_u64(), ty) {
+            let tmp = lhs
+            lhs = rhs
+            rhs = tmp
+            pred = swap_icmp_pred(pred)
+        }
+    }
     let ra = get_gpr(mut ec, f, alloc, lhs, SCRATCH0)
     if ty_is_subword(ty) {
         if is_signed {
@@ -8295,6 +8510,20 @@ priv fn emit_scalar_icmp_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncA
                 return icmp_to_cond(pred)
             }
         }
+    }
+
+    if ty == Ty.I8 || ty == Ty.I16 {
+        let r = get_gpr(mut ec, f, alloc, rhs, SCRATCH1)
+        if is_signed {
+            let ext = if ty == Ty.I8 { EXT_SXTB } else { EXT_SXTH }
+            emit_cmp_reg_ext(mut ec.cb, false, ra, r, ext, 0)
+        } else if !is_already_zext(m, f, rhs.to_u64(), ty) {
+            let ext = if ty == Ty.I8 { EXT_UXTB } else { EXT_UXTH }
+            emit_cmp_reg_ext(mut ec.cb, false, ra, r, ext, 0)
+        } else {
+            emit_cmp_reg(mut ec.cb, false, ra, r)
+        }
+        return icmp_to_cond(pred)
     }
 
     let rb = if ty_is_subword(ty) {
@@ -12620,6 +12849,10 @@ priv fn emit_block(
             Op.Bitcast => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sty = f.tys[a0.to_u64()]
+                let seb = if ax == INVALID_ID { 0 } else { ax & 255 }
+                let deb = if ax == INVALID_ID { 0 } else { (ax >> 8) & 255 }
+                // Raw <N x i1> mask bitcast MUST be lowered to NEON movemask and never reach FMOV.
+                assert !((sty == Ty.V128 || ty == Ty.V128 || sty == Ty.V256 || ty == Ty.V256) && (seb == 1 || deb == 1))
                 let scls = ty_class(sty)
                 let dcls = ty_class(ty)
                 if scls == CLASS_GPR && dcls == CLASS_GPR {
@@ -12630,12 +12863,17 @@ priv fn emit_block(
                 } else if scls == CLASS_GPR && dcls == CLASS_FPR {
                     let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                     let vd = dst_fpr(alloc, id, VSCRATCH0)
-                    emit_fmov_gpr_to_fp(mut ec.cb, ty != Ty.F32, vd, ra)
+                    let is_64 = ty == Ty.F64 || (ty == Ty.V128 && ty_is_64_gpr(sty))
+                    emit_fmov_gpr_to_fp(mut ec.cb, is_64, vd, ra)
                     commit_fpr(mut ec.cb, f, alloc, id, vd)
                 } else if scls == CLASS_FPR && dcls == CLASS_GPR {
                     let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
                     let rd = dst_gpr(alloc, id, SCRATCH0)
-                    emit_fmov_fp_to_gpr(mut ec.cb, sty != Ty.F32, rd, va)
+                    let is_64 = sty == Ty.F64 || (sty == Ty.V128 && ty_is_64_gpr(ty))
+                    emit_fmov_fp_to_gpr(mut ec.cb, is_64, rd, va)
+                    if ty_is_subword(ty) {
+                        emit_zext_subword(mut ec.cb, ty, rd, rd)
+                    }
                     commit_gpr(mut ec, alloc, id, rd)
                 } else if scls == CLASS_FPR && dcls == CLASS_FPR {
                     let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)

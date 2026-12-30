@@ -121,6 +121,7 @@ priv struct Parser {
     pending_range_inst: Vec<(u32, u32, u32)>        // (func_idx, inst_id, meta_id)
     pending_scope_inst: Vec<(u32, u32, u32, bool)>  // (func_idx, inst_id, meta_id, is_noalias)
     skip_avail_ext_bodies: bool
+    has_odd_int_type: bool
 }
 
 priv fn parser_new(src: str) -> Parser {
@@ -162,6 +163,7 @@ priv fn parser_new(src: str) -> Parser {
         pending_range_inst: []
         pending_scope_inst: []
         skip_avail_ext_bodies: false
+        has_odd_int_type: false
     }
     p.types.push(LlvmTy { kind: LlvmTyKind.Void, bits: 0, count: 0, elem: 0, field_len: 0, name: "" })
     p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: 1, count: 0, elem: 0, field_len: 0, name: "" })
@@ -790,6 +792,37 @@ priv fn is_native_int_bits(bits: u32) -> bool {
     bits == 1 || bits == 8 || bits == 16 || bits == 32 || bits == 64
 }
 
+priv fn is_odd_int_ty(p: Parser, tid: u32) -> bool {
+    if !p.has_odd_int_type || tid <= 8 { return false }
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    t.kind == LlvmTyKind.Int && !is_native_int_bits(t.bits) && t.bits != 128
+}
+
+priv fn ty_contains_odd_int(p: Parser, tid: u32) -> bool {
+    if !p.has_odd_int_type || tid <= 8 { return false }
+    let r = resolve_named_ty(p, tid)
+    let t = p.types[r.to_u64()]
+    match t.kind {
+        LlvmTyKind.Int => !is_native_int_bits(t.bits) && t.bits != 128
+        LlvmTyKind.VecTy => {
+            let er = resolve_named_ty(p, t.elem)
+            let et = p.types[er.to_u64()]
+            et.kind == LlvmTyKind.Int && !is_native_int_bits(et.bits) && et.bits != 128
+        }
+        LlvmTyKind.Array => ty_contains_odd_int(p, t.elem)
+        LlvmTyKind.Struct => {
+            for i in 0..t.field_len.to_u64() {
+                if ty_contains_odd_int(p, p.type_fields[t.elem.to_u64() + i]) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn ty_uses_gpr(ty: Ty) -> bool {
     match ty {
         Ty.F32 | Ty.F64 | Ty.V128 | Ty.V256 | Ty.Void => false
@@ -1011,6 +1044,9 @@ priv fn parse_type(mut p: Parser) -> u32 fails { ParseError } {
         if bits == 16 { return p.tid_i16 }
         if bits == 32 { return p.tid_i32 }
         if bits == 64 { return p.tid_i64 }
+        if bits != 128 {
+            p.has_odd_int_type = true
+        }
         let id = p.types.len().to_u32()
         p.types.push(LlvmTy { kind: LlvmTyKind.Int, bits: bits, count: 0, elem: 0, field_len: 0, name: "" })
         return id
@@ -1650,6 +1686,9 @@ priv fn parse_const_ptr_expr(mut p: Parser) -> (str, i64) fails { ParseError } {
         let _ = consume_kw(mut p, "nuw")
         expect_byte(mut p, 40)? // '('
         let base_ty = parse_type(mut p)?
+        if ty_contains_odd_int(p, base_ty) {
+            fail err_at(p, "unsupported constant `getelementptr` on odd-width integer type")
+        }
         expect_byte(mut p, 44)?
         let _ptr_ty = parse_type(mut p)?
         let (sym, base_off) = parse_const_ptr_expr(mut p)?
@@ -1660,6 +1699,9 @@ priv fn parse_const_ptr_expr(mut p: Parser) -> (str, i64) fails { ParseError } {
         while peek(p) == 44 {
             p.pos += 1
             let ity = parse_type(mut p)?
+            if ty_contains_odd_int(p, ity) {
+                fail err_at(p, "unsupported constant `getelementptr` odd-width index type")
+            }
             let iv_u = parse_int_bits_tok(mut p)?
             let iv = sign_extend_bits(iv_u, int_ty_bits(p, ity))
             if first_idx {
@@ -2032,6 +2074,9 @@ priv fn parse_global_def(mut p: Parser) fails { ParseError } {
         fail err_at(p, "expected 'global' or 'constant' in global @${name}")
     }
     let tid = parse_type(mut p)?
+    if ty_contains_odd_int(p, tid) {
+        fail err_at(p, "unsupported global @${name} with odd-width integer type")
+    }
     let lay = ty_layout(p, tid)
     let init_bytes: Vec<u8> = []
     let init_relocs: Vec<GlobalReloc> = []
@@ -2438,6 +2483,7 @@ priv struct FuncCtx {
     block_started: Vec<bool>
     val_region: Map<u32, u16>      // InstId -> RegionId for pointers
     mask_lane_bits: Map<u32, u32>  // InstId of <N x i1> mask -> physical lane width (1=packed bitmask, or 8/16/32/64)
+    odd_bitmask_vals: Set<u32>     // InstId produced by `bitcast <N x i1> to iN` (allowed solely for immediate `zext`)
     sym_map: Map<str, u32>         // sym name -> index in f.sym_names
     pending_phis: Vec<PendingPhi>
     pending_refs: Vec<PendingRef>
@@ -2464,6 +2510,7 @@ priv fn fctx_new(name: str, func_idx: u32, sig_id: u32, hdr: FnHeader, has_prolo
         block_started: []
         val_region: Map.new()
         mask_lane_bits: Map.new()
+        odd_bitmask_vals: Set.new()
         sym_map: Map.new()
         pending_phis: []
         pending_refs: []
@@ -3042,12 +3089,134 @@ priv fn convert_mask_val_lane_width(p: Parser, mut fc: FuncCtx, blk: u32, mv: Va
     (val_v128_tuple_of(cur_leaves), true)
 }
 
+priv fn mask_bit_weights_16(base: u32, nlanes: u32) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    for j in 0u32..16 {
+        if base + j < nlanes {
+            let w: u64 = 1u64 << (j % 8).to_u64()
+            if j < 8 {
+                lo = lo | (w << (j.to_u64() * 8))
+            } else {
+                hi = hi | (w << ((j - 8).to_u64() * 8))
+            }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn emit_neon_addp16(mut fc: FuncCtx, blk: u32, a: u32, b: u32) -> u32 {
+    let ax = fc.f.aux_pool.len().to_u32()
+    fc.f.aux_pool.push(a)
+    fc.f.aux_pool.push(b)
+    func_emit_aux(mut fc.f, blk, Op.Intr, Ty.V128, arch_intr_to_u32(ArchIntr.A64NeonAddp16), 2, ax)
+}
+
+/// Lower `bitcast <N x i1> %sv to iN` (`1 <= N <= 64`) to an exact NEON movemask
+/// with upper padding lanes strictly zeroed (`result == result & ((1 << N) - 1)`).
+priv fn emit_vec_mask_to_int_bitcast(p: Parser, mut fc: FuncCtx, blk: u32, sv: ValRep, nlanes: u32, dst_tid: u32) -> ValRep fails { ParseError } {
+    let dst_r = resolve_named_ty(p, dst_tid)
+    let dt = p.types[dst_r.to_u64()]
+    if dt.kind != LlvmTyKind.Int || dt.bits != nlanes || nlanes == 0 || nlanes > 64 {
+        fail err_at(p, "unsupported mask bitcast <${nlanes} x i1> to i${int_ty_bits(p, dst_tid)}")
+    }
+    let (m8_v, _is_canon) = convert_mask_val_lane_width(p, mut fc, blk, sv, nlanes, 8)?
+    let leaves = val_v128_leaves(p, fc, m8_v, "bitcast")?
+    let need_leaves: u64 = if nlanes <= 16 { 1 } else if nlanes <= 32 { 2 } else { 4 }
+    if leaves.len() != need_leaves {
+        fail err_at(p, "mismatched mask bitcast leaf count for <${nlanes} x i1> (expected ${need_leaves}, got ${leaves.len()})")
+    }
+    let inst: u32 = if nlanes <= 8 {
+        let (w_lo, _w_hi) = mask_bit_weights_16(0, nlanes)
+        let wv = fctx_emit_vconst_128(mut fc, blk, w_lo, 0, 16)
+        let masked = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[0], wv, 8)
+        let ax = fc.f.aux_pool.len().to_u32()
+        fc.f.aux_pool.push(masked)
+        let sum8 = func_emit_aux(mut fc.f, blk, Op.Intr, Ty.I8, arch_intr_to_u32(ArchIntr.VReduceAdd), 1, ax)
+        if nlanes == 1 {
+            func_emit(mut fc.f, blk, Op.Trunc, Ty.Bool, sum8, INVALID_ID)
+        } else {
+            sum8
+        }
+    } else if nlanes <= 16 {
+        let (w_lo, w_hi) = mask_bit_weights_16(0, nlanes)
+        let wv = fctx_emit_vconst_128(mut fc, blk, w_lo, w_hi, 16)
+        let t0 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[0], wv, 8)
+        let p1 = emit_neon_addp16(mut fc, blk, t0, t0)
+        let p2 = emit_neon_addp16(mut fc, blk, p1, p1)
+        let p3 = emit_neon_addp16(mut fc, blk, p2, p2)
+        let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
+        func_emit_aux(mut fc.f, blk, Op.VExtract, Ty.I16, p3, c0, 16)
+    } else if nlanes <= 32 {
+        let (w0_lo, w0_hi) = mask_bit_weights_16(0, nlanes)
+        let (w1_lo, w1_hi) = mask_bit_weights_16(16, nlanes)
+        let wv0 = fctx_emit_vconst_128(mut fc, blk, w0_lo, w0_hi, 16)
+        let wv1 = if w1_lo == w0_lo && w1_hi == w0_hi { wv0 } else { fctx_emit_vconst_128(mut fc, blk, w1_lo, w1_hi, 16) }
+        let t0 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[0], wv0, 8)
+        let t1 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[1], wv1, 8)
+        let p1 = emit_neon_addp16(mut fc, blk, t0, t1)
+        let p2 = emit_neon_addp16(mut fc, blk, p1, p1)
+        let p3 = emit_neon_addp16(mut fc, blk, p2, p2)
+        let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
+        func_emit_aux(mut fc.f, blk, Op.VExtract, Ty.I32, p3, c0, 32)
+    } else {
+        let (w0_lo, w0_hi) = mask_bit_weights_16(0, nlanes)
+        let (w1_lo, w1_hi) = mask_bit_weights_16(16, nlanes)
+        let (w2_lo, w2_hi) = mask_bit_weights_16(32, nlanes)
+        let (w3_lo, w3_hi) = mask_bit_weights_16(48, nlanes)
+        let wv0 = fctx_emit_vconst_128(mut fc, blk, w0_lo, w0_hi, 16)
+        let wv1 = if w1_lo == w0_lo && w1_hi == w0_hi { wv0 } else { fctx_emit_vconst_128(mut fc, blk, w1_lo, w1_hi, 16) }
+        let wv2 = if w2_lo == w0_lo && w2_hi == w0_hi { wv0 } else { fctx_emit_vconst_128(mut fc, blk, w2_lo, w2_hi, 16) }
+        let wv3 = if w3_lo == w0_lo && w3_hi == w0_hi { wv0 } else { fctx_emit_vconst_128(mut fc, blk, w3_lo, w3_hi, 16) }
+        let t0 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[0], wv0, 8)
+        let t1 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[1], wv1, 8)
+        let t2 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[2], wv2, 8)
+        let t3 = func_emit_aux(mut fc.f, blk, Op.And, Ty.V128, leaves[3], wv3, 8)
+        let p1a = emit_neon_addp16(mut fc, blk, t0, t1)
+        let p1b = emit_neon_addp16(mut fc, blk, t2, t3)
+        let p2 = emit_neon_addp16(mut fc, blk, p1a, p1b)
+        let p3 = emit_neon_addp16(mut fc, blk, p2, p2)
+        let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
+        func_emit_aux(mut fc.f, blk, Op.VExtract, Ty.I64, p3, c0, 64)
+    }
+    if is_odd_int_ty(p, dst_tid) {
+        let _ = fc.odd_bitmask_vals.insert(inst)
+    }
+    ValRep.Scalar(inst)
+}
+
 /// Sound legalization of casts, including all supported `i128` and `V128`/`V256`/`V512` casts.
 priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32, sv: ValRep, dst_tid: u32) -> ValRep fails { ParseError } {
     let src_wide = is_wide_int_ty(p, src_tid)
     let dst_wide = is_wide_int_ty(p, dst_tid)
     let seb = vec_elem_bits(p, src_tid)
     let deb = vec_elem_bits(p, dst_tid)
+    let src_has_odd = ty_contains_odd_int(p, src_tid)
+    let dst_has_odd = ty_contains_odd_int(p, dst_tid)
+    if src_has_odd || dst_has_odd {
+        let allow_bitmask_produce = op == Op.Bitcast
+            && !src_has_odd
+            && is_vec_ty(p, src_tid)
+            && seb == 1
+            && is_odd_int_ty(p, dst_tid)
+            && p.types[resolve_named_ty(p, src_tid).to_u64()].bits == int_ty_bits(p, dst_tid)
+        let dst_bits = int_ty_bits(p, dst_tid)
+        let src_bits = int_ty_bits(p, src_tid)
+        let allow_bitmask_zext = op == Op.ZExt
+            && !dst_has_odd
+            && !dst_wide
+            && is_odd_int_ty(p, src_tid)
+            && !is_vec_ty(p, dst_tid)
+            && is_native_int_bits(dst_bits)
+            && dst_bits > src_bits
+            && (match sv {
+                ValRep.Scalar(sid) => fc.odd_bitmask_vals.contains(sid)
+                _ => false
+            })
+        if !allow_bitmask_produce && !allow_bitmask_zext {
+            fail err_at(p, "unsupported cast `${op_name(op)}` involving odd-width integer type")
+        }
+    }
     if !src_wide && !dst_wide {
         if seb > 64 || deb > 64 {
             let ok_bitcast = op == Op.Bitcast && ty_layout(p, src_tid).size == 16 && ty_layout(p, dst_tid).size == 16
@@ -3056,6 +3225,20 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             }
         }
         if op == Op.Bitcast && (is_vec_ty(p, src_tid) || is_vec_ty(p, dst_tid)) {
+            if seb == 1 || deb == 1 {
+                if is_vec_ty(p, src_tid) && seb == 1 && !is_vec_ty(p, dst_tid) {
+                    let nlanes = p.types[resolve_named_ty(p, src_tid).to_u64()].bits
+                    return emit_vec_mask_to_int_bitcast(p, mut fc, blk, sv, nlanes, dst_tid)?
+                }
+                if is_vec_ty(p, src_tid) && is_vec_ty(p, dst_tid) && seb == 1 && deb == 1 {
+                    let sn = p.types[resolve_named_ty(p, src_tid).to_u64()].bits
+                    let dn = p.types[resolve_named_ty(p, dst_tid).to_u64()].bits
+                    if sn == dn {
+                        return val_clone(sv)
+                    }
+                }
+                fail err_at(p, "unsupported vector mask bitcast (seb=${seb}, deb=${deb})")
+            }
             let sbytes = ty_layout(p, src_tid).size
             let dbytes = ty_layout(p, dst_tid).size
             if sbytes != dbytes {
@@ -3268,7 +3451,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
             if src_wide && dst_wide {
                 return val_clone(sv)
             }
-            if src_wide && llvm_ty_to_oxo(p, dst_tid) == Ty.V128 && ty_layout(p, dst_tid).size == 16 {
+            if src_wide && deb != 1 && llvm_ty_to_oxo(p, dst_tid) == Ty.V128 && ty_layout(p, dst_tid).size == 16 {
                 let (lo, hi) = val_as_i128(p, mut fc, blk, sv, src_tid)?
                 let zv = fctx_emit_vconst_zero(mut fc, blk, Ty.V128)
                 let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
@@ -3283,7 +3466,7 @@ priv fn emit_cast_val(p: Parser, mut fc: FuncCtx, blk: u32, op: Op, src_tid: u32
                 let v1 = func_emit_aux(mut fc.f, blk, Op.VInsert, Ty.V128, v0, hi, ax1)
                 return ValRep.Scalar(v1)
             }
-            if dst_wide && llvm_ty_to_oxo(p, src_tid) == Ty.V128 && ty_layout(p, src_tid).size == 16 {
+            if dst_wide && seb != 1 && llvm_ty_to_oxo(p, src_tid) == Ty.V128 && ty_layout(p, src_tid).size == 16 {
                 let s_id = val_strict_scalar(p, sv, "bitcast v128->i128")?
                 let c0 = fctx_emit_const(mut fc, blk, Ty.I64, 0)
                 let c1 = fctx_emit_const(mut fc, blk, Ty.I64, 1)
@@ -3883,6 +4066,9 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         let _ = consume_kw(mut p, "nuw")
         expect_byte(mut p, 40)?
         let base_ty = parse_type(mut p)?
+        if ty_contains_odd_int(p, base_ty) {
+            fail err_at(p, "unsupported constant `getelementptr` on odd-width integer type")
+        }
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let base_val = parse_operand(mut p, mut fc, blk, pty)?
@@ -3894,6 +4080,9 @@ priv fn parse_operand(mut p: Parser, mut fc: FuncCtx, blk: u32, tid: u32) -> Val
         while peek(p) == 44 {
             p.pos += 1
             let ity = parse_type(mut p)?
+            if ty_contains_odd_int(p, ity) {
+                fail err_at(p, "unsupported constant `getelementptr` odd-width index type")
+            }
             let iv_u = parse_int_bits_tok(mut p)?
             let iv = sign_extend_bits(iv_u, int_ty_bits(p, ity))
             if first_idx {
@@ -4273,6 +4462,9 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
     if is_wide_int_ty(p, ret_tid) && !is_i128_ty(p, ret_tid) {
         fail err_at(p, "unsupported wide integer call return type i${int_ty_bits(p, ret_tid)}")
     }
+    if ty_contains_odd_int(p, ret_tid) {
+        fail err_at(p, "unsupported odd-width integer call return type")
+    }
     let tls_sym_name = ""
     let is_tls_intr = is_direct && callee_name.starts_with("llvm.threadlocal.address.")
     let is_dbg_intr = is_direct && (callee_name.starts_with("llvm.dbg.") || callee_name == "llvm.experimental.noalias.scope.decl")
@@ -4294,6 +4486,9 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
                 if !is_i128_ty(p, atid) {
                     fail err_at(p, "unsupported wide integer call argument i${int_ty_bits(p, atid)}")
                 }
+            }
+            if ty_contains_odd_int(p, atid) {
+                fail err_at(p, "unsupported odd-width integer call argument")
             }
             if ty_contains_wide_vec(p, atid) {
                 has_wide_vec_arg = true
@@ -4376,8 +4571,36 @@ priv fn parse_call_inst(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, tail
         return
     }
 
+    // Exact lowering for 128-bit integer min/max intrinsics:
+    // `@llvm.{umax,umin,smax,smin}.i128(i128 %a, i128 %b)` -> `emit_i128_icmp` + 2x `Op.Select`.
+    if is_direct && (callee_name == "llvm.umax.i128" || callee_name == "llvm.umin.i128" || callee_name == "llvm.smax.i128" || callee_name == "llvm.smin.i128") {
+        if !is_i128_ty(p, ret_tid) || arg_insts.len() != 4 {
+            fail err_at(p, "malformed 128-bit min/max intrinsic @${callee_name}")
+        }
+        let pred = if callee_name == "llvm.umax.i128" {
+            ICmpPred.Ugt
+        } else if callee_name == "llvm.umin.i128" {
+            ICmpPred.Ult
+        } else if callee_name == "llvm.smax.i128" {
+            ICmpPred.Sgt
+        } else {
+            ICmpPred.Slt
+        }
+        let cmp = emit_i128_icmp(mut fc, blk, pred, arg_insts[0], arg_insts[1], arg_insts[2], arg_insts[3])
+        let res_lo = func_emit_aux(mut fc.f, blk, Op.Select, Ty.I64, cmp, arg_insts[0], arg_insts[2])
+        let res_hi = func_emit_aux(mut fc.f, blk, Op.Select, Ty.I64, cmp, arg_insts[1], arg_insts[3])
+        parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
+        if !lhs.is_empty() {
+            fc.vals.insert(lhs.clone(), val_i128(res_lo, res_hi))
+        }
+        return
+    }
+
     // Check first-class intrinsics
     if is_direct {
+        if callee_name.starts_with("llvm.") && (is_wide_int_ty(p, ret_tid) || has_wide_int_arg) {
+            fail err_at(p, "unsupported wide integer intrinsic @${callee_name}")
+        }
         if (callee_name.starts_with("llvm.fshl.") || callee_name.starts_with("llvm.fshr."))
             && !callee_name.starts_with("llvm.fshl.i") && !callee_name.starts_with("llvm.fshr.i")
             && callee_name != "llvm.fshl.v4i32" && callee_name != "llvm.fshr.v4i32" {
@@ -4683,6 +4906,9 @@ priv fn parse_bin_op(mut p: Parser, mut fc: FuncCtx, blk: u32, lhs: str, op: Op,
         false
     }
     let tid = parse_type(mut p)?
+    if ty_contains_odd_int(p, tid) {
+        fail err_at(p, "unsupported binary op `${op_name(op)}` on odd-width integer type")
+    }
     let v0 = parse_operand(mut p, mut fc, blk, tid)?
     expect_byte(mut p, 44)?
     let v1 = parse_operand(mut p, mut fc, blk, tid)?
@@ -4876,6 +5102,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             return
         }
         let rtid = parse_type(mut p)?
+        if ty_contains_odd_int(p, rtid) {
+            fail err_at(p, "unsupported `ret` of odd-width integer type")
+        }
         let rv = parse_operand(mut p, mut fc, blk, rtid)?
         if ty_contains_wide_vec(p, rtid) || is_v512_tuple(fc, rv) || is_v256_tuple(fc, rv) {
             fail err_at(p, "unsupported `ret` of >16B vector")
@@ -4927,8 +5156,8 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     if span_eq(p, ws, we, "switch") {
         fc.blk_terminated = true
         let vtid = parse_type(mut p)?
-        if is_wide_int_ty(p, vtid) {
-            fail err_at(p, "unsupported switch on wide integer i${int_ty_bits(p, vtid)}")
+        if is_wide_int_ty(p, vtid) || is_odd_int_ty(p, vtid) {
+            fail err_at(p, "unsupported switch on non-legal integer i${int_ty_bits(p, vtid)}")
         }
         let vv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
@@ -4979,6 +5208,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let _ = consume_kw(mut p, "inalloca")
         let _ = consume_kw(mut p, "swifterror")
         let atid = parse_type(mut p)?
+        if ty_contains_odd_int(p, atid) {
+            fail err_at(p, "unsupported `alloca` of odd-width integer type")
+        }
         let lay = ty_layout(p, atid)
         let count: u64 = 1
         let align: u64 = lay.align
@@ -5028,6 +5260,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         skip_ws(mut p)
         let is_vol = consume_kw(mut p, "volatile")
         let ltid = parse_type(mut p)?
+        if ty_contains_odd_int(p, ltid) {
+            fail err_at(p, "unsupported `load` of odd-width integer type")
+        }
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let pv = parse_operand(mut p, mut fc, blk, pty)?
@@ -5209,6 +5444,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         skip_ws(mut p)
         let is_vol = consume_kw(mut p, "volatile")
         let vtid = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid) {
+            fail err_at(p, "unsupported `store` of odd-width integer type")
+        }
         let vv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
@@ -5379,6 +5617,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
             }
         }
         let base_ty = parse_type(mut p)?
+        if ty_contains_odd_int(p, base_ty) {
+            fail err_at(p, "unsupported `getelementptr` on odd-width integer type")
+        }
         expect_byte(mut p, 44)?
         let pty = parse_type(mut p)?
         let base_val = parse_operand(mut p, mut fc, blk, pty)?
@@ -5400,6 +5641,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
                 break
             }
             let itid = parse_type(mut p)?
+            if ty_contains_odd_int(p, itid) {
+                fail err_at(p, "unsupported `getelementptr` odd-width index type")
+            }
             skip_ws(mut p)
             let is_const_num = is_digit(peek(p)) || peek(p) == 45
             if is_const_num {
@@ -5492,8 +5736,8 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let pv = parse_operand(mut p, mut fc, blk, pty)?
         expect_byte(mut p, 44)?
         let vtid = parse_type(mut p)?
-        if is_wide_int_ty(p, vtid) {
-            fail err_at(p, "unsupported atomicrmw on wide integer i${int_ty_bits(p, vtid)}")
+        if is_wide_int_ty(p, vtid) || is_odd_int_ty(p, vtid) {
+            fail err_at(p, "unsupported atomicrmw on non-legal integer i${int_ty_bits(p, vtid)}")
         }
         let vv = parse_operand(mut p, mut fc, blk, vtid)?
         skip_syncscope(mut p)?
@@ -5535,8 +5779,8 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let pv = parse_operand(mut p, mut fc, blk, pty)?
         expect_byte(mut p, 44)?
         let vtid = parse_type(mut p)?
-        if is_wide_int_ty(p, vtid) {
-            fail err_at(p, "unsupported cmpxchg on wide integer i${int_ty_bits(p, vtid)}")
+        if is_wide_int_ty(p, vtid) || is_odd_int_ty(p, vtid) {
+            fail err_at(p, "unsupported cmpxchg on non-legal integer i${int_ty_bits(p, vtid)}")
         }
         let cmpv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
@@ -5588,6 +5832,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     if span_eq(p, ws, we, "icmp") {
         let pred = parse_icmp_pred(mut p)?
         let tid = parse_type(mut p)?
+        if ty_contains_odd_int(p, tid) {
+            fail err_at(p, "unsupported `icmp` on odd-width integer type")
+        }
         let v0 = parse_operand(mut p, mut fc, blk, tid)?
         expect_byte(mut p, 44)?
         let v1 = parse_operand(mut p, mut fc, blk, tid)?
@@ -5883,6 +6130,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     }
     if span_eq(p, ws, we, "freeze") {
         let tid = parse_type(mut p)?
+        if ty_contains_odd_int(p, tid) {
+            fail err_at(p, "unsupported `freeze` on odd-width integer type")
+        }
         let sv = parse_operand(mut p, mut fc, blk, tid)?
         parse_trailing_meta(mut p, mut fc, INVALID_ID, false, INVALID_ID, INVALID_ID)?
         if !lhs.is_empty() {
@@ -5894,6 +6144,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     // Aggregate ops: extractvalue, insertvalue
     if span_eq(p, ws, we, "extractvalue") {
         let agg_tid = parse_type(mut p)?
+        if ty_contains_odd_int(p, agg_tid) {
+            fail err_at(p, "unsupported `extractvalue` on odd-width integer type")
+        }
         let agg_v = parse_operand(mut p, mut fc, blk, agg_tid)?
         let indices: Vec<u64> = []
         loop {
@@ -5964,9 +6217,15 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     }
     if span_eq(p, ws, we, "insertvalue") {
         let agg_tid = parse_type(mut p)?
+        if ty_contains_odd_int(p, agg_tid) {
+            fail err_at(p, "unsupported `insertvalue` on odd-width integer type")
+        }
         let agg_v = parse_operand(mut p, mut fc, blk, agg_tid)?
         expect_byte(mut p, 44)?
         let elem_tid = parse_type(mut p)?
+        if ty_contains_odd_int(p, elem_tid) {
+            fail err_at(p, "unsupported `insertvalue` of odd-width integer type")
+        }
         let elem_v = parse_operand(mut p, mut fc, blk, elem_tid)?
         let indices: Vec<u64> = []
         loop {
@@ -6040,9 +6299,15 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     // Vector ops: extractelement, insertelement, shufflevector
     if span_eq(p, ws, we, "extractelement") {
         let vtid = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid) {
+            fail err_at(p, "unsupported `extractelement` of odd-width integer type")
+        }
         let vv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
         let itid = parse_type(mut p)?
+        if ty_contains_odd_int(p, itid) {
+            fail err_at(p, "unsupported `extractelement` odd-width index type")
+        }
         let iv = parse_operand(mut p, mut fc, blk, itid)?
         let vr = resolve_named_ty(p, vtid)
         let elem_tid = p.types[vr.to_u64()].elem
@@ -6158,12 +6423,21 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     }
     if span_eq(p, ws, we, "insertelement") {
         let vtid = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid) {
+            fail err_at(p, "unsupported `insertelement` of odd-width integer type")
+        }
         let vv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
         let etid = parse_type(mut p)?
+        if ty_contains_odd_int(p, etid) {
+            fail err_at(p, "unsupported `insertelement` of odd-width integer type")
+        }
         let ev = parse_operand(mut p, mut fc, blk, etid)?
         expect_byte(mut p, 44)?
         let itid = parse_type(mut p)?
+        if ty_contains_odd_int(p, itid) {
+            fail err_at(p, "unsupported `insertelement` odd-width index type")
+        }
         let iv = parse_operand(mut p, mut fc, blk, itid)?
         let eb = vec_elem_bits(p, vtid)
         let vr = resolve_named_ty(p, vtid)
@@ -6324,9 +6598,15 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     }
     if span_eq(p, ws, we, "shufflevector") {
         let vtid0 = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid0) {
+            fail err_at(p, "unsupported `shufflevector` on odd-width integer type")
+        }
         let v0 = parse_operand(mut p, mut fc, blk, vtid0)?
         expect_byte(mut p, 44)?
         let vtid1 = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid1) {
+            fail err_at(p, "unsupported `shufflevector` on odd-width integer type")
+        }
         let v1 = parse_operand(mut p, mut fc, blk, vtid1)?
         expect_byte(mut p, 44)?
         let mtid = parse_type(mut p)?
@@ -6604,6 +6884,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
         let cv = parse_operand(mut p, mut fc, blk, ctid)?
         expect_byte(mut p, 44)?
         let vtid = parse_type(mut p)?
+        if ty_contains_odd_int(p, vtid) {
+            fail err_at(p, "unsupported `select` on odd-width integer type")
+        }
         let tv = parse_operand(mut p, mut fc, blk, vtid)?
         expect_byte(mut p, 44)?
         let _vtid2 = parse_type(mut p)?
@@ -6846,6 +7129,9 @@ priv fn parse_inst(mut p: Parser, mut fc: FuncCtx) fails { ParseError } {
     if span_eq(p, ws, we, "phi") {
         let _fmf = skip_fast_math_flags(mut p)
         let ptid = parse_type(mut p)?
+        if ty_contains_odd_int(p, ptid) {
+            fail err_at(p, "unsupported `phi` on odd-width integer type")
+        }
         let entries: Vec<PendingPhiEntry> = []
         loop {
             skip_ws(mut p)
@@ -7360,6 +7646,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
     if is_wide_int_ty(p, hdr.ret_tid) && !is_i128_ty(p, hdr.ret_tid) {
         fail err_at(p, "unsupported wide integer return type i${int_ty_bits(p, hdr.ret_tid)} in @${hdr.name}")
     }
+    if ty_contains_odd_int(p, hdr.ret_tid) {
+        fail err_at(p, "unsupported odd-width integer return type in @${hdr.name}")
+    }
     if ty_contains_wide_vec(p, hdr.ret_tid) {
         fail err_at(p, "unsupported >16B vector return type in @${hdr.name}")
     }
@@ -7384,6 +7673,9 @@ priv fn parse_define(mut p: Parser) fails { ParseError } {
         }
         if is_wide_int_ty(p, pd.tid) && !is_i128_ty(p, pd.tid) {
             fail err_at(p, "unsupported wide integer parameter i${int_ty_bits(p, pd.tid)} in @${hdr.name}")
+        }
+        if ty_contains_odd_int(p, pd.tid) {
+            fail err_at(p, "unsupported odd-width integer parameter in @${hdr.name}")
         }
         if ty_contains_wide_vec(p, pd.tid) {
             fail err_at(p, "unsupported >16B vector parameter in @${hdr.name}")

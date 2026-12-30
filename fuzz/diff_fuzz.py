@@ -5176,6 +5176,85 @@ exit:
 }}"""
     sections.append(("vtest_mask_ops_and_phi", mask_phi_fn, mask_phi_out_bytes))
 
+    # ------------------------------------------------------------------
+    # 12. Wave K1.0 + K1.1: i128 umax/umin/smax/smin + multi-block rotated
+    #     early-exit loop + subword i8/i16 cmp uxtb/sxtb/uxth/sxth!
+    # ------------------------------------------------------------------
+    k11_nth = rng.randint(1, 4)
+    k11_len = rng.randint(0, 32)
+    k11_out_bytes = 80
+    k11_fn = f"""define internal void @vtest_k10_k11(ptr %in_a, ptr %in_b, ptr %out) noinline {{
+entry:
+  %a128 = load i128, ptr %in_a, align 1
+  %b128 = load i128, ptr %in_b, align 1
+  %umx = tail call i128 @llvm.umax.i128(i128 %a128, i128 %b128)
+  %umn = call i128 @llvm.umin.i128(i128 %a128, i128 %b128)
+  %smx = tail call i128 @llvm.smax.i128(i128 %a128, i128 %b128)
+  %smn = call i128 @llvm.smin.i128(i128 %a128, i128 %b128)
+  %o0 = getelementptr inbounds i8, ptr %out, i64 0
+  store i128 %umx, ptr %o0, align 1
+  %o1 = getelementptr inbounds i8, ptr %out, i64 16
+  store i128 %umn, ptr %o1, align 1
+  %o2 = getelementptr inbounds i8, ptr %out, i64 32
+  store i128 %smx, ptr %o2, align 1
+  %o3 = getelementptr inbounds i8, ptr %out, i64 48
+  store i128 %smn, ptr %o3, align 1
+  %delim_raw = load i32, ptr %in_b, align 1
+  %delim = trunc i32 %delim_raw to i8
+  %h_raw = load i32, ptr %in_a, align 1
+  %h_arg = trunc i32 %h_raw to i16
+  %h_ld = load i16, ptr %in_b, align 1
+  %h_u = icmp ult i16 %h_ld, %h_arg
+  %h_s = icmp slt i16 %h_ld, %h_arg
+  %h_uz = zext i1 %h_u to i64
+  %h_sz = zext i1 %h_s to i64
+  %h_mix = add i64 %h_uz, %h_sz
+  br label %hdr
+
+hdr:
+  %idx = phi i64 [ 0, %entry ], [ %idx_next, %latch ]
+  %rem = phi i64 [ {k11_nth}, %entry ], [ %rem_next, %latch ]
+  %acc = phi i64 [ %h_mix, %entry ], [ %acc_next, %latch ]
+  %in_b_cmp = icmp ult i64 %idx, {k11_len}
+  br i1 %in_b_cmp, label %body, label %normal_exit
+
+body:
+  %gp = getelementptr inbounds i8, ptr %in_a, i64 %idx
+  %ch = load i8, ptr %gp, align 1
+  %eq = icmp eq i8 %ch, %delim
+  br i1 %eq, label %hit, label %latch
+
+hit:
+  %last = icmp eq i64 %rem, 1
+  br i1 %last, label %early_ret, label %not_last
+
+not_last:
+  %rem_dec = sub i64 %rem, 1
+  %acc_hit = add i64 %acc, %idx
+  br label %latch
+
+latch:
+  %rem_next = phi i64 [ %rem, %body ], [ %rem_dec, %not_last ]
+  %acc_next = phi i64 [ %acc, %body ], [ %acc_hit, %not_last ]
+  %idx_next = add i64 %idx, 1
+  br label %hdr
+
+early_ret:
+  %o4e = getelementptr inbounds i8, ptr %out, i64 64
+  store i64 %idx, ptr %o4e, align 1
+  %o5e = getelementptr inbounds i8, ptr %out, i64 72
+  store i64 %acc, ptr %o5e, align 1
+  ret void
+
+normal_exit:
+  %o4n = getelementptr inbounds i8, ptr %out, i64 64
+  store i64 %rem, ptr %o4n, align 1
+  %o5n = getelementptr inbounds i8, ptr %out, i64 72
+  store i64 %acc, ptr %o5n, align 1
+  ret void
+}}"""
+    sections.append(("vtest_k10_k11", k11_fn, k11_out_bytes))
+
     # Compute section offsets inside the unified output buffer
     sec_layout: List[Tuple[str, int, int]] = []
     cur_off = 0
@@ -5228,6 +5307,10 @@ target triple = "{TARGET_TRIPLE}"
 
 declare i32 @printf(ptr, ...)
 declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare i128 @llvm.umax.i128(i128, i128)
+declare i128 @llvm.umin.i128(i128, i128)
+declare i128 @llvm.smax.i128(i128, i128)
+declare i128 @llvm.smin.i128(i128, i128)
 declare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)
 declare <32 x i8> @llvm.uadd.sat.v32i8(<32 x i8>, <32 x i8>)
 declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)
