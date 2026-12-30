@@ -4141,6 +4141,123 @@ out:
   ret i64 %a
 }
 """,
+    # Wave K2.3e-1 G3: find_nth_field_byte_opt-shape Select(i<=len, len-i>=64, false) BCE
+    "k23e1_select_and_find_nth_bce": """
+define i64 @k23e1_select_and_find_nth_bce(i64 %len, i64 %i) {
+entry:
+  %le = icmp ule i64 %i, %len
+  %rem = sub i64 %len, %i
+  %ge64 = icmp uge i64 %rem, 64
+  %guard = select i1 %le, i1 %ge64, i1 false
+  br i1 %guard, label %body, label %out
+body:
+  %oob1a = icmp ugt i64 %i, %len
+  %oob1b = icmp ult i64 %rem, 32
+  %oob1 = or i1 %oob1a, %oob1b
+  br i1 %oob1, label %trap1, label %chunk2
+trap1:
+  ret i64 999130
+chunk2:
+  %i32 = add i64 %i, 32
+  %rem2 = sub i64 %len, %i32
+  %oob2 = icmp ult i64 %rem2, 32
+  br i1 %oob2, label %trap2, label %ok
+trap2:
+  ret i64 999131
+ok:
+  ret i64 %rem2
+out:
+  ret i64 0
+}
+""",
+    # Wave K2.3e-1 G3 negative: false branch of Select(a, b, false) MUST NOT imply a==false or b==false
+    "k23e1_select_and_false_neg": """
+define i64 @k23e1_select_and_false_neg(i64 %x, i64 %y) {
+entry:
+  %a = icmp ult i64 %x, 10
+  %b = icmp ugt i64 %y, 20
+  %s = select i1 %a, i1 %b, i1 false
+  br i1 %s, label %then, label %else
+then:
+  ret i64 1
+else:
+  %ra = select i1 %a, i64 10, i64 20
+  %rb = select i1 %b, i64 3, i64 5
+  %sum = add i64 %ra, %rb
+  ret i64 %sum
+}
+""",
+    # Wave K2.3e-1 G3 negative: true branch of Select(a, true, b) MUST NOT imply a==true or b==true
+    "k23e1_select_or_true_neg": """
+define i64 @k23e1_select_or_true_neg(i64 %x, i64 %y) {
+entry:
+  %a = icmp ult i64 %x, 10
+  %b = icmp ugt i64 %y, 20
+  %s = select i1 %a, i1 true, i1 %b
+  br i1 %s, label %then, label %else
+then:
+  %ra = select i1 %a, i64 10, i64 20
+  %rb = select i1 %b, i64 3, i64 5
+  %sum = add i64 %ra, %rb
+  ret i64 %sum
+else:
+  ret i64 0
+}
+""",
+    # Wave K2.3e-1 G3 positive: false branch of Select(a, true, b) => !a && !b (non-vacuous)
+    "k23e1_select_or_false": """
+define i64 @k23e1_select_or_false(i64 %x, i64 %y) {
+entry:
+  %a = icmp uge i64 %x, 10
+  %b = icmp ule i64 %y, 20
+  %s = select i1 %a, i1 true, i1 %b
+  br i1 %s, label %then, label %else
+then:
+  ret i64 0
+else:
+  %c1 = icmp ult i64 %x, 100
+  %c2 = icmp ugt i64 %y, 5
+  %ok = and i1 %c1, %c2
+  %r = select i1 %ok, i64 55, i64 999
+  ret i64 %r
+}
+""",
+    # Wave K2.3e-1 G3 positive: true branch of Select(a, false, b) => !a && b (non-vacuous)
+    "k23e1_select_not_a_and_b_true": """
+define i64 @k23e1_select_not_a_and_b_true(i64 %x, i64 %y) {
+entry:
+  %a = icmp uge i64 %x, 10
+  %b = icmp ugt i64 %y, 40
+  %s = select i1 %a, i1 false, i1 %b
+  br i1 %s, label %then, label %else
+then:
+  %c1 = icmp ult i64 %x, 50
+  %c2 = icmp ugt i64 %y, 30
+  %ok = and i1 %c1, %c2
+  %r = select i1 %ok, i64 77, i64 999
+  ret i64 %r
+else:
+  ret i64 2
+}
+""",
+    # Wave K2.3e-1 G3 positive: false branch of Select(a, b, true) => a && !b (non-vacuous)
+    "k23e1_select_a_and_not_b_false": """
+define i64 @k23e1_select_a_and_not_b_false(i64 %x, i64 %y) {
+entry:
+  %a = icmp ult i64 %x, 10
+  %b = icmp ule i64 %y, 20
+  %s = select i1 %a, i1 %b, i1 true
+  br i1 %s, label %then, label %else
+then:
+  ret i64 3
+else:
+  %c1 = icmp ult i64 %x, 100
+  %c2 = icmp ugt i64 %y, 5
+  %ok = and i1 %c1, %c2
+  %r = select i1 %ok, i64 88, i64 999
+  ret i64 %r
+}
+""",
 }
 
 VECTOR_CORPUS: Dict[str, str] = {
@@ -4344,6 +4461,38 @@ define i64 @vec_shifts_and_widen64(<4 x i32> %a, <4 x i32> %b) {
   %ro = call i64 @llvm.vector.reduce.or.v2i64(<2 x i64> %comb)
   %res = xor i64 %ra, %ro
   ret i64 %res
+}
+""",
+    # 13. Wave K2.3e-1 G1: Duplicate VInsert/VShuffle splat CSE + idempotent vector Or (find_byte2_far pattern)
+    "k23e1_vec_gvn_splat_cse": """
+define <16 x i8> @k23e1_vec_gvn_splat_cse(<16 x i8> %d, i8 %b0, i8 %b1) {
+  %i0 = insertelement <16 x i8> zeroinitializer, i8 %b0, i32 0
+  %s0 = shufflevector <16 x i8> %i0, <16 x i8> %i0, <16 x i32> zeroinitializer
+  %c0 = icmp eq <16 x i8> %d, %s0
+  %z0 = zext <16 x i1> %c0 to <16 x i8>
+  %i1 = insertelement <16 x i8> zeroinitializer, i8 %b1, i32 0
+  %s1 = shufflevector <16 x i8> %i1, <16 x i8> %i1, <16 x i32> zeroinitializer
+  %c1 = icmp eq <16 x i8> %d, %s1
+  %z1 = zext <16 x i1> %c1 to <16 x i8>
+  %o1 = or <16 x i8> %z0, %z1
+  %i2 = insertelement <16 x i8> zeroinitializer, i8 %b1, i32 0
+  %s2 = shufflevector <16 x i8> %i2, <16 x i8> %i2, <16 x i32> zeroinitializer
+  %c2 = icmp eq <16 x i8> %d, %s2
+  %z2 = zext <16 x i1> %c2 to <16 x i8>
+  %o2 = or <16 x i8> %o1, %z2
+  ret <16 x i8> %o2
+}
+""",
+    # 14. Wave K2.3e-1 G1 negative: Non-identity VShuffle differing ONLY in last lane + VInsert differing in lane
+    "k23e1_vec_vshuffle_last_lane_neg": """
+define <16 x i8> @k23e1_vec_vshuffle_last_lane_neg(<16 x i8> %a, <16 x i8> %b, i8 %x) {
+  %s1 = shufflevector <16 x i8> %a, <16 x i8> %b, <16 x i32> <i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 0>
+  %s2 = shufflevector <16 x i8> %a, <16 x i8> %b, <16 x i32> <i32 15, i32 14, i32 13, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 1, i32 16>
+  %i1 = insertelement <16 x i8> %s1, i8 %x, i32 0
+  %i2 = insertelement <16 x i8> %s1, i8 %x, i32 15
+  %t = xor <16 x i8> %i1, %i2
+  %res = add <16 x i8> %t, %s2
+  ret <16 x i8> %res
 }
 """,
 }
@@ -5319,6 +5468,101 @@ bb4:
 }
 """,
         ),
+        # --- Wave K2.3e-1 negative mutation test: false branch of Select(a, b, false) falsely implies a == false ---
+        (
+            "k23e1_select_and_false_polarity_bug",
+            """func global @t(bool, bool) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: bool = param #1
+  %v2: bool = const 0
+  %v3: bool = select %v0, %v1, %v2
+  cond_br %v3, bb1, bb2
+bb1:
+  %v4: i64 = const 1
+  ret %v4
+bb2:
+  %v5: i64 = const 10
+  %v6: i64 = const 20
+  %v7: i64 = select %v0, %v5, %v6
+  ret %v7
+}
+""",
+            """func global @t(bool, bool) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: bool = param #1
+  %v2: bool = const 0
+  %v3: bool = select %v0, %v1, %v2
+  cond_br %v3, bb1, bb2
+bb1:
+  %v4: i64 = const 1
+  ret %v4
+bb2:
+  %v6: i64 = const 20
+  ret %v6
+}
+""",
+        ),
+        # --- Wave K2.3e-1 negative mutation test: true branch of Select(a, true, b) falsely implies a == true ---
+        (
+            "k23e1_select_or_true_polarity_bug",
+            """func global @t(bool, bool) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: bool = param #1
+  %v2: bool = const 1
+  %v3: bool = select %v0, %v2, %v1
+  cond_br %v3, bb1, bb2
+bb1:
+  %v4: i64 = const 10
+  %v5: i64 = const 20
+  %v6: i64 = select %v0, %v4, %v5
+  ret %v6
+bb2:
+  %v7: i64 = const 0
+  ret %v7
+}
+""",
+            """func global @t(bool, bool) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: bool = param #1
+  %v2: bool = const 1
+  %v3: bool = select %v0, %v2, %v1
+  cond_br %v3, bb1, bb2
+bb1:
+  %v4: i64 = const 10
+  ret %v4
+bb2:
+  %v7: i64 = const 0
+  ret %v7
+}
+""",
+        ),
+        # --- Wave K2.3e-1 negative mutation test: CSEing two VShuffles differing ONLY in their last lane ---
+        (
+            "k23e1_vshuffle_last_lane_cse_bug",
+            """func global @t(v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = vshuffle %v0, %v1 eb=8 mask=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+  %v3: v128 = vshuffle %v0, %v1 eb=8 mask=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,16]
+  %v4: v128 = xor %v2, %v3 eb=8
+  ret %v4
+}
+""",
+            """func global @t(v128, v128) -> v128 {
+bb0:
+  %v0: v128 = param #0
+  %v1: v128 = param #1
+  %v2: v128 = vshuffle %v0, %v1 eb=8 mask=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+  %v4: v128 = xor %v2, %v2 eb=8
+  ret %v4
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
@@ -5344,8 +5588,8 @@ bb4:
 # inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
 CORPUS_PROOF_FLOORS: Dict[str, int] = {
     "scalar_adversarial": 45,   # 45/46 (+10 Wave K2.3c-S1 pack/unpack & wide-copy split cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
-    "bounds_relational": 10,    # 10/10 (100%)
-    "vector_adversarial": 10,   # 10/12 (2 known 5s Z3 lane/sat timeouts)
+    "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
+    "vector_adversarial": 12,   # 12/14 (+2 Wave K2.3e-1 Vector GVN cases; 2 known 5s Z3 lane/sat timeouts)
     "bounded_loops": 7,         # 7/8 (1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {

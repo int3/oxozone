@@ -210,6 +210,10 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
                     }
                 }
             }
+            if run_cold_simd_vector_cse(m, mut f, mut stats, verify_each) is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
             if run_demote_call_crossing_tls_merges(m, mut f) {
                 if verify_each {
                     if maybe_verify_pass(f, true, "cold:demote_call_crossing_tls_merges") is .Err(e) {
@@ -549,6 +553,10 @@ pub fn optimize_module_thin_lto_checked(
                     }
                 }
             }
+            if run_cold_simd_vector_cse(m, mut f, mut stats, verify_each) is .Err(e) {
+                m.funcs[fi] = f
+                return .Err(e)
+            }
             if run_demote_call_crossing_tls_merges(m, mut f) {
                 if verify_each {
                     if maybe_verify_pass(f, true, "thinlto:cold:demote_call_crossing_tls_merges") is .Err(e) {
@@ -595,6 +603,7 @@ pub fn optimize_func_checked(m: Module, mut f: Func, level: u8, verify_each: boo
             let _ = run_cold_dead_slot_cleanup(m, mut f, mut stats)
             maybe_verify_pass(f, verify_each, "cold_dead_slot_cleanup")?
         }
+        let _ = run_cold_simd_vector_cse(m, mut f, mut stats, verify_each)?
         if run_demote_call_crossing_tls_merges(m, mut f) {
             maybe_verify_pass(f, verify_each, "cold:demote_call_crossing_tls_merges")?
         }
@@ -9700,7 +9709,7 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
                 return .Err("verify-each super:tls_cse in @${f.name}: introduced new TLS-derived value live across returning call (${pre_tls_cross} -> ${post_tls_cross})")
             }
         }
-        if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
+        if run_dom_gvn_peephole_forward_checked(m, mut f, mut stats, verify_each)? {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
@@ -11805,6 +11814,7 @@ priv struct GvnEntry {
     pub cval: u64
     pub inst_id: u32
     pub active: bool
+    pub is_reassoc: bool
 }
 
 @derive(Copy, Eq)
@@ -12657,8 +12667,188 @@ priv fn op_tag_u8(op: Op) -> u8 {
         Op.UMulHi => 41
         Op.SMulHi => 42
         Op.VConst => 43
+        Op.VExtract => 44
+        Op.VInsert => 45
+        Op.VShuffle => 46
         _ => 0
     }
+}
+
+/// FNV-1a structural hash of `Op.VShuffle`'s `aux_pool` payload `[mask_len, elem_bits, m0, ...]`.
+@overflow(wrap)
+priv fn gvn_hash_vshuffle_aux(f: Func, ax: u32) -> u64 {
+    let u = ax.to_u64()
+    let mlen = f.aux_pool[u]
+    let eb = f.aux_pool[u + 1]
+    let h: u64 = 14695981039346656037
+    h = (h ^ mlen.to_u64()) * 1099511628211
+    h = (h ^ eb.to_u64()) * 1099511628211
+    for k in 0..mlen.to_u64() {
+        h = (h ^ f.aux_pool[u + 2 + k].to_u64()) * 1099511628211
+    }
+    h
+}
+
+/// Exact structural equality check for two `Op.VShuffle` `aux_pool` payloads:
+/// compares `mask_len`, `elem_bits`, AND every single mask lane (including `INVALID_ID` undef lanes).
+priv fn gvn_vshuffle_aux_equal(f: Func, ax_a: u32, ax_b: u32) -> bool {
+    if ax_a == INVALID_ID || ax_b == INVALID_ID {
+        return false
+    }
+    let ua = ax_a.to_u64()
+    let ub = ax_b.to_u64()
+    let plen = f.aux_pool.len()
+    if ua + 2 > plen || ub + 2 > plen {
+        return false
+    }
+    let mlen_a = f.aux_pool[ua]
+    let mlen_b = f.aux_pool[ub]
+    if mlen_a != mlen_b || f.aux_pool[ua + 1] != f.aux_pool[ub + 1] {
+        return false
+    }
+    let mlen = mlen_a.to_u64()
+    if ua + 2 + mlen > plen || ub + 2 + mlen > plen {
+        return false
+    }
+    if ua == ub {
+        return true
+    }
+    for k in 0..mlen {
+        if f.aux_pool[ua + 2 + k] != f.aux_pool[ub + 2 + k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Mechanical `--verify-each` GVN hit verifier: whenever GVN replaces instruction `cur_idx`
+/// with an existing dominating instruction `prev_idx`, assert full structural equivalence
+/// (same op, same result type, same relevant flags, same resolved operands accounting for
+/// commutativity / flipped scalar ICmp, and identical `aux` / `aux_pool` payloads).
+priv fn gvn_verify_structural_equiv(f: Func, cur_idx: u64, prev_idx: u64, val_fwd: [u32], is_reassoc: bool) -> Result<(), str> {
+    let n = f.ops.len()
+    if cur_idx >= n || prev_idx >= n {
+        return .Err("verify-each GVN hit out of bounds in @${f.name}: %v${cur_idx} -> %v${prev_idx}")
+    }
+    let op = f.ops[cur_idx]
+    let ty = f.tys[cur_idx]
+    if is_reassoc {
+        // Reassociation alias entry pushed by `PtrAdd(base, Add(x, y)) -> PtrAdd(PtrAdd(base, x), y)`
+        if op == Op.PtrAdd && ty == Ty.Ptr && f.tys[prev_idx] == Ty.Ptr {
+            let off_u = peep_resolve_ro(val_fwd, f.arg1[cur_idx]).to_u64()
+            let aux_ok = if f.ops[prev_idx] == Op.PtrAdd { f.aux[cur_idx] == f.aux[prev_idx] } else { true }
+            if aux_ok && off_u < n && f.ops[off_u] == Op.Add && (f.aux[off_u] == INVALID_ID || f.aux[off_u] == 0) {
+                return .Ok(())
+            }
+        }
+        return .Err("verify-each GVN reassoc hit mismatch in @${f.name}: %v${cur_idx} (${op_name(op)}) -> %v${prev_idx} (${op_name(f.ops[prev_idx])})")
+    }
+    if f.ops[prev_idx] != op {
+        return .Err("verify-each GVN op mismatch in @${f.name}: %v${cur_idx} (${op_name(op)}) -> %v${prev_idx} (${op_name(f.ops[prev_idx])})")
+    }
+    if f.tys[prev_idx] != ty {
+        return .Err("verify-each GVN type mismatch in @${f.name}: %v${cur_idx} (${ty_name(ty)}) -> %v${prev_idx} (${ty_name(f.tys[prev_idx])})")
+    }
+    if ty == Ty.V128 && (f.flags[cur_idx] & INST_V128_F32) != (f.flags[prev_idx] & INST_V128_F32) {
+        return .Err("verify-each GVN V128_F32 flag mismatch in @${f.name}: %v${cur_idx} -> %v${prev_idx}")
+    }
+    let ok = match op {
+        Op.Const | Op.FConst => {
+            let c0 = f.arg0[cur_idx].to_u64()
+            let c1 = f.arg0[prev_idx].to_u64()
+            c0 < f.consts.len() && c1 < f.consts.len() && f.consts[c0] == f.consts[c1]
+        }
+        Op.VConst => {
+            let v0 = f.arg0[cur_idx].to_u64()
+            let v1 = f.arg0[prev_idx].to_u64()
+            ty == Ty.V128 && v0 + 1 < f.vconsts.len() && v1 + 1 < f.vconsts.len()
+                && f.vconsts[v0] == f.vconsts[v1] && f.vconsts[v0 + 1] == f.vconsts[v1 + 1]
+        }
+        Op.SlotAddr | Op.GlobalAddr => {
+            f.arg0[cur_idx] == f.arg0[prev_idx] && f.arg1[cur_idx] == f.arg1[prev_idx] && f.aux[cur_idx] == f.aux[prev_idx]
+        }
+        Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            ca0 == pa0 && f.aux[cur_idx] == f.aux[prev_idx]
+        }
+        Op.Add | Op.Mul | Op.UMulHi | Op.SMulHi | Op.And | Op.Or | Op.Xor => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            f.aux[cur_idx] == f.aux[prev_idx] && ((ca0 == pa0 && ca1 == pa1) || (ca0 == pa1 && ca1 == pa0))
+        }
+        Op.ICmp => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            let cax = f.aux[cur_idx]
+            let pax = f.aux[prev_idx]
+            if ((cax >> 8) & 0xff) == 0 && ((pax >> 8) & 0xff) == 0 {
+                let cp = icmp_pred_from_u32(cax & 255)
+                let pp = icmp_pred_from_u32(pax & 255)
+                (ca0 == pa0 && ca1 == pa1 && cp == pp)
+                    || (ca0 == pa1 && ca1 == pa0 && flip_icmp_pred(cp) == pp)
+            } else {
+                ca0 == pa0 && ca1 == pa1 && cax == pax
+            }
+        }
+        Op.Select => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let cax = peep_resolve_ro(val_fwd, f.aux[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            let pax = peep_resolve_ro(val_fwd, f.aux[prev_idx])
+            ca0 == pa0 && ca1 == pa1 && cax == pax
+        }
+        Op.VExtract => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            ca0 == pa0 && ca1 == pa1 && f.aux[cur_idx] == f.aux[prev_idx]
+        }
+        Op.VInsert => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            let cax = f.aux[cur_idx]
+            let pax = f.aux[prev_idx]
+            if ca0 == pa0 && ca1 == pa1 && cax != INVALID_ID && pax != INVALID_ID
+                && cax.to_u64() + 2 <= f.aux_pool.len() && pax.to_u64() + 2 <= f.aux_pool.len()
+            {
+                let clane = peep_resolve_ro(val_fwd, f.aux_pool[cax.to_u64()])
+                let plane = peep_resolve_ro(val_fwd, f.aux_pool[pax.to_u64()])
+                let ceb = f.aux_pool[cax.to_u64() + 1]
+                let peb = f.aux_pool[pax.to_u64() + 1]
+                clane == plane && ceb == peb
+            } else {
+                false
+            }
+        }
+        Op.VShuffle => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            ca0 == pa0 && ca1 == pa1 && gvn_vshuffle_aux_equal(f, f.aux[cur_idx], f.aux[prev_idx])
+        }
+        _ => {
+            let ca0 = peep_resolve_ro(val_fwd, f.arg0[cur_idx])
+            let ca1 = peep_resolve_ro(val_fwd, f.arg1[cur_idx])
+            let pa0 = peep_resolve_ro(val_fwd, f.arg0[prev_idx])
+            let pa1 = peep_resolve_ro(val_fwd, f.arg1[prev_idx])
+            ca0 == pa0 && ca1 == pa1 && f.aux[cur_idx] == f.aux[prev_idx]
+        }
+    }
+    if !ok {
+        return .Err("verify-each GVN structural mismatch in @${f.name}: %v${cur_idx} (${op_name(op)}) -> %v${prev_idx}")
+    }
+    .Ok(())
 }
 
 /// PRECONDITION for `noalias_mask != 0`: Callers MUST ONLY pass a non-zero `noalias_mask` when at
@@ -12706,22 +12896,35 @@ priv fn mem_ptrs_disjoint(f: Func, ptr_a: u32, ty_a: Ty, reg_a: u16, scp_a: Alia
 priv const GVN_KNOWN_FALSE: u32 = 4294967293
 priv const GVN_KNOWN_TRUE: u32 = 4294967294
 
-priv fn gvn_lookup_entry(gvn_entries: Vec<GvnEntry>, gvn_next: Vec<u32>, gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64) -> u32 {
+priv fn gvn_lookup_entry_ex(f: Func, gvn_entries: Vec<GvnEntry>, gvn_next: Vec<u32>, gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64, cur_vshuf_ax: u32) -> (u32, bool) {
     let h = gvn_hash_key(otag, ttag, ka0, ka1, kax, kcval)
     if gvn_buckets.lookup(h) is .Some(head) {
         let cur = head
         while cur != INVALID_ID {
             let e = gvn_entries[cur.to_u64()]
             if e.op_tag == otag && e.ty_tag == ttag && e.a0 == ka0 && e.a1 == ka1 && e.aux == kax && e.cval == kcval {
-                return e.inst_id
+                if otag == op_tag_u8(Op.VShuffle) {
+                    // Exact structural verification for Op.VShuffle: never rely on hash alone!
+                    let pi = e.inst_id.to_u64()
+                    if pi < f.ops.len() && f.ops[pi] == Op.VShuffle && gvn_vshuffle_aux_equal(f, cur_vshuf_ax, f.aux[pi]) {
+                        return (e.inst_id, e.is_reassoc)
+                    }
+                } else {
+                    return (e.inst_id, e.is_reassoc)
+                }
             }
             cur = gvn_next[cur.to_u64()]
         }
     }
-    INVALID_ID
+    (INVALID_ID, false)
 }
 
-priv fn gvn_push_entry(mut gvn_entries: Vec<GvnEntry>, mut gvn_next: Vec<u32>, mut gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64, inst_id: u32) {
+priv fn gvn_lookup_entry(f: Func, gvn_entries: Vec<GvnEntry>, gvn_next: Vec<u32>, gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64) -> u32 {
+    let (id, _) = gvn_lookup_entry_ex(f, gvn_entries, gvn_next, gvn_buckets, otag, ttag, ka0, ka1, kax, kcval, INVALID_ID)
+    id
+}
+
+priv fn gvn_push_entry_ex(mut gvn_entries: Vec<GvnEntry>, mut gvn_next: Vec<u32>, mut gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64, inst_id: u32, is_reassoc: bool) {
     let h = gvn_hash_key(otag, ttag, ka0, ka1, kax, kcval)
     let prev = gvn_buckets.lookup(h) ?? INVALID_ID
     let eid = gvn_entries.len().to_u32()
@@ -12735,22 +12938,31 @@ priv fn gvn_push_entry(mut gvn_entries: Vec<GvnEntry>, mut gvn_next: Vec<u32>, m
         cval: kcval
         inst_id: inst_id
         active: true
+        is_reassoc: is_reassoc
     })
     gvn_next.push(prev)
     gvn_buckets.insert(h, eid)
 }
 
+priv fn gvn_push_entry(mut gvn_entries: Vec<GvnEntry>, mut gvn_next: Vec<u32>, mut gvn_buckets: Map<u64, u32>, otag: u8, ttag: u8, ka0: u32, ka1: u32, kax: u32, kcval: u64, inst_id: u32) {
+    gvn_push_entry_ex(mut gvn_entries, mut gvn_next, mut gvn_buckets, otag, ttag, ka0, ka1, kax, kcval, inst_id, false)
+}
+
 priv fn gvn_record_known_bool(f: Func, cond_id: u32, bval: u64, depth: u32, mut val_fwd: Vec<u32>, mut known_bool: Vec<u8>, mut kb_undo_id: Vec<u32>, mut kb_undo_prev: Vec<u8>, mut gvn_entries: Vec<GvnEntry>, mut gvn_next: Vec<u32>, mut gvn_buckets: Map<u64, u32>) {
+    if depth >= 8 {
+        return
+    }
     let ci = cond_id.to_u64()
-    if ci >= known_bool.len() || f.tys[ci] != Ty.Bool || f.ops[ci] == Op.Const {
+    if ci >= known_bool.len() || ci >= f.ops.len() || f.tys[ci] != Ty.Bool || f.ops[ci] == Op.Const {
         return
     }
     let st: u8 = if bval != 0 { 2 } else { 1 }
-    if known_bool[ci] != st {
-        kb_undo_id.push(cond_id)
-        kb_undo_prev.push(known_bool[ci])
-        known_bool[ci] = st
+    if known_bool[ci] == st {
+        return
     }
+    kb_undo_id.push(cond_id)
+    kb_undo_prev.push(known_bool[ci])
+    known_bool[ci] = st
     let true_sent = if bval != 0 { GVN_KNOWN_TRUE } else { GVN_KNOWN_FALSE }
     let false_sent = if bval != 0 { GVN_KNOWN_FALSE } else { GVN_KNOWN_TRUE }
     let op = f.ops[ci]
@@ -12769,13 +12981,61 @@ priv fn gvn_record_known_bool(f: Func, cond_id: u32, bval: u64, depth: u32, mut 
         gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, otag, ttag, ka0, ka1, icmp_pred_to_u32(pred), 0, true_sent)
         let inv_p = invert_icmp_pred(pred)
         gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, otag, ttag, ka0, ka1, icmp_pred_to_u32(inv_p), 0, false_sent)
-    } else if depth == 0 && op == Op.Xor && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+    } else if op == Op.Xor && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
         let a0 = resolve_fwd(mut val_fwd, f.arg0[ci])
         let a1 = resolve_fwd(mut val_fwd, f.arg1[ci])
         if f.ops[a1.to_u64()] == Op.Const && (f.consts[f.arg0[a1.to_u64()].to_u64()] & 1) == 1 {
-            gvn_record_known_bool(f, a0, 1 - (bval & 1), 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+            gvn_record_known_bool(f, a0, 1 - (bval & 1), depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
         } else if f.ops[a0.to_u64()] == Op.Const && (f.consts[f.arg0[a0.to_u64()].to_u64()] & 1) == 1 {
-            gvn_record_known_bool(f, a1, 1 - (bval & 1), 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+            gvn_record_known_bool(f, a1, 1 - (bval & 1), depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+        }
+    } else if op == Op.And && bval != 0 && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+        let a0 = resolve_fwd(mut val_fwd, f.arg0[ci])
+        let a1 = resolve_fwd(mut val_fwd, f.arg1[ci])
+        gvn_record_known_bool(f, a0, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+        gvn_record_known_bool(f, a1, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+    } else if op == Op.Or && bval == 0 && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
+        let a0 = resolve_fwd(mut val_fwd, f.arg0[ci])
+        let a1 = resolve_fwd(mut val_fwd, f.arg1[ci])
+        gvn_record_known_bool(f, a0, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+        gvn_record_known_bool(f, a1, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+    } else if op == Op.Select {
+        let sc = resolve_fwd(mut val_fwd, f.arg0[ci])
+        let st_id = resolve_fwd(mut val_fwd, f.arg1[ci])
+        let sf_id = resolve_fwd(mut val_fwd, f.aux[ci])
+        let scu = sc.to_u64()
+        let stu = st_id.to_u64()
+        let sfu = sf_id.to_u64()
+        if scu < f.ops.len() && stu < f.ops.len() && sfu < f.ops.len()
+            && f.tys[scu] == Ty.Bool && f.tys[stu] == Ty.Bool && f.tys[sfu] == Ty.Bool
+        {
+            let t_const = f.ops[stu] == Op.Const
+            let f_const = f.ops[sfu] == Op.Const
+            let t_bit: u64 = if t_const { f.consts[f.arg0[stu].to_u64()] & 1 } else { 2 }
+            let f_bit: u64 = if f_const { f.consts[f.arg0[sfu].to_u64()] & 1 } else { 2 }
+            if !(t_const && f_const && t_bit == f_bit) {
+                if bval != 0 {
+                    if f_const && f_bit == 0 {
+                        // Select(a, b, false) == true => a == true && b == true
+                        gvn_record_known_bool(f, sc, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                        gvn_record_known_bool(f, st_id, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                    } else if t_const && t_bit == 0 {
+                        // Select(a, false, b) == true => a == false && b == true
+                        gvn_record_known_bool(f, sc, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                        gvn_record_known_bool(f, sf_id, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                    }
+                } else {
+                    if t_const && t_bit == 1 {
+                        // Select(a, true, b) == false => a == false && b == false
+                        gvn_record_known_bool(f, sc, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                        gvn_record_known_bool(f, sf_id, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                    } else if f_const && f_bit == 1 {
+                        // Select(a, b, true) == false => a == true && b == false
+                        gvn_record_known_bool(f, sc, 1, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                        gvn_record_known_bool(f, st_id, 0, depth + 1, mut val_fwd, mut known_bool, mut kb_undo_id, mut kb_undo_prev, mut gvn_entries, mut gvn_next, mut gvn_buckets)
+                    }
+                }
+            }
         }
     }
 }
@@ -12948,10 +13208,39 @@ priv fn gvn_intr_clobber_mem_entries(
 }
 
 priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    match run_dom_gvn_peephole_forward_checked(m, mut f, mut stats, false) {
+        .Ok(ch) => ch
+        .Err(_) => false
+    }
+}
+
+priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: OptStats, verify_each: bool) -> Result<bool, str> {
     let n = f.ops.len()
     let nb = f.blocks.len()
     if n == 0 || nb == 0 {
-        return false
+        return .Ok(false)
+    }
+
+    // Mark function-local `sym_names` indices that refer to `thread_local` globals so pure GVN
+    // never CSEs TLS `Op.GlobalAddr` across returning calls (matching `Op.TlsAddr` exclusion).
+    let tls_sym_flags: Vec<u8> = []
+    if !f.sym_names.is_empty() {
+        let has_tls_g = for gi in 0..m.globals.len() {
+            if m.globals[gi].is_tls {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_tls_g {
+            let tls_syms = collect_module_tls_syms(m)
+            tls_sym_flags = Vec.filled<u8>(f.sym_names.len(), 0)
+            for si in 0..f.sym_names.len() {
+                if tls_syms.contains(f.sym_names[si]) {
+                    tls_sym_flags[si] = 1
+                }
+            }
+        }
     }
 
     let cfg = build_cfg(f)
@@ -13478,7 +13767,7 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                             c1_v = mask_val(f.consts[f.arg0[add_a0.to_u64()].to_u64()], ty)
                         }
                         if base_x != INVALID_ID {
-                            let sh_x = gvn_lookup_entry(gvn_entries, gvn_next, gvn_buckets, op_tag_u8(Op.Shl), ty_code(ty).to_u8(), base_x, f.arg1[idx], f.aux[idx], 0)
+                            let sh_x = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, op_tag_u8(Op.Shl), ty_code(ty).to_u8(), base_x, f.arg1[idx], f.aux[idx], 0)
                             if sh_x != INVALID_ID && sh_x != GVN_KNOWN_FALSE && sh_x != GVN_KNOWN_TRUE {
                                 let shifted_c = mask_val(c1_v << sh, ty)
                                 if shifted_c == 0 {
@@ -13508,10 +13797,10 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                     let oy = f.arg1[off]
                     let pa_tag = op_tag_u8(Op.PtrAdd)
                     let ptr_ttag = ty_code(Ty.Ptr).to_u8()
-                    let p0 = gvn_lookup_entry(gvn_entries, gvn_next, gvn_buckets, pa_tag, ptr_ttag, base, ox, f.aux[idx], 0)
+                    let p0 = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, pa_tag, ptr_ttag, base, ox, f.aux[idx], 0)
                     let rem_off = oy
                     if p0 == INVALID_ID {
-                        p0 = gvn_lookup_entry(gvn_entries, gvn_next, gvn_buckets, pa_tag, ptr_ttag, base, oy, f.aux[idx], 0)
+                        p0 = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, pa_tag, ptr_ttag, base, oy, f.aux[idx], 0)
                         rem_off = ox
                     }
                     if p0 != INVALID_ID && p0 != GVN_KNOWN_FALSE && p0 != GVN_KNOWN_TRUE {
@@ -13524,10 +13813,10 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                         if simp2 != INVALID_ID && simp2 != idx.to_u32() {
                             val_fwd[idx] = simp2
                             f.flags[idx] = f.flags[idx] | INST_DEAD
-                            gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, pa_tag, ptr_ttag, base, orig_off, f.aux[idx], 0, simp2)
+                            gvn_push_entry_ex(mut gvn_entries, mut gvn_next, mut gvn_buckets, pa_tag, ptr_ttag, base, orig_off, f.aux[idx], 0, simp2, true)
                             continue
                         }
-                        gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, pa_tag, ptr_ttag, base, orig_off, f.aux[idx], 0, idx.to_u32())
+                        gvn_push_entry_ex(mut gvn_entries, mut gvn_next, mut gvn_buckets, pa_tag, ptr_ttag, base, orig_off, f.aux[idx], 0, idx.to_u32(), true)
                     }
                 }
             }
@@ -13537,10 +13826,17 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
             if otag == 0 || ty == Ty.Void || (op == Op.VConst && ty != Ty.V128) {
                 continue
             }
+            if op == Op.GlobalAddr && !tls_sym_flags.is_empty() {
+                let si = f.arg0[idx].to_u64()
+                if si < tls_sym_flags.len() && tls_sym_flags[si] != 0 {
+                    continue
+                }
+            }
             let ka0 = f.arg0[idx]
             let ka1 = f.arg1[idx]
             let kax = f.aux[idx]
             let kcval: u64 = 0
+            let cur_vshuf_ax: u32 = INVALID_ID
             if op == Op.Const || op == Op.FConst {
                 kcval = f.consts[ka0.to_u64()]
                 ka0 = 0
@@ -13554,6 +13850,28 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                 ka1 = ((w0 >> 32) & 0xFFFF_FFFF).to_u32()
                 kax = 0
                 kcval = w1
+            } else if op == Op.VInsert {
+                if kax == INVALID_ID || kax.to_u64() + 2 > f.aux_pool.len() {
+                    continue
+                }
+                let axu = kax.to_u64()
+                let lane_id = f.aux_pool[axu]
+                let eb = f.aux_pool[axu + 1]
+                kax = lane_id
+                kcval = eb.to_u64()
+            } else if op == Op.VShuffle {
+                if kax == INVALID_ID || kax.to_u64() + 2 > f.aux_pool.len() {
+                    continue
+                }
+                let axu = kax.to_u64()
+                let mlen = f.aux_pool[axu]
+                if axu + 2 + mlen.to_u64() > f.aux_pool.len() {
+                    continue
+                }
+                let eb = f.aux_pool[axu + 1]
+                cur_vshuf_ax = kax
+                kcval = gvn_hash_vshuffle_aux(f, kax)
+                kax = (mlen & 0xFFFF) | ((eb & 0xFFFF) << 16)
             } else if op == Op.Add || op == Op.Mul || op == Op.UMulHi || op == Op.SMulHi || op == Op.And || op == Op.Or || op == Op.Xor {
                 if ka0 > ka1 {
                     let tmp = ka0
@@ -13569,11 +13887,11 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                     kax = icmp_pred_to_u32(pred)
                 }
             }
-            if ty == Ty.V128 && (f.flags[idx] & INST_V128_F32) != 0 {
-                kax = (if kax == INVALID_ID { 0 } else { kax }) | (1u32 << 30)
-            }
             let ttag = ty_code(ty).to_u8()
-            let hit = gvn_lookup_entry(gvn_entries, gvn_next, gvn_buckets, otag, ttag, ka0, ka1, kax, kcval)
+            if ty == Ty.V128 && (f.flags[idx] & INST_V128_F32) != 0 {
+                ttag = ttag | 0x80u8
+            }
+            let (hit, hit_is_reassoc) = gvn_lookup_entry_ex(f, gvn_entries, gvn_next, gvn_buckets, otag, ttag, ka0, ka1, kax, kcval, cur_vshuf_ax)
             if hit == GVN_KNOWN_TRUE || hit == GVN_KNOWN_FALSE {
                 let ci = func_add_const(mut f, if hit == GVN_KNOWN_TRUE { 1 } else { 0 })
                 f.ops[idx] = Op.Const
@@ -13584,6 +13902,9 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
                 stats.insts_folded += 1
                 changed = true
             } else if hit != INVALID_ID {
+                if verify_each {
+                    gvn_verify_structural_equiv(f, idx, hit.to_u64(), val_fwd.view_of(), hit_is_reassoc)?
+                }
                 val_fwd[idx] = hit
                 f.flags[idx] = f.flags[idx] | INST_DEAD
                 stats.insts_gvn += 1
@@ -13673,7 +13994,37 @@ priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats
             compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, blk_keep, mut val_fwd)
         }
     }
-    changed
+    .Ok(changed)
+}
+
+/// Fast O(N) check for whether a cold function contains any vector CSE ops (`VInsert`/`VShuffle`/`VExtract`).
+priv fn func_has_vector_cse_op(f: Func) -> bool {
+    let n = f.ops.len()
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) == 0 {
+            let op = f.ops[i]
+            if op == Op.VInsert || op == Op.VShuffle || op == Op.VExtract {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Wave K2.3e-1: Safe cold-SIMD vector CSE (`run_dom_gvn_peephole_forward_checked` + `run_dce`)
+/// gated strictly on `func_has_vector_cse_op(f)`. Avoids loop LICM/unrolling register pressure
+/// while eliminating duplicate vector splats/compares/ORs in cold SIMD helpers like `find_byte2_far`.
+priv fn run_cold_simd_vector_cse(m: Module, mut f: Func, mut stats: OptStats, verify_each: bool) -> Result<bool, str> {
+    if !func_has_vector_cse_op(f) {
+        return .Ok(false)
+    }
+    let changed = run_dom_gvn_peephole_forward_checked(m, mut f, mut stats, verify_each)?
+    if changed {
+        maybe_verify_pass(f, verify_each, "cold:simd_gvn")?
+        let _ = run_dce(m, mut f, mut stats)
+        maybe_verify_pass(f, verify_each, "cold:simd_dce")?
+    }
+    .Ok(changed)
 }
 
 /// Mirror `lto_mem_intr_is_volatile`: true iff a Memcpy/Memmove/Memset is volatile or dynamic-volatile.
@@ -15089,22 +15440,60 @@ priv fn peephole_simplify(mut f: Func, idx: u64, mut val_fwd: Vec<u32>, mut extr
     match op {
         Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => {
             if ty == Ty.V128 && (op == Op.Or || op == Op.And || op == Op.Xor) {
-                if a0 == a1 && (op == Op.Or || op == Op.And) {
-                    return a0
+                let i0 = a0.to_u64()
+                let i1 = a1.to_u64()
+                if op == Op.Or || op == Op.And {
+                    if a0 == a1 {
+                        return a0
+                    }
+                    // Idempotent absorption: `op(op(x, y), y) -> op(x, y)` (collapses duplicate needle ORs!)
+                    if f.ops[i0] == op && f.tys[i0] == Ty.V128 {
+                        let ia0 = resolve_fwd(mut val_fwd, f.arg0[i0])
+                        let ia1 = resolve_fwd(mut val_fwd, f.arg1[i0])
+                        if ia0 == a1 || ia1 == a1 {
+                            return a0
+                        }
+                    }
+                    if f.ops[i1] == op && f.tys[i1] == Ty.V128 {
+                        let ib0 = resolve_fwd(mut val_fwd, f.arg0[i1])
+                        let ib1 = resolve_fwd(mut val_fwd, f.arg1[i1])
+                        if ib0 == a0 || ib1 == a0 {
+                            return a1
+                        }
+                    }
                 }
                 // Blood mask hoisting: `op(ZExt(m1, 1->eb), ZExt(m2, 1->eb))` -> `ZExt(op(m1, m2), 1->eb)`!
                 // Collapses entire chains of `icmp -> zext -> or/and/xor -> trunc` into raw NEON ops!
-                let i0 = a0.to_u64()
-                let i1 = a1.to_u64()
                 if f.ops[i0] == Op.ZExt && f.ops[i1] == Op.ZExt {
                     let zx0 = f.aux[i0]
                     let zx1 = f.aux[i1]
                     if zx0 != INVALID_ID && zx0 == zx1 && (zx0 & 255) == 1 && ((zx0 >> 16) & 1) == 0 {
                         let deb = (zx0 >> 8) & 255
-                        let m0 = f.arg0[i0]
-                        let m1 = f.arg0[i1]
+                        let m0 = resolve_fwd(mut val_fwd, f.arg0[i0])
+                        let m1 = resolve_fwd(mut val_fwd, f.arg0[i1])
+                        let m0u = m0.to_u64()
+                        let m1u = m1.to_u64()
                         if (deb == 8 || deb == 16 || deb == 32 || deb == 64)
-                            && f.tys[m0.to_u64()] == Ty.V128 && f.tys[m1.to_u64()] == Ty.V128 {
+                            && f.tys[m0u] == Ty.V128 && f.tys[m1u] == Ty.V128 {
+                            if op == Op.Or || op == Op.And {
+                                if m0 == m1 {
+                                    return a0
+                                }
+                                if f.ops[m0u] == op && f.tys[m0u] == Ty.V128 {
+                                    let ma0 = resolve_fwd(mut val_fwd, f.arg0[m0u])
+                                    let ma1 = resolve_fwd(mut val_fwd, f.arg1[m0u])
+                                    if ma0 == m1 || ma1 == m1 {
+                                        return a0
+                                    }
+                                }
+                                if f.ops[m1u] == op && f.tys[m1u] == Ty.V128 {
+                                    let mb0 = resolve_fwd(mut val_fwd, f.arg0[m1u])
+                                    let mb1 = resolve_fwd(mut val_fwd, f.arg1[m1u])
+                                    if mb0 == m0 || mb1 == m0 {
+                                        return a1
+                                    }
+                                }
+                            }
                             let blk = f.inst_block[idx]
                             let comb = raw_emit(mut f, blk, op, Ty.V128, m0, m1, deb)
                             while val_fwd.len() <= comb.to_u64() {
@@ -17925,7 +18314,7 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
         // (exposing new forwarding/BCE opportunities) or on small/medium functions (<= 8000 insts),
         // avoiding redundant full-function passes on giant 30k-inst functions where only a Const hoisted.
         if licm_hoisted_load || f.ops.len() <= 8000 {
-            let gvn_ch = run_dom_gvn_peephole_forward(m, mut f, mut stats)
+            let gvn_ch = run_dom_gvn_peephole_forward_checked(m, mut f, mut stats, verify_each)?
             maybe_verify_pass(f, verify_each, "loops:post_licm_gvn")?
             let kb_ch = run_known_bits_bounds(mut f, mut stats)
             maybe_verify_pass(f, verify_each, "loops:post_licm_known_bits")?
@@ -23947,7 +24336,7 @@ priv fn kb_apply_bool_fact(
     mut undo_kz: Vec<u64>,
     mut rg: RelGraph,
 ) {
-    if depth > 2 {
+    if depth >= 8 {
         return
     }
     let ci = cond_id.to_u64()
@@ -23973,6 +24362,46 @@ priv fn kb_apply_bool_fact(
     if op == Op.Or && !is_true && (f.aux[ci] == INVALID_ID || f.aux[ci] == 0) {
         kb_apply_bool_fact(f, f.arg0[ci], false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
         kb_apply_bool_fact(f, f.arg1[ci], false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+        return
+    }
+    if op == Op.Select {
+        let sc = f.arg0[ci]
+        let st_id = f.arg1[ci]
+        let sf_id = f.aux[ci]
+        let scu = sc.to_u64()
+        let stu = st_id.to_u64()
+        let sfu = sf_id.to_u64()
+        if scu < f.ops.len() && stu < f.ops.len() && sfu < f.ops.len()
+            && f.tys[scu] == Ty.Bool && f.tys[stu] == Ty.Bool && f.tys[sfu] == Ty.Bool
+        {
+            let t_const = f.ops[stu] == Op.Const
+            let f_const = f.ops[sfu] == Op.Const
+            let t_bit: u64 = if t_const { f.consts[f.arg0[stu].to_u64()] & 1 } else { 2 }
+            let f_bit: u64 = if f_const { f.consts[f.arg0[sfu].to_u64()] & 1 } else { 2 }
+            if !(t_const && f_const && t_bit == f_bit) {
+                if is_true {
+                    if f_const && f_bit == 0 {
+                        // Select(a, b, false) == true => a == true && b == true
+                        kb_apply_bool_fact(f, sc, true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                        kb_apply_bool_fact(f, st_id, true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                    } else if t_const && t_bit == 0 {
+                        // Select(a, false, b) == true => a == false && b == true
+                        kb_apply_bool_fact(f, sc, false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                        kb_apply_bool_fact(f, sf_id, true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                    }
+                } else {
+                    if t_const && t_bit == 1 {
+                        // Select(a, true, b) == false => a == false && b == false
+                        kb_apply_bool_fact(f, sc, false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                        kb_apply_bool_fact(f, sf_id, false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                    } else if f_const && f_bit == 1 {
+                        // Select(a, b, true) == false => a == true && b == false
+                        kb_apply_bool_fact(f, sc, true, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                        kb_apply_bool_fact(f, st_id, false, depth + 1, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                    }
+                }
+            }
+        }
         return
     }
     // False edge of `ExtractResult(UAddOvf/USubOvf, 1)` proves no-overflow!
