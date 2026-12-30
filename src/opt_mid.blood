@@ -222,6 +222,75 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
     .Ok(stats)
 }
 
+priv const CC_LEAF_INLINE_MEM_MAX_BYTES: u64 = 128
+
+priv fn verify_cc_leaf_narrow_ir(m: Module, f: Func) -> Result<(), str> {
+    let tls_syms: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            let _ = tls_syms.insert(m.globals[gi].name.clone())
+        }
+    }
+    let nsigs = m.sigs.len()
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            match op {
+                Op.Call => {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid < nsigs {
+                        let csig = m.sigs[sid]
+                        if !opt_is_codegen_inline_llvm(csig.name) {
+                            if opt_is_returns_twice_name(csig.name) {
+                                return .Err("verify-each CC_LEAF_NARROW @${f.name}: returns_twice call at %v${idx}")
+                            }
+                            if !csig.is_noreturn && !(idx + 1 < end && f.ops[idx + 1] == Op.Unreachable) {
+                                return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal returning call @${csig.name} at %v${idx}")
+                            }
+                        }
+                    } else {
+                        return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal unknown call at %v${idx}")
+                    }
+                }
+                Op.TailCall => {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid >= nsigs || !opt_is_codegen_inline_llvm(m.sigs[sid].name) {
+                        return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal tail call at %v${idx}")
+                    }
+                }
+                Op.IndirectCall | Op.TlsAddr | Op.FRem => {
+                    return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal ${op_name(op)} at %v${idx}")
+                }
+                Op.GlobalAddr => {
+                    let si = f.arg0[idx].to_u64()
+                    if si < f.sym_names.len() && tls_syms.contains(f.sym_names[si]) {
+                        return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal TLS global_addr at %v${idx}")
+                    }
+                }
+                Op.Intr => {
+                    let intr = arch_intr_from_u32(f.arg0[idx])
+                    if intr == ArchIntr.FrameAddr || intr == ArchIntr.TlsAddr {
+                        return .Err("verify-each CC_LEAF_NARROW @${f.name}: illegal intrinsic at %v${idx}")
+                    }
+                    if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset)
+                        && !opt_is_inline_mem_intr_cc(f, idx)
+                    {
+                        return .Err("verify-each CC_LEAF_NARROW @${f.name}: non-inline memory intrinsic at %v${idx}")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
 /// Shared final per-function optimization pipeline (used by `optimize_module_with_stats`,
 /// `optimize_module_thin_lto`, and `optimize_func`, NOT ThinLTO Phase 1.5 `opt_preopt_func_light`).
 priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats, verify_each: bool) -> Result<(), str> {
@@ -242,6 +311,9 @@ priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStat
     maybe_verify_pass(f, verify_each, "compact_slots")?
     let _ = promote_sibling_tail_calls(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "promote_sibling_tail_calls")?
+    if verify_each && f.cc_contract == CC_LEAF_NARROW {
+        verify_cc_leaf_narrow_ir(m, f)?
+    }
     .Ok(())
 }
 
@@ -5489,7 +5561,13 @@ priv fn opt_compute_func_cost_with_cold(m: Module, f: Func, cold_blks: [bool]) -
                     ArchIntr.Memcpy | ArchIntr.Memmove | ArchIntr.Memset => {
                         has_mem_write_or_trap = true
                         let is_inline_small = if opt_mem_intr_const_len(f, idx) is .Some(n) {
-                            n <= 128
+                            if iid == ArchIntr.Memcpy {
+                                n <= INLINE_MEMCPY_MAX_BYTES
+                            } else if iid == ArchIntr.Memmove {
+                                n <= INLINE_MEMMOVE_MAX_BYTES
+                            } else {
+                                n <= INLINE_MEMSET_MAX_BYTES
+                            }
                         } else {
                             false
                         }
@@ -8017,10 +8095,25 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:sccp")?
-        if run_tls_cse(mut f, mut stats) {
+        let (pre_tls_cross, pre_merged_cross) = if verify_each {
+            opt_count_tls_call_crossings(m, f)
+        } else {
+            (0u64, 0u64)
+        }
+        let tls_ch = run_tls_cse(m, mut f, mut stats)
+        if tls_ch {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:tls_cse")?
+        if verify_each && tls_ch {
+            let (post_tls_cross, post_merged_cross) = opt_count_tls_call_crossings(m, f)
+            if post_merged_cross > pre_merged_cross {
+                return .Err("verify-each super:tls_cse in @${f.name}: introduced new TLS-merged Phi/Select live across returning call (${pre_merged_cross} -> ${post_merged_cross})")
+            }
+            if post_tls_cross > pre_tls_cross {
+                return .Err("verify-each super:tls_cse in @${f.name}: introduced new TLS-derived value live across returning call (${pre_tls_cross} -> ${post_tls_cross})")
+            }
+        }
         if run_dom_gvn_peephole_forward(m, mut f, mut stats) {
             changed = true
         }
@@ -8182,13 +8275,396 @@ priv fn tls_cse_op_preserves_cache(f: Func, idx: u64) -> bool {
     }
 }
 
-/// Conservative local + CFG-flow `Op.TlsAddr` CSE.
+/// Static migration-safety analysis for `Op.TlsAddr` (shared by `run_tls_cse` BLK-1 guard and
+/// `--verify-each` monotonicity verification):
+/// Independently computes backward liveness over reachable blocks and returns
+/// `(total_crossings, merged_crossings, crossing_tls_src)`, where:
+/// - `total_crossings`: count of `(returning Call/TailCall/IndirectCall, tls_derived)` live-across pairs
+/// - `merged_crossings`: count of `(returning Call/TailCall/IndirectCall, tls_merged)` live-across pairs
+/// - `crossing_tls_src`: bitset of length `(f.ops.len() + 63) / 64` (empty if no crossings) where bit `v`
+///   is set iff `v` (itself OR any transitive `Op.PtrAdd`/`Op.Bitcast`/`Op.Phi`/`Op.Select` derived from `v`)
+///   is live across a returning `Op.Call`/`Op.TailCall`/`Op.IndirectCall`.
+priv fn opt_analyze_tls_call_crossings(m: Module, f: Func) -> (u64, u64, Vec<u64>) {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 {
+        return (0, 0, [])
+    }
+    let tls_syms: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            let _ = tls_syms.insert(m.globals[gi].name.clone())
+        }
+    }
+    let nsigs = m.sigs.len()
+    let has_tls = false
+    let has_ret_call = false
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            if op == Op.TlsAddr
+                || (op == Op.GlobalAddr && f.arg0[idx].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]))
+                || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)
+            {
+                has_tls = true
+            } else if op == Op.Call || op == Op.TailCall {
+                let sid = f.arg0[idx].to_u64()
+                if sid >= nsigs || (!opt_is_codegen_inline_llvm(m.sigs[sid].name) && !m.sigs[sid].is_noreturn) {
+                    if !(idx + 1 < e && f.ops[idx + 1] == Op.Unreachable) {
+                        has_ret_call = true
+                    }
+                }
+            } else if op == Op.IndirectCall {
+                let sid = f.aux_pool[f.aux[idx].to_u64()].to_u64()
+                let is_nr = sid < nsigs && m.sigs[sid].is_noreturn
+                if !is_nr && !(idx + 1 < e && f.ops[idx + 1] == Op.Unreachable) {
+                    has_ret_call = true
+                }
+            }
+            if has_tls && has_ret_call {
+                break
+            }
+        }
+        if has_tls && has_ret_call {
+            break
+        }
+    }
+    if !has_tls || !has_ret_call {
+        return (0, 0, [])
+    }
+
+    let cfg = build_cfg(f)
+    let nwords: u64 = (n + 63) / 64
+    let tls_derived = Vec.filled<u64>(nwords, 0)
+    let tls_merged = Vec.filled<u64>(nwords, 0)
+    let has_reach_tls = false
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            let is_t = op == Op.TlsAddr
+                || (op == Op.GlobalAddr && f.arg0[idx].to_u64() < f.sym_names.len() && tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]))
+                || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.TlsAddr)
+            if is_t {
+                tls_derived[idx >> 6] = tls_derived[idx >> 6] | (1u64 << (idx & 63))
+                has_reach_tls = true
+            }
+        }
+    }
+    if !has_reach_tls {
+        return (0, 0, [])
+    }
+    let chg = true
+    while chg {
+        chg = false
+        for ri in 0..cfg.rpo.len() {
+            let bi = cfg.rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let s = b.inst_start.to_u64()
+            let e = s + b.inst_len.to_u64()
+            for idx in s..e {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                let w = idx >> 6
+                let bit = 1u64 << (idx & 63)
+                if op == Op.Phi {
+                    if (tls_merged[w] & bit) == 0 {
+                        let pc = f.arg0[idx].to_u64()
+                        let ax = f.aux[idx].to_u64()
+                        for k in 0..pc {
+                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                            if pv < n && (tls_derived[pv >> 6] & (1u64 << (pv & 63))) != 0 {
+                                tls_derived[w] = tls_derived[w] | bit
+                                tls_merged[w] = tls_merged[w] | bit
+                                chg = true
+                                break
+                            }
+                        }
+                    }
+                } else if op == Op.Select {
+                    if (tls_merged[w] & bit) == 0 {
+                        let t_id = f.arg1[idx].to_u64()
+                        let f_id = f.aux[idx].to_u64()
+                        if (t_id < n && (tls_derived[t_id >> 6] & (1u64 << (t_id & 63))) != 0)
+                            || (f_id < n && (tls_derived[f_id >> 6] & (1u64 << (f_id & 63))) != 0)
+                        {
+                            tls_derived[w] = tls_derived[w] | bit
+                            tls_merged[w] = tls_merged[w] | bit
+                            chg = true
+                        }
+                    }
+                } else if op == Op.PtrAdd || op == Op.Bitcast {
+                    let src = f.arg0[idx].to_u64()
+                    if src < n {
+                        let sb = 1u64 << (src & 63)
+                        if (tls_derived[w] & bit) == 0 && (tls_derived[src >> 6] & sb) != 0 {
+                            tls_derived[w] = tls_derived[w] | bit
+                            chg = true
+                        }
+                        if (tls_merged[w] & bit) == 0 && (tls_merged[src >> 6] & sb) != 0 {
+                            tls_merged[w] = tls_merged[w] | bit
+                            chg = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward liveness restricted to `tls_derived` values!
+    let live_in = Vec.filled<u64>(nb * nwords, 0)
+    let live_out = Vec.filled<u64>(nb * nwords, 0)
+    let blk_use = Vec.filled<u64>(nb * nwords, 0)
+    let blk_def = Vec.filled<u64>(nb * nwords, 0)
+    let uses_buf: Vec<u32> = []
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let row = bi * nwords
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for idx in s..e {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            let w = idx >> 6
+            let bit = 1u64 << (idx & 63)
+            if op == Op.Phi {
+                if (tls_derived[w] & bit) != 0 {
+                    blk_def[row + w] = blk_def[row + w] | bit
+                }
+                let pc = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..pc {
+                    let pb = f.aux_pool[ax + k * 2].to_u64()
+                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                    if pb < nb && cfg.rpo_num[pb] != INVALID_ID && pv < n && (tls_derived[pv >> 6] & (1u64 << (pv & 63))) != 0 {
+                        live_out[pb * nwords + (pv >> 6)] = live_out[pb * nwords + (pv >> 6)] | (1u64 << (pv & 63))
+                    }
+                }
+                continue
+            }
+            uses_buf.clear()
+            opt_collect_inst_uses(f, idx, mut uses_buf)
+            for k in 0..uses_buf.len() {
+                let u = uses_buf[k].to_u64()
+                if u < n {
+                    let uw = u >> 6
+                    let ub = 1u64 << (u & 63)
+                    if (tls_derived[uw] & ub) != 0 && (blk_def[row + uw] & ub) == 0 {
+                        blk_use[row + uw] = blk_use[row + uw] | ub
+                    }
+                }
+            }
+            if (tls_derived[w] & bit) != 0 {
+                blk_def[row + w] = blk_def[row + w] | bit
+            }
+        }
+    }
+    let lchg = true
+    while lchg {
+        lchg = false
+        let ri = cfg.rpo.len()
+        while ri > 0 {
+            ri -= 1
+            let bi = cfg.rpo[ri].to_u64()
+            let row = bi * nwords
+            let s0 = cfg.succ_off[bi].to_u64()
+            let s1 = cfg.succ_off[bi + 1].to_u64()
+            for si in s0..s1 {
+                let srow = cfg.succ_flat[si].to_u64() * nwords
+                for w in 0..nwords {
+                    let nxt = live_out[row + w] | live_in[srow + w]
+                    if nxt != live_out[row + w] {
+                        live_out[row + w] = nxt
+                        lchg = true
+                    }
+                }
+            }
+            for w in 0..nwords {
+                let nxt = blk_use[row + w] | (live_out[row + w] & (~blk_def[row + w]))
+                if nxt != live_in[row + w] {
+                    live_in[row + w] = nxt
+                    lchg = true
+                }
+            }
+        }
+    }
+
+    let total_cross: u64 = 0
+    let merged_cross: u64 = 0
+    let crossing_src = Vec.filled<u64>(nwords, 0)
+    let cur = Vec.filled<u64>(nwords, 0)
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let row = bi * nwords
+        for w in 0..nwords {
+            cur[w] = live_out[row + w]
+        }
+        let b = f.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        let idx = e
+        while idx > s {
+            idx -= 1
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let op = f.ops[idx]
+            if op == Op.Phi { break }
+            let w = idx >> 6
+            let bit = 1u64 << (idx & 63)
+            cur[w] = cur[w] & (~bit)
+            let is_ret_call = match op {
+                Op.Call | Op.TailCall => {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid < nsigs {
+                        let csig = m.sigs[sid]
+                        !opt_is_codegen_inline_llvm(csig.name)
+                            && !csig.is_noreturn
+                            && !(idx + 1 < e && f.ops[idx + 1] == Op.Unreachable)
+                    } else {
+                        !(idx + 1 < e && f.ops[idx + 1] == Op.Unreachable)
+                    }
+                }
+                Op.IndirectCall => {
+                    let sid = f.aux_pool[f.aux[idx].to_u64()].to_u64()
+                    let is_nr = sid < nsigs && m.sigs[sid].is_noreturn
+                    !is_nr && !(idx + 1 < e && f.ops[idx + 1] == Op.Unreachable)
+                }
+                _ => false
+            }
+            if is_ret_call {
+                for cw in 0..nwords {
+                    let ov = cur[cw] & tls_derived[cw]
+                    if ov != 0 {
+                        crossing_src[cw] = crossing_src[cw] | ov
+                        let bits = ov
+                        while bits != 0 {
+                            total_cross += 1
+                            bits = bits & (bits - 1)
+                        }
+                    }
+                    let mov = cur[cw] & tls_merged[cw]
+                    if mov != 0 {
+                        let mbits = mov
+                        while mbits != 0 {
+                            merged_cross += 1
+                            mbits = mbits & (mbits - 1)
+                        }
+                    }
+                }
+            }
+            uses_buf.clear()
+            opt_collect_inst_uses(f, idx, mut uses_buf)
+            for k in 0..uses_buf.len() {
+                let u = uses_buf[k].to_u64()
+                if u < n {
+                    let uw = u >> 6
+                    let ub = 1u64 << (u & 63)
+                    if (tls_derived[uw] & ub) != 0 {
+                        cur[uw] = cur[uw] | ub
+                    }
+                }
+            }
+        }
+    }
+
+    if total_cross == 0 {
+        return (0, 0, [])
+    }
+
+    // Backward fixed-point propagation from call-crossing TLS-derived values back to their
+    // source `tls_derived` operands through `PtrAdd`/`Bitcast`/`Select`/`Phi` (BLK-1):
+    // if `q = PtrAdd(t, 8)` crosses a call, `t` itself is marked in `crossing_src` so
+    // `run_tls_cse` will neither PRE `t` into a `v_phi` nor fold `t` into a merged `v_phi`!
+    let bchg = true
+    while bchg {
+        bchg = false
+        for ri in 0..cfg.rpo.len() {
+            let bi = cfg.rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let s = b.inst_start.to_u64()
+            let e = s + b.inst_len.to_u64()
+            for idx in s..e {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                if (crossing_src[idx >> 6] & (1u64 << (idx & 63))) == 0 { continue }
+                let op = f.ops[idx]
+                if op == Op.PtrAdd || op == Op.Bitcast {
+                    let src = f.arg0[idx].to_u64()
+                    if src < n {
+                        let sw = src >> 6
+                        let sb = 1u64 << (src & 63)
+                        if (tls_derived[sw] & sb) != 0 && (crossing_src[sw] & sb) == 0 {
+                            crossing_src[sw] = crossing_src[sw] | sb
+                            bchg = true
+                        }
+                    }
+                } else if op == Op.Select {
+                    let t_id = f.arg1[idx].to_u64()
+                    let f_id = f.aux[idx].to_u64()
+                    if t_id < n {
+                        let tw = t_id >> 6
+                        let tb = 1u64 << (t_id & 63)
+                        if (tls_derived[tw] & tb) != 0 && (crossing_src[tw] & tb) == 0 {
+                            crossing_src[tw] = crossing_src[tw] | tb
+                            bchg = true
+                        }
+                    }
+                    if f_id < n {
+                        let fw = f_id >> 6
+                        let fb = 1u64 << (f_id & 63)
+                        if (tls_derived[fw] & fb) != 0 && (crossing_src[fw] & fb) == 0 {
+                            crossing_src[fw] = crossing_src[fw] | fb
+                            bchg = true
+                        }
+                    }
+                } else if op == Op.Phi {
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    for k in 0..pc {
+                        let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                        if pv < n {
+                            let pw = pv >> 6
+                            let pb = 1u64 << (pv & 63)
+                            if (tls_derived[pw] & pb) != 0 && (crossing_src[pw] & pb) == 0 {
+                                crossing_src[pw] = crossing_src[pw] | pb
+                                bchg = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (total_cross, merged_cross, crossing_src)
+}
+
+priv fn opt_count_tls_call_crossings(m: Module, f: Func) -> (u64, u64) {
+    let (tc, mc, _) = opt_analyze_tls_call_crossings(m, f)
+    (tc, mc)
+}
+
+/// Conservative local + CFG-flow `Op.TlsAddr` CSE + Migration-Safe Diamond PRE.
 /// Eliminates duplicate `Op.TlsAddr` lookups for the same symbol within a basic block, across
-/// unique-predecessor edges, and across multi-predecessor joins where every reachable predecessor
-/// exits with the exact same dominating `Op.TlsAddr` instance.
+/// unique-predecessor edges, across multi-predecessor joins where every reachable predecessor
+/// exits with the exact same dominating `Op.TlsAddr` instance, AND across `2..=4`-predecessor
+/// acyclic joins (diamonds) where at least one predecessor has a valid live-out cached
+/// `Op.TlsAddr(sym)` and every remaining (uncached/call-invalidated) predecessor ends in an
+/// unconditional `Op.Br(J)` (non-critical edge — zero speculative execution, 100% migration-safe:
+/// the refresh `Op.TlsAddr(sym)` runs strictly AFTER the last call in the uncached predecessor).
 /// Invalidates the entire cache at ANY `Call`/`IndirectCall`/`TailCall` (never trusts `readonly`
 /// against Blood task suspension/migration) or unknown/trapping intrinsic.
-priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
+/// Also preserves the `verify_alloc` `tls_merged` contract (BLK-1): any `Op.TlsAddr` that
+/// (directly or via `PtrAdd`/`Bitcast`/`Select`/`Phi`) crosses a returning call in the input IR
+/// is never PRE-merged into a `v_phi` and never folded into a merged `v_phi` representative.
+priv fn run_tls_cse(m: Module, mut f: Func, mut stats: OptStats) -> bool {
     let n = f.ops.len()
     let nb = f.blocks.len()
     if n == 0 || nb == 0 {
@@ -8196,7 +8672,7 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
     }
     let tls_cnt: u64 = 0
     for i in 0..n {
-        if f.ops[i] == Op.TlsAddr {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.TlsAddr {
             tls_cnt += 1
             if tls_cnt >= 2 {
                 break
@@ -8206,6 +8682,8 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
     if tls_cnt < 2 {
         return false
     }
+
+    let (_, _, crossing_tls_src) = opt_analyze_tls_call_crossings(m, f)
 
     // Canonicalize symbol indices by symbol name (handles duplicate sym_names after inlining)
     let nsym = f.sym_names.len()
@@ -8232,8 +8710,11 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
     }
 
     let val_fwd = Vec.filled<u32>(n, INVALID_ID)
+    let mod_blk_idx: Vec<u32> = []
+    let mod_lists: Vec<Vec<u32>> = []
     let changed = false
     let reach_preds: Vec<u32> = []
+    let pre_vals: Vec<u32> = []
 
     for ri in 0..cfg.rpo.len() {
         let b = cfg.rpo[ri]
@@ -8241,12 +8722,12 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
 
         let cur_syms: Vec<u32> = []
         let cur_insts: Vec<u32> = []
+        let all_visited = true
 
         if b != 0 {
             reach_preds.clear()
             let p0 = cfg.pred_off[bi].to_u64()
             let p1 = cfg.pred_off[bi + 1].to_u64()
-            let all_visited = true
             for pi in p0..p1 {
                 let p = cfg.pred_flat[pi]
                 let pu = p.to_u64()
@@ -8312,7 +8793,11 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
         let blk = f.blocks[bi]
         let start = blk.inst_start.to_u64()
         let end = start + blk.inst_len.to_u64()
+        let blk_clobbered = false
         for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
             if f.ops[idx] == Op.TlsAddr && f.arg1[idx] == INVALID_ID && f.aux[idx] == INVALID_ID {
                 let csym = sym_canon[f.arg0[idx].to_u64()]
                 let found_k = cur_syms.len()
@@ -8322,15 +8807,153 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
                         break
                     }
                 }
+                let idx_crosses_call = !crossing_tls_src.is_empty()
+                    && (crossing_tls_src[idx >> 6] & (1u64 << (idx & 63))) != 0
                 if found_k < cur_syms.len() {
                     let prev_id = cur_insts[found_k]
-                    if cfg_dominates(cfg, f.inst_block[prev_id.to_u64()], b) {
+                    let prev_op = f.ops[prev_id.to_u64()]
+                    let prev_is_merged = prev_op == Op.Phi || prev_op == Op.Select
+                    if cfg_dominates(cfg, f.inst_block[prev_id.to_u64()], b) && !(idx_crosses_call && prev_is_merged) {
                         val_fwd[idx] = prev_id
                         f.flags[idx] = f.flags[idx] | INST_DEAD
                         stats.insts_folded += 1
                         changed = true
                     } else {
                         cur_insts[found_k] = idx.to_u32()
+                    }
+                } else if !idx_crosses_call && !blk_clobbered && b != 0 && all_visited && reach_preds.len() >= 2 && reach_preds.len() <= 4 {
+                    // Migration-safe 2..=4-way diamond PRE:
+                    // Hoist refresh `Op.TlsAddr` strictly into non-critical (`Op.Br(b)`) uncached preds
+                    // and merge via `Op.Phi` at the top of `b`!
+                    pre_vals.clear()
+                    let cached_cnt: u64 = 0
+                    let uncached_cnt: u64 = 0
+                    let edges_safe = for rpi in 0..reach_preds.len() {
+                        let p = reach_preds[rpi]
+                        let pu = p.to_u64()
+                        let hit_vid = INVALID_ID
+                        for ek in 0..exit_syms[pu].len() {
+                            if exit_syms[pu][ek] == csym {
+                                let cand = exit_insts[pu][ek]
+                                if cfg_dominates(cfg, f.inst_block[cand.to_u64()], p) {
+                                    hit_vid = cand
+                                }
+                                break
+                            }
+                        }
+                        if hit_vid != INVALID_ID {
+                            pre_vals.push(hit_vid)
+                            cached_cnt += 1
+                        } else {
+                            // Uncached pred MUST end in unconditional `Op.Br(b)` (single succ `b`,
+                            // zero critical edge, zero speculative execution on non-`b` paths!).
+                            let pblk = f.blocks[pu]
+                            if pu == bi || pblk.inst_len == 0 {
+                                break false
+                            }
+                            let ps = pblk.inst_start.to_u64()
+                            let pe = ps + pblk.inst_len.to_u64()
+                            let pterm = INVALID_ID
+                            let scan = pe
+                            while scan > ps {
+                                scan -= 1
+                                if (f.flags[scan] & INST_DEAD) == 0 {
+                                    pterm = scan.to_u32()
+                                    break
+                                }
+                            }
+                            if pterm == INVALID_ID || f.ops[pterm.to_u64()] != Op.Br || f.arg0[pterm.to_u64()] != b {
+                                break false
+                            }
+                            pre_vals.push(INVALID_ID)
+                            uncached_cnt += 1
+                        }
+                    } else {
+                        true
+                    }
+
+                    if edges_safe && cached_cnt >= 1 && uncached_cnt <= cached_cnt && uncached_cnt <= 2 {
+                        if mod_blk_idx.is_empty() {
+                            mod_blk_idx = Vec.filled<u32>(nb, INVALID_ID)
+                        }
+                        let orig_sym = f.arg0[idx]
+                        for rpi in 0..reach_preds.len() {
+                            if pre_vals[rpi] == INVALID_ID {
+                                let p = reach_preds[rpi]
+                                let pu = p.to_u64()
+                                let v_ref = raw_emit(mut f, p, Op.TlsAddr, Ty.Ptr, orig_sym, INVALID_ID, INVALID_ID)
+                                val_fwd.push(INVALID_ID)
+                                if mod_blk_idx[pu] == INVALID_ID {
+                                    let pblk = f.blocks[pu]
+                                    let ps = pblk.inst_start.to_u64()
+                                    let pl = pblk.inst_len.to_u64()
+                                    let plist: Vec<u32> = Vec.with_capacity<u32>(pl + 2)
+                                    for j in 0..pl {
+                                        plist.push((ps + j).to_u32())
+                                    }
+                                    mod_blk_idx[pu] = mod_lists.len().to_u32()
+                                    mod_lists.push(plist)
+                                }
+                                let mi = mod_blk_idx[pu].to_u64()
+                                let mlen = mod_lists[mi].len()
+                                let term_pos = mlen
+                                let k = mlen
+                                while k > 0 {
+                                    k -= 1
+                                    let cand_u = mod_lists[mi][k].to_u64()
+                                    if (f.flags[cand_u] & INST_DEAD) != 0 || f.ops[cand_u] == Op.Phi {
+                                        continue
+                                    }
+                                    term_pos = k
+                                    break
+                                }
+                                assert term_pos < mlen
+                                let term_id = mod_lists[mi][term_pos]
+                                assert op_is_terminator(f.ops[term_id.to_u64()])
+                                mod_lists[mi].push(mod_lists[mi][mlen - 1])
+                                let sh = mlen - 1
+                                while sh > term_pos {
+                                    mod_lists[mi][sh] = mod_lists[mi][sh - 1]
+                                    sh -= 1
+                                }
+                                mod_lists[mi][term_pos] = v_ref
+                                pre_vals[rpi] = v_ref
+                            }
+                        }
+                        let pax = f.aux_pool.len().to_u32()
+                        for rpi in 0..reach_preds.len() {
+                            f.aux_pool.push(reach_preds[rpi])
+                            f.aux_pool.push(pre_vals[rpi])
+                        }
+                        let v_phi = raw_emit(mut f, b, Op.Phi, Ty.Ptr, reach_preds.len().to_u32(), INVALID_ID, pax)
+                        val_fwd.push(INVALID_ID)
+                        if mod_blk_idx[bi] == INVALID_ID {
+                            let blen = blk.inst_len.to_u64()
+                            let blist: Vec<u32> = Vec.with_capacity<u32>(blen + 2)
+                            for j in 0..blen {
+                                blist.push((start + j).to_u32())
+                            }
+                            mod_blk_idx[bi] = mod_lists.len().to_u32()
+                            mod_lists.push(blist)
+                        }
+                        let b_mi = mod_blk_idx[bi].to_u64()
+                        let b_mlen = mod_lists[b_mi].len()
+                        mod_lists[b_mi].push(v_phi)
+                        let b_sh = b_mlen
+                        while b_sh > 0 {
+                            mod_lists[b_mi][b_sh] = mod_lists[b_mi][b_sh - 1]
+                            b_sh -= 1
+                        }
+                        mod_lists[b_mi][0] = v_phi
+                        val_fwd[idx] = v_phi
+                        f.flags[idx] = f.flags[idx] | INST_DEAD
+                        stats.insts_folded += 1
+                        changed = true
+                        cur_syms.push(csym)
+                        cur_insts.push(v_phi)
+                    } else {
+                        cur_syms.push(csym)
+                        cur_insts.push(idx.to_u32())
                     }
                 } else {
                     cur_syms.push(csym)
@@ -8339,6 +8962,7 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
             } else if !tls_cse_op_preserves_cache(f, idx) {
                 cur_syms.clear()
                 cur_insts.clear()
+                blk_clobbered = true
             }
         }
 
@@ -8349,7 +8973,11 @@ priv fn run_tls_cse(mut f: Func, mut stats: OptStats) -> bool {
 
     if changed {
         let empty_keep: Vec<u8> = []
-        compact_func_direct(mut f, empty_keep, mut val_fwd)
+        if mod_lists.is_empty() {
+            compact_func_direct(mut f, empty_keep, mut val_fwd)
+        } else {
+            compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut val_fwd)
+        }
     }
     changed
 }
@@ -11302,18 +11930,25 @@ priv fn run_local_copy_forward(m: Module, mut f: Func, mut stats: OptStats) -> b
                                     let delta = std.i64.cast_unsigned(r0 - d0)
                                     if clen <= n_cov && delta <= n_cov - clen {
                                         if st_kind[s_a] == 2 {
-                                            // Rewrite Memcpy/Memmove from Memset-initialized slot -> Memset!
-                                            f.arg0[idx] = ms_id
-                                            f.aux_pool[ax + 1] = st_src_ptr[s_a]
-                                            f.regions[idx] = REGION_GLOBAL
-                                            f.scopes[idx] = alias_scope_empty()
-                                            cur_intr = ArchIntr.Memset
-                                            cur_src_id = st_src_ptr[s_a]
-                                            cur_src_slot = INVALID_ID
-                                            cur_src_root = INVALID_ID
-                                            cur_src_off = 0
-                                            changed = true
-                                            stats.insts_folded += 1
+                                            // Suspenders (AUD-039): never introduce a non-inline Memset libcall into CC_LEAF_NARROW.
+                                            let fill_u = st_src_ptr[s_a].to_u64()
+                                            let memset_cc_ok = clen <= CC_LEAF_INLINE_MEM_MAX_BYTES
+                                                && fill_u < f.ops.len()
+                                                && f.ops[fill_u] == Op.Const
+                                            if f.cc_contract != CC_LEAF_NARROW || memset_cc_ok {
+                                                // Rewrite Memcpy/Memmove from Memset-initialized slot -> Memset!
+                                                f.arg0[idx] = ms_id
+                                                f.aux_pool[ax + 1] = st_src_ptr[s_a]
+                                                f.regions[idx] = REGION_GLOBAL
+                                                f.scopes[idx] = alias_scope_empty()
+                                                cur_intr = ArchIntr.Memset
+                                                cur_src_id = st_src_ptr[s_a]
+                                                cur_src_slot = INVALID_ID
+                                                cur_src_root = INVALID_ID
+                                                cur_src_off = 0
+                                                changed = true
+                                                stats.insts_folded += 1
+                                            }
                                         } else if st_kind[s_a] == 1 {
                                             let orig_src = st_src_ptr[s_a]
                                             let orig_root = st_src_root[s_a]
@@ -11326,39 +11961,47 @@ priv fn run_local_copy_forward(m: Module, mut f: Func, mut stats: OptStats) -> b
                                                 stats.insts_dce += 1
                                                 deleted_self = true
                                             } else {
-                                                let new_src_id = orig_src
-                                                if delta != 0 {
-                                                    let c_idx = func_add_const(mut f, delta)
-                                                    let c_off = raw_emit(mut f, b_u32, Op.Const, Ty.I64, c_idx, INVALID_ID, 0)
-                                                    let pa = raw_emit(mut f, b_u32, Op.PtrAdd, Ty.Ptr, orig_src, c_off, 0)
-                                                    ptr_slot.push(INVALID_ID)
-                                                    ptr_off.push(0)
-                                                    ptr_slot.push(orig_slot)
-                                                    ptr_off.push(orig_off)
-                                                    out_list.push(c_off)
-                                                    out_list.push(pa)
-                                                    new_src_id = pa
-                                                }
-                                                f.aux_pool[ax + 1] = new_src_id
-                                                f.regions[idx] = REGION_GLOBAL
-                                                f.scopes[idx] = alias_scope_empty()
                                                 // Soundness: if forwarding a `Memcpy` where `dst` and `orig_src + delta`
-                                                // are NOT provably disjoint, upgrade `Memcpy` -> `Memmove`!
+                                                // are NOT provably disjoint, we must upgrade `Memcpy` -> `Memmove`.
+                                                // Suspenders (AUD-039): check BEFORE mutating `aux_pool`/`out_list` so a
+                                                // `CC_LEAF_NARROW` function can NEVER gain a non-inline returning `_memmove`!
                                                 let provably_disjoint =
                                                     (d_sid != INVALID_ID && slot_escaped[d_sid.to_u64()] == 0 && orig_slot != d_sid)
                                                     || (orig_slot != INVALID_ID && slot_escaped[orig_slot.to_u64()] == 0 && d_sid != orig_slot)
                                                     || (d_sid != INVALID_ID && orig_slot != INVALID_ID && d_sid != orig_slot)
                                                     || (d_root != INVALID_ID && d_root == orig_root && const_ranges_disjoint(d_off, clen, orig_off, clen))
-                                                if cur_intr == ArchIntr.Memcpy && !provably_disjoint {
-                                                    f.arg0[idx] = mm_id
-                                                    cur_intr = ArchIntr.Memmove
+                                                let upgrades_to_memmove = cur_intr == ArchIntr.Memcpy && !provably_disjoint
+                                                let cc_blocks_rewrite = f.cc_contract == CC_LEAF_NARROW
+                                                    && (upgrades_to_memmove || cur_intr == ArchIntr.Memmove)
+                                                    && clen > CC_LEAF_INLINE_MEM_MAX_BYTES
+                                                if !cc_blocks_rewrite {
+                                                    let new_src_id = orig_src
+                                                    if delta != 0 {
+                                                        let c_idx = func_add_const(mut f, delta)
+                                                        let c_off = raw_emit(mut f, b_u32, Op.Const, Ty.I64, c_idx, INVALID_ID, 0)
+                                                        let pa = raw_emit(mut f, b_u32, Op.PtrAdd, Ty.Ptr, orig_src, c_off, 0)
+                                                        ptr_slot.push(INVALID_ID)
+                                                        ptr_off.push(0)
+                                                        ptr_slot.push(orig_slot)
+                                                        ptr_off.push(orig_off)
+                                                        out_list.push(c_off)
+                                                        out_list.push(pa)
+                                                        new_src_id = pa
+                                                    }
+                                                    f.aux_pool[ax + 1] = new_src_id
+                                                    f.regions[idx] = REGION_GLOBAL
+                                                    f.scopes[idx] = alias_scope_empty()
+                                                    if upgrades_to_memmove {
+                                                        f.arg0[idx] = mm_id
+                                                        cur_intr = ArchIntr.Memmove
+                                                    }
+                                                    cur_src_id = new_src_id
+                                                    cur_src_slot = orig_slot
+                                                    cur_src_root = orig_root
+                                                    cur_src_off = orig_off
+                                                    changed = true
+                                                    stats.loads_forwarded += 1
                                                 }
-                                                cur_src_id = new_src_id
-                                                cur_src_slot = orig_slot
-                                                cur_src_root = orig_root
-                                                cur_src_off = orig_off
-                                                changed = true
-                                                stats.loads_forwarded += 1
                                             }
                                         }
                                     }
@@ -16019,9 +16662,9 @@ priv fn run_memset_idiom_snap(mut f: Func, mut stats: OptStats, mut snap: LoopSn
                     continue
                 }
                 let byte_count = trip * elem_sz
-                // Wave I1/J2c: CC_LEAF_NARROW allows constant inlineable memset (<= 128B const fill -> STP XZR/Q),
+                // Wave I1/J2c: CC_LEAF_NARROW allows constant inlineable memset (<= CC_LEAF_INLINE_MEM_MAX_BYTES const fill -> STP XZR/Q),
                 // but must never synthesize an out-of-line `_memset` libcall!
-                if f.cc_contract == CC_LEAF_NARROW && byte_count > 0 && (byte_count > 128 || !is_const_byte) {
+                if f.cc_contract == CC_LEAF_NARROW && byte_count > 0 && (byte_count > CC_LEAF_INLINE_MEM_MAX_BYTES || !is_const_byte) {
                     continue
                 }
                 // For 1-block do-while with trip == 0 impossible since in_bounds checked; for 2-block trip == 0 -> no memset
@@ -23389,15 +24032,19 @@ priv fn opt_is_inline_mem_intr_cc(f: Func, idx: u64) -> bool {
         let cidx = f.arg0[v_inst].to_u64()
         if cidx >= f.consts.len() || f.consts[cidx] != 0 { return false }
     }
+    // Belt (AUD-039): keep `CC_LEAF_NARROW` contract eligibility conservative at
+    // `<= CC_LEAF_INLINE_MEM_MAX_BYTES` (128B) even though backend `is_inline_mem_intr`
+    // inlines non-overlapping `Memcpy` up to `INLINE_MEMCPY_MAX_BYTES` (256B), so a late
+    // `Memcpy -> Memmove` upgrade can never silently introduce a libcall in a narrow leaf.
     if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove {
         let a2 = f.aux_pool[ax + 2].to_u64()
-        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= 128
+        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= CC_LEAF_INLINE_MEM_MAX_BYTES
     }
     let a1 = f.aux_pool[ax + 1].to_u64()
     let a2 = f.aux_pool[ax + 2].to_u64()
     a1 < f.ops.len() && a2 < f.ops.len()
         && f.ops[a1] == Op.Const && f.ops[a2] == Op.Const
-        && f.consts[f.arg0[a2].to_u64()] <= 128
+        && f.consts[f.arg0[a2].to_u64()] <= CC_LEAF_INLINE_MEM_MAX_BYTES
 }
 
 /// Analyze `f` for Wave I1 contract eligibility.

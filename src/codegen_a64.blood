@@ -38,6 +38,10 @@ priv const LOC_REG: u8 = 1
 priv const LOC_SPILL: u8 = 2
 priv const LOC_REMAT: u8 = 3
 
+pub const INLINE_MEMCPY_MAX_BYTES: u64 = 256
+pub const INLINE_MEMMOVE_MAX_BYTES: u64 = 128
+pub const INLINE_MEMSET_MAX_BYTES: u64 = 128
+
 // ============================================================================
 // Extra NEON / AArch64 Encodings (supplementing aarch64_enc.blood)
 // ============================================================================
@@ -1697,8 +1701,11 @@ priv fn is_inline_llvm_call(m: Module, sig_id: u32) -> bool {
         || nm == "llvm.round.f32" || nm == "llvm.round.f64"
 }
 
-/// Check if `Op.Intr` is a non-volatile constant-size Memcpy/Memmove/Memset (`<= 128B`)
-/// lowered inline without a call. Shared by `inst_clobbers_caller_regs` and `emit_intr_inst`.
+/// Check if `Op.Intr` is a non-volatile constant-size Memcpy (`<= INLINE_MEMCPY_MAX_BYTES`, 256B)
+/// or Memmove/Memset (`<= INLINE_MEMMOVE_MAX_BYTES` / `INLINE_MEMSET_MAX_BYTES`, 128B) lowered
+/// inline without a call. Shared by `inst_clobbers_caller_regs`, `verify_alloc`, and `emit_intr_inst`.
+/// Note: `opt_is_inline_mem_intr_cc` in `opt_mid.blood` stays conservatively at
+/// `<= CC_LEAF_INLINE_MEM_MAX_BYTES` (128B) for `CC_LEAF_NARROW` contract eligibility (AUD-039).
 priv fn is_inline_mem_intr(f: Func, idx: u64) -> bool {
     if f.ops[idx] != Op.Intr { return false }
     if (f.flags[idx] & INST_VOLATILE) != 0 { return false }
@@ -1718,15 +1725,19 @@ priv fn is_inline_mem_intr(f: Func, idx: u64) -> bool {
         let cidx = f.arg0[v_inst].to_u64()
         if cidx >= f.consts.len() || f.consts[cidx] != 0 { return false }
     }
-    if intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove {
+    if intr == ArchIntr.Memcpy {
         let a2 = f.aux_pool[ax + 2].to_u64()
-        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= 128
+        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= INLINE_MEMCPY_MAX_BYTES
+    }
+    if intr == ArchIntr.Memmove {
+        let a2 = f.aux_pool[ax + 2].to_u64()
+        return a2 < f.ops.len() && f.ops[a2] == Op.Const && f.consts[f.arg0[a2].to_u64()] <= INLINE_MEMMOVE_MAX_BYTES
     }
     let a1 = f.aux_pool[ax + 1].to_u64()
     let a2 = f.aux_pool[ax + 2].to_u64()
     a1 < f.ops.len() && a2 < f.ops.len()
         && f.ops[a1] == Op.Const && f.ops[a2] == Op.Const
-        && f.consts[f.arg0[a2].to_u64()] <= 128
+        && f.consts[f.arg0[a2].to_u64()] <= INLINE_MEMSET_MAX_BYTES
 }
 
 priv fn inst_clobbers_caller_regs(m: Module, f: Func, idx: u64, tls_syms: Set<str>) -> bool {
@@ -8666,6 +8677,94 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
     }
 
     let nwords: u64 = (n + 63) / 64
+
+    // Static TLS migration-safety taint set:
+    // - `tls_derived`: every TLS address def (`inst_is_tls_addr`) propagated through
+    //   `Op.Phi`, `Op.Select`, `Op.PtrAdd`, and `Op.Bitcast`.
+    // - `tls_merged`: every CFG-merged/selected TLS address (`Op.Phi` / `Op.Select` whose
+    //   operands include a `tls_derived` value, plus `Op.PtrAdd` / `Op.Bitcast` of `tls_merged`).
+    // Note: Pre-existing Blood frontend/runtime IR (`@main`, `@__blood_dead_push_slow`,
+    // `@blood_rt_*`, and `std.rt` slab allocators) legitimately holds a direct `Op.TlsAddr`
+    // across non-migrating runtime calls, and libc `Memcpy`/`Memmove`/`Memset` intrinsics
+    // never migrate Blood tasks. A CFG-merged `tls_merged` value (`Op.Phi` / `Op.Select`,
+    // e.g. from `run_tls_cse` diamond PRE) MUST NEVER be live across any returning
+    // `Op.Call`, `Op.TailCall`, or `Op.IndirectCall`!
+    let tls_derived: Vec<u64> = Vec.filled(nwords, 0)
+    let tls_merged: Vec<u64> = Vec.filled(nwords, 0)
+    let has_any_tls = false
+    let has_any_tls_merged = false
+    for ri in 0..alloc.rpo.len() {
+        let bi = alloc.rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            if inst_is_tls_addr(f, idx, tls_syms) {
+                let _ = bitset_set(mut tls_derived, 0, idx)
+                has_any_tls = true
+            }
+        }
+    }
+    if has_any_tls {
+        let tls_chg = true
+        while tls_chg {
+            tls_chg = false
+            for ri in 0..alloc.rpo.len() {
+                let bi = alloc.rpo[ri].to_u64()
+                let b = f.blocks[bi]
+                let start = b.inst_start.to_u64()
+                let end = start + b.inst_len.to_u64()
+                for idx in start..end {
+                    if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                    let op = f.ops[idx]
+                    if op == Op.Phi {
+                        if !bitset_has(tls_merged.view_of(), 0, idx) {
+                            let pc = f.arg0[idx].to_u64()
+                            let ax = f.aux[idx].to_u64()
+                            for k in 0..pc {
+                                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                                if pv < n && bitset_has(tls_derived.view_of(), 0, pv) {
+                                    let _ = bitset_set(mut tls_derived, 0, idx)
+                                    let _ = bitset_set(mut tls_merged, 0, idx)
+                                    has_any_tls_merged = true
+                                    tls_chg = true
+                                    break
+                                }
+                            }
+                        }
+                    } else if op == Op.Select {
+                        if !bitset_has(tls_merged.view_of(), 0, idx) {
+                            let t_id = f.arg1[idx].to_u64()
+                            let f_id = f.aux[idx].to_u64()
+                            if (t_id < n && bitset_has(tls_derived.view_of(), 0, t_id))
+                                || (f_id < n && bitset_has(tls_derived.view_of(), 0, f_id))
+                            {
+                                let _ = bitset_set(mut tls_derived, 0, idx)
+                                let _ = bitset_set(mut tls_merged, 0, idx)
+                                has_any_tls_merged = true
+                                tls_chg = true
+                            }
+                        }
+                    } else if op == Op.PtrAdd || op == Op.Bitcast {
+                        let src_id = f.arg0[idx].to_u64()
+                        if src_id < n {
+                            if !bitset_has(tls_derived.view_of(), 0, idx) && bitset_has(tls_derived.view_of(), 0, src_id) {
+                                let _ = bitset_set(mut tls_derived, 0, idx)
+                                tls_chg = true
+                            }
+                            if !bitset_has(tls_merged.view_of(), 0, idx) && bitset_has(tls_merged.view_of(), 0, src_id) {
+                                let _ = bitset_set(mut tls_merged, 0, idx)
+                                has_any_tls_merged = true
+                                tls_chg = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let live_in: Vec<u64> = Vec.filled(nb * nwords, 0)
     let live_out: Vec<u64> = Vec.filled(nb * nwords, 0)
     let blk_use: Vec<u64> = Vec.filled(nb * nwords, 0)
@@ -8860,6 +8959,15 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                         return .Err("bb${bi_u32} tls %v${idx}: live GPR x0 (%v${lv}) missing from call_save_gpr_mask")
                     }
                 } else {
+                    if has_any_tls_merged && (op == Op.Call || op == Op.TailCall || op == Op.IndirectCall) {
+                        for w in 0..nwords {
+                            let overlap = cur_live[w] & tls_merged[w]
+                            if overlap != 0 {
+                                let lv = (w << 6) + overlap.trailing_zeros()
+                                return .Err("bb${bi_u32} call %v${idx}: TLS-merged value %v${lv} live across returning call (unsafe under task migration)")
+                            }
+                        }
+                    }
                     for r in 0u64..16 {
                         if is_cc && r >= 9 && r <= 15 { continue }
                         let lv = gpr_owner[r]
@@ -10581,9 +10689,10 @@ priv fn emit_call_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
 }
 
 /// Emit `Op.Intr` (all 32 `ArchIntr` variants).
-/// Stream exact non-overlapping forward chunks covering `[0, len)` (`len <= 128`) using
-/// ONLY `VSCRATCH0..3`. Safe for non-overlapping `Memcpy` AND forward `Memmove` (`dst <= src`)
-/// because each chunk loads all bytes into registers before storing any byte.
+/// Stream exact non-overlapping forward chunks covering `[0, len)` (`len <= 256` for `Memcpy`,
+/// `<= 128` for forward `Memmove`) using ONLY `VSCRATCH0..3`. Safe for non-overlapping `Memcpy`
+/// AND forward `Memmove` (`dst <= src`) because each chunk loads all bytes into registers before
+/// storing any byte.
 /// Precondition: `dst_off0` and `src_off0` are non-negative, 16B-aligned, and `off0 + len <= 1024`.
 priv fn emit_mem_copy_chunks_fwd(mut cb: CodeBuf, dst_base: u8, dst_off0: i64, src_base: u8, src_off0: i64, len: u64) {
     let off: u64 = 0
@@ -10711,9 +10820,9 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
             let a0 = f.aux_pool[ax]
             let a1 = f.aux_pool[ax + 1]
             let a2 = f.aux_pool[ax + 2]
-            // Inline constant-size Memcpy / Memmove (0..128B):
+            // Inline constant-size Memcpy (0..256B) / Memmove (0..128B):
             // - 0..64B: branchless load-all-into-VSCRATCH0..3-then-store (100% overlap-safe for Memmove too!)
-            // - 65..128B Memcpy: non-overlapping 64B/32B/16B LDP Q/STP Q + exact tail (0 spills, 0 calls!)
+            // - 65..256B Memcpy: non-overlapping 64B/32B/16B LDP Q/STP Q + exact tail (0 spills, 0 calls!)
             // - 65..128B Memmove: `cmp dst, src; b.hi bwd` directional non-overlapping chunk copy!
             if is_inline_mem_intr(f, idx) && (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) {
                 let len = f.consts[f.arg0[a2.to_u64()].to_u64()]
