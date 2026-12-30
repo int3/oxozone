@@ -9675,3 +9675,143 @@ int main(void) {
         }
     }
 }
+
+test "wave_j2_codegen_vinsert_vshuffle_dup_and_e2e" {
+    provide { std.sys.Host } {
+        let ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+; J2b: VInsert + VShuffle(ins, ins, zeroinitializer) where arg0 == arg1 == ins_id (use_count == 2)
+; MUST fuse into a single `DUP.16B Vd, Wn` (no `INS`, no `DUP Vd, Vn.B[0]`)!
+define <16 x i8> @j2_splat_v16i8_same_op(i8 %x) noinline {
+entry:
+  %ins = insertelement <16 x i8> poison, i8 %x, i32 0
+  %splat = shufflevector <16 x i8> %ins, <16 x i8> %ins, <16 x i32> zeroinitializer
+  ret <16 x i8> %splat
+}
+
+define i64 @j2_splat_v16i8_reduce(i8 %x, ptr %buf) noinline {
+entry:
+  %ins = insertelement <16 x i8> poison, i8 %x, i32 0
+  %splat = shufflevector <16 x i8> %ins, <16 x i8> %ins, <16 x i32> zeroinitializer
+  %v = load <16 x i8>, ptr %buf, align 1
+  %eq = icmp eq <16 x i8> %v, %splat
+  %s = sext <16 x i1> %eq to <16 x i8>
+  %w = bitcast <16 x i8> %s to <2 x i64>
+  %lo = extractelement <2 x i64> %w, i32 0
+  %hi = extractelement <2 x i64> %w, i32 1
+  %r = xor i64 %lo, %hi
+  ret i64 %r
+}
+
+define void @j2_huff_i16_sret(ptr noalias sret([512 x i8]) %sret) noinline {
+entry:
+  %tmp = alloca [256 x i16], align 2
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 256
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i16, ptr %tmp, i64 %i
+  store i16 0, ptr %p, align 2
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  call void @llvm.memcpy.p0.p0.i64(ptr %sret, ptr %tmp, i64 512, i1 false)
+  ret void
+}
+
+define void @j2_plan_i64_inv_off(ptr %buf, i64 %inv_off, i64 %start, i64 %lim) noinline {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %lim
+  br i1 %c, label %body, label %done
+body:
+  %idx = add i64 %i, %inv_off
+  %p = getelementptr inbounds i64, ptr %buf, i64 %idx
+  store i64 0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+"""
+        // 1. FileCheck + verify_alloc on `j2_splat_v16i8_same_op`:
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        optimize_module(mut m, 3)
+        let empty_syms = Set.new<str>()
+        let copts = compile_opts_default()
+        copts.verify_alloc = true
+        let .Ok((code_splat, _relocs_splat)) = compile_func_checked(m, m.funcs[0], empty_syms, empty_syms, copts) else {
+            assert false
+            return
+        }
+        let n_dup_gpr: u64 = 0
+        let n_ins_gpr: u64 = 0
+        let n_dup_elem: u64 = 0
+        let off: u64 = 0
+        while off + 4 <= code_splat.len() {
+            let w: u32 = code_splat[off].to_u32()
+                | (code_splat[off + 1].to_u32() << 8)
+                | (code_splat[off + 2].to_u32() << 16)
+                | (code_splat[off + 3].to_u32() << 24)
+            if (w & 0xFFFF_FC00) == 0x4E01_0C00 {
+                n_dup_gpr += 1
+            }
+            if (w & 0xFFFF_FC00) == 0x4E01_1C00 {
+                n_ins_gpr += 1
+            }
+            if (w & 0xFFFF_FC00) == 0x4E01_0400 {
+                n_dup_elem += 1
+            }
+            off += 4
+        }
+        assert n_dup_gpr == 1
+        assert n_ins_gpr == 0
+        assert n_dup_elem == 0
+
+        // Verify all 4 functions pass strict verify_alloc!
+        for fi in 1..m.funcs.len() {
+            assert compile_func_checked(m, m.funcs[fi], empty_syms, empty_syms, copts).is_ok()
+        }
+
+        // 2. End-to-end differential execution against clang -O3
+        let c_drv = """
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+extern uint64_t j2_splat_v16i8_reduce(uint8_t x, const uint8_t *buf);
+extern void j2_huff_i16_sret(uint8_t *sret);
+extern void j2_plan_i64_inv_off(uint64_t *buf, uint64_t inv_off, uint64_t start, uint64_t lim);
+
+int main(void) {
+    uint8_t lane[16] = { 1, 2, 3, 2, 5, 2, 7, 8, 2, 10, 11, 12, 2, 14, 15, 2 };
+    printf("splat=%016llx\\n", (unsigned long long)j2_splat_v16i8_reduce(2, lane));
+
+    uint8_t sret[512];
+    memset(sret, 0x5A, sizeof(sret));
+    j2_huff_i16_sret(sret);
+    uint64_t ssum = 0;
+    for (int i = 0; i < 512; i++) ssum += sret[i];
+    printf("huff_sum=%llu\\n", (unsigned long long)ssum);
+
+    uint64_t arr[64];
+    for (int i = 0; i < 64; i++) arr[i] = 0x1000ULL + (uint64_t)i;
+    j2_plan_i64_inv_off(arr, 7, 3, 20);
+    j2_plan_i64_inv_off(arr, 2, 15, 10); // zero-trip: start > lim
+    uint64_t h = 14695981039346656037ULL;
+    for (int i = 0; i < 64; i++) h = (h ^ arr[i]) * 1099511628211ULL;
+    printf("plan_hash=%016llx\\n", (unsigned long long)h);
+    return 0;
+}
+"""
+        assert_diff_exec_opt("oxo_j2_e2e_", ll, c_drv, 3) catch {
+            std.sys.IoError { .. } => { assert false }
+            ParseError { .. } => { assert false }
+        }
+    }
+}

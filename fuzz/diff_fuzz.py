@@ -1849,6 +1849,206 @@ exit_normal:
   ret i64 %z32
 }}
 
+; ---------------------------------------------------------------------------
+; 8. Wave J2 Opus Bug-Class Adversarial Fuzzers (C1, H1, H4, H2 — active every seed)
+; ---------------------------------------------------------------------------
+
+; C1: Spilled `noalias` pointer param stored to local slot, reloaded into %q,
+; modified through %p, then loaded through %q (both straight-line and in loop)!
+define internal i64 @j2_c1_spilled_noalias(ptr noalias %p, i64 %n, i64 %v0) noinline {{
+entry:
+  %slot = alloca ptr, align 8
+  store ptr %p, ptr %slot, align 8
+  %q = load ptr, ptr %slot, align 8
+  store i64 %v0, ptr %p, align 8
+  %s1 = load i64, ptr %q, align 8
+  %v1 = add i64 %s1, {rng.randint(3, 97)}
+  store i64 %v1, ptr %p, align 8
+  %s2 = load i64, ptr %q, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ %s2, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %nv = xor i64 %acc, %i
+  %nv2 = add i64 %nv, {rng.randint(1, 31)}
+  store i64 %nv2, ptr %p, align 8
+  %ldq = load i64, ptr %q, align 8
+  %acc2 = add i64 %acc, %ldq
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}}
+
+; H1: Fill loops (i8/i16/i64) containing stray unused Add(iv, k) and Shl(iv, 3) alongside PtrAdd(base, iv)!
+define internal i64 @j2_h1_stray_fill_ops(i64 %seed, i64 %k) noinline {{
+entry:
+  %buf = alloca [96 x i8], align 8
+  %b0 = trunc i64 %seed to i8
+  ; Seed all 96 bytes deterministically (canaries included)
+  br label %init_hdr
+init_hdr:
+  %ii = phi i64 [ 0, %entry ], [ %iin, %init_body ]
+  %ic = icmp ult i64 %ii, 96
+  br i1 %ic, label %init_body, label %l1_pre
+init_body:
+  %ip = getelementptr inbounds i8, ptr %buf, i64 %ii
+  %it = trunc i64 %ii to i8
+  %iv_b = xor i8 %it, %b0
+  store i8 %iv_b, ptr %ip, align 1
+  %iin = add i64 %ii, 1
+  br label %init_hdr
+l1_pre:
+  br label %l1_hdr
+l1_hdr:
+  %i1 = phi i64 [ 0, %l1_pre ], [ %i1n, %l1_body ]
+  %c1 = icmp ult i64 %i1, 16
+  br i1 %c1, label %l1_body, label %l2_pre
+l1_body:
+  {"%stray_a = add i64 %i1, %k" if seed % 2 == 0 else ""}
+  %p1 = getelementptr inbounds i8, ptr %buf, i64 %i1
+  store i8 0, ptr %p1, align 1
+  {"%stray_a = add i64 %i1, %k" if seed % 2 != 0 else ""}
+  %i1n = add i64 %i1, 1
+  br label %l1_hdr
+l2_pre:
+  %buf24 = getelementptr inbounds i8, ptr %buf, i64 24
+  br label %l2_hdr
+l2_hdr:
+  %i2 = phi i64 [ 0, %l2_pre ], [ %i2n, %l2_body ]
+  %c2 = icmp ult i64 %i2, 8
+  br i1 %c2, label %l2_body, label %l3_pre
+l2_body:
+  %p2 = getelementptr inbounds i8, ptr %buf24, i64 %i2
+  %stray_shl3 = shl i64 %i2, 3
+  store i64 0, ptr %p2, align 1
+  %i2n = add i64 %i2, 1
+  br label %l2_hdr
+l3_pre:
+  %buf56 = getelementptr inbounds i8, ptr %buf, i64 56
+  br label %l3_hdr
+l3_hdr:
+  %i3 = phi i64 [ 0, %l3_pre ], [ %i3n, %l3_body ]
+  %c3 = icmp ult i64 %i3, 8
+  br i1 %c3, label %l3_body, label %hash_pre
+l3_body:
+  %p3 = getelementptr inbounds i8, ptr %buf56, i64 %i3
+  %stray_shl1 = shl i64 %i3, 1
+  store i16 0, ptr %p3, align 1
+  %i3n = add i64 %i3, 1
+  br label %l3_hdr
+hash_pre:
+  br label %hash_hdr
+hash_hdr:
+  %hi = phi i64 [ 0, %hash_pre ], [ %hin, %hash_body ]
+  %hacc = phi i64 [ %seed, %hash_pre ], [ %hacc2, %hash_body ]
+  %hc = icmp ult i64 %hi, 96
+  br i1 %hc, label %hash_body, label %done
+hash_body:
+  %hp = getelementptr inbounds i8, ptr %buf, i64 %hi
+  %hb = load i8, ptr %hp, align 1
+  %hb64 = zext i8 %hb to i64
+  %hm = mul i64 %hacc, 131
+  %hacc2 = xor i64 %hm, %hb64
+  %hin = add i64 %hi, 1
+  br label %hash_hdr
+done:
+  ret i64 %hacc
+}}
+
+; H4: Loop over `dereferenceable(16)` struct ptr where one branch has `!nonnull`/`!range` loads
+; and the sibling branch checks null/bounds on the exact same fields!
+define internal i64 @j2_h4_spec_load_facts(ptr noalias dereferenceable(16) %s, i64 %n, i64 %use_nn) noinline {{
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %latch ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %br_blk, label %exit
+br_blk:
+  %go_nn = icmp ne i64 %use_nn, 0
+  br i1 %go_nn, label %arm_nn, label %arm_chk
+arm_nn:
+  %p1 = load ptr, ptr %s, align 8, !nonnull !0
+  %p1_nz = icmp ne ptr %p1, null
+  %p1_add = select i1 %p1_nz, i64 17, i64 3
+  %f1p = getelementptr inbounds i8, ptr %s, i64 8
+  %x1 = load i64, ptr %f1p, align 8, !range !1
+  %v1 = add i64 %p1_add, %x1
+  br label %latch
+arm_chk:
+  %p2 = load ptr, ptr %s, align 8
+  %is_null = icmp eq ptr %p2, null
+  %n_add = select i1 %is_null, i64 101, i64 7
+  %f2p = getelementptr inbounds i8, ptr %s, i64 8
+  %x2 = load i64, ptr %f2p, align 8
+  %oob = icmp uge i64 %x2, 16
+  %r_add = select i1 %oob, i64 1009, i64 13
+  %v2 = add i64 %n_add, %r_add
+  br label %latch
+latch:
+  %v = phi i64 [ %v1, %arm_nn ], [ %v2, %arm_chk ]
+  %acc2 = add i64 %acc, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}}
+
+; H2: Fill loop whose in-loop constant / offset value is shared by an expression after loop exit!
+define internal i64 @j2_h2_const_escape_fill(i64 %seed, i64 %k) noinline {{
+entry:
+  %buf = alloca [64 x i8], align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c_shared = add i64 0, {rng.randint(7, 251)}
+  %cond = icmp ult i64 %i, 32
+  br i1 %cond, label %body, label %exit
+body:
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  store i8 0, ptr %p, align 1
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %w0 = load i64, ptr %buf, align 8
+  %r0 = xor i64 %w0, %c_shared
+  %r1 = add i64 %r0, %k
+  %r2 = xor i64 %r1, %seed
+  ret i64 %r2
+}}
+
+define internal i64 @test_wave_j2_adversarial(i64 %seed) noinline {{
+entry:
+  %cell = alloca i64, align 8
+  store i64 %seed, ptr %cell, align 8
+  %r_c1 = call i64 @j2_c1_spilled_noalias(ptr %cell, i64 {rng.randint(4, 12)}, i64 %seed)
+  %r_h1 = call i64 @j2_h1_stray_fill_ops(i64 %seed, i64 {rng.randint(3, 19)})
+  ; H4 case A: null ptr + out-of-range x (100 >= 16), use_nn = 0 (sibling branch only!)
+  %st_a = alloca {{ ptr, i64 }}, align 8
+  store ptr null, ptr %st_a, align 8
+  %st_a1 = getelementptr inbounds i8, ptr %st_a, i64 8
+  store i64 {rng.randint(20, 999)}, ptr %st_a1, align 8
+  %r_h4a = call i64 @j2_h4_spec_load_facts(ptr %st_a, i64 {rng.randint(3, 9)}, i64 0)
+  ; H4 case B: non-null ptr + in-range x (0..15), use_nn = 1
+  %st_b = alloca {{ ptr, i64 }}, align 8
+  store ptr %cell, ptr %st_b, align 8
+  %st_b1 = getelementptr inbounds i8, ptr %st_b, i64 8
+  store i64 {rng.randint(0, 15)}, ptr %st_b1, align 8
+  %r_h4b = call i64 @j2_h4_spec_load_facts(ptr %st_b, i64 {rng.randint(3, 9)}, i64 1)
+  %r_h2 = call i64 @j2_h2_const_escape_fill(i64 %seed, i64 {rng.randint(5, 73)})
+  %t0 = xor i64 %r_c1, %r_h1
+  %t1 = mul i64 %t0, 131
+  %t2 = xor i64 %t1, %r_h4a
+  %t3 = add i64 %t2, %r_h4b
+  %t4 = xor i64 %t3, %r_h2
+  ret i64 %t4
+}}
+
 define i32 @main() {{
 entry:
   %s0 = call i64 @id_i64(i64 {seed_init})
@@ -1867,8 +2067,11 @@ entry:
   %r6a = call i64 @test_rel_bounds_and_desc(i64 %r5a_raw)
   call void @poison_stack(i8 85)
   %r7a = call i64 @test_high_pressure_regalloc_loops(i64 %r6a)
+  call void @poison_stack(i8 85)
+  %r8a = call i64 @test_wave_j2_adversarial(i64 %r7a)
   %r5a_t = xor i64 %r5a_raw, %r6a
-  %r5a = xor i64 %r5a_t, %r7a
+  %r5a_t2 = xor i64 %r5a_t, %r7a
+  %r5a = xor i64 %r5a_t2, %r8a
 
   ; Pass B: 0xAA stack poisoning before every test function
   call void @poison_stack(i8 -86)
@@ -1885,8 +2088,11 @@ entry:
   %r6b = call i64 @test_rel_bounds_and_desc(i64 %r5b_raw)
   call void @poison_stack(i8 -86)
   %r7b = call i64 @test_high_pressure_regalloc_loops(i64 %r6b)
+  call void @poison_stack(i8 -86)
+  %r8b = call i64 @test_wave_j2_adversarial(i64 %r7b)
   %r5b_t = xor i64 %r5b_raw, %r6b
-  %r5b = xor i64 %r5b_t, %r7b
+  %r5b_t2 = xor i64 %r5b_t, %r7b
+  %r5b = xor i64 %r5b_t2, %r8b
 
   %d1 = xor i64 %r1a, %r1b
   %d2 = xor i64 %r2a, %r2b
@@ -1929,6 +2135,9 @@ ok:
   %rc = trunc i64 %rc64 to i32
   ret i32 %rc
 }}
+
+!0 = !{{}}
+!1 = !{{i64 0, i64 16}}
 """
     return ir
 

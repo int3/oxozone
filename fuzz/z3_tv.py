@@ -2089,7 +2089,7 @@ def verify_function_pair(
         return TvResult(before.name, "UNSUPPORTED_OP", detail=f"after:{unsup_a}", elapsed_ms=(time.perf_counter() - t0) * 1000.0, is_bounded_loop=is_bounded)
 
     uses_mem = mem_b or mem_a
-    dyn_memset_bound = max(unroll_k + 4, 16)
+    dyn_memset_bound = max(unroll_k * 8, 16)
     sb = SmtBuilder(logic="QF_ABV" if uses_mem else "QF_BV")
     param_vars: List[str] = []
     for idx, pty in enumerate(before.param_tys):
@@ -3676,6 +3676,48 @@ done:
   ret i64 %r
 }
 """,
+    # Wave J2a: `(a - b) >= 64` with `b <= a` proves `a - (b + 32) >= 32` (valid fold)
+    "j2a_sub_uge_valid": """
+define i64 @j2a_sub_uge_valid(i64 %a, i64 %b) {
+entry:
+  %le = icmp ule i64 %b, %a
+  br i1 %le, label %chk64, label %out
+chk64:
+  %rem = sub i64 %a, %b
+  %ge64 = icmp uge i64 %rem, 64
+  br i1 %ge64, label %body, label %out
+body:
+  %b32 = add i64 %b, 32
+  %rem2 = sub i64 %a, %b32
+  %oob = icmp ult i64 %rem2, 32
+  br i1 %oob, label %trap, label %ok
+trap:
+  ret i64 999123
+ok:
+  ret i64 %rem2
+out:
+  ret i64 %a
+}
+""",
+    # Wave J2a negative: `(a - b) >= 64` WITHOUT `b <= a` can wrap (a=0, b=1 -> b+32 > a! Must NOT fold trap!)
+    "j2a_sub_uge_no_le_guard": """
+define i64 @j2a_sub_uge_no_le_guard(i64 %a, i64 %b) {
+entry:
+  %rem = sub i64 %a, %b
+  %ge64 = icmp uge i64 %rem, 64
+  br i1 %ge64, label %body, label %out
+body:
+  %b32 = add i64 %b, 32
+  %oob = icmp ugt i64 %b32, %a
+  br i1 %oob, label %trap, label %ok
+trap:
+  ret i64 999124
+ok:
+  ret i64 %b32
+out:
+  ret i64 %a
+}
+""",
 }
 
 VECTOR_CORPUS: Dict[str, str] = {
@@ -4010,6 +4052,43 @@ body:
   %v = add i64 %k, %i
   %p = getelementptr i64, ptr %out, i64 %i
   store i64 %v, ptr %p, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+""",
+    # 7. Wave J2c: I16 repeated-byte (0x5a5a) static memset idiom
+    "loop_j2c_memset_i16": """
+define void @loop_j2c_memset_i16(ptr %dst) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, 4
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr i16, ptr %dst, i64 %i
+  store i16 23130, ptr %p, align 2
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+""",
+    # 8. Wave J2c: I64 zero loop with invariant offset + dynamic bounds (including u64 overflow guard!)
+    "loop_j2c_memset_i64_dyn_ovf": """
+define void @loop_j2c_memset_i64_dyn_ovf(ptr %dst, i64 %inv_off, i64 %start, i64 %lim) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ %start, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, %lim
+  br i1 %c, label %body, label %exit
+body:
+  %idx = add i64 %i, %inv_off
+  %p = getelementptr i64, ptr %dst, i64 %idx
+  store i64 0, ptr %p, align 8
   %next = add i64 %i, 1
   br label %hdr
 exit:
@@ -4772,6 +4851,48 @@ bb0:
   %v6: ptr = ptr_add %v2, %v5
   %v7: i64 = load [%v6] align=8 reg=2
   ret %v7
+}
+""",
+        ),
+        # --- Wave J2a negative mutation test: `(a - b) >= 64` WITHOUT `b <= a` cannot prove `b + 32 <= a` (a=0, b=1 wraps!) ---
+        (
+            "j2a_sub_uge_without_le_bug",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = sub %v0, %v1
+  %v3: i64 = const 64
+  %v4: bool = icmp.uge %v2, %v3
+  cond_br %v4, bb1, bb4
+bb1:
+  %v5: i64 = const 32
+  %v6: i64 = add %v1, %v5
+  %v7: bool = icmp.ugt %v6, %v0
+  cond_br %v7, bb2, bb3
+bb2:
+  %v8: i64 = const 999
+  ret %v8
+bb3:
+  ret %v6
+bb4:
+  ret %v0
+}
+""",
+            """func global @t(i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = sub %v0, %v1
+  %v3: i64 = const 64
+  %v4: bool = icmp.uge %v2, %v3
+  cond_br %v4, bb1, bb4
+bb1:
+  %v5: i64 = const 32
+  %v6: i64 = add %v1, %v5
+  ret %v6
+bb4:
+  ret %v0
 }
 """,
         ),

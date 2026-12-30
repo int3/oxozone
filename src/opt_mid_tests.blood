@@ -8183,3 +8183,678 @@ test "opt_mid_h1_in_splicer_safety_fail_closed" {
     assert inline_call_sites_batch(mut caller, s_bad_all.view_of(), c_mixed.view_of(), m.funcs.view_of()) == 1
     assert func_verify_detail(caller).is_empty()
 }
+
+test "Wave J2a: noalias + dereferenceable(N) LICM over Op.Load stores & negative guards" {
+    // 1. Positive: `noalias dereferenceable(16)` param `%hdr` hoisted out of loop writing through `*load(%out)`!
+    let pos_ll = """
+define hidden i64 @j2a_hoist_ok(ptr noalias dereferenceable(16) %hdr, ptr %out, i64 %n) {
+entry:
+  br label %hdr_blk
+hdr_blk:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p8 = getelementptr inbounds i8, ptr %hdr, i64 8
+  %k = load i64, ptr %p8, align 8
+  %dst_base = load ptr, ptr %out, align 8
+  %dst = getelementptr inbounds i64, ptr %dst_base, i64 %i
+  store i64 %k, ptr %dst, align 8
+  %acc2 = add i64 %acc, %k
+  %inext = add i64 %i, 1
+  br label %hdr_blk
+exit:
+  ret i64 %acc
+}
+"""
+    let m_b = parse_llvm_ir(pos_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    // Verify parser recorded `arg_noalias_mask`, `arg_deref_bytes`, and `nonnull` fact!
+    assert (m_b.sigs[0].arg_noalias_mask & 1u64) == 1
+    assert m_b.sigs[0].arg_deref_bytes.len() == 3
+    assert m_b.sigs[0].arg_deref_bytes[0] == 16
+    assert m_b.sigs[0].arg_deref_bytes[1] == 0
+    let saw_p0_nonnull = false
+    for ii in 0..m_b.funcs[0].ops.len() {
+        if m_b.funcs[0].ops[ii] == Op.Param && m_b.funcs[0].arg0[ii] == 0 {
+            saw_p0_nonnull = m_b.funcs[0].facts[ii].nonnull
+        }
+    }
+    assert saw_p0_nonnull
+
+    let m_a = parse_llvm_ir(pos_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut m_a, 3)
+    let f_ok = m_a.funcs[0]
+    assert func_verify_detail(f_ok) == ""
+    assert func_verify_ssa(f_ok) == ""
+    // The load from `[%hdr + 8]` MUST be hoisted out of the loop (into a block with loop_depth == 0)!
+    let hdr_loads_in_loop: u64 = 0
+    let hdr_loads_pre: u64 = 0
+    let pd_ok = build_ptr_decomp(f_ok)
+    for bi in 0..f_ok.blocks.len() {
+        let b = f_ok.blocks[bi]
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for ii in s..e {
+            if f_ok.ops[ii] == Op.Load {
+                let r = pd_ok.root[f_ok.arg0[ii].to_u64()].to_u64()
+                if f_ok.ops[r] == Op.Param && f_ok.arg0[r] == 0 {
+                    if b.loop_depth > 0 { hdr_loads_in_loop += 1 } else { hdr_loads_pre += 1 }
+                }
+            }
+        }
+    }
+    assert hdr_loads_in_loop == 0
+    assert hdr_loads_pre >= 1
+
+    // 2. Negative 1: captured `noalias` param stored to `*out` BEFORE loop -> MUST NOT hoist over `*load(%out)` store!
+    let cap_ll = """
+define hidden i64 @j2a_captured_noalias(ptr noalias dereferenceable(16) %hdr, ptr %out, i64 %n) {
+entry:
+  store ptr %hdr, ptr %out, align 8
+  br label %hdr_blk
+hdr_blk:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p8 = getelementptr inbounds i8, ptr %hdr, i64 8
+  %k = load i64, ptr %p8, align 8
+  %dst_base = load ptr, ptr %out, align 8
+  %dst = getelementptr inbounds i64, ptr %dst_base, i64 %i
+  store i64 %i, ptr %dst, align 8
+  %acc2 = add i64 %acc, %k
+  %inext = add i64 %i, 1
+  br label %hdr_blk
+exit:
+  ret i64 %acc
+}
+"""
+    let mc_b = parse_llvm_ir(cap_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mc_a = parse_llvm_ir(cap_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mc_a, 3)
+    assert func_verify_detail(mc_a.funcs[0]) == ""
+    // Equivalence check when `%hdr` IS aliased via `%out` (captured): iteration 1 overwrites `[%hdr + 8]`!
+    let mem_cap = Vec.filled<u8>(128, 0)
+    // Set `[hdr + 8] = 77` (hdr at addr 16 -> offset 24)
+    mem_cap[24] = 77
+    assert_equiv(mc_b, mc_a, 0, [16, 64, 4], mem_cap)
+
+    // 3. Negative 2: preceding `may_free` call before loop -> MUST NOT speculatively hoist `dereferenceable(16)` body load!
+    let free_ll = """
+declare void @ext_may_free(ptr)
+
+define hidden i64 @j2a_preceding_free(ptr noalias dereferenceable(16) %hdr, ptr noalias %out, i64 %n) {
+entry:
+  call void @ext_may_free(ptr %hdr)
+  br label %hdr_blk
+hdr_blk:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p8 = getelementptr inbounds i8, ptr %hdr, i64 8
+  %k = load i64, ptr %p8, align 8
+  %dst = getelementptr inbounds i64, ptr %out, i64 %i
+  store i64 %k, ptr %dst, align 8
+  %acc2 = add i64 %acc, %k
+  %inext = add i64 %i, 1
+  br label %hdr_blk
+exit:
+  ret i64 %acc
+}
+"""
+    let mf = parse_llvm_ir(free_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mf, 3)
+    let f_fr = mf.funcs[0]
+    assert func_verify_detail(f_fr) == ""
+    // Block 0 (before the loop guard `n > 0`) MUST NOT contain a speculative load from `%hdr`!
+    let b0_s = f_fr.blocks[0].inst_start.to_u64()
+    let b0_e = b0_s + f_fr.blocks[0].inst_len.to_u64()
+    let b0_hdr_loads: u64 = 0
+    for ii in b0_s..b0_e {
+        if f_fr.ops[ii] == Op.Load {
+            b0_hdr_loads += 1
+        }
+    }
+    assert b0_hdr_loads == 0
+
+    // 4. `dereferenceable_or_null(16)` MUST remain skipped (neither `arg_deref_bytes` nor `nonnull`!)
+    let don_ll = """
+define hidden i64 @j2a_deref_or_null(ptr dereferenceable_or_null(16) %p) {
+entry:
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %z, label %nz
+z:
+  ret i64 0
+nz:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+"""
+    let mdon = parse_llvm_ir(don_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert mdon.sigs[0].arg_deref_bytes.is_empty()
+    for ii in 0..mdon.funcs[0].ops.len() {
+        if mdon.funcs[0].ops[ii] == Op.Param && mdon.funcs[0].arg0[ii] == 0 {
+            assert !mdon.funcs[0].facts[ii].nonnull
+        }
+    }
+}
+
+test "Wave J2b: multi-loop LICM (5+ loops, big const + splat) and (a - b) >= c relational BCE" {
+    let ll = """
+declare void @trap_oob_j2b(i64) noinline
+
+define hidden i64 @j2b_find_nth_shape(ptr noalias %buf, i64 %len, i8 %needle, i64 %k) {
+entry:
+  br label %l1
+l1:
+  %i1 = phi i64 [ 0, %entry ], [ %i1n, %l1 ]
+  %a1 = phi i64 [ 0, %entry ], [ %a1n, %l1 ]
+  %a1n = add i64 %a1, 1
+  %i1n = add i64 %i1, 1
+  %c1 = icmp ult i64 %i1n, %k
+  br i1 %c1, label %l1, label %l2
+l2:
+  %i2 = phi i64 [ 0, %l1 ], [ %i2n, %l2 ]
+  %a2 = phi i64 [ %a1n, %l1 ], [ %a2n, %l2 ]
+  %a2n = add i64 %a2, 2
+  %i2n = add i64 %i2, 1
+  %c2 = icmp ult i64 %i2n, %k
+  br i1 %c2, label %l2, label %l3
+l3:
+  %i3 = phi i64 [ 0, %l2 ], [ %i3n, %l3 ]
+  %a3 = phi i64 [ %a2n, %l2 ], [ %a3n, %l3 ]
+  %a3n = add i64 %a3, 3
+  %i3n = add i64 %i3, 1
+  %c3 = icmp ult i64 %i3n, %k
+  br i1 %c3, label %l3, label %l4
+l4:
+  %i4 = phi i64 [ 0, %l3 ], [ %i4n, %l4 ]
+  %a4 = phi i64 [ %a3n, %l3 ], [ %a4n, %l4 ]
+  %a4n = add i64 %a4, 4
+  %i4n = add i64 %i4, 1
+  %c4 = icmp ult i64 %i4n, %k
+  br i1 %c4, label %l4, label %l5_hdr
+l5_hdr:
+  %pos = phi i64 [ 0, %l4 ], [ %pos_next, %l5_latch ]
+  %acc = phi i64 [ %a4n, %l4 ], [ %acc_next, %l5_latch ]
+  %ok_le = icmp ule i64 %pos, %len
+  br i1 %ok_le, label %l5_chk64, label %exit
+l5_chk64:
+  %rem = sub i64 %len, %pos
+  %has64 = icmp uge i64 %rem, 64
+  br i1 %has64, label %l5_body, label %exit
+l5_body:
+  ; Second 32B chunk check: `pos + 32 <= len` and `len - (pos + 32) >= 32` MUST both fold away!
+  %p32 = add i64 %pos, 32
+  %rem2 = sub i64 %len, %p32
+  %bad32 = icmp ult i64 %rem2, 32
+  br i1 %bad32, label %trap_blk, label %l5_work
+trap_blk:
+  call void @trap_oob_j2b(i64 %rem2)
+  unreachable
+l5_work:
+  ; Big 64-bit constant + NEON byte splat inside loop #5 MUST hoist out of loop #5!
+  %v_ins = insertelement <16 x i8> poison, i8 %needle, i32 0
+  %v_splat = shufflevector <16 x i8> %v_ins, <16 x i8> %v_ins, <16 x i32> zeroinitializer
+  %ptr0 = getelementptr inbounds i8, ptr %buf, i64 %pos
+  %ld0 = load <16 x i8>, ptr %ptr0, align 1
+  %eq0 = icmp eq <16 x i8> %ld0, %v_splat
+  %eq0_b = sext <16 x i1> %eq0 to <16 x i8>
+  %eq0_64 = bitcast <16 x i8> %eq0_b to <2 x i64>
+  %lo64 = extractelement <2 x i64> %eq0_64, i32 0
+  %masked = and i64 %lo64, -9187201950435737471
+  %acc_next = xor i64 %acc, %masked
+  br label %l5_latch
+l5_latch:
+  %pos_next = add i64 %pos, 64
+  br label %l5_hdr
+exit:
+  ret i64 %acc
+}
+"""
+    let m_b = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut m_a, 3)
+    let f = m_a.funcs[0]
+    assert func_verify_detail(f) == ""
+    assert func_verify_ssa(f) == ""
+    // (a) 2nd 32B check folded -> 0 calls to @trap_oob_j2b!
+    assert count_op(f, Op.Call) == 0
+    // (b) Big constant 0x8080808080808081 (-9187201950435737471) & VShuffle splat hoisted out of loop #5!
+    let big_const_in_loop: u64 = 0
+    let splat_in_loop: u64 = 0
+    for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.loop_depth == 0 { continue }
+        let s = b.inst_start.to_u64()
+        let e = s + b.inst_len.to_u64()
+        for ii in s..e {
+            if f.ops[ii] == Op.Const {
+                let c = f.consts[f.arg0[ii].to_u64()]
+                if c == 0x8080_8080_8080_8081 {
+                    big_const_in_loop += 1
+                }
+            } else if f.ops[ii] == Op.VShuffle {
+                splat_in_loop += 1
+            }
+        }
+    }
+    assert big_const_in_loop == 0
+    assert splat_in_loop == 0
+}
+
+test "Wave J2c: generalized I16/I64 memset idiom, sret destination forwarding, and CC_LEAF_NARROW guard" {
+    // 1. huff_scratch_new-shape: I16 zero loop into local alloca + memcpy to sret -> 0 slots, 0 loops, direct Memset!
+    let huff_ll = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define hidden void @j2c_huff_scratch_shape(ptr noalias sret([512 x i8]) %sret) {
+entry:
+  %tmp = alloca [256 x i16], align 2
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 256
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i16, ptr %tmp, i64 %i
+  store i16 0, ptr %p, align 2
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  call void @llvm.memcpy.p0.p0.i64(ptr %sret, ptr %tmp, i64 512, i1 false)
+  ret void
+}
+"""
+    let mh_b = parse_llvm_ir(huff_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mh_a = parse_llvm_ir(huff_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mh_a, 3)
+    let fh = mh_a.funcs[0]
+    assert func_verify_detail(fh) == ""
+    assert func_verify_ssa(fh) == ""
+    assert !fh.has_loops
+    assert fh.slots.is_empty()
+    assert count_intr(fh, ArchIntr.Memcpy) == 0
+    assert count_intr(fh, ArchIntr.Memset) == 1
+    let mem_h = Vec.filled<u8>(600, 0xaa)
+    assert_equiv(mh_b, mh_a, 0, [16], mem_h)
+
+    // 2. plan_run_both-shape: I64 zero loop with Add(inv_off, iv) + Shl 3 -> Memset!
+    //    Plus negative test: non-repeated I16 (0x1234) and F64 (-0.0) MUST NOT emit Memset!
+    let plan_ll = """
+define hidden void @j2c_plan_run_both_shape(ptr %buf, i64 %inv_off) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 64
+  br i1 %c, label %body, label %done
+body:
+  %idx = add i64 %i, %inv_off
+  %p = getelementptr inbounds i64, ptr %buf, i64 %idx
+  store i64 0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+
+define hidden void @j2c_non_repeat_i16(ptr %buf) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 32
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i16, ptr %buf, i64 %i
+  store i16 4660, ptr %p, align 2
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+
+define hidden void @j2c_neg_zero_f64(ptr %buf) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 32
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds double, ptr %buf, i64 %i
+  store double -0.0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+"""
+    let mp_b = parse_llvm_ir(plan_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mp_a = parse_llvm_ir(plan_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mp_a, 3)
+    for fi in 0..mp_a.funcs.len() {
+        assert func_verify_detail(mp_a.funcs[fi]) == ""
+        assert func_verify_ssa(mp_a.funcs[fi]) == ""
+    }
+    assert !mp_a.funcs[0].has_loops
+    assert count_intr(mp_a.funcs[0], ArchIntr.Memset) == 1
+    assert count_intr(mp_a.funcs[1], ArchIntr.Memset) == 0
+    assert count_intr(mp_a.funcs[2], ArchIntr.Memset) == 0
+    let mem_p = Vec.filled<u8>(640, 0x77)
+    assert_equiv(mp_b, mp_a, 0, [0, 5], mem_p)
+
+    // 3. CC_LEAF_NARROW guard: trip=64, I64 = 512B MUST NOT emit Memset; trip=16, I64 = 128B MAY emit Memset!
+    let leaf_ll = """
+define internal void @j2c_leaf_512b(ptr %buf) noinline {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 64
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+
+define internal void @j2c_leaf_128b(ptr %buf) noinline {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 16
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+
+define hidden i64 @j2c_leaf_caller(ptr %b1, ptr %b2) {
+entry:
+  call void @j2c_leaf_512b(ptr %b1)
+  call void @j2c_leaf_128b(ptr %b2)
+  %v1 = load i64, ptr %b1, align 8
+  %v2 = load i64, ptr %b2, align 8
+  %r = add i64 %v1, %v2
+  ret i64 %r
+}
+"""
+    let ml = parse_llvm_ir(leaf_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut ml, 3)
+    for fi in 0..ml.funcs.len() {
+        assert func_verify_detail(ml.funcs[fi]) == ""
+    }
+    assert ml.funcs[0].cc_contract == CC_LEAF_NARROW
+    assert count_intr(ml.funcs[0], ArchIntr.Memset) == 0
+    assert ml.funcs[1].cc_contract == CC_LEAF_NARROW
+    assert count_intr(ml.funcs[1], ArchIntr.Memset) == 1
+}
+
+test "Wave J2 Opus audit closures: C1, H1-H6, M1, L3" {
+    // 1. C1: Spilled `noalias` pointer stored into a local slot and reloaded into `q`:
+    //    `opt_compute_local_nocap_mask` MUST clear bit 0 so writes through `p` clobber loads through `q`!
+    let c1_ll = """
+define hidden i64 @j2_c1_spilled_noalias(ptr noalias %p, i64 %n) {
+entry:
+  %slot = alloca ptr, align 8
+  store ptr %p, ptr %slot, align 8
+  %q = load ptr, ptr %slot, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  store i64 %i, ptr %p, align 8
+  %v = load i64, ptr %q, align 8
+  %acc2 = add i64 %acc, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+"""
+    let mc1_b = parse_llvm_ir(c1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mc1_a = parse_llvm_ir(c1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mc1_a, 3)
+    assert module_verify_detail(mc1_a) == ""
+    assert func_verify_ssa(mc1_a.funcs[0]) == ""
+    let mem_c1 = Vec.filled<u8>(64, 0x33)
+    assert_equiv(mc1_b, mc1_a, 0, [0, 6], mem_c1)
+
+    // 2. H1: BOTH Opus negative tests for `run_memset_idiom`:
+    //    (a) `PtrAdd(base, iv)` + stray `Add(iv, k)` + `store i8 0` -> MUST NOT emit Memset!
+    //    (b) `PtrAdd(base, iv)` + stray `Shl(iv, 3)` + `store i64 0` -> MUST NOT emit Memset!
+    let h1_ll = """
+define hidden void @j2_h1_stray_add(ptr %buf, i64 %k) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 16
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  store i8 0, ptr %p, align 1
+  %stray = add i64 %i, %k
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+
+define hidden void @j2_h1_stray_shl(ptr %buf) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, 8
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i8, ptr %buf, i64 %i
+  %stray = shl i64 %i, 3
+  store i64 0, ptr %p, align 1
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+"""
+    let mh1_b = parse_llvm_ir(h1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mh1_a = parse_llvm_ir(h1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    // Test `run_memset_idiom` directly BEFORE DCE deletes the stray instructions!
+    let st_h1 = opt_stats_new()
+    let f_h1_0 = mh1_a.funcs[0]
+    let f_h1_1 = mh1_a.funcs[1]
+    assert !run_memset_idiom(mut f_h1_0, mut st_h1)
+    assert !run_memset_idiom(mut f_h1_1, mut st_h1)
+    assert count_intr(f_h1_0, ArchIntr.Memset) == 0
+    assert count_intr(f_h1_1, ArchIntr.Memset) == 0
+    // Also verify full -O3 preserves exact semantics on both (stray Shl with stride-1 i64 stores!)
+    optimize_module(mut mh1_a, 3)
+    assert module_verify_detail(mh1_a) == ""
+    let mem_h1a = Vec.filled<u8>(64, 0xaa)
+    assert_equiv(mh1_b, mh1_a, 0, [0, 7], mem_h1a)
+    let mem_h1b = Vec.filled<u8>(64, 0xbb)
+    assert_equiv(mh1_b, mh1_a, 1, [0], mem_h1b)
+
+    // 3. H2: Fill loop whose in-loop `Op.Const` is used after the loop exit MUST bail out cleanly!
+    let fh2 = func_new("j2_h2_inloop_const_escape")
+    let b0 = func_add_block(mut fh2)
+    let b_hdr = func_add_block(mut fh2)
+    let b_body = func_add_block(mut fh2)
+    let b_exit = func_add_block(mut fh2)
+    fh2.blocks[b0.to_u64()].inst_start = fh2.ops.len().to_u32()
+    let p_buf = func_emit(mut fh2, b0, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let c0_b0 = func_emit(mut fh2, b0, Op.Const, Ty.I64, func_add_const(mut fh2, 0), INVALID_ID)
+    let _ = func_emit(mut fh2, b0, Op.Br, Ty.Void, b_hdr, INVALID_ID)
+    fh2.blocks[b_hdr.to_u64()].inst_start = fh2.ops.len().to_u32()
+    let ph_ax = fh2.aux_pool.len().to_u32()
+    let iv_h2 = func_emit_aux(mut fh2, b_hdr, Op.Phi, Ty.I64, 2, INVALID_ID, ph_ax)
+    let c16_in_hdr = func_emit(mut fh2, b_hdr, Op.Const, Ty.I64, func_add_const(mut fh2, 16), INVALID_ID)
+    let cmp_h2 = func_emit_aux(mut fh2, b_hdr, Op.ICmp, Ty.Bool, iv_h2, c16_in_hdr, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut fh2, b_hdr, Op.CondBr, Ty.Void, cmp_h2, b_body, b_exit)
+    fh2.blocks[b_body.to_u64()].inst_start = fh2.ops.len().to_u32()
+    let ptr_h2 = func_emit(mut fh2, b_body, Op.PtrAdd, Ty.Ptr, p_buf, iv_h2)
+    let c0_b = func_emit(mut fh2, b_body, Op.Const, Ty.I8, func_add_const(mut fh2, 0), INVALID_ID)
+    let _ = func_emit(mut fh2, b_body, Op.Store, Ty.Void, ptr_h2, c0_b)
+    let c1_b = func_emit(mut fh2, b_body, Op.Const, Ty.I64, func_add_const(mut fh2, 1), INVALID_ID)
+    let iv_nx = func_emit_aux(mut fh2, b_body, Op.Add, Ty.I64, iv_h2, c1_b, 0)
+    let _ = func_emit(mut fh2, b_body, Op.Br, Ty.Void, b_hdr, INVALID_ID)
+    fh2.aux_pool.push(b0)
+    fh2.aux_pool.push(c0_b0)
+    fh2.aux_pool.push(b_body)
+    fh2.aux_pool.push(iv_nx)
+    // Exit block directly returns `c16_in_hdr` (an in-loop Op.Const!)
+    fh2.blocks[b_exit.to_u64()].inst_start = fh2.ops.len().to_u32()
+    let _ = func_emit(mut fh2, b_exit, Op.Ret, Ty.Void, c16_in_hdr, INVALID_ID)
+    func_recompute_has_loops(mut fh2)
+    assert func_verify_detail(fh2) == ""
+    let st_h2 = opt_stats_new()
+    assert !run_memset_idiom(mut fh2, mut st_h2)
+    assert func_verify_detail(fh2) == ""
+    assert func_verify_ssa(fh2) == ""
+
+    // 4. H4: Speculatively hoisted load from `dereferenceable(16)` param MUST strip `!nonnull` and `!range`
+    //    so sibling branch checks on the same field are NEVER folded to false!
+    let h4_ll = """
+define hidden i64 @j2_h4_spec_facts(ptr noalias dereferenceable(16) %s, i64 %n, i64 %take_nn) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %latch ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %branch, label %exit
+branch:
+  %cond = icmp ne i64 %take_nn, 0
+  br i1 %cond, label %arm_nn, label %arm_chk
+arm_nn:
+  %p1 = load ptr, ptr %s, align 8, !nonnull !0
+  %p1i = ptrtoint ptr %p1 to i64
+  %f1p = getelementptr inbounds i8, ptr %s, i64 8
+  %x1 = load i64, ptr %f1p, align 8, !range !1
+  %v1 = add i64 %p1i, %x1
+  br label %latch
+arm_chk:
+  %p2 = load ptr, ptr %s, align 8
+  %is_null = icmp eq ptr %p2, null
+  %n_add = select i1 %is_null, i64 100, i64 1
+  %f2p = getelementptr inbounds i8, ptr %s, i64 8
+  %x2 = load i64, ptr %f2p, align 8
+  %oob = icmp uge i64 %x2, 16
+  %r_add = select i1 %oob, i64 1000, i64 10
+  %v2 = add i64 %n_add, %r_add
+  br label %latch
+latch:
+  %v = phi i64 [ %v1, %arm_nn ], [ %v2, %arm_chk ]
+  %acc2 = add i64 %acc, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+!0 = !{}
+!1 = !{i64 0, i64 16}
+"""
+    let mh4_b = parse_llvm_ir(h4_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mh4_a = parse_llvm_ir(h4_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mh4_a, 3)
+    assert module_verify_detail(mh4_a) == ""
+    assert func_verify_ssa(mh4_a.funcs[0]) == ""
+    // Struct at offset 0: { field_p = 0 (null!), field_x = 42 (>= 16!) }, take_nn = 0!
+    // Expected per iter: 100 + 1000 = 1100; for n=3 -> 3300!
+    let mem_h4 = Vec.filled<u8>(64, 0)
+    mem_h4[8] = 42
+    assert_equiv(mh4_b, mh4_a, 0, [0, 3, 0], mem_h4)
+
+    // 5. H6: `declare` with `noalias`/`dereferenceable` MUST NEVER overwrite or leak onto a `define` without them!
+    let h6_ll = """
+define hidden i64 @j2_h6_def_first(ptr %p) {
+entry:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+declare i64 @j2_h6_def_first(ptr noalias dereferenceable(64))
+
+declare i64 @j2_h6_decl_first(ptr noalias dereferenceable(64))
+define hidden i64 @j2_h6_decl_first(ptr %p) {
+entry:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+"""
+    let mh6 = parse_llvm_ir(h6_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert module_verify_detail(mh6) == ""
+    let s0 = mh6.sigs[mh6.funcs[0].sig_id.to_u64()]
+    let s1 = mh6.sigs[mh6.funcs[1].sig_id.to_u64()]
+    assert s0.arg_noalias_mask == 0
+    assert s0.arg_deref_bytes.is_empty()
+    assert s1.arg_noalias_mask == 0
+    assert s1.arg_deref_bytes.is_empty()
+
+    // 6. M1: Dynamic `i64` fill loop (needs overflow fallback loop) MUST terminate cleanly and never re-match `hdr`!
+    let m1_ll = """
+define hidden void @j2_m1_dyn_i64_fill(ptr %buf, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr inbounds i64, ptr %buf, i64 %i
+  store i64 0, ptr %p, align 8
+  %inext = add i64 %i, 1
+  br label %hdr
+done:
+  ret void
+}
+"""
+    let mm1_b = parse_llvm_ir(m1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let mm1_a = parse_llvm_ir(m1_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    optimize_module(mut mm1_a, 3)
+    assert module_verify_detail(mm1_a) == ""
+    assert func_verify_ssa(mm1_a.funcs[0]) == ""
+    // Must emit exactly ONE Memset (NOT 8 chained fallback copies!)
+    assert count_intr(mm1_a.funcs[0], ArchIntr.Memset) == 1
+    let mem_m1 = Vec.filled<u8>(128, 0x55)
+    assert_equiv(mm1_b, mm1_a, 0, [0, 8], mem_m1)
+
+    // 7. L3: `sig_verify_detail` rejects invalid `arg_noalias_mask` and `arg_deref_bytes`!
+    let bad_s1 = sig_new("bad_na_nonptr")
+    bad_s1.param_tys.push(Ty.I64)
+    bad_s1.arg_noalias_mask = 1
+    assert sig_verify_detail(bad_s1).contains("arg_noalias_mask")
+    let bad_s2 = sig_new("bad_deref_len")
+    bad_s2.param_tys.push(Ty.Ptr)
+    bad_s2.param_tys.push(Ty.I64)
+    bad_s2.arg_deref_bytes.push(16)
+    assert sig_verify_detail(bad_s2).contains("arg_deref_bytes len")
+    let bad_s3 = sig_new("bad_deref_nonptr")
+    bad_s3.param_tys.push(Ty.I64)
+    bad_s3.arg_deref_bytes.push(16)
+    assert sig_verify_detail(bad_s3).contains("non-Ptr")
+    let good_s = sig_new("good_sig")
+    good_s.param_tys.push(Ty.Ptr)
+    good_s.param_tys.push(Ty.I64)
+    good_s.arg_noalias_mask = 1
+    good_s.arg_deref_bytes.push(16)
+    good_s.arg_deref_bytes.push(0)
+    assert sig_verify_detail(good_s) == ""
+}
