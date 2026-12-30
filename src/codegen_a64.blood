@@ -7516,13 +7516,13 @@ priv const LOC_FPTMP: u8 = 4 // internal GPR cycle-break temp in VSCRATCH0 for >
 /// Materialize a rematerializable GPR value (`Op.Const`, `Op.SlotAddr`, `Op.GlobalAddr`, or remat `PtrAdd`)
 /// directly into `rd`. Touches ONLY `rd` (except `remat_ptr_base` large-offset tmp).
 priv fn emit_remat_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, rd: u8) {
-    sc_inval_reg(mut ec, rd)
     let idx = val.to_u64()
     if alloc.remat_slot_id[idx] != INVALID_ID {
         let total = alloc.slot_sp_off[alloc.remat_slot_id[idx].to_u64()] + alloc.remat_slot_off[idx]
-        emit_add_signed_imm(mut ec.cb, rd, SP, total, rd)
+        emit_sp_addr_cached(mut ec, rd, total)
         return
     }
+    sc_inval_reg(mut ec, rd)
     if alloc.remat_ptr_base[idx] != INVALID_ID {
         let rb = get_gpr(mut ec, f, alloc, alloc.remat_ptr_base[idx], rd)
         let tmp = if rd == SCRATCH1 { SCRATCH0 } else { SCRATCH1 }
@@ -7575,6 +7575,7 @@ priv fn emit_single_move(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, dst: ValLoc
                     emit_store_mem(mut ec.cb, Ty.I64, SCRATCH0, SP, dst.sp_off, SCRATCH1)
                 }
             }
+            sc_clear(mut ec)
             return
         }
         if dst.kind == LOC_FPTMP {
@@ -7719,25 +7720,33 @@ priv fn emit_parallel_moves(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, moves: [
     emit_parallel_moves_class(mut ec, f, alloc, moves, CLASS_GPR)
     emit_parallel_moves_class(mut ec, f, alloc, moves, CLASS_FPR)
     emit_parallel_moves_class(mut ec, f, alloc, moves, CLASS_V256)
+    sc_clear(mut ec)
 }
 
 // ============================================================================
 // Pass 4b: Fused Instruction Selection & Machine Code Emitter
 // ============================================================================
 
+pub const SCRATCH_KIND_SPILL_VAL: u8 = 0
+pub const SCRATCH_KIND_SP_ADDR: u8 = 1
+
 @derive(Copy, Eq)
 priv struct ScratchSlot {
     valid: bool
+    kind: u8
     val_id: u32
     sp_off: i64
     is64: bool
     write_pos: u64
+    fill_start_off: u64
     fill_code_off: u64
     fill_blk_rpo: u64
 }
 
 @derive(Copy, Eq)
 pub struct ScratchCacheHit {
+    kind: u8
+    fill_start_off: u64
     fill_code_off: u64
     hit_code_off: u64
     fill_blk_rpo: u64
@@ -7756,7 +7765,10 @@ priv struct ScratchCache {
 }
 
 priv fn scratch_slot_empty() -> ScratchSlot {
-    ScratchSlot { valid: false, val_id: INVALID_ID, sp_off: -1, is64: true, write_pos: 0, fill_code_off: 0, fill_blk_rpo: 0 }
+    ScratchSlot {
+        valid: false, kind: SCRATCH_KIND_SPILL_VAL, val_id: INVALID_ID, sp_off: -1,
+        is64: true, write_pos: 0, fill_start_off: 0, fill_code_off: 0, fill_blk_rpo: 0,
+    }
 }
 
 priv fn scratch_cache_new(enabled: bool) -> ScratchCache {
@@ -7777,11 +7789,136 @@ priv fn sc_inval_reg(mut ec: EmitCtx, r: u8) {
 }
 
 priv fn sc_inval_sp(mut ec: EmitCtx, sp_off: i64) {
-    if ec.sc.s0.valid && ec.sc.s0.sp_off == sp_off {
+    if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s0.sp_off == sp_off {
         ec.sc.s0.valid = false
     }
-    if ec.sc.s1.valid && ec.sc.s1.sp_off == sp_off {
+    if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s1.sp_off == sp_off {
         ec.sc.s1.valid = false
+    }
+}
+
+/// Number of AArch64 instructions emitted by `emit_add_signed_imm(cb, rd, SP, eff_off, rd)` for `rd != SP`.
+priv fn sp_addr_mat_cost(eff_off: i64) -> u8 {
+    if eff_off == 0 { return 1 }
+    let u: u64 = if eff_off > 0 {
+        eff_off.to_u64()
+    } else if eff_off == std.i64.MIN {
+        return 5
+    } else {
+        (-eff_off).to_u64()
+    }
+    if u <= 4095 { return 1 }
+    if (u & 0xFFF) == 0 && (u >> 12) <= 4095 { return 1 }
+    if u < 16_777_216 { return 2 }
+    3
+}
+
+/// Materialize `SP + eff_off` into `rd` (`rd != SP`), reusing a cached `SCRATCH_KIND_SP_ADDR`
+/// in `X16`/`X17` when `ec.sc.enabled`:
+///   - Direct hit in `rd` (`X16`/`X17`): 0 instructions emitted!
+///   - Cross-register hit for non-scratch `rd` (`rd != X16 && rd != X17`) when `sp_addr_mat_cost(eff_off) >= 2`: 1-insn `MOV rd, hit_reg`!
+///   - Miss: emits `emit_add_signed_imm(mut ec.cb, rd, SP, eff_off, rd)` and caches in `X16`/`X17`.
+priv fn emit_sp_addr_cached(mut ec: EmitCtx, rd: u8, eff_off: i64) {
+    assert rd != SP
+    let in_range = eff_off >= -SC_ADDR_TRACK_MAX && eff_off <= SC_ADDR_TRACK_MAX
+    if ec.sc.enabled && in_range {
+        sc_sanitize(mut ec)
+        if rd == SCRATCH0 {
+            if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SP_ADDR && ec.sc.s0.sp_off == eff_off {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_SP_ADDR,
+                        fill_start_off: ec.sc.s0.fill_start_off,
+                        fill_code_off: ec.sc.s0.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s0.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH0,
+                        val_id: INVALID_ID,
+                        sp_off: eff_off,
+                        is64: true,
+                    })
+                }
+                return
+            }
+        } else if rd == SCRATCH1 {
+            if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SP_ADDR && ec.sc.s1.sp_off == eff_off {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_SP_ADDR,
+                        fill_start_off: ec.sc.s1.fill_start_off,
+                        fill_code_off: ec.sc.s1.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s1.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH1,
+                        val_id: INVALID_ID,
+                        sp_off: eff_off,
+                        is64: true,
+                    })
+                }
+                return
+            }
+        } else if sp_addr_mat_cost(eff_off) >= 2 {
+            if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SP_ADDR && ec.sc.s0.sp_off == eff_off {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_SP_ADDR,
+                        fill_start_off: ec.sc.s0.fill_start_off,
+                        fill_code_off: ec.sc.s0.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s0.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH0,
+                        val_id: INVALID_ID,
+                        sp_off: eff_off,
+                        is64: true,
+                    })
+                }
+                emit_mov_reg(mut ec.cb, true, rd, SCRATCH0)
+                return
+            }
+            if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SP_ADDR && ec.sc.s1.sp_off == eff_off {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_SP_ADDR,
+                        fill_start_off: ec.sc.s1.fill_start_off,
+                        fill_code_off: ec.sc.s1.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s1.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH1,
+                        val_id: INVALID_ID,
+                        sp_off: eff_off,
+                        is64: true,
+                    })
+                }
+                emit_mov_reg(mut ec.cb, true, rd, SCRATCH1)
+                return
+            }
+        }
+    }
+    sc_inval_reg(mut ec, rd)
+    let fill_start = codebuf_len(ec.cb)
+    emit_add_signed_imm(mut ec.cb, rd, SP, eff_off, rd)
+    let fill_end = codebuf_len(ec.cb)
+    if ec.sc.enabled && in_range && (rd == SCRATCH0 || rd == SCRATCH1) {
+        let slot = ScratchSlot {
+            valid: true,
+            kind: SCRATCH_KIND_SP_ADDR,
+            val_id: INVALID_ID,
+            sp_off: eff_off,
+            is64: true,
+            write_pos: fill_end,
+            fill_start_off: fill_start,
+            fill_code_off: fill_end,
+            fill_blk_rpo: ec.cur_blk_rpo,
+        }
+        if rd == SCRATCH0 {
+            ec.sc.s0 = slot
+        } else {
+            ec.sc.s1 = slot
+        }
     }
 }
 
@@ -7841,7 +7978,7 @@ priv const SC_ADDR_TRACK_MAX: i64 = 1_073_741_824
 /// Scratch-address tracker for detecting large-frame `[X16/X17, #off]` SP-relative spill stores
 /// during emission replay verification.
 @derive(Copy, Eq)
-priv struct ScAddrTrack {
+pub struct ScAddrTrack {
     x16_sp_ok: bool
     x16_sp_off: i64
     x17_sp_ok: bool
@@ -7852,7 +7989,7 @@ priv struct ScAddrTrack {
     x17_const: u64
 }
 
-priv fn sc_addr_track_new() -> ScAddrTrack {
+pub fn sc_addr_track_new() -> ScAddrTrack {
     ScAddrTrack {
         x16_sp_ok: false, x16_sp_off: 0,
         x17_sp_ok: false, x17_sp_off: 0,
@@ -7962,6 +8099,28 @@ priv fn sc_addr_track_step(mut tr: ScAddrTrack, w: u32, gmask: u32) {
             }
         }
     }
+    // 64-bit register MOV Xd, Xm (`ORR Xd, XZR, Xm`) between X16 and X17: propagate tracked state!
+    if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
+        let rd = (w & 31).to_u8()
+        let rm = ((w >> 16) & 31).to_u8()
+        if (rd == SCRATCH0 || rd == SCRATCH1) && (rm == SCRATCH0 || rm == SCRATCH1) {
+            if rd == rm {
+                return
+            }
+            if rd == SCRATCH0 {
+                tr.x16_sp_ok = tr.x17_sp_ok
+                tr.x16_sp_off = tr.x17_sp_off
+                tr.x16_const_ok = tr.x17_const_ok
+                tr.x16_const = tr.x17_const
+            } else {
+                tr.x17_sp_ok = tr.x16_sp_ok
+                tr.x17_sp_off = tr.x16_sp_off
+                tr.x17_const_ok = tr.x16_const_ok
+                tr.x17_const = tr.x16_const
+            }
+            return
+        }
+    }
     // Any other write to SCRATCH0 or SCRATCH1 clears its tracked address/const state.
     if (gmask & (1u32 << SCRATCH0.to_u32())) != 0 {
         tr.x16_sp_ok = false
@@ -8060,8 +8219,18 @@ priv fn a64_store_overlaps_sp_slot(w: u32, sp_off: i64, tr: ScAddrTrack) -> bool
 priv fn sc_sanitize_upto(mut ec: EmitCtx, end_off: u64) {
     if !ec.sc.s0.valid && !ec.sc.s1.valid { return }
     let bs = ec.cb.bytes.view_of()
+    let s0_was_sp_addr = ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SP_ADDR
+    let s0_sp_addr_off = ec.sc.s0.sp_off
+    let s0_sp_addr_fill = ec.sc.s0.fill_code_off
+    let s1_was_sp_addr = ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SP_ADDR
+    let s1_sp_addr_off = ec.sc.s1.sp_off
+    let s1_sp_addr_fill = ec.sc.s1.fill_code_off
     if ec.sc.s0.valid && ec.sc.s0.write_pos < end_off {
         let tr = sc_addr_track_new()
+        if ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL && s1_was_sp_addr && s1_sp_addr_fill <= ec.sc.s0.write_pos {
+            tr.x17_sp_ok = true
+            tr.x17_sp_off = s1_sp_addr_off
+        }
         let off = ec.sc.s0.write_pos
         while off + 4 <= end_off {
             let w = bs[off].to_u32()
@@ -8079,11 +8248,15 @@ priv fn sc_sanitize_upto(mut ec: EmitCtx, end_off: u64) {
                 ec.sc.s1.valid = false
                 return
             }
-            if (gmask & (1u32 << SCRATCH0.to_u32())) != 0 || a64_store_overlaps_sp_slot(w, ec.sc.s0.sp_off, tr) {
+            let clob = (gmask & (1u32 << SCRATCH0.to_u32())) != 0
+                || (ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL && a64_store_overlaps_sp_slot(w, ec.sc.s0.sp_off, tr))
+            if clob {
                 ec.sc.s0.valid = false
                 break
             }
-            sc_addr_track_step(mut tr, w, gmask)
+            if ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL {
+                sc_addr_track_step(mut tr, w, gmask)
+            }
             off += 4
         }
         if ec.sc.s0.valid {
@@ -8092,6 +8265,10 @@ priv fn sc_sanitize_upto(mut ec: EmitCtx, end_off: u64) {
     }
     if ec.sc.s1.valid && ec.sc.s1.write_pos < end_off {
         let tr = sc_addr_track_new()
+        if ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL && s0_was_sp_addr && s0_sp_addr_fill <= ec.sc.s1.write_pos {
+            tr.x16_sp_ok = true
+            tr.x16_sp_off = s0_sp_addr_off
+        }
         let off = ec.sc.s1.write_pos
         while off + 4 <= end_off {
             let w = bs[off].to_u32()
@@ -8109,11 +8286,15 @@ priv fn sc_sanitize_upto(mut ec: EmitCtx, end_off: u64) {
                 ec.sc.s1.valid = false
                 return
             }
-            if (gmask & (1u32 << SCRATCH1.to_u32())) != 0 || a64_store_overlaps_sp_slot(w, ec.sc.s1.sp_off, tr) {
+            let clob = (gmask & (1u32 << SCRATCH1.to_u32())) != 0
+                || (ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL && a64_store_overlaps_sp_slot(w, ec.sc.s1.sp_off, tr))
+            if clob {
                 ec.sc.s1.valid = false
                 break
             }
-            sc_addr_track_step(mut tr, w, gmask)
+            if ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL {
+                sc_addr_track_step(mut tr, w, gmask)
+            }
             off += 4
         }
         if ec.sc.s1.valid {
@@ -8196,8 +8377,8 @@ priv fn op_allows_scratch_cache(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
     match op {
         Op.Load => (f.flags[idx] & INST_ATOMIC) == 0 && f.tys[idx] != Ty.V256
         Op.Store => (f.flags[idx] & INST_ATOMIC) == 0 && f.tys[f.arg1[idx].to_u64()] != Ty.V256
-        Op.Add | Op.Sub | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => ty_class(f.tys[idx]) == CLASS_GPR
-        Op.PtrAdd | Op.ZExt | Op.SExt | Op.Trunc => ty_class(f.tys[idx]) == CLASS_GPR
+        Op.Add | Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => ty_class(f.tys[idx]) == CLASS_GPR
+        Op.Const | Op.PtrAdd | Op.ZExt | Op.SExt | Op.Trunc => ty_class(f.tys[idx]) == CLASS_GPR
         Op.Bitcast => ty_class(f.tys[idx]) == CLASS_GPR && ty_class(f.tys[f.arg0[idx].to_u64()]) == CLASS_GPR
         Op.ICmp => (f.aux[idx] >> 8) == 0
         Op.CondBr => op_is_int_condbr(f, alloc, idx)
@@ -8407,9 +8588,11 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
         if ec.sc.enabled && (scratch == SCRATCH0 || scratch == SCRATCH1) {
             sc_sanitize(mut ec)
             if scratch == SCRATCH0 {
-                if ec.sc.s0.valid && ec.sc.s0.val_id == val && ec.sc.s0.sp_off == loc.sp_off && ec.sc.s0.is64 == want_is64 {
+                if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s0.val_id == val && ec.sc.s0.sp_off == loc.sp_off && ec.sc.s0.is64 == want_is64 {
                     if ec.verify_alloc {
                         ec.sc_hits.push(ScratchCacheHit {
+                            kind: SCRATCH_KIND_SPILL_VAL,
+                            fill_start_off: ec.sc.s0.fill_start_off,
                             fill_code_off: ec.sc.s0.fill_code_off,
                             hit_code_off: codebuf_len(ec.cb),
                             fill_blk_rpo: ec.sc.s0.fill_blk_rpo,
@@ -8422,9 +8605,11 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
                     }
                     return SCRATCH0
                 }
-                if ec.sc.s1.valid && ec.sc.s1.val_id == val && ec.sc.s1.sp_off == loc.sp_off && ec.sc.s1.is64 == want_is64 {
+                if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s1.val_id == val && ec.sc.s1.sp_off == loc.sp_off && ec.sc.s1.is64 == want_is64 {
                     if ec.verify_alloc {
                         ec.sc_hits.push(ScratchCacheHit {
+                            kind: SCRATCH_KIND_SPILL_VAL,
+                            fill_start_off: ec.sc.s1.fill_start_off,
                             fill_code_off: ec.sc.s1.fill_code_off,
                             hit_code_off: codebuf_len(ec.cb),
                             fill_blk_rpo: ec.sc.s1.fill_blk_rpo,
@@ -8438,15 +8623,17 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
                     emit_mov_reg(mut ec.cb, true, SCRATCH0, SCRATCH1)
                     let cur_off = codebuf_len(ec.cb)
                     ec.sc.s0 = ScratchSlot {
-                        valid: true, val_id: val, sp_off: loc.sp_off, is64: want_is64,
-                        write_pos: cur_off, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
+                        valid: true, kind: SCRATCH_KIND_SPILL_VAL, val_id: val, sp_off: loc.sp_off, is64: want_is64,
+                        write_pos: cur_off, fill_start_off: cur_off - 4, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
                     }
                     return SCRATCH0
                 }
             } else {
-                if ec.sc.s1.valid && ec.sc.s1.val_id == val && ec.sc.s1.sp_off == loc.sp_off && ec.sc.s1.is64 == want_is64 {
+                if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s1.val_id == val && ec.sc.s1.sp_off == loc.sp_off && ec.sc.s1.is64 == want_is64 {
                     if ec.verify_alloc {
                         ec.sc_hits.push(ScratchCacheHit {
+                            kind: SCRATCH_KIND_SPILL_VAL,
+                            fill_start_off: ec.sc.s1.fill_start_off,
                             fill_code_off: ec.sc.s1.fill_code_off,
                             hit_code_off: codebuf_len(ec.cb),
                             fill_blk_rpo: ec.sc.s1.fill_blk_rpo,
@@ -8459,9 +8646,11 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
                     }
                     return SCRATCH1
                 }
-                if ec.sc.s0.valid && ec.sc.s0.val_id == val && ec.sc.s0.sp_off == loc.sp_off && ec.sc.s0.is64 == want_is64 {
+                if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_SPILL_VAL && ec.sc.s0.val_id == val && ec.sc.s0.sp_off == loc.sp_off && ec.sc.s0.is64 == want_is64 {
                     if ec.verify_alloc {
                         ec.sc_hits.push(ScratchCacheHit {
+                            kind: SCRATCH_KIND_SPILL_VAL,
+                            fill_start_off: ec.sc.s0.fill_start_off,
                             fill_code_off: ec.sc.s0.fill_code_off,
                             hit_code_off: codebuf_len(ec.cb),
                             fill_blk_rpo: ec.sc.s0.fill_blk_rpo,
@@ -8475,8 +8664,8 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
                     emit_mov_reg(mut ec.cb, true, SCRATCH1, SCRATCH0)
                     let cur_off = codebuf_len(ec.cb)
                     ec.sc.s1 = ScratchSlot {
-                        valid: true, val_id: val, sp_off: loc.sp_off, is64: want_is64,
-                        write_pos: cur_off, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
+                        valid: true, kind: SCRATCH_KIND_SPILL_VAL, val_id: val, sp_off: loc.sp_off, is64: want_is64,
+                        write_pos: cur_off, fill_start_off: cur_off - 4, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
                     }
                     return SCRATCH1
                 }
@@ -8487,8 +8676,8 @@ priv fn get_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, scratch: u
         if ec.sc.enabled {
             let cur_off = codebuf_len(ec.cb)
             let slot = ScratchSlot {
-                valid: true, val_id: val, sp_off: loc.sp_off, is64: want_is64,
-                write_pos: cur_off, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
+                valid: true, kind: SCRATCH_KIND_SPILL_VAL, val_id: val, sp_off: loc.sp_off, is64: want_is64,
+                write_pos: cur_off, fill_start_off: cur_off - 4, fill_code_off: cur_off, fill_blk_rpo: ec.cur_blk_rpo,
             }
             if scratch == SCRATCH0 {
                 ec.sc.s0 = slot
@@ -8561,10 +8750,12 @@ priv fn commit_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, dst: u32, reg: u8
             let is64 = ty_is_64_gpr(f.tys[dst.to_u64()])
             let slot = ScratchSlot {
                 valid: true,
+                kind: SCRATCH_KIND_SPILL_VAL,
                 val_id: dst,
                 sp_off: loc.sp_off,
                 is64: is64,
                 write_pos: cur_off,
+                fill_start_off: cur_off - 4,
                 fill_code_off: cur_off,
                 fill_blk_rpo: ec.cur_blk_rpo,
             }
@@ -13259,7 +13450,7 @@ priv fn emit_block(
                 if lk != LOC_REG && lk != LOC_SPILL { continue }
                 let soff = alloc.slot_sp_off[a0.to_u64()]
                 let rd = dst_gpr(alloc, id, SCRATCH0)
-                emit_add_signed_imm(mut ec.cb, rd, SP, soff, SCRATCH1)
+                emit_sp_addr_cached(mut ec, rd, soff)
                 commit_gpr(mut ec, f, alloc, id, rd)
             }
             Op.GlobalAddr => {
@@ -13293,7 +13484,7 @@ priv fn emit_block(
                     let off = std.u64.cast_signed(f.consts[f.arg0[a1.to_u64()].to_u64()])
                     if alloc.remat_slot_id[a0.to_u64()] != INVALID_ID {
                         let total = alloc.slot_sp_off[alloc.remat_slot_id[a0.to_u64()].to_u64()] + alloc.remat_slot_off[a0.to_u64()] + off
-                        emit_add_signed_imm(mut ec.cb, rd, SP, total, SCRATCH1)
+                        emit_sp_addr_cached(mut ec, rd, total)
                     } else {
                         let rbase = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
                         emit_add_signed_imm(mut ec.cb, rd, rbase, off, SCRATCH1)
@@ -14599,7 +14790,15 @@ priv fn emit_block(
                             emit_ldar(mut ec.cb, if is_f64 { SIZE_X } else { SIZE_W }, SCRATCH1, rptr)
                             emit_fmov_gpr_to_fp(mut ec.cb, is_f64, vd, SCRATCH1)
                         } else {
-                            emit_load_mem(mut ec.cb, ty, vd, rptr, base_off, SCRATCH1)
+                            let sz = ty_size(ty).to_i64()
+                            let direct_ok = (base_off >= 0 && sz > 0 && (base_off % sz) == 0 && (base_off / sz) <= 4095)
+                                || (base_off >= -256 && base_off <= 255)
+                            if !direct_ok && rptr == SP {
+                                emit_sp_addr_cached(mut ec, SCRATCH1, base_off)
+                                emit_load_mem(mut ec.cb, ty, vd, SCRATCH1, 0, SCRATCH1)
+                            } else {
+                                emit_load_mem(mut ec.cb, ty, vd, rptr, base_off, SCRATCH1)
+                            }
                         }
                         commit_fpr(mut ec.cb, f, alloc, id, vd)
                     } else {
@@ -14607,7 +14806,15 @@ priv fn emit_block(
                         if is_atomic && ordering_to_u32(ord) >= ordering_to_u32(AtomicOrdering.Acquire) {
                             emit_ldar(mut ec.cb, ty_atomic_size(ty), rd, rptr)
                         } else {
-                            emit_load_mem(mut ec.cb, ty, rd, rptr, base_off, SCRATCH0)
+                            let sz = ty_size(ty).to_i64()
+                            let direct_ok = (base_off >= 0 && sz > 0 && (base_off % sz) == 0 && (base_off / sz) <= 4095)
+                                || (base_off >= -256 && base_off <= 255)
+                            if !direct_ok && rptr == SP {
+                                emit_sp_addr_cached(mut ec, SCRATCH0, base_off)
+                                emit_load_mem(mut ec.cb, ty, rd, SCRATCH0, 0, SCRATCH0)
+                            } else {
+                                emit_load_mem(mut ec.cb, ty, rd, rptr, base_off, SCRATCH0)
+                            }
                         }
                         commit_gpr(mut ec, f, alloc, id, rd)
                     }
@@ -14801,7 +15008,15 @@ priv fn emit_block(
                             emit_fmov_fp_to_gpr(mut ec.cb, is_f64, SCRATCH1, vv)
                             emit_stlr(mut ec.cb, if is_f64 { SIZE_X } else { SIZE_W }, SCRATCH1, rptr)
                         } else {
-                            emit_store_mem(mut ec.cb, vty, vv, rptr, base_off, SCRATCH1)
+                            let sz = ty_size(vty).to_i64()
+                            let direct_ok = (base_off >= 0 && sz > 0 && (base_off % sz) == 0 && (base_off / sz) <= 4095)
+                                || (base_off >= -256 && base_off <= 255)
+                            if !direct_ok && rptr == SP {
+                                emit_sp_addr_cached(mut ec, SCRATCH1, base_off)
+                                emit_store_mem(mut ec.cb, vty, vv, SCRATCH1, 0, SCRATCH1)
+                            } else {
+                                emit_store_mem(mut ec.cb, vty, vv, rptr, base_off, SCRATCH1)
+                            }
                         }
                     } else {
                         if is_atomic && ordering_to_u32(ord) >= ordering_to_u32(AtomicOrdering.Release) {
@@ -14814,7 +15029,12 @@ priv fn emit_block(
                             let eff_ptr = rptr
                             let eff_off = base_off
                             if !direct_ok {
-                                emit_add_signed_imm(mut ec.cb, SCRATCH0, rptr, base_off, SCRATCH1)
+                                if rptr == SP {
+                                    emit_sp_addr_cached(mut ec, SCRATCH0, base_off)
+                                } else {
+                                    sc_inval_reg(mut ec, SCRATCH0)
+                                    emit_add_signed_imm(mut ec.cb, SCRATCH0, rptr, base_off, SCRATCH1)
+                                }
                                 eff_ptr = SCRATCH0
                                 eff_off = 0
                             }
@@ -16053,28 +16273,97 @@ priv fn a64_is_valid_sc_fill(w: u32, reg: u8, sp_off: i64) -> bool {
     false
 }
 
-/// Zero-trust Wave K1.2 emission replay verifier for a single recorded `ScratchCacheHit`:
-/// Validates the fill instruction at `hit.fill_code_off - 4` and independently replays every 32-bit
-/// AArch64 instruction in `[hit.fill_code_off, hit.hit_code_off)` through `cc_decode_insn`,
-/// `a64_modifies_sp`, and `a64_store_overlaps_sp_slot`.
+/// Zero-trust fill verifier for `SCRATCH_KIND_SP_ADDR`:
+/// Replays `[fill_start_off, fill_code_off)` starting from an empty `ScAddrTrack` and verifies
+/// every instruction writes ONLY `reg`, contains no branches/SP-mods/unknowns, has no interior
+/// branch target, and produces `tracked_sp_off(reg) == eff_off`.
+priv fn a64_verify_sp_addr_fill(
+    code: [u8],
+    fill_start_off: u64,
+    fill_code_off: u64,
+    reg: u8,
+    eff_off: i64,
+    is_branch_target: [bool],
+) -> Result<(), str> {
+    if reg != SCRATCH0 && reg != SCRATCH1 {
+        return .Err("invalid SP_ADDR reg=${reg}")
+    }
+    if eff_off < -SC_ADDR_TRACK_MAX || eff_off > SC_ADDR_TRACK_MAX {
+        return .Err("invalid SP_ADDR eff_off=${eff_off}")
+    }
+    if (fill_start_off & 3) != 0 || (fill_code_off & 3) != 0
+        || fill_start_off >= fill_code_off
+        || (fill_code_off - fill_start_off) > 20
+        || fill_code_off > code.len() {
+        return .Err("invalid SP_ADDR fill range [+${sc_hex_u64(fill_start_off)}, +${sc_hex_u64(fill_code_off)})")
+    }
+    let check_off = fill_start_off + 4
+    while check_off < fill_code_off {
+        let ci = check_off / 4
+        if ci < is_branch_target.len() && is_branch_target[ci] {
+            return .Err("SP_ADDR fill reg=x${reg} off=${eff_off}: branch target lands inside fill at +${sc_hex_u64(check_off)}")
+        }
+        check_off += 4
+    }
+    let tr = sc_addr_track_new()
+    let reg_bit = 1u32 << reg.to_u32()
+    let off = fill_start_off
+    while off + 4 <= fill_code_off {
+        let w = cc_read_u32_le(code, off)
+        let (gmask, fmask, kind) = cc_decode_insn(w)
+        if kind != 0 || ((w >> 26) & 7) == 5 || a64_modifies_sp(w) || fmask != 0 || gmask != reg_bit {
+            return .Err("SP_ADDR fill reg=x${reg} off=${eff_off}: invalid fill insn w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        }
+        sc_addr_track_step(mut tr, w, gmask)
+        off += 4
+    }
+    let ok = if reg == SCRATCH0 {
+        tr.x16_sp_ok && tr.x16_sp_off == eff_off
+    } else {
+        tr.x17_sp_ok && tr.x17_sp_off == eff_off
+    }
+    if !ok {
+        return .Err("SP_ADDR fill reg=x${reg} off=${eff_off}: replayed address does not match SP + ${eff_off}")
+    }
+    .Ok(())
+}
+
+/// Zero-trust Wave K1.2 + K2.2-scaddr emission replay verifier for a single recorded `ScratchCacheHit`:
+/// Validates the fill instruction(s) at `[hit.fill_start_off, hit.fill_code_off)` and independently replays
+/// every 32-bit AArch64 instruction in `[hit.fill_code_off, hit.hit_code_off)` through `cc_decode_insn`,
+/// `a64_modifies_sp`, and (for `SCRATCH_KIND_SPILL_VAL`) `a64_store_overlaps_sp_slot`.
 pub fn verify_scratch_cache_hit_range(
     code: [u8],
     hit: ScratchCacheHit,
     is_branch_target: [bool],
     allow_cond_br_at: [bool],
+    init_tr: ScAddrTrack,
 ) -> Result<(), str> {
+    if hit.kind != SCRATCH_KIND_SPILL_VAL && hit.kind != SCRATCH_KIND_SP_ADDR {
+        return .Err("invalid ScratchCache kind=${hit.kind}")
+    }
     if hit.reg != SCRATCH0 && hit.reg != SCRATCH1 {
         return .Err("invalid ScratchCache reg=${hit.reg}")
     }
-    if (hit.fill_code_off & 3) != 0 || (hit.hit_code_off & 3) != 0 || hit.fill_code_off < 4 || hit.fill_code_off > hit.hit_code_off || hit.hit_code_off > code.len() {
-        return .Err("invalid ScratchCache range [+${sc_hex_u64(hit.fill_code_off)}, +${sc_hex_u64(hit.hit_code_off)}) for code len ${code.len()}")
+    if (hit.fill_start_off & 3) != 0 || (hit.fill_code_off & 3) != 0 || (hit.hit_code_off & 3) != 0
+        || hit.fill_start_off >= hit.fill_code_off || hit.fill_code_off > hit.hit_code_off || hit.hit_code_off > code.len() {
+        return .Err("invalid ScratchCache range [+${sc_hex_u64(hit.fill_start_off)}, +${sc_hex_u64(hit.fill_code_off)}, +${sc_hex_u64(hit.hit_code_off)}) for code len ${code.len()}")
     }
-    if hit.sp_off < 0 || hit.sp_off > SC_ADDR_TRACK_MAX {
-        return .Err("invalid ScratchCache sp_off=${hit.sp_off}")
-    }
-    let fill_w = cc_read_u32_le(code, hit.fill_code_off - 4)
-    if !a64_is_valid_sc_fill(fill_w, hit.reg, hit.sp_off) {
-        return .Err("ScratchCache hit reg=x${hit.reg} val=${hit.val_id} sp=${hit.sp_off}: invalid fill insn w=${sc_hex_u64(fill_w.to_u64())} at +${sc_hex_u64(hit.fill_code_off - 4)}")
+    if hit.kind == SCRATCH_KIND_SPILL_VAL {
+        if hit.sp_off < 0 || hit.sp_off > SC_ADDR_TRACK_MAX {
+            return .Err("invalid ScratchCache sp_off=${hit.sp_off}")
+        }
+        if hit.fill_start_off + 4 != hit.fill_code_off {
+            return .Err("invalid ScratchCache SPILL_VAL fill range [+${sc_hex_u64(hit.fill_start_off)}, +${sc_hex_u64(hit.fill_code_off)})")
+        }
+        let fill_w = cc_read_u32_le(code, hit.fill_code_off - 4)
+        if !a64_is_valid_sc_fill(fill_w, hit.reg, hit.sp_off) {
+            return .Err("ScratchCache hit reg=x${hit.reg} val=${hit.val_id} sp=${hit.sp_off}: invalid fill insn w=${sc_hex_u64(fill_w.to_u64())} at +${sc_hex_u64(hit.fill_code_off - 4)}")
+        }
+    } else {
+        if a64_verify_sp_addr_fill(code, hit.fill_start_off, hit.fill_code_off, hit.reg, hit.sp_off, is_branch_target) is .Err(msg) {
+            return .Err(msg)
+        }
     }
     // No branch/jump-table target may land anywhere in `[fill_code_off, hit_code_off]` (catches join blocks & relaxed-branch skips!).
     let check_off = hit.fill_code_off
@@ -16086,7 +16375,7 @@ pub fn verify_scratch_cache_hit_range(
         check_off += 4
     }
 
-    let tr = sc_addr_track_new()
+    let tr = init_tr
     let reg_bit = 1u32 << hit.reg.to_u32()
     let off = hit.fill_code_off
     while off + 4 <= hit.hit_code_off {
@@ -16113,10 +16402,12 @@ pub fn verify_scratch_cache_hit_range(
         if (gmask & reg_bit) != 0 {
             return .Err("ScratchCache replay reg=x${hit.reg} val=${hit.val_id}: cached register clobbered by w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
         }
-        if a64_store_overlaps_sp_slot(w, hit.sp_off, tr) {
-            return .Err("ScratchCache replay reg=x${hit.reg} val=${hit.val_id} sp=${hit.sp_off}: spill home overwritten by w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        if hit.kind == SCRATCH_KIND_SPILL_VAL {
+            if a64_store_overlaps_sp_slot(w, hit.sp_off, tr) {
+                return .Err("ScratchCache replay reg=x${hit.reg} val=${hit.val_id} sp=${hit.sp_off}: spill home overwritten by w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+            }
+            sc_addr_track_step(mut tr, w, gmask)
         }
-        sc_addr_track_step(mut tr, w, gmask)
         off += 4
     }
     .Ok(())
@@ -16232,6 +16523,44 @@ priv fn verify_scratch_cache_hits_for_func(
         }
     }
 
+    // Linear machine-code-only `ScAddrTrack` pass over `0..code.len()` (independent of emitter
+    // metadata!) so every `SPILL_VAL` hit replay starts with the exact `X16`/`X17` SP-derived
+    // address state live at `hit.fill_code_off`, including across validated conditional fallthroughs.
+    let tr_at: Vec<ScAddrTrack> = Vec.with_capacity(n_insns + 1)
+    let lin_tr = sc_addr_track_new()
+    for ii in 0..n_insns {
+        let off = ii * 4
+        if is_branch_target[ii] || cc_in_ranges(off, jt_ranges) {
+            lin_tr = sc_addr_track_new()
+        }
+        tr_at.push(lin_tr)
+        if cc_in_ranges(off, jt_ranges) {
+            continue
+        }
+        let w = cc_read_u32_le(code, off)
+        let (gmask, _fmask, kind) = cc_decode_insn(w)
+        if kind != 0 || a64_modifies_sp(w) {
+            lin_tr = sc_addr_track_new()
+            continue
+        }
+        if ((w >> 26) & 7) == 5 {
+            if a64_is_single_cond_br(w) {
+                let is_valid_cond = allow_cond_br_at[ii]
+                    && !(off + 4 < code.len() && (cc_read_u32_le(code, off + 4) & 0xFC00_0000) == 0x1400_0000)
+                if !is_valid_cond {
+                    lin_tr = sc_addr_track_new()
+                }
+                continue
+            }
+            // Non-branch system/hint instructions (`NOP`/`DMB`/`MRS`/`MSR`): preserve SP-derived
+            // tracking (and clear `X16`/`X17` if `MRS` writes them via `gmask`).
+            sc_addr_track_step(mut lin_tr, w, gmask)
+            continue
+        }
+        sc_addr_track_step(mut lin_tr, w, gmask)
+    }
+    tr_at.push(lin_tr)
+
     for hi in 0..hits.len() {
         let hit = hits[hi]
         if hit.fill_blk_rpo > hit.hit_blk_rpo || hit.hit_blk_rpo >= alloc.rpo.len() {
@@ -16253,8 +16582,9 @@ priv fn verify_scratch_cache_hits_for_func(
             code.len()
         }
         if fill_blk_start > fill_blk_end || fill_blk_end > code.len()
-            || hit.fill_code_off < fill_blk_start + 4 || hit.fill_code_off > fill_blk_end {
-            return .Err("ScratchCache hit #${hi}: fill_code_off +${sc_hex_u64(hit.fill_code_off)} outside fill_blk bb${fill_blk} [+${sc_hex_u64(fill_blk_start)}, +${sc_hex_u64(fill_blk_end)}]")
+            || hit.fill_start_off < fill_blk_start || hit.fill_start_off >= hit.fill_code_off
+            || hit.fill_code_off > fill_blk_end {
+            return .Err("ScratchCache hit #${hi}: fill range [+${sc_hex_u64(hit.fill_start_off)}, +${sc_hex_u64(hit.fill_code_off)}) outside fill_blk bb${fill_blk} [+${sc_hex_u64(fill_blk_start)}, +${sc_hex_u64(fill_blk_end)}]")
         }
         if hit_blk_start > hit_blk_end || hit_blk_end > code.len()
             || hit.hit_code_off < hit_blk_start || hit.hit_code_off >= hit_blk_end {
@@ -16296,7 +16626,15 @@ priv fn verify_scratch_cache_hits_for_func(
                 return .Err("ScratchCache hit #${hi}: branch targets fallthrough entry bb${cur_blk} at +${sc_hex_u64(cur_off)}")
             }
         }
-        if verify_scratch_cache_hit_range(code, hit, is_branch_target.view_of(), allow_cond_br_at.view_of()) is .Err(msg) {
+        let init_tr = if hit.kind == SCRATCH_KIND_SPILL_VAL
+            && (hit.fill_code_off & 3) == 0
+            && (hit.fill_code_off / 4) < tr_at.len()
+        {
+            tr_at[hit.fill_code_off / 4]
+        } else {
+            sc_addr_track_new()
+        }
+        if verify_scratch_cache_hit_range(code, hit, is_branch_target.view_of(), allow_cond_br_at.view_of(), init_tr) is .Err(msg) {
             return .Err("hit #${hi}: ${msg}")
         }
     }
