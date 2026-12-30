@@ -841,20 +841,85 @@ entry:
         cases.append(MatrixCase(f"phi:{vname}", "phi", vname, is_odd, ir_phi))
 
     # ------------------------------------------------------------------------
-    # 5. zext / sext / trunc / bitcast
+    # 5. Full Source x Destination Cast Matrix:
+    #    zext / sext / trunc / sitofp / uitofp / fptosi / fptoui / fpext /
+    #    fptrunc / ptrtoint / inttoptr / bitcast (scalar AND vector!)
     # ------------------------------------------------------------------------
-    for name in [t for t in NATIVE_INT_TYPES + ODD_INT_TYPES if t != "i128"]:
-        is_odd = is_odd_scalar(name)
-        dst = "i128" if name == "i64" else "i64"
+    def emit_make_bounded_float_for_fptoi(
+        src_ft: str, dst_int_ty: str, signed: bool, src64: str, pfx: str
+    ) -> Tuple[List[str], str]:
+        """Synthesize a UB-free finite float/double whose truncated integer fits in `dst_int_ty`."""
+        lty = llvm_scalar_ty(src_ft)
+        bits = int_bits(dst_int_ty)
+        lines: List[str] = []
+        if not signed:
+            # Unsigned range [0, 2^bits - 1]. Keep within [0, min(2^bits - 1, 16383)] + 0.25
+            cap_bits = min(bits, 14)
+            mask = (1 << cap_bits) - 1
+            lines.append(f"  %{pfx}_m = and i64 {src64}, {mask}")
+            lines.append(f"  %{pfx}_f0 = uitofp i64 %{pfx}_m to {lty}")
+            lines.append(f"  %{pfx}_v = fadd {lty} %{pfx}_f0, 0x3FD0000000000000")  # +0.25
+            return lines, f"%{pfx}_v"
+        if bits == 1:
+            # Signed i1 range is [-1, 0]. Produce -1.25 (trunc -> -1) or 0.25 (trunc -> 0).
+            lines.append(f"  %{pfx}_c = trunc i64 {src64} to i1")
+            lines.append(f"  %{pfx}_v = select i1 %{pfx}_c, {lty} -1.25, {lty} 0.25")
+            return lines, f"%{pfx}_v"
+        # Signed range [-2^(bits-1), 2^(bits-1)-1]. Map masked u in [0, 2^cap-1] -> u - 2^(cap-1),
+        # which lies in [-2^(cap-1), 2^(cap-1)-1], then add +0.25 (if < max, or -0.25 for negative).
+        cap_bits = min(bits, 14)
+        mask = (1 << cap_bits) - 1
+        bias = 1 << (cap_bits - 1)
+        lines.append(f"  %{pfx}_m = and i64 {src64}, {mask}")
+        lines.append(f"  %{pfx}_s = sub i64 %{pfx}_m, {bias}")
+        lines.append(f"  %{pfx}_f0 = sitofp i64 %{pfx}_s to {lty}")
+        lines.append(f"  %{pfx}_v = fadd {lty} %{pfx}_f0, 0x3FD0000000000000")  # +0.25 keeps within [-bias+0.25, bias-0.75]
+        return lines, f"%{pfx}_v"
+
+    def emit_make_bounded_vec_float_for_fptoi(
+        src_vty: str, lanes: int, src_ety: str, dst_ety: str, signed: bool, src_a: str, src_b: str, pfx: str
+    ) -> Tuple[List[str], str]:
+        ft_key = "f32" if src_ety == "float" else "f64"
+        lines: List[str] = []
+        cur = "zeroinitializer"
+        for i in range(lanes):
+            mix_k = (i * 0x9E3779B97F4A7C15 + 0x517CC1B7) & 0xFFFFFFFFFFFFFFFF
+            if mix_k >= (1 << 63):
+                mix_k -= 1 << 64
+            lines.append(f"  %{pfx}_k{i} = xor i64 {src_a}, {mix_k}")
+            lines.append(f"  %{pfx}_m{i} = add i64 %{pfx}_k{i}, {src_b}")
+            lines.append(f"  %{pfx}_s{i} = lshr i64 %{pfx}_m{i}, {i % 32}")
+            el_l, ev = emit_make_bounded_float_for_fptoi(ft_key, dst_ety, signed, f"%{pfx}_s{i}", f"{pfx}_e{i}")
+            lines.extend(el_l)
+            nxt = f"%{pfx}_vec{i}"
+            lines.append(f"  {nxt} = insertelement {src_vty} {cur}, {src_ety} {ev}, i32 {i}")
+            cur = nxt
+        return lines, cur
+
+    # 5a. Scalar zext / sext / trunc (full native Cartesian product + odd-width pairs)
+    scalar_int_cast_pairs: List[Tuple[str, str, bool]] = []
+    for s in NATIVE_INT_TYPES:
+        for d in NATIVE_INT_TYPES:
+            if int_bits(s) < int_bits(d):
+                scalar_int_cast_pairs.append((s, d, False))
+    odd_int_ext_pairs: List[Tuple[str, str]] = [
+        ("i3", "i8"), ("i3", "i64"), ("i4", "i8"), ("i4", "i16"), ("i4", "i32"), ("i4", "i64"),
+        ("i7", "i16"), ("i7", "i64"), ("i24", "i32"), ("i24", "i64"), ("i24", "i128"),
+        ("i48", "i64"), ("i56", "i64"), ("i8", "i24"), ("i16", "i24"), ("i32", "i48"),
+    ]
+    for s, d in odd_int_ext_pairs:
+        scalar_int_cast_pairs.append((s, d, True))
+
+    for src, dst, is_odd in scalar_int_cast_pairs:
         for cast_op in ("zext", "sext"):
-            mk_a, va = emit_make_scalar(name, "%a", "%b", "in")
+            mk_a, va = emit_make_scalar(src, "%a", "%b", "in")
             hs_l, hv = emit_hash_scalar(dst, "%res", "out")
             ir = make_main_driver(
                 "",
                 f"""define internal i64 @target_cast(i64 %a, i64 %b) noinline {{
 entry:
 {chr(10).join(mk_a)}
-  %res = {cast_op} {name} {va} to {dst}
+  %res = {cast_op} {src} {va} to {dst}
 {chr(10).join(hs_l)}
   ret i64 {hv}
 }}""",
@@ -864,21 +929,19 @@ entry:
   ret i64 %r
 }""",
             )
-            cases.append(MatrixCase(f"{cast_op}:{name}_to_{dst}", "cast", f"{name}->{dst}", is_odd, ir))
+            cases.append(MatrixCase(f"{cast_op}:{src}_to_{dst}", "cast", f"{src}->{dst}", is_odd, ir))
 
-    for name in [t for t in NATIVE_INT_TYPES + ODD_INT_TYPES if t != "i128"]:
-        is_odd = is_odd_scalar(name)
-        src = "i128" if name == "i64" else "i64"
-        mk_a, va = emit_make_scalar(src, "%a", "%b", "in")
-        hs_l, hv = emit_hash_scalar(name, "%res", "out")
-        ir = make_main_driver(
+        # Reverse trunc: dst -> src
+        mk_d, vd = emit_make_scalar(dst, "%a", "%b", "in")
+        hs_s, hs = emit_hash_scalar(src, "%res", "out")
+        ir_t = make_main_driver(
             "",
             f"""define internal i64 @target_trunc(i64 %a, i64 %b) noinline {{
 entry:
-{chr(10).join(mk_a)}
-  %res = trunc {src} {va} to {name}
-{chr(10).join(hs_l)}
-  ret i64 {hv}
+{chr(10).join(mk_d)}
+  %res = trunc {dst} {vd} to {src}
+{chr(10).join(hs_s)}
+  ret i64 {hs}
 }}""",
             """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
 entry:
@@ -886,15 +949,139 @@ entry:
   ret i64 %r
 }""",
         )
-        cases.append(MatrixCase(f"trunc:{src}_to_{name}", "cast", f"{src}->{name}", is_odd, ir))
+        cases.append(MatrixCase(f"trunc:{dst}_to_{src}", "cast", f"{dst}->{src}", is_odd, ir_t))
 
-    # Vector zext / sext / trunc pairs
+    # 5b. Scalar sitofp / uitofp / fptosi / fptoui / fpext / fptrunc
+    scalar_fp_int_types = NATIVE_INT_TYPES + ["i4", "i24", "i48"]
+    for it in scalar_fp_int_types:
+        is_odd = is_odd_scalar(it) or (it == "i128")
+        for ft in FLOAT_TYPES:
+            flty = llvm_scalar_ty(ft)
+            for cast_op in ("sitofp", "uitofp"):
+                mk_a, va = emit_make_scalar(it, "%a", "%b", "in")
+                hs_l, hv = emit_hash_scalar(ft, "%res", "out")
+                ir = make_main_driver(
+                    "",
+                    f"""define internal i64 @target_itofp(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_a)}
+  %res = {cast_op} {it} {va} to {flty}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+                    """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_itofp(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+                )
+                cases.append(MatrixCase(f"{cast_op}:{it}_to_{ft}", "cast", f"{it}->{ft}", is_odd, ir))
+
+            for cast_op, signed in (("fptosi", True), ("fptoui", False)):
+                mk_f, vf = emit_make_bounded_float_for_fptoi(ft, it, signed, "%a", "in")
+                hs_l, hv = emit_hash_scalar(it, "%res", "out")
+                ir = make_main_driver(
+                    "",
+                    f"""define internal i64 @target_fptoi(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_f)}
+  %res = {cast_op} {flty} {vf} to {it}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+                    """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_fptoi(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+                )
+                cases.append(MatrixCase(f"{cast_op}:{ft}_to_{it}", "cast", f"{ft}->{it}", is_odd, ir))
+
+    for cast_op, sft, dft in (("fpext", "f32", "f64"), ("fptrunc", "f64", "f32")):
+        slty = llvm_scalar_ty(sft)
+        dlty = llvm_scalar_ty(dft)
+        mk_f, vf = emit_make_scalar(sft, "%a", "%b", "in")
+        hs_l, hv = emit_hash_scalar(dft, "%res", "out")
+        ir = make_main_driver(
+            "",
+            f"""define internal i64 @target_fpcast(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_f)}
+  %res = {cast_op} {slty} {vf} to {dlty}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_fpcast(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"{cast_op}:{sft}_to_{dft}", "cast", f"{sft}->{dft}", False, ir))
+
+    # 5c. Scalar ptrtoint / inttoptr (ASLR-free via opaque noinline ptr barrier)
+    for it in NATIVE_INT_TYPES + ["i24", "i48"]:
+        is_odd = is_odd_scalar(it)
+        mk_a, va = emit_make_scalar(it, "%a", "%b", "in")
+        hs_l, hv = emit_hash_scalar(it, "%res", "out")
+        ir_p2i = make_main_driver(
+            """define internal ptr @hide_ptr(ptr %p) noinline {
+entry:
+  ret ptr %p
+}""",
+            f"""define internal i64 @target_ptrtoint(i64 %a, i64 %b) noinline {{
+entry:
+  %p0 = inttoptr i64 %a to ptr
+  %p1 = call ptr @hide_ptr(ptr %p0)
+  %res = ptrtoint ptr %p1 to {it}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_ptrtoint(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"ptrtoint:ptr_to_{it}", "cast", f"ptr->{it}", is_odd, ir_p2i))
+
+        ir_i2p = make_main_driver(
+            """define internal ptr @hide_ptr(ptr %p) noinline {
+entry:
+  ret ptr %p
+}""",
+            f"""define internal i64 @target_inttoptr(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_a)}
+  %p0 = inttoptr {it} {va} to ptr
+  %p1 = call ptr @hide_ptr(ptr %p0)
+  %r = ptrtoint ptr %p1 to i64
+  ret i64 %r
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_inttoptr(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"inttoptr:{it}_to_ptr", "cast", f"{it}->ptr", is_odd, ir_i2p))
+
+    # 5d. Vector zext / sext / trunc pairs (2x, non-2x multi-step, masks, 64/128/256-bit, odd)
     vec_ext_pairs: List[Tuple[str, str, int, str, str, int, str, bool]] = [
         ("v4i1", "<4 x i1>", 4, "i1", "<4 x i32>", 4, "i32", False),
         ("v8i1", "<8 x i1>", 8, "i1", "<8 x i16>", 8, "i16", False),
         ("v16i1", "<16 x i1>", 16, "i1", "<16 x i8>", 16, "i8", False),
+        ("v2i1", "<2 x i1>", 2, "i1", "<2 x i64>", 2, "i64", False),
+        ("v8i8", "<8 x i8>", 8, "i8", "<8 x i16>", 8, "i16", False),
         ("v16i8", "<16 x i8>", 16, "i8", "<16 x i16>", 16, "i16", False),
+        ("v4i16", "<4 x i16>", 4, "i16", "<4 x i32>", 4, "i32", False),
         ("v8i16", "<8 x i16>", 8, "i16", "<8 x i32>", 8, "i32", False),
+        ("v2i32", "<2 x i32>", 2, "i32", "<2 x i64>", 2, "i64", False),
+        ("v4i32", "<4 x i32>", 4, "i32", "<4 x i64>", 4, "i64", False),
+        # Multi-step widening/narrowing (must fail closed cleanly if unsupported!)
+        ("v4i8_to_i32", "<4 x i8>", 4, "i8", "<4 x i32>", 4, "i32", True),
+        ("v2i8_to_i64", "<2 x i8>", 2, "i8", "<2 x i64>", 2, "i64", True),
+        ("v4i16_to_i64", "<4 x i16>", 4, "i16", "<4 x i64>", 4, "i64", True),
         ("v4i4", "<4 x i4>", 4, "i4", "<4 x i32>", 4, "i32", True),
         ("v4i24", "<4 x i24>", 4, "i24", "<4 x i32>", 4, "i32", True),
     ]
@@ -939,7 +1126,132 @@ entry:
         )
         cases.append(MatrixCase(f"trunc:{dty.replace(' ', '')}_to_{vname}", "cast", vname, is_odd, ir_t))
 
-    # Bitcast matrix (scalar<->scalar, vec<->vec, vec<->scalar, mask<->int, reverse mask, odd vec)
+    # 5e. Vector sitofp / uitofp / fptosi / fptoui / fpext / fptrunc / ptrtoint / inttoptr (AUD-037!)
+    vec_itofp_pairs: List[Tuple[str, str, int, str, str, str]] = [
+        ("v4i32_v4f32", "<4 x i32>", 4, "i32", "<4 x float>", "float"),
+        ("v2i64_v2f64", "<2 x i64>", 2, "i64", "<2 x double>", "double"),
+        ("v2i32_v2f32", "<2 x i32>", 2, "i32", "<2 x float>", "float"),
+        ("v2i32_v2f64", "<2 x i32>", 2, "i32", "<2 x double>", "double"),
+        ("v4i16_v4f32", "<4 x i16>", 4, "i16", "<4 x float>", "float"),
+        ("v4i8_v4f32", "<4 x i8>", 4, "i8", "<4 x float>", "float"),
+        ("v4i1_v4f32", "<4 x i1>", 4, "i1", "<4 x float>", "float"),
+        ("v4i64_v4f64", "<4 x i64>", 4, "i64", "<4 x double>", "double"),
+        ("v8i32_v8f32", "<8 x i32>", 8, "i32", "<8 x float>", "float"),
+        ("v4i24_v4f32", "<4 x i24>", 4, "i24", "<4 x float>", "float"),
+    ]
+    for pname, ivty, lanes, iety, fvty, fety in vec_itofp_pairs:
+        for cast_op in ("sitofp", "uitofp"):
+            mk_a, va = emit_make_vector(ivty, lanes, iety, "%a", "%b", "in")
+            hs_l, hv = emit_hash_vector(fvty, lanes, fety, "%res", "out")
+            ir = make_main_driver(
+                "",
+                f"""define internal i64 @target_vitofp(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_a)}
+  %res = {cast_op} {ivty} {va} to {fvty}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+                """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_vitofp(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+            )
+            cases.append(MatrixCase(f"{cast_op}:{pname}", "cast", pname, True, ir))
+
+        for cast_op, signed in (("fptosi", True), ("fptoui", False)):
+            mk_f, vf = emit_make_bounded_vec_float_for_fptoi(fvty, lanes, fety, iety, signed, "%a", "%b", "in")
+            hs_l, hv = emit_hash_vector(ivty, lanes, iety, "%res", "out")
+            ir = make_main_driver(
+                "",
+                f"""define internal i64 @target_vfptoi(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_f)}
+  %res = {cast_op} {fvty} {vf} to {ivty}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+                """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_vfptoi(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+            )
+            cases.append(MatrixCase(f"{cast_op}:{pname}", "cast", pname, True, ir))
+
+    vec_fp_pairs: List[Tuple[str, str, str, int, str, str, str]] = [
+        ("fpext", "v2f32_to_v2f64", "<2 x float>", 2, "float", "<2 x double>", "double"),
+        ("fpext", "v4f32_to_v4f64", "<4 x float>", 4, "float", "<4 x double>", "double"),
+        ("fptrunc", "v2f64_to_v2f32", "<2 x double>", 2, "double", "<2 x float>", "float"),
+        ("fptrunc", "v4f64_to_v4f32", "<4 x double>", 4, "double", "<4 x float>", "float"),
+    ]
+    for cast_op, pname, sty, lanes, sety, dty, dety in vec_fp_pairs:
+        mk_f, vf = emit_make_vector(sty, lanes, sety, "%a", "%b", "in")
+        hs_l, hv = emit_hash_vector(dty, lanes, dety, "%res", "out")
+        ir = make_main_driver(
+            "",
+            f"""define internal i64 @target_vfpcast(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_f)}
+  %res = {cast_op} {sty} {vf} to {dty}
+{chr(10).join(hs_l)}
+  ret i64 {hv}
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_vfpcast(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"{cast_op}:{pname}", "cast", pname, True, ir))
+
+    for iety in ("i64", "i32"):
+        mk_v, vv = emit_make_vector(f"<2 x {iety}>", 2, iety, "%a", "%b", "in")
+        hs_v, hv = emit_hash_vector(f"<2 x {iety}>", 2, iety, "%res", "out")
+        ir_vi2p = make_main_driver(
+            "",
+            f"""define internal i64 @target_vinttoptr(i64 %a, i64 %b) noinline {{
+entry:
+{chr(10).join(mk_v)}
+  %vp = inttoptr <2 x {iety}> {vv} to <2 x ptr>
+  %p0 = extractelement <2 x ptr> %vp, i32 0
+  %p1 = extractelement <2 x ptr> %vp, i32 1
+  %i0 = ptrtoint ptr %p0 to i64
+  %i1 = ptrtoint ptr %p1 to i64
+  %m = mul i64 %i0, 1099511628211
+  %r = xor i64 %m, %i1
+  ret i64 %r
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_vinttoptr(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"inttoptr:v2{iety}_to_v2ptr", "cast", f"v2{iety}->v2ptr", True, ir_vi2p))
+
+        ir_vp2i = make_main_driver(
+            "",
+            f"""define internal i64 @target_vptrtoint(i64 %a, i64 %b) noinline {{
+entry:
+  %p0 = inttoptr i64 %a to ptr
+  %p1 = inttoptr i64 %b to ptr
+  %vp0 = insertelement <2 x ptr> poison, ptr %p0, i32 0
+  %vp1 = insertelement <2 x ptr> %vp0, ptr %p1, i32 1
+  %res = ptrtoint <2 x ptr> %vp1 to <2 x {iety}>
+{chr(10).join(hs_v)}
+  ret i64 {hv}
+}}""",
+            """define internal i64 @run_once(i64 %a, i64 %b, i8 %pat) noinline {
+entry:
+  %r = call i64 @target_vptrtoint(i64 %a, i64 %b)
+  ret i64 %r
+}""",
+        )
+        cases.append(MatrixCase(f"ptrtoint:v2ptr_to_v2{iety}", "cast", f"v2ptr->v2{iety}", True, ir_vp2i))
+
+    # 5f. Bitcast matrix (scalar<->scalar, vec<->vec, vec<->scalar, mask<->int, reverse mask, odd vec)
     bitcast_pairs: List[Tuple[str, str, Optional[Tuple[int, str]], str, Optional[Tuple[int, str]], bool]] = [
         ("f32_to_i32", "float", None, "i32", None, False),
         ("i32_to_f32", "i32", None, "float", None, False),
@@ -948,15 +1260,42 @@ entry:
         ("v16i8_to_v4i32", "<16 x i8>", (16, "i8"), "<4 x i32>", (4, "i32"), False),
         ("v8i16_to_v2i64", "<8 x i16>", (8, "i16"), "<2 x i64>", (2, "i64"), False),
         ("v4f32_to_v4i32", "<4 x float>", (4, "float"), "<4 x i32>", (4, "i32"), False),
+        ("v4i32_to_v4f32", "<4 x i32>", (4, "i32"), "<4 x float>", (4, "float"), False),
         ("v2f64_to_v2i64", "<2 x double>", (2, "double"), "<2 x i64>", (2, "i64"), False),
+        ("v2i64_to_v2f64", "<2 x i64>", (2, "i64"), "<2 x double>", (2, "double"), False),
+        ("v4i32_to_v2f64", "<4 x i32>", (4, "i32"), "<2 x double>", (2, "double"), False),
+        ("v4f32_to_v16i8", "<4 x float>", (4, "float"), "<16 x i8>", (16, "i8"), False),
         ("v32i8_to_v8i32", "<32 x i8>", (32, "i8"), "<8 x i32>", (8, "i32"), False),
+        # 64-bit / 32-bit / 16-bit vector <-> scalar bitcasts
+        ("v2i32_to_i64", "<2 x i32>", (2, "i32"), "i64", None, False),
+        ("i64_to_v2i32", "i64", None, "<2 x i32>", (2, "i32"), False),
+        ("v2f32_to_i64", "<2 x float>", (2, "float"), "i64", None, False),
+        ("i64_to_v2f32", "i64", None, "<2 x float>", (2, "float"), False),
+        ("v8i8_to_i64", "<8 x i8>", (8, "i8"), "i64", None, False),
+        ("i64_to_v8i8", "i64", None, "<8 x i8>", (8, "i8"), False),
+        ("v4i16_to_i64", "<4 x i16>", (4, "i16"), "i64", None, False),
+        ("v2i32_to_f64", "<2 x i32>", (2, "i32"), "double", None, False),
+        ("f64_to_v2i32", "double", None, "<2 x i32>", (2, "i32"), False),
+        ("v4i8_to_i32", "<4 x i8>", (4, "i8"), "i32", None, False),
+        ("i32_to_v4i8", "i32", None, "<4 x i8>", (4, "i8"), False),
+        ("v2i16_to_i32", "<2 x i16>", (2, "i16"), "i32", None, False),
+        ("i32_to_v2i16", "i32", None, "<2 x i16>", (2, "i16"), False),
+        ("v4i8_to_f32", "<4 x i8>", (4, "i8"), "float", None, False),
+        ("v2i8_to_i16", "<2 x i8>", (2, "i8"), "i16", None, True),
+        ("i16_to_v2i8", "i16", None, "<2 x i8>", (2, "i8"), True),
+        # i128 <-> 128-bit vector bitcasts
         ("i128_to_v2i64", "i128", None, "<2 x i64>", (2, "i64"), True),
         ("v2i64_to_i128", "<2 x i64>", (2, "i64"), "i128", None, True),
+        ("i128_to_v4f32", "i128", None, "<4 x float>", (4, "float"), True),
+        ("v4f32_to_i128", "<4 x float>", (4, "float"), "i128", None, True),
+        # Mask bitcasts
         ("v4i1_to_i4_zext", "<4 x i1>", (4, "i1"), "i4", None, False),
         ("v8i1_to_i8", "<8 x i1>", (8, "i1"), "i8", None, False),
         ("v16i1_to_i16", "<16 x i1>", (16, "i1"), "i16", None, False),
+        ("v32i1_to_i32", "<32 x i1>", (32, "i1"), "i32", None, False),
         ("i8_to_v8i1_rev", "i8", None, "<8 x i1>", (8, "i1"), True),
         ("i16_to_v16i1_rev", "i16", None, "<16 x i1>", (16, "i1"), True),
+        ("i32_to_v32i1_rev", "i32", None, "<32 x i1>", (32, "i1"), True),
         ("v4i4_to_i16", "<4 x i4>", (4, "i4"), "i16", None, True),
     ]
     for cname, sty, svspec, dty, dvspec, is_odd in bitcast_pairs:
