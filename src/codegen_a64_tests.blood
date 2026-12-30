@@ -8912,8 +8912,8 @@ lo:
         let m = parse_llvm_ir(ll)?
         optimize_module(mut m, 3)
         let f = m.funcs[0]
-        let (rpo_on, _d_on, _v_on, _s_on, _ld_on, _sc_on, ml_cold_on) = compute_rpo(m, f, true)
-        let (rpo_off, _d_off, _v_off, _s_off, _ld_off, _sc_off, ml_cold_off) = compute_rpo(m, f, false)
+        let (rpo_on, _d_on, _v_on, _s_on, _ld_on, _sc_on, ml_cold_on, _pc_on) = compute_rpo(m, f, true)
+        let (rpo_off, _d_off, _v_off, _s_off, _ld_off, _sc_off, ml_cold_off, _pc_off) = compute_rpo(m, f, false)
 
         // Under `--no-ml-branch`, no block is marked ml_cold.
         let any_cold_off = for i in 0..ml_cold_off.len() {
@@ -11506,6 +11506,9 @@ test "wave_j32_opus_c1_decoder_and_rco_fail_closed" {
         local_syms: Set.new()
         tls_syms: Set.new()
         sc: scratch_cache_new(false)
+        verify_alloc: false
+        cur_blk_rpo: 0
+        sc_hits: []
         reg_copy_of: Vec.filled<u8>(32, 255)
         reg_copy_pos: 0
         reg_copy_active: false
@@ -12251,3 +12254,737 @@ int main(void) {
         assert_diff_exec("oxo-k11-mask-bc", ll, c_driver)?
     }
 }
+
+/// Wave K1.2 Mutation Unit Tests: proves the zero-trust `ScratchCache` emission replay verifier
+/// (`verify_scratch_cache_hit_range` & `verify_scratch_cache_hits_for_func`) catches:
+///   1. 32-bit W-register clobber (`mov w16, w0`) between fill and hit,
+///   2. `LDP` second-destination clobber (`ldp x0, x16, [sp, #0]`),
+///   3. Reused/overwritten spill offset (`str x0, [sp, #off]`, `stp`, `strb`, `stur`, large-frame `[x17, #0]`, & `add sp`),
+///   4. Call/TLS (`bl`, `blr`, `svc`, & unknown word) between fill and hit,
+///   5. Join block / Phi edge move invalidation,
+///   6. Relaxed branch pair invalidation (`tbnz +8; b target` & `b.ne +8; b target`).
+test "wave_k1_2_scratch_cache_replay_verifier_mutations" {
+    let empty_relocs: Vec<PendingReloc> = []
+    let empty_jt: Vec<(u64, u64)> = []
+
+    // Baseline valid straight-line fill -> unrelated ops + non-overlapping SP store -> hit:
+    // +0x00: ldr x16, [sp, #0x40]   (fill ends at +0x04)
+    // +0x04: add x0, x16, #1        (writes x0 only)
+    // +0x08: str x1, [sp, #0x80]    (non-overlapping SP store: [0x80, 0x88) vs [0x40, 0x48))
+    // +0x0c: add x2, x16, #2        (hit at +0x0c)
+    let cb_ok = codebuf_new()
+    emit_ldr(mut cb_ok, true, SCRATCH0, SP, 0x40)
+    let fill_off = codebuf_len(cb_ok)
+    emit_add_imm(mut cb_ok, true, X0, SCRATCH0, 1, false)
+    emit_str(mut cb_ok, true, X1, SP, 0x80)
+    let hit_off = codebuf_len(cb_ok)
+    emit_add_imm(mut cb_ok, true, X2, SCRATCH0, 2, false)
+    let code_ok = std.bytes.Bytes.into_vec(move cb_ok.bytes)
+    let no_tgt: Vec<bool> = Vec.filled(code_ok.len() / 4, false)
+    let no_br: Vec<bool> = Vec.filled(code_ok.len() / 4, false)
+    let hit_ok = ScratchCacheHit {
+        fill_code_off: fill_off, hit_code_off: hit_off,
+        fill_blk_rpo: 0, hit_blk_rpo: 0,
+        reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true,
+    }
+    assert verify_scratch_cache_hit_range(code_ok.view_of(), hit_ok, no_tgt.view_of(), no_br.view_of()).is_ok()
+
+    // Mutation 1: 32-bit W-register clobber (`mov w16, w0`) between fill and hit -> MUST FAIL!
+    let cb_w16 = codebuf_new()
+    emit_ldr(mut cb_w16, true, SCRATCH0, SP, 0x40)
+    let f1 = codebuf_len(cb_w16)
+    emit_mov_reg(mut cb_w16, false, SCRATCH0, X0)
+    let h1 = codebuf_len(cb_w16)
+    emit_add_imm(mut cb_w16, true, X2, SCRATCH0, 2, false)
+    let c1 = std.bytes.Bytes.into_vec(move cb_w16.bytes)
+    let t1: Vec<bool> = Vec.filled(c1.len() / 4, false)
+    let hit1 = ScratchCacheHit { fill_code_off: f1, hit_code_off: h1, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c1.view_of(), hit1, t1.view_of(), t1.view_of()).is_err()
+
+    // Mutation 2: `LDP` second-destination clobber (`ldp x0, x16, [sp, #0x10]`) -> MUST FAIL!
+    let cb_ldp = codebuf_new()
+    emit_ldr(mut cb_ldp, true, SCRATCH0, SP, 0x40)
+    let f2 = codebuf_len(cb_ldp)
+    emit_ldp_off(mut cb_ldp, X0, SCRATCH0, SP, 0x10)
+    let h2 = codebuf_len(cb_ldp)
+    emit_add_imm(mut cb_ldp, true, X2, SCRATCH0, 2, false)
+    let c2 = std.bytes.Bytes.into_vec(move cb_ldp.bytes)
+    let t2: Vec<bool> = Vec.filled(c2.len() / 4, false)
+    let hit2 = ScratchCacheHit { fill_code_off: f2, hit_code_off: h2, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c2.view_of(), hit2, t2.view_of(), t2.view_of()).is_err()
+
+    // Mutation 3a: Overwritten spill offset (`str x0, [sp, #0x40]`) -> MUST FAIL!
+    let cb_str = codebuf_new()
+    emit_ldr(mut cb_str, true, SCRATCH0, SP, 0x40)
+    let f3a = codebuf_len(cb_str)
+    emit_str(mut cb_str, true, X0, SP, 0x40)
+    let h3a = codebuf_len(cb_str)
+    emit_add_imm(mut cb_str, true, X2, SCRATCH0, 2, false)
+    let c3a = std.bytes.Bytes.into_vec(move cb_str.bytes)
+    let t3a: Vec<bool> = Vec.filled(c3a.len() / 4, false)
+    let hit3a = ScratchCacheHit { fill_code_off: f3a, hit_code_off: h3a, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3a.view_of(), hit3a, t3a.view_of(), t3a.view_of()).is_err()
+
+    // Mutation 3b: Partial byte overlap (`strb w0, [sp, #0x43]`) & `stp` overlap (`stp x0, x1, [sp, #0x38]`) -> MUST FAIL!
+    let cb_strb = codebuf_new()
+    emit_ldr(mut cb_strb, true, SCRATCH0, SP, 0x40)
+    let f3b = codebuf_len(cb_strb)
+    emit_strb(mut cb_strb, X0, SP, 0x43)
+    let h3b = codebuf_len(cb_strb)
+    emit_add_imm(mut cb_strb, true, X2, SCRATCH0, 2, false)
+    let c3b = std.bytes.Bytes.into_vec(move cb_strb.bytes)
+    let t3b: Vec<bool> = Vec.filled(c3b.len() / 4, false)
+    let hit3b = ScratchCacheHit { fill_code_off: f3b, hit_code_off: h3b, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3b.view_of(), hit3b, t3b.view_of(), t3b.view_of()).is_err()
+
+    let cb_stp = codebuf_new()
+    emit_ldr(mut cb_stp, true, SCRATCH0, SP, 0x40)
+    let f3c = codebuf_len(cb_stp)
+    emit_stp_off(mut cb_stp, X0, X1, SP, 0x38)
+    let h3c = codebuf_len(cb_stp)
+    emit_add_imm(mut cb_stp, true, X2, SCRATCH0, 2, false)
+    let c3c = std.bytes.Bytes.into_vec(move cb_stp.bytes)
+    let t3c: Vec<bool> = Vec.filled(c3c.len() / 4, false)
+    let hit3c = ScratchCacheHit { fill_code_off: f3c, hit_code_off: h3c, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3c.view_of(), hit3c, t3c.view_of(), t3c.view_of()).is_err()
+
+    // Mutation 3c: SP modification (`add sp, sp, #16`) between fill and hit -> MUST FAIL!
+    let cb_sp = codebuf_new()
+    emit_ldr(mut cb_sp, true, SCRATCH0, SP, 0x40)
+    let f3d = codebuf_len(cb_sp)
+    emit_add_sp(mut cb_sp, 16)
+    let h3d = codebuf_len(cb_sp)
+    emit_add_imm(mut cb_sp, true, X2, SCRATCH0, 2, false)
+    let c3d = std.bytes.Bytes.into_vec(move cb_sp.bytes)
+    let t3d: Vec<bool> = Vec.filled(c3d.len() / 4, false)
+    let hit3d = ScratchCacheHit { fill_code_off: f3d, hit_code_off: h3d, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3d.view_of(), hit3d, t3d.view_of(), t3d.view_of()).is_err()
+
+    // Mutation 3d: Large-frame SP-derived spill overwrite via X17 (`add x17, sp, #0x9000; str x0, [x17, #0]`) -> MUST FAIL!
+    let cb_lg = codebuf_new()
+    emit_add_signed_imm(mut cb_lg, SCRATCH0, SP, 0x9000, SCRATCH0)
+    emit_ldr(mut cb_lg, true, SCRATCH0, SCRATCH0, 0)
+    let f3e = codebuf_len(cb_lg)
+    emit_add_signed_imm(mut cb_lg, SCRATCH1, SP, 0x9000, SCRATCH1)
+    emit_str(mut cb_lg, true, X0, SCRATCH1, 0)
+    let h3e = codebuf_len(cb_lg)
+    emit_add_imm(mut cb_lg, true, X2, SCRATCH0, 2, false)
+    let c3e = std.bytes.Bytes.into_vec(move cb_lg.bytes)
+    let t3e: Vec<bool> = Vec.filled(c3e.len() / 4, false)
+    let hit3e = ScratchCacheHit { fill_code_off: f3e, hit_code_off: h3e, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x9000, is64: true }
+    assert verify_scratch_cache_hit_range(c3e.view_of(), hit3e, t3e.view_of(), t3e.view_of()).is_err()
+
+    // Mutation 3e: Unscaled `STUR` overwrite (`stur x0, [sp, #0x44]` partial overlap) -> MUST FAIL!
+    let cb_stur = codebuf_new()
+    emit_ldr(mut cb_stur, true, SCRATCH0, SP, 0x40)
+    let f3f = codebuf_len(cb_stur)
+    emit_stur(mut cb_stur, true, X0, SP, 0x44)
+    let h3f = codebuf_len(cb_stur)
+    emit_add_imm(mut cb_stur, true, X2, SCRATCH0, 2, false)
+    let c3f = std.bytes.Bytes.into_vec(move cb_stur.bytes)
+    let t3f: Vec<bool> = Vec.filled(c3f.len() / 4, false)
+    let hit3f = ScratchCacheHit { fill_code_off: f3f, hit_code_off: h3f, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3f.view_of(), hit3f, t3f.view_of(), t3f.view_of()).is_err()
+
+    // Mutation 3f (M2): Post-index `STR`/`STP` through tracked X17 writes at offset 0 (`[sp + 0x40]`), NOT `+0x80` -> MUST FAIL!
+    let cb_post_str = codebuf_new()
+    emit_ldr(mut cb_post_str, true, SCRATCH0, SP, 0x40)
+    let f3g = codebuf_len(cb_post_str)
+    emit_add_imm(mut cb_post_str, true, SCRATCH1, SP, 0x40, false)
+    // `str x0, [x17], #0x80` (post-index: writes at [x17 + 0] == [sp + 0x40], then x17 += 0x80)
+    codebuf_emit32(mut cb_post_str, 0xF800_0400 | (0x80u32 << 12) | (SCRATCH1.to_u32() << 5) | X0.to_u32())
+    let h3g = codebuf_len(cb_post_str)
+    emit_add_imm(mut cb_post_str, true, X2, SCRATCH0, 2, false)
+    let c3g = std.bytes.Bytes.into_vec(move cb_post_str.bytes)
+    let t3g: Vec<bool> = Vec.filled(c3g.len() / 4, false)
+    let hit3g = ScratchCacheHit { fill_code_off: f3g, hit_code_off: h3g, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3g.view_of(), hit3g, t3g.view_of(), t3g.view_of()).is_err()
+
+    let cb_post_stp = codebuf_new()
+    emit_ldr(mut cb_post_stp, true, SCRATCH0, SP, 0x40)
+    let f3h = codebuf_len(cb_post_stp)
+    emit_add_imm(mut cb_post_stp, true, SCRATCH1, SP, 0x40, false)
+    // `stp x0, x1, [x17], #0x80` (post-index: mode=1, imm7=16, writes at [x17 + 0] == [sp + 0x40])
+    codebuf_emit32(mut cb_post_stp, 0xA880_0000 | (16u32 << 15) | (X1.to_u32() << 10) | (SCRATCH1.to_u32() << 5) | X0.to_u32())
+    let h3h = codebuf_len(cb_post_stp)
+    emit_add_imm(mut cb_post_stp, true, X2, SCRATCH0, 2, false)
+    let c3h = std.bytes.Bytes.into_vec(move cb_post_stp.bytes)
+    let t3h: Vec<bool> = Vec.filled(c3h.len() / 4, false)
+    let hit3h = ScratchCacheHit { fill_code_off: f3h, hit_code_off: h3h, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c3h.view_of(), hit3h, t3h.view_of(), t3h.view_of()).is_err()
+
+    // Mutation 4: Call / TLS (`bl`, `blr`, `svc`, and unknown word `0x0000_0000`) -> ALL MUST FAIL!
+    let cb_bl = codebuf_new()
+    emit_ldr(mut cb_bl, true, SCRATCH0, SP, 0x40)
+    let f4a = codebuf_len(cb_bl)
+    emit_bl(mut cb_bl, 0)
+    let h4a = codebuf_len(cb_bl)
+    emit_add_imm(mut cb_bl, true, X2, SCRATCH0, 2, false)
+    let c4a = std.bytes.Bytes.into_vec(move cb_bl.bytes)
+    let t4a: Vec<bool> = Vec.filled(c4a.len() / 4, false)
+    let hit4a = ScratchCacheHit { fill_code_off: f4a, hit_code_off: h4a, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c4a.view_of(), hit4a, t4a.view_of(), t4a.view_of()).is_err()
+
+    let cb_blr = codebuf_new()
+    emit_ldr(mut cb_blr, true, SCRATCH0, SP, 0x40)
+    let f4b = codebuf_len(cb_blr)
+    emit_blr(mut cb_blr, X8)
+    let h4b = codebuf_len(cb_blr)
+    emit_add_imm(mut cb_blr, true, X2, SCRATCH0, 2, false)
+    let c4b = std.bytes.Bytes.into_vec(move cb_blr.bytes)
+    let t4b: Vec<bool> = Vec.filled(c4b.len() / 4, false)
+    let hit4b = ScratchCacheHit { fill_code_off: f4b, hit_code_off: h4b, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c4b.view_of(), hit4b, t4b.view_of(), t4b.view_of()).is_err()
+
+    let cb_svc = codebuf_new()
+    emit_ldr(mut cb_svc, true, SCRATCH0, SP, 0x40)
+    let f4c = codebuf_len(cb_svc)
+    codebuf_emit32(mut cb_svc, 0xD400_0001) // SVC #0
+    let h4c = codebuf_len(cb_svc)
+    emit_add_imm(mut cb_svc, true, X2, SCRATCH0, 2, false)
+    let c4c = std.bytes.Bytes.into_vec(move cb_svc.bytes)
+    let t4c: Vec<bool> = Vec.filled(c4c.len() / 4, false)
+    let hit4c = ScratchCacheHit { fill_code_off: f4c, hit_code_off: h4c, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c4c.view_of(), hit4c, t4c.view_of(), t4c.view_of()).is_err()
+
+    let cb_unk = codebuf_new()
+    emit_ldr(mut cb_unk, true, SCRATCH0, SP, 0x40)
+    let f4d = codebuf_len(cb_unk)
+    codebuf_emit32(mut cb_unk, 0x0000_0000) // UDF #0 (unknown instruction word)
+    let h4d = codebuf_len(cb_unk)
+    emit_add_imm(mut cb_unk, true, X2, SCRATCH0, 2, false)
+    let c4d = std.bytes.Bytes.into_vec(move cb_unk.bytes)
+    let t4d: Vec<bool> = Vec.filled(c4d.len() / 4, false)
+    let hit4d = ScratchCacheHit { fill_code_off: f4d, hit_code_off: h4d, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c4d.view_of(), hit4d, t4d.view_of(), t4d.view_of()).is_err()
+
+    // Mutation 4e (L1): X17 (`SCRATCH1`) cached cases — valid X17 hit PASSES, X17 clobber & X16-tracked overwrite FAIL!
+    let cb_x17_ok = codebuf_new()
+    emit_ldr(mut cb_x17_ok, true, SCRATCH1, SP, 0x40)
+    let fx17 = codebuf_len(cb_x17_ok)
+    emit_add_imm(mut cb_x17_ok, true, SCRATCH0, X0, 1, false) // clobbers X16 only, X17 intact!
+    let hx17 = codebuf_len(cb_x17_ok)
+    emit_add_imm(mut cb_x17_ok, true, X2, SCRATCH1, 2, false)
+    let cx17 = std.bytes.Bytes.into_vec(move cb_x17_ok.bytes)
+    let tx17: Vec<bool> = Vec.filled(cx17.len() / 4, false)
+    let hit_x17_ok = ScratchCacheHit { fill_code_off: fx17, hit_code_off: hx17, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH1, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(cx17.view_of(), hit_x17_ok, tx17.view_of(), tx17.view_of()).is_ok()
+
+    let cb_x17_clob = codebuf_new()
+    emit_ldr(mut cb_x17_clob, true, SCRATCH1, SP, 0x40)
+    let fx17c = codebuf_len(cb_x17_clob)
+    emit_mov_reg(mut cb_x17_clob, false, SCRATCH1, X0)
+    let hx17c = codebuf_len(cb_x17_clob)
+    emit_add_imm(mut cb_x17_clob, true, X2, SCRATCH1, 2, false)
+    let cx17c = std.bytes.Bytes.into_vec(move cb_x17_clob.bytes)
+    let tx17c: Vec<bool> = Vec.filled(cx17c.len() / 4, false)
+    let hit_x17_clob = ScratchCacheHit { fill_code_off: fx17c, hit_code_off: hx17c, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH1, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(cx17c.view_of(), hit_x17_clob, tx17c.view_of(), tx17c.view_of()).is_err()
+
+    let cb_x17_lg = codebuf_new()
+    emit_add_signed_imm(mut cb_x17_lg, SCRATCH1, SP, 0x9000, SCRATCH1)
+    emit_ldr(mut cb_x17_lg, true, SCRATCH1, SCRATCH1, 0)
+    let fx17l = codebuf_len(cb_x17_lg)
+    emit_add_signed_imm(mut cb_x17_lg, SCRATCH0, SP, 0x9000, SCRATCH0)
+    emit_str(mut cb_x17_lg, true, X0, SCRATCH0, 0)
+    let hx17l = codebuf_len(cb_x17_lg)
+    emit_add_imm(mut cb_x17_lg, true, X2, SCRATCH1, 2, false)
+    let cx17l = std.bytes.Bytes.into_vec(move cb_x17_lg.bytes)
+    let tx17l: Vec<bool> = Vec.filled(cx17l.len() / 4, false)
+    let hit_x17_lg = ScratchCacheHit { fill_code_off: fx17l, hit_code_off: hx17l, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH1, val_id: 1, sp_off: 0x9000, is64: true }
+    assert verify_scratch_cache_hit_range(cx17l.view_of(), hit_x17_lg, tx17l.view_of(), tx17l.view_of()).is_err()
+
+    // Mutation 4f (M1): Fill-instruction validation at `fill_code_off - 4`:
+    // Valid `commit_gpr` seed (`str x16, [sp, #0x40]`) and cross-scratch `mov x16, x17` PASS;
+    // mismatched slot (`[sp, #0x48]`), mismatched reg (`x17`), or non-fill (`add`) FAIL!
+    let cb_fstr = codebuf_new()
+    emit_str(mut cb_fstr, true, SCRATCH0, SP, 0x40)
+    let ffstr = codebuf_len(cb_fstr)
+    emit_add_imm(mut cb_fstr, true, X0, SCRATCH0, 1, false)
+    let hfstr = codebuf_len(cb_fstr)
+    emit_add_imm(mut cb_fstr, true, X2, SCRATCH0, 2, false)
+    let cfstr = std.bytes.Bytes.into_vec(move cb_fstr.bytes)
+    let tfstr: Vec<bool> = Vec.filled(cfstr.len() / 4, false)
+    assert verify_scratch_cache_hit_range(cfstr.view_of(), ScratchCacheHit { fill_code_off: ffstr, hit_code_off: hfstr, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }, tfstr.view_of(), tfstr.view_of()).is_ok()
+    assert verify_scratch_cache_hit_range(cfstr.view_of(), ScratchCacheHit { fill_code_off: ffstr, hit_code_off: hfstr, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x48, is64: true }, tfstr.view_of(), tfstr.view_of()).is_err()
+    assert verify_scratch_cache_hit_range(cfstr.view_of(), ScratchCacheHit { fill_code_off: ffstr, hit_code_off: hfstr, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH1, val_id: 1, sp_off: 0x40, is64: true }, tfstr.view_of(), tfstr.view_of()).is_err()
+
+    let cb_fmov = codebuf_new()
+    emit_mov_reg(mut cb_fmov, true, SCRATCH0, SCRATCH1)
+    let ffmov = codebuf_len(cb_fmov)
+    emit_add_imm(mut cb_fmov, true, X0, SCRATCH0, 1, false)
+    let hfmov = codebuf_len(cb_fmov)
+    emit_add_imm(mut cb_fmov, true, X2, SCRATCH0, 2, false)
+    let cfmov = std.bytes.Bytes.into_vec(move cb_fmov.bytes)
+    let tfmov: Vec<bool> = Vec.filled(cfmov.len() / 4, false)
+    assert verify_scratch_cache_hit_range(cfmov.view_of(), ScratchCacheHit { fill_code_off: ffmov, hit_code_off: hfmov, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }, tfmov.view_of(), tfmov.view_of()).is_ok()
+
+    let cb_fbad = codebuf_new()
+    emit_add_imm(mut cb_fbad, true, SCRATCH0, X0, 1, false)
+    let ffbad = codebuf_len(cb_fbad)
+    emit_add_imm(mut cb_fbad, true, X1, SCRATCH0, 1, false)
+    let hfbad = codebuf_len(cb_fbad)
+    emit_add_imm(mut cb_fbad, true, X2, SCRATCH0, 2, false)
+    let cfbad = std.bytes.Bytes.into_vec(move cb_fbad.bytes)
+    let tfbad: Vec<bool> = Vec.filled(cfbad.len() / 4, false)
+    assert verify_scratch_cache_hit_range(cfbad.view_of(), ScratchCacheHit { fill_code_off: ffbad, hit_code_off: hfbad, fill_blk_rpo: 0, hit_blk_rpo: 0, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }, tfbad.view_of(), tfbad.view_of()).is_err()
+
+    // Mutation 5: Join block / Phi edge move invalidation!
+    // 5a: Branch target landing at `hit_off` (join block entry!) -> MUST FAIL!
+    let tgt_join = no_tgt.clone()
+    tgt_join[hit_off / 4] = true
+    assert verify_scratch_cache_hit_range(code_ok.view_of(), hit_ok, tgt_join.view_of(), no_br.view_of()).is_err()
+
+    // 5b: Full-function CFG verifier rejects forged hit crossing a join block with Phi edge move!
+    let join_ll = """
+define i64 @k12_join_phi(i64 %a, i64 %b, i1 %c) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  %v1 = add i64 %a, 1
+  br label %join
+right:
+  %v2 = add i64 %b, 2
+  br label %join
+join:
+  %p = phi i64 [ %v1, %left ], [ %v2, %right ]
+  %r = add i64 %p, %a
+  ret i64 %r
+}
+"""
+    let m_join = parse_llvm_ir(join_ll) catch { ParseError { .. } => { assert false; module_new() } }
+    let f_join = m_join.funcs[0]
+    let empty_s: Set<str> = Set.new()
+    let alloc_join = allocate_func_with_opts(m_join, f_join, empty_s, empty_s, CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true })
+    // Find `join` block's RPO index (must be > 0 and have a predecessor immediately before it in RPO).
+    let join_rpo: u64 = 0
+    for ri in 1..alloc_join.rpo.len() {
+        let bk = f_join.blocks[alloc_join.rpo[ri].to_u64()]
+        if bk.inst_len > 0 && f_join.ops[bk.inst_start.to_u64()] == Op.Phi {
+            join_rpo = ri
+            break
+        }
+    }
+    assert join_rpo > 0
+    // Build dummy code + blk_offsets where pred falls into join, and forge a hit crossing pred -> join!
+    let cb_j = codebuf_new()
+    let boffs_j: Vec<u64> = Vec.filled(f_join.blocks.len(), 0)
+    for ri in 0..alloc_join.rpo.len() {
+        boffs_j[alloc_join.rpo[ri].to_u64()] = codebuf_len(cb_j)
+        emit_add_imm(mut cb_j, true, X0, X0, 1, false)
+    }
+    let c_j = std.bytes.Bytes.into_vec(move cb_j.bytes)
+    let forged_join_hits: Vec<ScratchCacheHit> = [
+        ScratchCacheHit {
+            fill_code_off: boffs_j[alloc_join.rpo[join_rpo - 1].to_u64()],
+            hit_code_off: boffs_j[alloc_join.rpo[join_rpo].to_u64()],
+            fill_blk_rpo: join_rpo - 1,
+            hit_blk_rpo: join_rpo,
+            reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true,
+        },
+    ]
+    assert verify_scratch_cache_hits_for_func(
+        f_join, alloc_join, c_j.view_of(), empty_relocs.view_of(), boffs_j.view_of(), empty_jt.view_of(), forged_join_hits.view_of(),
+    ).is_err()
+
+    // Mutation 5c (M1 + L2): Mismatched `blk_offsets` range and out-of-range internal branch target MUST FAIL!
+    let cb_bo = codebuf_new()
+    let boffs_bo: Vec<u64> = Vec.filled(f_join.blocks.len(), 0)
+    for ri in 0..alloc_join.rpo.len() {
+        boffs_bo[alloc_join.rpo[ri].to_u64()] = codebuf_len(cb_bo)
+        emit_ldr(mut cb_bo, true, SCRATCH0, SP, 0x40)
+        emit_add_imm(mut cb_bo, true, X0, SCRATCH0, 1, false)
+    }
+    let c_bo = std.bytes.Bytes.into_vec(move cb_bo.bytes)
+    // Valid intra-block hit inside rpo[0] PASSES:
+    let b0_start = boffs_bo[alloc_join.rpo[0].to_u64()]
+    let valid_b0_hits: Vec<ScratchCacheHit> = [
+        ScratchCacheHit {
+            fill_code_off: b0_start + 4, hit_code_off: b0_start + 4,
+            fill_blk_rpo: 0, hit_blk_rpo: 0,
+            reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true,
+        },
+    ]
+    assert verify_scratch_cache_hits_for_func(
+        f_join, alloc_join, c_bo.view_of(), empty_relocs.view_of(), boffs_bo.view_of(), empty_jt.view_of(), valid_b0_hits.view_of(),
+    ).is_ok()
+    // Forged hit claiming `fill_blk_rpo = 1` / `hit_blk_rpo = 1` while pointing into `rpo[0]` MUST FAIL!
+    let bad_bo_hits: Vec<ScratchCacheHit> = [
+        ScratchCacheHit {
+            fill_code_off: b0_start + 4, hit_code_off: b0_start + 4,
+            fill_blk_rpo: 1, hit_blk_rpo: 1,
+            reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true,
+        },
+    ]
+    assert verify_scratch_cache_hits_for_func(
+        f_join, alloc_join, c_bo.view_of(), empty_relocs.view_of(), boffs_bo.view_of(), empty_jt.view_of(), bad_bo_hits.view_of(),
+    ).is_err()
+    // Out-of-range internal branch target MUST FAIL!
+    let cb_oor = codebuf_new()
+    let boffs_oor: Vec<u64> = Vec.filled(f_join.blocks.len(), 0)
+    for ri in 0..alloc_join.rpo.len() {
+        boffs_oor[alloc_join.rpo[ri].to_u64()] = codebuf_len(cb_oor)
+        emit_ldr(mut cb_oor, true, SCRATCH0, SP, 0x40)
+        if ri == alloc_join.rpo.len() - 1 {
+            emit_b(mut cb_oor, 100) // jumps way past end of code!
+        } else {
+            emit_add_imm(mut cb_oor, true, X0, SCRATCH0, 1, false)
+        }
+    }
+    let c_oor = std.bytes.Bytes.into_vec(move cb_oor.bytes)
+    assert verify_scratch_cache_hits_for_func(
+        f_join, alloc_join, c_oor.view_of(), empty_relocs.view_of(), boffs_oor.view_of(), empty_jt.view_of(), valid_b0_hits.view_of(),
+    ).is_err()
+
+    // Mutation 6: Relaxed branch pair invalidation (`tbnz +8; b target` and `b.ne +8; b target`) -> MUST FAIL!
+    // First confirm single non-relaxed conditional branch (`b.hs +0x10`) PASSES when allowed and FAILS when disallowed!
+    let cb_cond = codebuf_new()
+    emit_ldr(mut cb_cond, true, SCRATCH0, SP, 0x40)
+    let f6_ok = codebuf_len(cb_cond)
+    emit_cmp_reg(mut cb_cond, true, SCRATCH0, X2)
+    let br6_off = codebuf_len(cb_cond)
+    emit_b_cond(mut cb_cond, Cond.Cs, 4) // single non-relaxed b.hs +16 (past hit!)
+    let h6_ok = codebuf_len(cb_cond)
+    emit_add_imm(mut cb_cond, true, X2, SCRATCH0, 2, false)
+    emit_ret(mut cb_cond)
+    emit_ret(mut cb_cond)
+    emit_ret(mut cb_cond)
+    let c6_ok = std.bytes.Bytes.into_vec(move cb_cond.bytes)
+    let t6_ok: Vec<bool> = Vec.filled(c6_ok.len() / 4, false)
+    let allow6: Vec<bool> = Vec.filled(c6_ok.len() / 4, false)
+    let hit6_ok = ScratchCacheHit { fill_code_off: f6_ok, hit_code_off: h6_ok, fill_blk_rpo: 0, hit_blk_rpo: 1, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    // Disallowed cond branch -> MUST FAIL!
+    assert verify_scratch_cache_hit_range(c6_ok.view_of(), hit6_ok, t6_ok.view_of(), allow6.view_of()).is_err()
+    // Validated single-pred fallthrough cond branch -> MUST PASS!
+    allow6[br6_off / 4] = true
+    assert verify_scratch_cache_hit_range(c6_ok.view_of(), hit6_ok, t6_ok.view_of(), allow6.view_of()).is_ok()
+
+    // Now mutate into relaxed branch pair: `tbnz x0, #0, +8; b +0x20` -> MUST FAIL even if `allow` bit were forged!
+    let cb_rel = codebuf_new()
+    emit_ldr(mut cb_rel, true, SCRATCH0, SP, 0x40)
+    let f6_rel = codebuf_len(cb_rel)
+    let br6_rel_off = codebuf_len(cb_rel)
+    emit_tbnz(mut cb_rel, X0, 0, 2) // +8 skips over B
+    emit_b(mut cb_rel, 8)           // unconditional B in relaxed pair!
+    let h6_rel = codebuf_len(cb_rel)
+    emit_add_imm(mut cb_rel, true, X2, SCRATCH0, 2, false)
+    let c6_rel = std.bytes.Bytes.into_vec(move cb_rel.bytes)
+    let t6_rel: Vec<bool> = Vec.filled(c6_rel.len() / 4, false)
+    let allow6_rel: Vec<bool> = Vec.filled(c6_rel.len() / 4, false)
+    allow6_rel[br6_rel_off / 4] = true
+    let hit6_rel = ScratchCacheHit { fill_code_off: f6_rel, hit_code_off: h6_rel, fill_blk_rpo: 0, hit_blk_rpo: 1, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c6_rel.view_of(), hit6_rel, t6_rel.view_of(), allow6_rel.view_of()).is_err()
+
+    // Same for relaxed `b.ne +8; b +0x20`:
+    let cb_rel2 = codebuf_new()
+    emit_ldr(mut cb_rel2, true, SCRATCH0, SP, 0x40)
+    let f6_rel2 = codebuf_len(cb_rel2)
+    let br6_rel2_off = codebuf_len(cb_rel2)
+    emit_b_cond(mut cb_rel2, Cond.Ne, 2)
+    emit_b(mut cb_rel2, 8)
+    let h6_rel2 = codebuf_len(cb_rel2)
+    emit_add_imm(mut cb_rel2, true, X2, SCRATCH0, 2, false)
+    let c6_rel2 = std.bytes.Bytes.into_vec(move cb_rel2.bytes)
+    let t6_rel2: Vec<bool> = Vec.filled(c6_rel2.len() / 4, false)
+    let allow6_rel2: Vec<bool> = Vec.filled(c6_rel2.len() / 4, false)
+    allow6_rel2[br6_rel2_off / 4] = true
+    let hit6_rel2 = ScratchCacheHit { fill_code_off: f6_rel2, hit_code_off: h6_rel2, fill_blk_rpo: 0, hit_blk_rpo: 1, reg: SCRATCH0, val_id: 1, sp_off: 0x40, is64: true }
+    assert verify_scratch_cache_hit_range(c6_rel2.view_of(), hit6_rel2, t6_rel2.view_of(), allow6_rel2.view_of()).is_err()
+}
+
+/// Wave K1.2 FileCheck + Differential Execution Regression Test:
+/// Models `compact_func`'s consecutive bounds-check fallthrough chain under register pressure (`--stress-regs 4`):
+///   1. Verifies immediate `str x16/x17, [sp, #off]; ldr x16/x17, [sp, #off]` is eliminated (`adj_str_ldr_scratch == 0`),
+///   2. Explicitly proves `%idx` itself spills (`idx_sp_off >= 0`), its reloads are coalesced (`idx_sp_reloads < 6`),
+///      and at least one cross-block `ScratchCacheHit` (`fill_blk_rpo < hit_blk_rpo`) fires (Fix #3 live!),
+///   3. Verifies `--verify-alloc` (incl. zero-trust emission replay verifier) and bit-exact execution parity vs `clang -O3`.
+@target(os: "macos")
+test "wave_k1_2_compact_func_bounds_check_chain_filecheck_and_diff" {
+    provide { std.sys.Host } {
+        let ll = """
+target triple = "arm64-apple-macosx15.0"
+
+define i64 @k12_compact_chain(
+    ptr %p0, i64 %n0,
+    ptr %p1, i64 %n1,
+    ptr %p2, i64 %n2,
+    ptr %p3, i64 %n3,
+    i64 %idx_in,
+    ptr %p4, i64 %n4
+) {
+entry:
+  %idx = add i64 %idx_in, 1
+  %c0 = icmp ult i64 %idx, %n0
+  br i1 %c0, label %ok0, label %trap0
+ok0:
+  %gep0 = getelementptr inbounds i8, ptr %p0, i64 %idx
+  %v0 = load i8, ptr %gep0, align 1
+  %c1 = icmp ult i64 %idx, %n1
+  br i1 %c1, label %ok1, label %trap1
+ok1:
+  %gep1 = getelementptr inbounds i8, ptr %p1, i64 %idx
+  %v1 = load i8, ptr %gep1, align 1
+  %c2 = icmp ult i64 %idx, %n2
+  br i1 %c2, label %ok2, label %trap2
+ok2:
+  %sh = shl i64 %idx, 1
+  %gep2 = getelementptr inbounds i8, ptr %p2, i64 %sh
+  %v2 = load i16, ptr %gep2, align 2
+  %c3 = icmp ult i64 %idx, %n3
+  br i1 %c3, label %ok3, label %trap3
+ok3:
+  %sh4 = shl i64 %idx, 2
+  %gep3 = getelementptr inbounds i8, ptr %p3, i64 %sh4
+  %v3 = load i32, ptr %gep3, align 4
+  %c4 = icmp ult i64 %idx, %n4
+  br i1 %c4, label %ok4, label %trap4
+ok4:
+  %gep4 = getelementptr inbounds i8, ptr %p4, i64 %sh4
+  %v4 = load i32, ptr %gep4, align 4
+  %z0 = zext i8 %v0 to i64
+  %z1 = zext i8 %v1 to i64
+  %z2 = zext i16 %v2 to i64
+  %z3 = zext i32 %v3 to i64
+  %z4 = zext i32 %v4 to i64
+  %s0 = add i64 %z0, %z1
+  %s1 = add i64 %s0, %z2
+  %s2 = add i64 %s1, %z3
+  %s3 = add i64 %s2, %z4
+  %s4 = add i64 %s3, %sh
+  ; High-use anchor for %p0..%p3 (10 uses each > %idx's 8 uses) so %p0..%p3 occupy all 4 GPRs under --stress-regs 4
+  ; and %idx itself MUST spill onto SP while staying cached in SCRATCH0 across entry -> ok0 -> ok1 -> ok2 -> ok3 -> ok4!
+  %q0a = getelementptr inbounds i8, ptr %p0, i64 0
+  %q0b = getelementptr inbounds i8, ptr %p0, i64 1
+  %q0c = getelementptr inbounds i8, ptr %p0, i64 2
+  %q0d = getelementptr inbounds i8, ptr %p0, i64 3
+  %q0e = getelementptr inbounds i8, ptr %p0, i64 4
+  %q0f = getelementptr inbounds i8, ptr %p0, i64 5
+  %q0g = getelementptr inbounds i8, ptr %p0, i64 6
+  %q0h = getelementptr inbounds i8, ptr %p0, i64 7
+  %q0i = getelementptr inbounds i8, ptr %p0, i64 8
+  %r0a = load i8, ptr %q0a, align 1
+  %r0b = load i8, ptr %q0b, align 1
+  %r0c = load i8, ptr %q0c, align 1
+  %r0d = load i8, ptr %q0d, align 1
+  %r0e = load i8, ptr %q0e, align 1
+  %r0f = load i8, ptr %q0f, align 1
+  %r0g = load i8, ptr %q0g, align 1
+  %r0h = load i8, ptr %q0h, align 1
+  %r0i = load i8, ptr %q0i, align 1
+  %q1a = getelementptr inbounds i8, ptr %p1, i64 0
+  %q1b = getelementptr inbounds i8, ptr %p1, i64 1
+  %q1c = getelementptr inbounds i8, ptr %p1, i64 2
+  %q1d = getelementptr inbounds i8, ptr %p1, i64 3
+  %q1e = getelementptr inbounds i8, ptr %p1, i64 4
+  %q1f = getelementptr inbounds i8, ptr %p1, i64 5
+  %q1g = getelementptr inbounds i8, ptr %p1, i64 6
+  %q1h = getelementptr inbounds i8, ptr %p1, i64 7
+  %q1i = getelementptr inbounds i8, ptr %p1, i64 8
+  %r1a = load i8, ptr %q1a, align 1
+  %r1b = load i8, ptr %q1b, align 1
+  %r1c = load i8, ptr %q1c, align 1
+  %r1d = load i8, ptr %q1d, align 1
+  %r1e = load i8, ptr %q1e, align 1
+  %r1f = load i8, ptr %q1f, align 1
+  %r1g = load i8, ptr %q1g, align 1
+  %r1h = load i8, ptr %q1h, align 1
+  %r1i = load i8, ptr %q1i, align 1
+  %q2a = getelementptr inbounds i16, ptr %p2, i64 0
+  %q2b = getelementptr inbounds i16, ptr %p2, i64 1
+  %q2c = getelementptr inbounds i16, ptr %p2, i64 2
+  %q2d = getelementptr inbounds i16, ptr %p2, i64 3
+  %q2e = getelementptr inbounds i16, ptr %p2, i64 4
+  %q2f = getelementptr inbounds i16, ptr %p2, i64 5
+  %q2g = getelementptr inbounds i16, ptr %p2, i64 6
+  %q2h = getelementptr inbounds i16, ptr %p2, i64 7
+  %q2i = getelementptr inbounds i16, ptr %p2, i64 8
+  %r2a = load i16, ptr %q2a, align 2
+  %r2b = load i16, ptr %q2b, align 2
+  %r2c = load i16, ptr %q2c, align 2
+  %r2d = load i16, ptr %q2d, align 2
+  %r2e = load i16, ptr %q2e, align 2
+  %r2f = load i16, ptr %q2f, align 2
+  %r2g = load i16, ptr %q2g, align 2
+  %r2h = load i16, ptr %q2h, align 2
+  %r2i = load i16, ptr %q2i, align 2
+  %q3a = getelementptr inbounds i32, ptr %p3, i64 0
+  %q3b = getelementptr inbounds i32, ptr %p3, i64 1
+  %q3c = getelementptr inbounds i32, ptr %p3, i64 2
+  %q3d = getelementptr inbounds i32, ptr %p3, i64 3
+  %q3e = getelementptr inbounds i32, ptr %p3, i64 4
+  %q3f = getelementptr inbounds i32, ptr %p3, i64 5
+  %q3g = getelementptr inbounds i32, ptr %p3, i64 6
+  %q3h = getelementptr inbounds i32, ptr %p3, i64 7
+  %q3i = getelementptr inbounds i32, ptr %p3, i64 8
+  %r3a = load i32, ptr %q3a, align 4
+  %r3b = load i32, ptr %q3b, align 4
+  %r3c = load i32, ptr %q3c, align 4
+  %r3d = load i32, ptr %q3d, align 4
+  %r3e = load i32, ptr %q3e, align 4
+  %r3f = load i32, ptr %q3f, align 4
+  %r3g = load i32, ptr %q3g, align 4
+  %r3h = load i32, ptr %q3h, align 4
+  %r3i = load i32, ptr %q3i, align 4
+  %x0 = add i8 %r0a, %r0b
+  %x1 = add i8 %x0, %r0c
+  %x2 = add i8 %x1, %r0d
+  %x3 = add i8 %x2, %r0e
+  %x4 = add i8 %x3, %r0f
+  %x5 = add i8 %x4, %r0g
+  %x6 = add i8 %x5, %r0h
+  %x7 = add i8 %x6, %r0i
+  %y0 = add i8 %r1a, %r1b
+  %y1 = add i8 %y0, %r1c
+  %y2 = add i8 %y1, %r1d
+  %y3 = add i8 %y2, %r1e
+  %y4 = add i8 %y3, %r1f
+  %y5 = add i8 %y4, %r1g
+  %y6 = add i8 %y5, %r1h
+  %y7 = add i8 %y6, %r1i
+  %w0 = add i16 %r2a, %r2b
+  %w1 = add i16 %w0, %r2c
+  %w2 = add i16 %w1, %r2d
+  %w3 = add i16 %w2, %r2e
+  %w4 = add i16 %w3, %r2f
+  %w5 = add i16 %w4, %r2g
+  %w6 = add i16 %w5, %r2h
+  %w7 = add i16 %w6, %r2i
+  %u0 = add i32 %r3a, %r3b
+  %u1 = add i32 %u0, %r3c
+  %u2 = add i32 %u1, %r3d
+  %u3 = add i32 %u2, %r3e
+  %u4 = add i32 %u3, %r3f
+  %u5 = add i32 %u4, %r3g
+  %u6 = add i32 %u5, %r3h
+  %u7 = add i32 %u6, %r3i
+  %zx = zext i8 %x7 to i64
+  %zy = zext i8 %y7 to i64
+  %zw = zext i16 %w7 to i64
+  %zu = zext i32 %u7 to i64
+  %t0 = add i64 %s4, %zx
+  %t1 = add i64 %t0, %zy
+  %t2 = add i64 %t1, %zw
+  %t3 = add i64 %t2, %zu
+  ret i64 %t3
+trap0:
+  ret i64 -1
+trap1:
+  ret i64 -2
+trap2:
+  ret i64 -3
+trap3:
+  ret i64 -4
+trap4:
+  ret i64 -5
+}
+"""
+        let m = parse_llvm_ir(ll)?
+        let empty_s: Set<str> = Set.new()
+        // Compile under --stress-regs 4 + --verify-alloc so loop-hot `%p0..%p3` claim the 4 GPRs
+        // and `%idx` itself spills onto an SP slot across the consecutive bounds-check fallthrough chain!
+        let copts4 = CompileOpts { verify_alloc: true, stress_regs: 4, ml_branch: true }
+        let f = m.funcs[0]
+        let alloc4 = allocate_func_with_opts(m, f, empty_s, empty_s, copts4)
+        assert verify_alloc(m, f, alloc4).is_ok()
+        let (code4, sc_hits4): (Vec<u8>, Vec<ScratchCacheHit>) = match emit_func_body_relaxed_checked(m, f, mut alloc4, empty_s, empty_s, false, false, true) {
+            .Ok(EmitBodyResult.Ok(c, _r, _jt, hits)) => (c, hits)
+            .Ok(_) => {
+                assert false
+                ([], [])
+            }
+            .Err(msg) => {
+                assert msg == ""
+                ([], [])
+            }
+        }
+        assert code4.len() > 0 && (code4.len() & 3) == 0
+
+        // FileCheck-style machine-word inspection on `code4` (M5 hardened):
+        // 1) ZERO adjacent same-slot `str x16/x17, [sp, #off]; ldr x16/x17, [sp, #off]` pairs!
+        // 2) Explicitly prove `%idx` itself spilled (`idx_sp_off >= 0`) and its reloads were coalesced (`< 6`)!
+        // 3) Explicitly prove at least one cross-block ScratchCache hit (`fill_blk_rpo < hit_blk_rpo`) fired (Fix #3 live)!
+        let idx_sp_off: i64 = -1
+        let b0 = f.blocks[0]
+        let b0_s = b0.inst_start.to_u64()
+        let b0_e = b0_s + b0.inst_len.to_u64()
+        for ii in b0_s..b0_e {
+            if f.ops[ii] == Op.Add {
+                if alloc4.locs[ii].kind == LOC_SPILL {
+                    idx_sp_off = alloc4.locs[ii].sp_off
+                }
+                break
+            }
+        }
+        assert idx_sp_off >= 0
+        let cross_block_hits: u64 = 0
+        for hi in 0..sc_hits4.len() {
+            if sc_hits4[hi].fill_blk_rpo < sc_hits4[hi].hit_blk_rpo {
+                cross_block_hits += 1
+            }
+        }
+        assert cross_block_hits > 0
+        let n_words = code4.len() / 4
+        let adj_str_ldr_scratch: u64 = 0
+        let idx_sp_reloads: u64 = 0
+        let prev_str_sp_off: i64 = -1
+        for wi in 0..n_words {
+            let w = cc_read_u32_le(code4.view_of(), wi * 4)
+            let is_str_x_sp = (w & 0xFFC0_03E0) == 0xF900_03E0
+            let is_ldr_x_sp = (w & 0xFFC0_03E0) == 0xF940_03E0
+            let rt = (w & 31).to_u8()
+            let uoff = ((w >> 10) & 0xFFF).to_i64() * 8
+            if is_ldr_x_sp {
+                if uoff == idx_sp_off {
+                    idx_sp_reloads += 1
+                }
+                if prev_str_sp_off == uoff && (rt == SCRATCH0 || rt == SCRATCH1) {
+                    adj_str_ldr_scratch += 1
+                }
+            }
+            if is_str_x_sp && (rt == SCRATCH0 || rt == SCRATCH1) {
+                prev_str_sp_off = uoff
+            } else {
+                prev_str_sp_off = -1
+            }
+        }
+        assert adj_str_ldr_scratch == 0
+        assert idx_sp_reloads < 6
+
+        // Differential execution parity vs clang -O3 under default, --stress-regs 6, and --stress-regs 4!
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+
+extern int64_t k12_compact_chain(
+    const uint8_t *p0, int64_t n0,
+    const uint8_t *p1, int64_t n1,
+    const uint16_t *p2, int64_t n2,
+    const uint32_t *p3, int64_t n3,
+    int64_t idx_in,
+    const uint32_t *p4, int64_t n4
+);
+
+int main(void) {
+    uint8_t  a0[16], a1[16];
+    uint16_t a2[16];
+    uint32_t a3[16], a4[16];
+    for (int i = 0; i < 16; i++) {
+        a0[i] = (uint8_t)(i * 7 + 3);
+        a1[i] = (uint8_t)(i * 11 + 5);
+        a2[i] = (uint16_t)(i * 257 + 19);
+        a3[i] = (uint32_t)(i * 1009 + 41);
+        a4[i] = (uint32_t)(i * 4099 + 83);
+    }
+    for (int idx = -1; idx < 16; idx++) {
+        int64_t r = k12_compact_chain(a0, 15, a1, 14, a2, 13, a3, 12, idx, a4, 11);
+        printf("%d:%lld\\n", idx, (long long)r);
+    }
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-k12-chain-def", ll, c_driver, 0, CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true })?
+        assert_diff_exec_opts("oxo-k12-chain-s6", ll, c_driver, 0, CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true })?
+        assert_diff_exec_opts("oxo-k12-chain-s4", ll, c_driver, 0, CompileOpts { verify_alloc: true, stress_regs: 4, ml_branch: true })?
+    }
+}
+
