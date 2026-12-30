@@ -26,8 +26,7 @@ ASSETS_DIR = REPO_ROOT / "docs" / "assets"
 
 # Colorblind-safe palette anchored to Oxozone's ozone-blue identity
 C_OXO = "#0284C7"        # Primary: oxo --lto thin
-C_OXO_DARK = "#0369A1"   # Deeper ozone blue for Geomean emphasis
-C_O3_REF = "#CBD5E1"     # Subtle muted reference bar: clang -O3 (no LTO)
+C_OXO_DARK = "#0C4A6E"   # Dark navy for Geomean emphasis
 C_REF = "#334155"        # 1.00x clang -flto=thin parity line
 C_FAST = "#059669"       # Highlight for <= 1.00x (beats clang -flto=thin)
 C_TEXT = "#0F172A"
@@ -118,16 +117,13 @@ def render_suite_chart(
     oxo_bld_ms: list[float] = []
     thin_bld_ms: list[float] = []
     rt_oxo_vs_thin: list[float] = []
-    rt_o3_vs_thin: list[float] = []
     oxo_run_ms: list[float] = []
 
     for app in app_names:
         info = apps_data[app]
         shards = int(info["shards"])
         labels.append(f"{app}\n({shards} shards)")
-        ratios = info["ratios_vs_clang_o3"]
         rt_oxo_vs_thin.append(_ratio_vs_thin(info))
-        rt_o3_vs_thin.append(1.0 / float(ratios["clang_thin"]))
         spd_thin.append(
             float(
                 info.get(
@@ -165,7 +161,6 @@ def render_suite_chart(
         )
     )
     rt_oxo_vs_thin.append(gm_oxo_vs_thin)
-    rt_o3_vs_thin.append(1.0 / float(gm["runtime_clang_thin_vs_clang_o3"]))
     oxo_run_ms.append(0.0)
 
     n = len(labels)
@@ -251,7 +246,7 @@ def render_suite_chart(
     )
 
     # --- Right panel: Compiled-Program Runtime vs clang -flto=thin = 1.00x (lower is better) ---
-    bar_h_r = 0.35
+    bar_h_r = 0.54
     ax_r.axvline(1.0, color=C_REF, linestyle="--", linewidth=1.35, zorder=2)
 
     has_fast = any(rt <= 1.00 for rt in rt_oxo_vs_thin[:-1])
@@ -265,24 +260,16 @@ def render_suite_chart(
             colors_r.append(C_OXO)
 
     ax_r.barh(
-        y - bar_h_r / 2,
+        y,
         rt_oxo_vs_thin,
         height=bar_h_r,
         color=colors_r,
         edgecolor="none",
         zorder=3,
     )
-    ax_r.barh(
-        y + bar_h_r / 2,
-        rt_o3_vs_thin,
-        height=bar_h_r,
-        color=C_O3_REF,
-        edgecolor="none",
-        zorder=3,
-    )
 
-    max_rt = max(max(rt_oxo_vs_thin), max(rt_o3_vs_thin), 1.0)
-    ax_r.set_xlim(0, max(1.78, max_rt * 1.32))
+    max_rt = max(max(rt_oxo_vs_thin), 1.0)
+    ax_r.set_xlim(0, max(1.78, max_rt * 1.36))
     ax_r.set_xlabel(
         "Runtime Ratio vs. clang -flto=thin (1.00× = parity, lower is better)",
         fontsize=9.8,
@@ -301,30 +288,18 @@ def render_suite_chart(
     for i in range(n):
         is_gm = i == n - 1
         bg = C_BAND if is_gm else "#FFFFFF"
-        pill = {"facecolor": bg, "edgecolor": "none", "pad": 0.9, "alpha": 0.93}
+        pill = {"facecolor": bg, "edgecolor": "none", "pad": 1.0, "alpha": 0.93}
         c_val = C_FAST if (not is_gm and rt_oxo_vs_thin[i] <= 1.00) else (C_TEXT if is_gm else C_OXO_DARK)
-        suffix = f"  ({oxo_run_ms[i]:.1f}ms)" if not is_gm else ""
+        suffix = f" ({oxo_run_ms[i]:.1f}ms)" if not is_gm else ""
         ax_r.text(
-            rt_oxo_vs_thin[i] + 0.026,
-            y[i] - bar_h_r / 2,
+            rt_oxo_vs_thin[i] + 0.028,
+            y[i],
             f"{rt_oxo_vs_thin[i]:.2f}×{suffix}",
             va="center",
             ha="left",
-            fontsize=9.0 if is_gm else 8.5,
+            fontsize=9.0 if is_gm else 8.6,
             fontweight="bold",
             color=c_val,
-            bbox=pill,
-            zorder=4,
-        )
-        ax_r.text(
-            rt_o3_vs_thin[i] + 0.026,
-            y[i] + bar_h_r / 2,
-            f"{rt_o3_vs_thin[i]:.2f}×",
-            va="center",
-            ha="left",
-            fontsize=8.5 if is_gm else 8.1,
-            fontweight="bold" if is_gm else "normal",
-            color=C_MUTED,
             bbox=pill,
             zorder=4,
         )
@@ -345,7 +320,7 @@ def render_suite_chart(
     legend_r = [mpatches.Patch(color=C_OXO, label="oxo --lto thin")]
     if has_fast:
         legend_r.append(mpatches.Patch(color=C_FAST, label="≤ 1.00× (faster)"))
-    legend_r.append(mpatches.Patch(color=C_O3_REF, label="clang -O3 (ref)"))
+    legend_r.append(mpatches.Patch(color=C_OXO_DARK, label="Geomean"))
     ax_r.legend(
         handles=legend_r,
         loc="lower center",
