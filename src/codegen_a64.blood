@@ -773,6 +773,16 @@ priv struct FuncAlloc {
     out_arg_size: u64
     save_fp_lr: bool              // true when has_calls || uses_frame_addr
     has_calls: bool
+    allowed_gpr_mask: u32         // active allocatable GPR mask (respects --stress-regs & CC_LEAF_NARROW)
+    shrink_wrap_slow_blk: u32     // INVALID_ID if disabled; else single slow-path prologue block S
+    shrink_wrap_fast: Vec<bool>   // empty if disabled; else len nb (true for fast-path entry prefix F)
+    borrow_blk: Vec<u32>          // Rung 9 Bet 3B: intra-block free-GPR reload reuse borrows
+    borrow_val: Vec<u32>
+    borrow_reg: Vec<u8>
+    borrow_first: Vec<u32>
+    borrow_last: Vec<u32>
+    blk_borrow_start: Vec<u32>    // empty if no borrows; else len nb
+    blk_borrow_len: Vec<u32>      // empty if no borrows; else len nb
     h3c_overlap_mismatch: bool    // verify_alloc cross-check for ivs_overlap_in_ranges
     liveness_oracle_err: str      // verify_alloc cross-check vs compute_liveness_dense_oracle
 }
@@ -8051,7 +8061,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     }
 
     let home_locs: Vec<ValLoc> = if blk_region.is_empty() { [] } else { locs.clone() }
-    FuncAlloc {
+    let alloc_out = FuncAlloc {
         rpo: layout_rpo
         blk_in_rpo: blk_in_rpo
         pred_cnt: pred_cnt
@@ -8096,8 +8106,1045 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         out_arg_size: max_out_arg_size
         save_fp_lr: save_fp_lr
         has_calls: has_calls
+        allowed_gpr_mask: allowed_gpr_mask
+        shrink_wrap_slow_blk: INVALID_ID
+        shrink_wrap_fast: []
+        borrow_blk: []
+        borrow_val: []
+        borrow_reg: []
+        borrow_first: []
+        borrow_last: []
+        blk_borrow_start: []
+        blk_borrow_len: []
         h3c_overlap_mismatch: h3c_overlap_mismatch
         liveness_oracle_err: liveness_oracle_err
+    }
+
+    // Rung 9 Bet 3A: Entry Fast-Path Shrink-Wrapping
+    let (sw_slow, sw_fast) = compute_shrink_wrap(m, f, alloc_out, tls_syms, has_returns_twice)
+    alloc_out.shrink_wrap_slow_blk = sw_slow
+    alloc_out.shrink_wrap_fast = sw_fast
+
+    // Rung 9 Bet 3B: Intra-Block Free-GPR Reload Reuse / Local Borrowing
+    compute_local_gpr_borrows(
+        f,
+        mut alloc_out,
+        tls_syms,
+        live_out.view_of(),
+        nwords,
+        er_producer.view_of(),
+        has_er_children.view_of(),
+        prod_only_er.view_of(),
+    )
+
+    alloc_out
+}
+
+// ============================================================================
+// Rung 9 Bet 3A: Entry Fast-Path Shrink-Wrapping (Analysis)
+// ============================================================================
+
+/// Forbidden GPR bitmask inside a shrink-wrapped fast-path prefix `F` (all CSRs + FP/LR/SP,
+/// plus contract-preserved `X9..X15` for `CC_LEAF_NARROW` / `CC_PRESERVE_MOST`).
+priv fn sw_forbidden_gpr_mask(cc_contract: u8) -> u32 {
+    let base: u32 = 0xFFF8_0000 // X19..X28, X29(FP), X30(LR), X31(SP)
+    if cc_contract != CC_STANDARD {
+        base | CONTRACT_PRESERVED_GPR_MASK
+    } else {
+        base
+    }
+}
+
+/// Forbidden FPR bitmask inside a shrink-wrapped fast-path prefix `F` (D8..D15,
+/// plus contract-preserved `Q16..Q27` for `CC_LEAF_NARROW` / `CC_PRESERVE_MOST`).
+priv fn sw_forbidden_fpr_mask(cc_contract: u8) -> u32 {
+    let base: u32 = 0x0000_FF00 // D8..D15
+    if cc_contract != CC_STANDARD {
+        base | CONTRACT_PRESERVED_FPR_MASK
+    } else {
+        base
+    }
+}
+
+/// True iff `ValLoc` of SSA value `val` is 100% frame-free, stack-free, and CSR-free in `F`.
+priv fn sw_val_loc_is_clean(
+    f: Func,
+    alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    val: u32,
+    forb_gpr: u32,
+    forb_fpr: u32,
+) -> bool {
+    let cur = val
+    for _hop in 0..16 {
+        let vu = cur.to_u64()
+        if vu >= f.ops.len() { return false }
+        let ty = f.tys[vu]
+        if ty == Ty.V256 { return false }
+        if alloc.remat_slot_id[vu] != INVALID_ID || f.ops[vu] == Op.SlotAddr || f.ops[vu] == Op.TlsAddr {
+            return false
+        }
+        if f.ops[vu] == Op.GlobalAddr && tls_syms.contains(f.sym_names[f.arg0[vu].to_u64()]) {
+            return false
+        }
+        if alloc.remat_ptr_base[vu] != INVALID_ID {
+            cur = alloc.remat_ptr_base[vu]
+            continue
+        }
+        let loc = loc_in_block(alloc, 0, cur)
+        if loc.kind == LOC_SPILL { return false }
+        if loc.kind == LOC_REG {
+            let cls = ty_class(ty)
+            if cls == CLASS_GPR {
+                if loc.reg >= 31 || (forb_gpr & (1u32 << loc.reg.to_u32())) != 0 {
+                    return false
+                }
+            } else if cls == CLASS_FPR {
+                if loc.reg >= 32 || (forb_fpr & (1u32 << loc.reg.to_u32())) != 0 {
+                    return false
+                }
+            } else {
+                return false
+            }
+            return true
+        }
+        if loc.kind == LOC_REMAT {
+            let op = f.ops[vu]
+            if op == Op.Const || op == Op.VConst { return true }
+            if op == Op.GlobalAddr && !tls_syms.contains(f.sym_names[f.arg0[vu].to_u64()]) {
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    false
+}
+
+/// True iff all parallel moves on edge `from_blk -> to_blk` touch ZERO CSRs/contract regs and ZERO stack slots.
+priv fn sw_edge_moves_clean(
+    f: Func,
+    alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    from_blk: u32,
+    to_blk: u32,
+    forb_gpr: u32,
+    forb_fpr: u32,
+) -> bool {
+    let moves = collect_edge_moves(f, alloc, from_blk, to_blk)
+    for i in 0..moves.len() {
+        let mv = moves[i]
+        if mv.dst == mv.src || mv.dst.kind == LOC_NONE || mv.src.kind == LOC_NONE { continue }
+        if mv.ty == Ty.V256 { return false }
+        let cls = ty_class(mv.ty)
+        if mv.dst.kind != LOC_REG { return false }
+        if cls == CLASS_GPR {
+            if mv.dst.reg >= 31 || (forb_gpr & (1u32 << mv.dst.reg.to_u32())) != 0 { return false }
+        } else if cls == CLASS_FPR {
+            if mv.dst.reg >= 32 || (forb_fpr & (1u32 << mv.dst.reg.to_u32())) != 0 { return false }
+        } else {
+            return false
+        }
+        if mv.src.kind == LOC_REG {
+            if cls == CLASS_GPR {
+                if mv.src.reg >= 31 || (forb_gpr & (1u32 << mv.src.reg.to_u32())) != 0 { return false }
+            } else if cls == CLASS_FPR {
+                if mv.src.reg >= 32 || (forb_fpr & (1u32 << mv.src.reg.to_u32())) != 0 { return false }
+            } else {
+                return false
+            }
+        } else if mv.src.kind == LOC_REMAT {
+            let vid = mv.src.sp_off.to_u32()
+            if !sw_val_loc_is_clean(f, alloc, tls_syms, vid, forb_gpr, forb_fpr) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff every incoming `Op.Param` of `f` is register-passed (zero stack args) and assigned to a clean reg.
+priv fn sw_entry_params_clean(
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    forb_gpr: u32,
+    forb_fpr: u32,
+) -> bool {
+    if f.blocks.is_empty() { return false }
+    let b0 = f.blocks[0]
+    let start = b0.inst_start.to_u64()
+    let end = start + b0.inst_len.to_u64()
+    let ptys: Vec<Ty> = []
+    let pids: Vec<u32> = []
+    for idx in start..end {
+        if f.ops[idx] == Op.Param {
+            ptys.push(f.tys[idx])
+            pids.push(idx.to_u32())
+        }
+    }
+    if pids.is_empty() { return true }
+    let fn_sret = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].sret_size
+    } else {
+        0
+    }
+    let fn_va = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].is_vararg
+    } else {
+        false
+    }
+    let (in_abi, param_stack_bytes) = compute_arg_abi(ptys.view_of(), f.is_fastcc, fn_sret, fn_va, ptys.len())
+    if param_stack_bytes > 0 { return false }
+    for k in 0..pids.len() {
+        if !in_abi[k].is_reg { return false }
+        if ptys[k] == Ty.V256 { return false }
+        let dloc = loc_in_block(alloc, 0, pids[k])
+        if dloc.kind == LOC_NONE { continue }
+        if dloc.kind != LOC_REG { return false }
+        let cls = ty_class(ptys[k])
+        if cls == CLASS_GPR {
+            if dloc.reg >= 31 || (forb_gpr & (1u32 << dloc.reg.to_u32())) != 0 { return false }
+        } else if cls == CLASS_FPR {
+            if dloc.reg >= 32 || (forb_fpr & (1u32 << dloc.reg.to_u32())) != 0 { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff basic block `bi` is 100% frame-free, stack-free, call-free, and CSR/contract-reg-free.
+priv fn sw_block_is_clean(
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    bi: u32,
+    forb_gpr: u32,
+    forb_fpr: u32,
+) -> bool {
+    let bu = bi.to_u64()
+    if bu >= f.blocks.len() || !alloc.blk_in_rpo[bu] { return false }
+    if !alloc.blk_region.is_empty() && alloc.blk_region[bu] != 0 { return false }
+    if bi == 0 && !sw_entry_params_clean(m, f, alloc, forb_gpr, forb_fpr) {
+        return false
+    }
+    let b = f.blocks[bu]
+    let start = b.inst_start.to_u64()
+    let end = start + b.inst_len.to_u64()
+    let eff_uses: Vec<u32> = []
+    for idx in start..end {
+        let op = f.ops[idx]
+        if op == Op.Param { continue }
+        if op == Op.Phi {
+            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+            let ploc = loc_in_block(alloc, bi, idx.to_u32())
+            if ploc.kind == LOC_NONE { continue }
+            if f.tys[idx] == Ty.V256 || ploc.kind != LOC_REG { return false }
+            let cls = ty_class(f.tys[idx])
+            if cls == CLASS_GPR {
+                if ploc.reg >= 31 || (forb_gpr & (1u32 << ploc.reg.to_u32())) != 0 { return false }
+            } else if cls == CLASS_FPR {
+                if ploc.reg >= 32 || (forb_fpr & (1u32 << ploc.reg.to_u32())) != 0 { return false }
+            } else {
+                return false
+            }
+            continue
+        }
+        if alloc.fused_skip[idx] { continue }
+        if op == Op.ExtractResult {
+            // `Op.ExtractResult` emits 0 instructions at `idx`, but its PRODUCER writes this destination!
+            let eloc = loc_in_block(alloc, bi, idx.to_u32())
+            if eloc.kind == LOC_NONE { continue }
+            if f.tys[idx] == Ty.V256 || eloc.kind != LOC_REG { return false }
+            let cls = ty_class(f.tys[idx])
+            if cls == CLASS_GPR {
+                if eloc.reg >= 31 || (forb_gpr & (1u32 << eloc.reg.to_u32())) != 0 { return false }
+            } else if cls == CLASS_FPR {
+                if eloc.reg >= 32 || (forb_fpr & (1u32 << eloc.reg.to_u32())) != 0 { return false }
+            } else {
+                return false
+            }
+            continue
+        }
+        if !alloc.call_save_idx.is_empty() && alloc.call_save_idx[idx] != INVALID_ID {
+            return false
+        }
+        // Pure zero-code defs (e.g. entry-hoisted `Op.SlotAddr` with `LOC_REMAT`/`LOC_NONE`, `LifetimeStart`)
+        // emit 0 instructions inside `bi`; any use inside `F` is caught by the operand check below!
+        if inst_emits_zero_code(f, alloc, idx) {
+            continue
+        }
+        if f.tys[idx] == Ty.V256 { return false }
+        match op {
+            Op.SlotAddr | Op.Call | Op.TailCall | Op.IndirectCall | Op.TlsAddr | Op.FRem => return false
+            Op.GlobalAddr => {
+                if tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()]) { return false }
+            }
+            Op.Intr => {
+                // Exhaustive fail-closed allowlist: ONLY pure register/NEON/hint intrinsics that never touch SP/FP/LR/calls!
+                let intr = arch_intr_from_u32(f.arg0[idx])
+                match intr {
+                    ArchIntr.Assume | ArchIntr.LifetimeStart | ArchIntr.LifetimeEnd
+                    | ArchIntr.UAddOvf | ArchIntr.SAddOvf | ArchIntr.USubOvf | ArchIntr.SSubOvf
+                    | ArchIntr.UMulOvf | ArchIntr.SMulOvf
+                    | ArchIntr.Ctlz | ArchIntr.Cttz | ArchIntr.Ctpop | ArchIntr.Bswap
+                    | ArchIntr.Fshl | ArchIntr.Fshr | ArchIntr.Fma | ArchIntr.A64Isb
+                    | ArchIntr.A64NeonAddp16 | ArchIntr.A64NeonTbl1
+                    | ArchIntr.USubSatV32 | ArchIntr.VReduceAdd | ArchIntr.VReduceOr
+                    | ArchIntr.A64Sha256H | ArchIntr.A64Sha256H2 | ArchIntr.A64Sha256Su0 | ArchIntr.A64Sha256Su1
+                    | ArchIntr.USubSatV16 | ArchIntr.UAddSatV16 | ArchIntr.UAddSatV32
+                    | ArchIntr.A64NeonPmull64 | ArchIntr.VPackTrunc8 | ArchIntr.VPackTrunc16 | ArchIntr.VPackTrunc32 => {}
+                    ArchIntr.Memcpy | ArchIntr.Memmove | ArchIntr.Memset
+                    | ArchIntr.Trap | ArchIntr.FrameAddr | ArchIntr.TlsAddr => return false
+                }
+            }
+            Op.VExtract => {
+                let lane_id = f.arg1[idx].to_u64()
+                if f.ops[lane_id] != Op.Const { return false }
+            }
+            Op.VInsert => {
+                let lane_id = f.aux_pool[f.aux[idx].to_u64()].to_u64()
+                if f.ops[lane_id] != Op.Const { return false }
+            }
+            Op.Const | Op.FConst | Op.VConst | Op.Param | Op.Phi | Op.ExtractResult
+            | Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem
+            | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr
+            | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FNeg
+            | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP
+            | Op.Bitcast | Op.PtrToInt | Op.IntToPtr
+            | Op.ICmp | Op.FCmp | Op.Load | Op.Store | Op.PtrAdd
+            | Op.AtomicRmw | Op.CmpXchg | Op.Fence
+            | Op.VShuffle | Op.Select
+            | Op.Br | Op.CondBr | Op.Switch | Op.Ret | Op.Unreachable => {}
+        }
+        // Check destination location (if non-void)
+        let dloc = loc_in_block(alloc, bi, idx.to_u32())
+        if dloc.kind != LOC_NONE {
+            if dloc.kind != LOC_REG { return false }
+            let cls = ty_class(f.tys[idx])
+            if cls == CLASS_GPR {
+                if dloc.reg >= 31 || (forb_gpr & (1u32 << dloc.reg.to_u32())) != 0 { return false }
+            } else if cls == CLASS_FPR {
+                if dloc.reg >= 32 || (forb_fpr & (1u32 << dloc.reg.to_u32())) != 0 { return false }
+            } else {
+                return false
+            }
+        }
+        // Check all effective operands (expanding fused_skip & remat_ptr_base)
+        eff_uses.clear()
+        collect_root_eff_uses(f, idx, alloc.fused_skip.view_of(), mut eff_uses)
+        let ui: u64 = 0
+        while ui < eff_uses.len() {
+            let u_u32 = eff_uses[ui]
+            let u = u_u32.to_u64()
+            if alloc.fused_skip[u] {
+                if f.ops[u] == Op.SlotAddr || alloc.remat_slot_id[u] != INVALID_ID {
+                    return false
+                }
+                if f.ops[u] != Op.ExtractResult {
+                    collect_inst_uses(f, u, mut eff_uses)
+                }
+            } else {
+                if !sw_val_loc_is_clean(f, alloc, tls_syms, u_u32, forb_gpr, forb_fpr) {
+                    return false
+                }
+            }
+            ui += 1
+        }
+        // Extra check on `Op.Ret`: return ABI must be register-only (no V256 stack return)
+        if op == Op.Ret && f.arg0[idx] != INVALID_ID {
+            let a0 = f.arg0[idx]
+            let a1 = f.arg1[idx]
+            let rtys: Vec<Ty> = []
+            if a1 == INVALID_ID || a1 == 1 {
+                rtys.push(f.tys[a0.to_u64()])
+            } else {
+                for k in 0..a1.to_u64() {
+                    rtys.push(f.tys[f.aux_pool[a0.to_u64() + k].to_u64()])
+                }
+            }
+            let rabi = compute_ret_abi(rtys.view_of())
+            for k in 0..rabi.len() {
+                if !rabi[k].is_reg { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Check whether candidate fast-path set `in_f` has >= 1 `Op.Ret`, a unique slow-entry block `S ∉ F`,
+/// zero predecessors of `S` outside `F`, and clean edge moves on every `p -> S` (`p ∈ F`).
+/// Returns `(slow_blk, fast_ret_cnt)` where `slow_blk == INVALID_ID` if invalid.
+priv fn sw_check_candidate(
+    f: Func,
+    alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    in_f: [bool],
+    f_list: [u32],
+    succs: [Vec<u32>],
+    preds: [Vec<u32>],
+    forb_gpr: u32,
+    forb_fpr: u32,
+) -> (u32, u32) {
+    let nb = f.blocks.len()
+    let ret_cnt: u32 = 0
+    let slow_blk: u32 = INVALID_ID
+    for fi in 0..f_list.len() {
+        let u = f_list[fi]
+        let b = f.blocks[u.to_u64()]
+        if b.inst_len > 0 && f.ops[(b.inst_start + b.inst_len - 1).to_u64()] == Op.Ret {
+            ret_cnt += 1
+        }
+        let sc = succs[u.to_u64()]
+        for si in 0..sc.len() {
+            let v = sc[si]
+            if v.to_u64() >= nb || !alloc.blk_in_rpo[v.to_u64()] { continue }
+            if !in_f[v.to_u64()] {
+                if slow_blk == INVALID_ID {
+                    slow_blk = v
+                } else if slow_blk != v {
+                    return (INVALID_ID, 0)
+                }
+            }
+        }
+    }
+    if ret_cnt == 0 || slow_blk == INVALID_ID {
+        return (INVALID_ID, 0)
+    }
+    // CRITICAL single-entry invariant: EVERY reachable predecessor of `S` must be in `F`!
+    let spreds = preds[slow_blk.to_u64()]
+    if spreds.is_empty() { return (INVALID_ID, 0) }
+    for pi in 0..spreds.len() {
+        let p = spreds[pi]
+        if !in_f[p.to_u64()] {
+            return (INVALID_ID, 0)
+        }
+        if !sw_edge_moves_clean(f, alloc, tls_syms, p, slow_blk, forb_gpr, forb_fpr) {
+            return (INVALID_ID, 0)
+        }
+    }
+    // Defense-in-depth: reject if any `Op.ExtractResult` whose producer lives in `F` is placed outside `F`.
+    for ek in 0..f.ops.len() {
+        if f.ops[ek] == Op.ExtractResult && !alloc.fused_skip[ek] {
+            let pid = f.arg0[ek].to_u64()
+            if pid < f.ops.len() && in_f[f.inst_block[pid].to_u64()] && !in_f[f.inst_block[ek].to_u64()] {
+                return (INVALID_ID, 0)
+            }
+        }
+    }
+    (slow_blk, ret_cnt)
+}
+
+/// Rung 9 Bet 3A: Find a clean acyclic entry fast-path prefix `F` (starting at block 0, up to 16 blocks)
+/// and a single dominating slow-path entry block `S ∉ F` where the prologue is deferred.
+priv fn compute_shrink_wrap(
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    has_returns_twice: bool,
+) -> (u32, Vec<bool>) {
+    let empty_fast: Vec<bool> = []
+    let nb = f.blocks.len()
+    if nb < 2 || has_returns_twice { return (INVALID_ID, empty_fast) }
+    if !alloc.save_fp_lr && alloc.frame_size == 0 { return (INVALID_ID, empty_fast) }
+    if !alloc.blk_in_rpo[0] { return (INVALID_ID, empty_fast) }
+    if alloc.pred_cnt[0] != 0 { return (INVALID_ID, empty_fast) }
+    let forb_gpr = sw_forbidden_gpr_mask(f.cc_contract)
+    let forb_fpr = sw_forbidden_fpr_mask(f.cc_contract)
+    if !sw_block_is_clean(m, f, alloc, tls_syms, 0, forb_gpr, forb_fpr) {
+        return (INVALID_ID, empty_fast)
+    }
+
+    let succs: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _bi in 0..nb {
+        succs.push([])
+        preds.push([])
+    }
+    for ri in 0..alloc.rpo.len() {
+        let u = alloc.rpo[ri]
+        let sc = block_succs(f, u)
+        for si in 0..sc.len() {
+            let v = sc[si]
+            if v.to_u64() < nb && alloc.blk_in_rpo[v.to_u64()] {
+                succs[u.to_u64()].push(v)
+                preds[v.to_u64()].push(u)
+            }
+        }
+    }
+    if !preds[0].is_empty() { return (INVALID_ID, empty_fast) }
+
+    let in_f: Vec<bool> = Vec.filled(nb, false)
+    let f_list: Vec<u32> = []
+    in_f[0] = true
+    f_list.push(0)
+
+    let best_slow: u32 = INVALID_ID
+    let best_ret_cnt: u32 = 0
+    let best_f_len: u64 = 0
+    let best_in_f: Vec<bool> = []
+
+    let (s0, rc0) = sw_check_candidate(f, alloc, tls_syms, in_f.view_of(), f_list.view_of(), succs.view_of(), preds.view_of(), forb_gpr, forb_fpr)
+    if s0 != INVALID_ID {
+        best_slow = s0
+        best_ret_cnt = rc0
+        best_f_len = f_list.len()
+        best_in_f = in_f.clone()
+    }
+
+    let clean_cache: Vec<u8> = Vec.filled(nb, 0)
+    clean_cache[0] = 2
+    while f_list.len() < 16 {
+        let pick: u32 = INVALID_ID
+        let pick_is_term = false
+        for fi in 0..f_list.len() {
+            let u = f_list[fi]
+            let sc = succs[u.to_u64()]
+            for si in 0..sc.len() {
+                let v = sc[si]
+                let vu = v.to_u64()
+                if vu >= nb || !alloc.blk_in_rpo[vu] || in_f[vu] { continue }
+                if clean_cache[vu] == 1 { continue }
+                let vp = preds[vu]
+                let all_preds_in_f = !vp.is_empty()
+                if all_preds_in_f {
+                    for pi in 0..vp.len() {
+                        if !in_f[vp[pi].to_u64()] {
+                            all_preds_in_f = false
+                            break
+                        }
+                    }
+                }
+                if !all_preds_in_f { continue }
+                if clean_cache[vu] == 0 {
+                    let ok = sw_block_is_clean(m, f, alloc, tls_syms, v, forb_gpr, forb_fpr)
+                    clean_cache[vu] = if ok { 2 } else { 1 }
+                }
+                if clean_cache[vu] != 2 { continue }
+                let edges_ok = true
+                for pi in 0..vp.len() {
+                    if !sw_edge_moves_clean(f, alloc, tls_syms, vp[pi], v, forb_gpr, forb_fpr) {
+                        edges_ok = false
+                        break
+                    }
+                }
+                if !edges_ok { continue }
+                let is_term = succs[vu].is_empty()
+                if pick == INVALID_ID || (is_term && !pick_is_term) {
+                    pick = v
+                    pick_is_term = is_term
+                    if pick_is_term { break }
+                }
+            }
+            if pick_is_term { break }
+        }
+        if pick == INVALID_ID { break }
+        in_f[pick.to_u64()] = true
+        f_list.push(pick)
+        let (scand, rcnt) = sw_check_candidate(f, alloc, tls_syms, in_f.view_of(), f_list.view_of(), succs.view_of(), preds.view_of(), forb_gpr, forb_fpr)
+        if scand != INVALID_ID {
+            if best_slow == INVALID_ID || rcnt > best_ret_cnt || (rcnt == best_ret_cnt && f_list.len() > best_f_len) {
+                best_slow = scand
+                best_ret_cnt = rcnt
+                best_f_len = f_list.len()
+                best_in_f = in_f.clone()
+            }
+        }
+    }
+
+    (best_slow, best_in_f)
+}
+
+// ============================================================================
+// Rung 9 Bet 3B: Intra-Block Free-GPR Reload Reuse / Local Borrowing (Analysis)
+// ============================================================================
+
+/// True iff instruction `idx` breaks a straight-line call-free borrowing segment.
+/// Exhaustive fail-closed classification shared verbatim between `compute_local_gpr_borrows` and `verify_alloc`!
+priv fn is_borrow_segment_breaker(f: Func, tls_syms: Set<str>, idx: u64) -> bool {
+    let op = f.ops[idx]
+    match op {
+        Op.Phi | Op.Param | Op.Call | Op.TailCall | Op.IndirectCall | Op.TlsAddr | Op.FRem
+        | Op.AtomicRmw | Op.CmpXchg | Op.Fence
+        | Op.Br | Op.CondBr | Op.Switch | Op.Ret | Op.Unreachable => true
+        Op.GlobalAddr => tls_syms.contains(f.sym_names[f.arg0[idx].to_u64()])
+        Op.Select => f.tys[idx] == Ty.V128 || f.tys[idx] == Ty.V256
+        Op.Intr => {
+            let intr = arch_intr_from_u32(f.arg0[idx])
+            match intr {
+                ArchIntr.Memcpy | ArchIntr.Memmove | ArchIntr.Memset
+                | ArchIntr.Trap | ArchIntr.TlsAddr | ArchIntr.A64Isb | ArchIntr.FrameAddr => true
+                ArchIntr.Assume | ArchIntr.LifetimeStart | ArchIntr.LifetimeEnd
+                | ArchIntr.UAddOvf | ArchIntr.SAddOvf | ArchIntr.USubOvf | ArchIntr.SSubOvf
+                | ArchIntr.UMulOvf | ArchIntr.SMulOvf
+                | ArchIntr.Ctlz | ArchIntr.Cttz | ArchIntr.Ctpop | ArchIntr.Bswap
+                | ArchIntr.Fshl | ArchIntr.Fshr | ArchIntr.Fma
+                | ArchIntr.A64NeonAddp16 | ArchIntr.A64NeonTbl1
+                | ArchIntr.USubSatV32 | ArchIntr.VReduceAdd | ArchIntr.VReduceOr
+                | ArchIntr.A64Sha256H | ArchIntr.A64Sha256H2 | ArchIntr.A64Sha256Su0 | ArchIntr.A64Sha256Su1
+                | ArchIntr.USubSatV16 | ArchIntr.UAddSatV16 | ArchIntr.UAddSatV32
+                | ArchIntr.A64NeonPmull64 | ArchIntr.VPackTrunc8 | ArchIntr.VPackTrunc16 | ArchIntr.VPackTrunc32 => false
+            }
+        }
+        Op.Const | Op.FConst | Op.VConst | Op.SlotAddr | Op.ExtractResult
+        | Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem
+        | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr
+        | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FNeg
+        | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP
+        | Op.Bitcast | Op.PtrToInt | Op.IntToPtr
+        | Op.ICmp | Op.FCmp | Op.Load | Op.Store | Op.PtrAdd
+        | Op.VExtract | Op.VInsert | Op.VShuffle => false
+    }
+}
+
+/// Build the exact ordered list of physical GPRs legal to borrow in `f` (never opens a brand-new CSR,
+/// never violates `cc_contract`, never touches `X16`/`X17`/`X18`/`FP`/`LR`/`SP`, respects `--stress-regs`).
+priv fn build_borrow_gpr_pool(f: Func, alloc: FuncAlloc) -> Vec<u8> {
+    let saved_gpr_mask: u32 = 0
+    for i in 0..alloc.used_callee_gprs.len() {
+        saved_gpr_mask = saved_gpr_mask | (1u32 << alloc.used_callee_gprs[i].to_u32())
+    }
+    let extra_saved_gpr_mask: u32 = 0
+    for i in 0..alloc.extra_save_gprs.len() {
+        extra_saved_gpr_mask = extra_saved_gpr_mask | (1u32 << alloc.extra_save_gprs[i].to_u32())
+    }
+    let allowed = alloc.allowed_gpr_mask
+    let pool: Vec<u8> = []
+    for r in 9u8..16 {
+        let bit = 1u32 << r.to_u32()
+        if (allowed & bit) != 0 && (f.cc_contract == CC_STANDARD || (extra_saved_gpr_mask & bit) != 0) {
+            pool.push(r)
+        }
+    }
+    for r in 0u8..9 {
+        let bit = 1u32 << r.to_u32()
+        if (allowed & bit) != 0 {
+            pool.push(r)
+        }
+    }
+    for r in 19u8..29 {
+        let bit = 1u32 << r.to_u32()
+        if (allowed & bit) != 0 && (saved_gpr_mask & bit) != 0 {
+            pool.push(r)
+        }
+    }
+    pool
+}
+
+@derive(Copy, Eq)
+priv struct BorrowCand {
+    val: u32
+    first: u32
+    last: u32
+    uses: u32
+    is_def: bool
+}
+
+/// Zero-alloc fast check: true iff edge `from_blk -> to_blk` requires zero edge moves.
+priv fn edge_has_zero_moves_fast(f: Func, alloc: FuncAlloc, from_blk: u32, to_blk: u32) -> bool {
+    let tu = to_blk.to_u64()
+    if tu >= f.blocks.len() { return true }
+    if !alloc.blk_region.is_empty() && alloc.blk_region[from_blk.to_u64()] != alloc.blk_region[tu] {
+        return false
+    }
+    let b = f.blocks[tu]
+    if b.inst_len == 0 { return true }
+    let start = b.inst_start.to_u64()
+    if f.ops[start] != Op.Phi { return true }
+    let end = start + b.inst_len.to_u64()
+    for idx in start..end {
+        if f.ops[idx] != Op.Phi { break }
+        let dloc = loc_in_block(alloc, to_blk, idx.to_u32())
+        if dloc.kind == LOC_NONE { continue }
+        let pc = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        for k in 0..pc {
+            if f.aux_pool[ax + k * 2] == from_blk {
+                let pv = f.aux_pool[ax + k * 2 + 1]
+                let sloc = loc_in_block(alloc, from_blk, pv)
+                if dloc != sloc && sloc.kind != LOC_NONE {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
+/// True iff `idx` is a trailing `Op.CondBr` with zero edge moves on both outgoing edges
+/// (safe to include as the final use of a local GPR borrow segment).
+priv fn borrow_is_clean_trailing_condbr(f: Func, alloc: FuncAlloc, bi: u32, idx: u64, end: u64) -> bool {
+    if idx + 1 != end || f.ops[idx] != Op.CondBr { return false }
+    let t = f.arg1[idx]
+    let fl = f.aux[idx]
+    edge_has_zero_moves_fast(f, alloc, bi, t) && edge_has_zero_moves_fast(f, alloc, bi, fl)
+}
+
+/// Rung 9 Bet 3B: For each block with spilled GPR reuse in a call-free straight-line segment
+/// (either `>= 2` reloads of a live-in/earlier spill OR def-in-segment + `>= 1` subsequent use),
+/// greedily borrow a proven-free physical GPR from `build_borrow_gpr_pool` across `[first .. last]`.
+priv fn compute_local_gpr_borrows(
+    f: Func,
+    mut alloc: FuncAlloc,
+    tls_syms: Set<str>,
+    live_out: [u64],
+    nwords: u64,
+    er_producer: [u32],
+    has_er_children: [bool],
+    prod_only_er: [bool],
+) {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 { return }
+
+    let any_gpr_spill = false
+    for v in 0..n {
+        if alloc.locs[v].kind == LOC_SPILL && ty_class(f.tys[v]) == CLASS_GPR {
+            any_gpr_spill = true
+            break
+        }
+    }
+    if !any_gpr_spill {
+        for ok in 0..alloc.region_ovr_val.len() {
+            if alloc.region_ovr_loc[ok].kind == LOC_SPILL && ty_class(f.tys[alloc.region_ovr_val[ok].to_u64()]) == CLASS_GPR {
+                any_gpr_spill = true
+                break
+            }
+        }
+    }
+    if !any_gpr_spill { return }
+
+    let pool = build_borrow_gpr_pool(f, alloc)
+    if pool.is_empty() { return }
+
+    let b_blk: Vec<u32> = []
+    let b_val: Vec<u32> = []
+    let b_reg: Vec<u8> = []
+    let b_first: Vec<u32> = []
+    let b_last: Vec<u32> = []
+    let blk_start: Vec<u32> = Vec.filled(nb, 0)
+    let blk_len: Vec<u32> = Vec.filled(nb, 0)
+
+    let eff_uses: Vec<u32> = []
+    let defs_buf: Vec<u32> = []
+    let use_gprs: Vec<(u8, u32)> = []
+    let inst_busy: Vec<u32> = []
+    let gpr_owner: Vec<u32> = Vec.filled(32, INVALID_ID)
+    let cands: Vec<BorrowCand> = []
+
+    for ri in 0..alloc.rpo.len() {
+        let bi_u32 = alloc.rpo[ri]
+        let bi = bi_u32.to_u64()
+        if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[bi] { continue }
+        let b = f.blocks[bi]
+        let blen = b.inst_len.to_u64()
+        if blen < 2 { continue }
+        let start = b.inst_start.to_u64()
+        let end = start + blen
+        let clean_condbr = borrow_is_clean_trailing_condbr(f, alloc, bi_u32, end - 1, end)
+
+        // Quick O(blen) pre-check: does block have any spilled GPR def or >= 2 spilled GPR uses?
+        let spill_touch: u32 = 0
+        for idx in start..end {
+            if alloc.fused_skip[idx] || er_producer[idx] != INVALID_ID { continue }
+            let is_br = is_borrow_segment_breaker(f, tls_syms, idx)
+            if is_br && !(clean_condbr && idx + 1 == end) { continue }
+            if inst_emits_zero_code(f, alloc, idx) { continue }
+            if !is_br && f.tys[idx] != Ty.Void && !prod_only_er[idx] && ty_class(f.tys[idx]) == CLASS_GPR {
+                let dloc_p = loc_in_block(alloc, bi_u32, idx.to_u32())
+                if dloc_p.kind == LOC_SPILL && dloc_p.sp_off >= 0 && dloc_p.sp_off <= SC_ADDR_TRACK_MAX {
+                    spill_touch += 1
+                }
+            }
+            eff_uses.clear()
+            collect_root_eff_uses(f, idx, alloc.fused_skip.view_of(), mut eff_uses)
+            let ui: u64 = 0
+            while ui < eff_uses.len() {
+                let u_u32 = eff_uses[ui]
+                let u = u_u32.to_u64()
+                if alloc.fused_skip[u] {
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
+                } else if alloc.remat_ptr_base[u] != INVALID_ID {
+                    let rb = alloc.remat_ptr_base[u]
+                    if ty_class(f.tys[rb.to_u64()]) == CLASS_GPR {
+                        let rloc_p = loc_in_block(alloc, bi_u32, rb)
+                        if rloc_p.kind == LOC_SPILL && rloc_p.sp_off >= 0 && rloc_p.sp_off <= SC_ADDR_TRACK_MAX {
+                            spill_touch += 1
+                        }
+                    }
+                } else if !prod_only_er[u] {
+                    if ty_class(f.tys[u]) == CLASS_GPR {
+                        let uloc_p = loc_in_block(alloc, bi_u32, u_u32)
+                        if uloc_p.kind == LOC_SPILL && uloc_p.sp_off >= 0 && uloc_p.sp_off <= SC_ADDR_TRACK_MAX {
+                            spill_touch += 1
+                        }
+                    }
+                }
+                ui += 1
+            }
+            if spill_touch >= 2 { break }
+        }
+        if spill_touch < 2 { continue }
+
+        for r in 0u64..32 {
+            gpr_owner[r] = INVALID_ID
+        }
+        let busy_mask: u32 = 0
+        let row = bi * nwords
+        for w in 0..nwords {
+            let bits = live_out[row + w]
+            while bits != 0 {
+                let tz = bits.trailing_zeros()
+                let v = (w << 6) + tz
+                if v < n {
+                    let loc = loc_in_block(alloc, bi_u32, v.to_u32())
+                    if loc.kind == LOC_REG && ty_class(f.tys[v]) == CLASS_GPR {
+                        gpr_owner[loc.reg.to_u64()] = v.to_u32()
+                        busy_mask = busy_mask | (1u32 << loc.reg.to_u32())
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+        inst_busy.clear()
+        for _k in 0..blen { inst_busy.push(0) }
+        let idx_b = end
+        while idx_b > start {
+            idx_b -= 1
+            let li = idx_b - start
+            if f.ops[idx_b] == Op.Phi {
+                inst_busy[li] = busy_mask
+                continue
+            }
+            if alloc.fused_skip[idx_b] || er_producer[idx_b] != INVALID_ID {
+                inst_busy[li] = busy_mask
+                continue
+            }
+            if inst_emits_zero_code(f, alloc, idx_b) {
+                inst_busy[li] = busy_mask
+                continue
+            }
+            defs_buf.clear()
+            if f.tys[idx_b] != Ty.Void && !prod_only_er[idx_b] {
+                defs_buf.push(idx_b.to_u32())
+            }
+            if has_er_children[idx_b] {
+                let prod_u32 = idx_b.to_u32()
+                for ek in (idx_b + 1)..end {
+                    if er_producer[ek] == prod_u32 && !alloc.fused_skip[ek] && f.tys[ek] != Ty.Void {
+                        defs_buf.push(ek.to_u32())
+                    }
+                }
+            }
+            let def_mask: u32 = 0
+            for di in 0..defs_buf.len() {
+                let dv = defs_buf[di]
+                let dloc = loc_in_block(alloc, bi_u32, dv)
+                if dloc.kind == LOC_REG && ty_class(f.tys[dv.to_u64()]) == CLASS_GPR {
+                    def_mask = def_mask | (1u32 << dloc.reg.to_u32())
+                }
+            }
+            eff_uses.clear()
+            collect_root_eff_uses(f, idx_b, alloc.fused_skip.view_of(), mut eff_uses)
+            let use_mask: u32 = 0
+            use_gprs.clear()
+            let ui: u64 = 0
+            while ui < eff_uses.len() {
+                let u_u32 = eff_uses[ui]
+                let u = u_u32.to_u64()
+                if alloc.fused_skip[u] {
+                    if f.ops[u] != Op.ExtractResult {
+                        collect_inst_uses(f, u, mut eff_uses)
+                    }
+                } else if alloc.remat_ptr_base[u] != INVALID_ID {
+                    let rb = alloc.remat_ptr_base[u]
+                    assert alloc.remat_ptr_base[rb.to_u64()] == INVALID_ID
+                    let rloc = loc_in_block(alloc, bi_u32, rb)
+                    if rloc.kind == LOC_REG && ty_class(f.tys[rb.to_u64()]) == CLASS_GPR {
+                        use_mask = use_mask | (1u32 << rloc.reg.to_u32())
+                        use_gprs.push((rloc.reg, rb))
+                    }
+                } else if !prod_only_er[u] {
+                    let uloc = loc_in_block(alloc, bi_u32, u_u32)
+                    if uloc.kind == LOC_REG && ty_class(f.tys[u]) == CLASS_GPR {
+                        use_mask = use_mask | (1u32 << uloc.reg.to_u32())
+                        use_gprs.push((uloc.reg, u_u32))
+                    }
+                }
+                ui += 1
+            }
+            inst_busy[li] = busy_mask | def_mask | use_mask
+
+            for di in 0..defs_buf.len() {
+                let dv = defs_buf[di]
+                let dloc = loc_in_block(alloc, bi_u32, dv)
+                if dloc.kind == LOC_REG && ty_class(f.tys[dv.to_u64()]) == CLASS_GPR {
+                    let r = dloc.reg.to_u64()
+                    if gpr_owner[r] == dv {
+                        gpr_owner[r] = INVALID_ID
+                        busy_mask = busy_mask & (~(1u32 << dloc.reg.to_u32()))
+                    }
+                }
+            }
+            for ui2 in 0..use_gprs.len() {
+                let (ur, uv) = use_gprs[ui2]
+                gpr_owner[ur.to_u64()] = uv
+                busy_mask = busy_mask | (1u32 << ur.to_u32())
+            }
+        }
+
+        let b_rec_start = b_blk.len().to_u32()
+        let cur = start
+        while cur < end {
+            while cur < end && is_borrow_segment_breaker(f, tls_syms, cur) {
+                cur += 1
+            }
+            let seg_lo = cur
+            while cur < end && !is_borrow_segment_breaker(f, tls_syms, cur) {
+                cur += 1
+            }
+            // Optionally include clean trailing `Op.CondBr` (zero edge moves on both edges) as final use.
+            let seg_hi = if clean_condbr && cur + 1 == end { end } else { cur }
+            if seg_hi <= seg_lo + 1 { continue }
+
+            cands.clear()
+            for idx in seg_lo..seg_hi {
+                if alloc.fused_skip[idx] || er_producer[idx] != INVALID_ID { continue }
+                if inst_emits_zero_code(f, alloc, idx) { continue }
+                let idx_u32 = idx.to_u32()
+                let is_trailing_cb = clean_condbr && idx + 1 == end
+                // Record effective uses at `idx` FIRST (before seeding `idx` as its own def).
+                eff_uses.clear()
+                collect_root_eff_uses(f, idx, alloc.fused_skip.view_of(), mut eff_uses)
+                let ui: u64 = 0
+                while ui < eff_uses.len() {
+                    let u_u32 = eff_uses[ui]
+                    let u = u_u32.to_u64()
+                    let cand_v: u32 = INVALID_ID
+                    if alloc.fused_skip[u] {
+                        if f.ops[u] != Op.ExtractResult {
+                            collect_inst_uses(f, u, mut eff_uses)
+                        }
+                    } else if alloc.remat_ptr_base[u] != INVALID_ID {
+                        let rb = alloc.remat_ptr_base[u]
+                        if ty_class(f.tys[rb.to_u64()]) == CLASS_GPR {
+                            let rloc_c = loc_in_block(alloc, bi_u32, rb)
+                            if rloc_c.kind == LOC_SPILL && rloc_c.sp_off >= 0 && rloc_c.sp_off <= SC_ADDR_TRACK_MAX {
+                                cand_v = rb
+                            }
+                        }
+                    } else if !prod_only_er[u] {
+                        if ty_class(f.tys[u]) == CLASS_GPR {
+                            let uloc_c = loc_in_block(alloc, bi_u32, u_u32)
+                            if uloc_c.kind == LOC_SPILL && uloc_c.sp_off >= 0 && uloc_c.sp_off <= SC_ADDR_TRACK_MAX {
+                                cand_v = u_u32
+                            }
+                        }
+                    }
+                    if cand_v != INVALID_ID && cand_v.to_u64() < idx {
+                        let found = false
+                        for ci in 0..cands.len() {
+                            if cands[ci].val == cand_v {
+                                cands[ci].last = idx_u32
+                                cands[ci].uses += 1
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            cands.push(BorrowCand { val: cand_v, first: idx_u32, last: idx_u32, uses: 1, is_def: false })
+                        }
+                    }
+                    ui += 1
+                }
+                // Seed def-start borrow candidate for straight-line single-result spilled GPR defs!
+                if !is_trailing_cb && f.ops[idx] != Op.Intr && !has_er_children[idx]
+                    && f.tys[idx] != Ty.Void && !prod_only_er[idx]
+                    && ty_class(f.tys[idx]) == CLASS_GPR {
+                    let dloc_c = loc_in_block(alloc, bi_u32, idx_u32)
+                    if dloc_c.kind == LOC_SPILL && dloc_c.sp_off >= 0 && dloc_c.sp_off <= SC_ADDR_TRACK_MAX {
+                        cands.push(BorrowCand { val: idx_u32, first: idx_u32, last: idx_u32, uses: 0, is_def: true })
+                    }
+                }
+            }
+
+            let wi: u64 = 0
+            for ci in 0..cands.len() {
+                let c = cands[ci]
+                let worth = if c.is_def { c.uses >= 1 && c.first < c.last } else { c.uses >= 2 && c.first < c.last }
+                if worth {
+                    cands[wi] = c
+                    wi += 1
+                }
+            }
+            while cands.len() > wi {
+                let _ = cands.pop() catch { NotFound => BorrowCand { val: 0, first: 0, last: 0, uses: 0, is_def: false } }
+            }
+            if cands.is_empty() { continue }
+            cands.sort_by { a, b =>
+                let sva = if a.is_def { a.uses } else { a.uses - 1 }
+                let svb = if b.is_def { b.uses } else { b.uses - 1 }
+                if sva > svb { .Less } else if sva < svb { .Greater }
+                else {
+                    let sa = a.last - a.first
+                    let sb = b.last - b.first
+                    if sa < sb { .Less } else if sa > sb { .Greater }
+                    else if a.val < b.val { .Less } else if a.val > b.val { .Greater } else { .Equal }
+                }
+            }
+
+            for ci in 0..cands.len() {
+                let c = cands[ci]
+                let l0 = c.first.to_u64() - start
+                let l1 = c.last.to_u64() - start
+                let range_busy: u32 = 0
+                for li in l0..=l1 {
+                    range_busy = range_busy | inst_busy[li]
+                }
+                let picked: u8 = 255
+                for pi in 0..pool.len() {
+                    let r = pool[pi]
+                    if (range_busy & (1u32 << r.to_u32())) == 0 {
+                        picked = r
+                        break
+                    }
+                }
+                if picked != 255 {
+                    let rbit = 1u32 << picked.to_u32()
+                    for li in l0..=l1 {
+                        inst_busy[li] = inst_busy[li] | rbit
+                    }
+                    b_blk.push(bi_u32)
+                    b_val.push(c.val)
+                    b_reg.push(picked)
+                    b_first.push(c.first)
+                    b_last.push(c.last)
+                }
+            }
+        }
+        let b_rec_len = b_blk.len().to_u32() - b_rec_start
+        if b_rec_len > 0 {
+            blk_start[bi] = b_rec_start
+            blk_len[bi] = b_rec_len
+        }
+    }
+
+    if !b_blk.is_empty() {
+        alloc.borrow_blk = b_blk
+        alloc.borrow_val = b_val
+        alloc.borrow_reg = b_reg
+        alloc.borrow_first = b_first
+        alloc.borrow_last = b_last
+        alloc.blk_borrow_start = blk_start
+        alloc.blk_borrow_len = blk_len
     }
 }
 
@@ -8335,6 +9382,20 @@ priv struct ScratchSlot {
     fill_start_off: u64
     fill_code_off: u64
     fill_blk_rpo: u64
+}
+
+@derive(Copy, Eq)
+pub struct BorrowReplayCheck {
+    blk_rpo: u64
+    def_start_off: u64
+    fill_start_off: u64
+    fill_end_off: u64
+    end_code_off: u64
+    reg: u8
+    val_id: u32
+    sp_off: i64
+    is_def_store: bool
+    ends_at_condbr: bool
 }
 
 @derive(Copy, Eq)
@@ -8994,6 +10055,7 @@ priv struct EmitCtx {
     verify_alloc: bool
     cur_blk_rpo: u64
     sc_hits: Vec<ScratchCacheHit>
+    borrow_checks: Vec<BorrowReplayCheck>
     reg_copy_of: Vec<u8>
     reg_copy_pos: u64
     reg_copy_active: bool
@@ -10323,6 +11385,343 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                         }
                     }
                     bits = bits & (bits - 1)
+                }
+            }
+        }
+    }
+
+    // Check #6 (Rung 9 Bet 3A): Independent pre-emit verification of Entry Fast-Path Shrink-Wrapping
+    if alloc.shrink_wrap_slow_blk != INVALID_ID {
+        let s_blk = alloc.shrink_wrap_slow_blk
+        let su = s_blk.to_u64()
+        if su >= nb || !alloc.blk_in_rpo[su] {
+            return .Err("shrink_wrap: slow_blk bb${s_blk} out of range or unreachable")
+        }
+        if !alloc.save_fp_lr && alloc.frame_size == 0 {
+            return .Err("shrink_wrap: enabled on frameless function")
+        }
+        if alloc.shrink_wrap_fast.len() != nb || !alloc.shrink_wrap_fast[0] || alloc.shrink_wrap_fast[su] {
+            return .Err("shrink_wrap: invalid shrink_wrap_fast bitmap")
+        }
+        for ri in 0..alloc.rpo.len() {
+            let b = f.blocks[alloc.rpo[ri].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
+                    let sid = f.arg0[idx].to_u64()
+                    if sid < m.sigs.len() {
+                        let cn = m.sigs[sid].name
+                        if cn == "setjmp" || cn == "_setjmp" || cn == "sigsetjmp" || cn == "__sigsetjmp" {
+                            return .Err("shrink_wrap: forbidden on returns_twice function calling ${cn}")
+                        }
+                    }
+                }
+            }
+        }
+        let v_forb_gpr = sw_forbidden_gpr_mask(f.cc_contract)
+        let v_forb_fpr = sw_forbidden_fpr_mask(f.cc_contract)
+        let v_preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+        for _bi in 0..nb { v_preds.push([]) }
+        for ri in 0..alloc.rpo.len() {
+            let u = alloc.rpo[ri]
+            let sc = succs_cache[u.to_u64()]
+            for si in 0..sc.len() {
+                let v = sc[si]
+                if v.to_u64() < nb && alloc.blk_in_rpo[v.to_u64()] {
+                    v_preds[v.to_u64()].push(u)
+                }
+            }
+        }
+        if !v_preds[0].is_empty() {
+            return .Err("shrink_wrap: entry bb0 has incoming edge")
+        }
+        let f_count: u64 = 0
+        let f_ret_cnt: u64 = 0
+        let f_indeg: Vec<u32> = Vec.filled(nb, 0)
+        for bi in 0..nb {
+            if !alloc.shrink_wrap_fast[bi] { continue }
+            f_count += 1
+            let bi_u32 = bi.to_u32()
+            if !sw_block_is_clean(m, f, alloc, tls_syms, bi_u32, v_forb_gpr, v_forb_fpr) {
+                return .Err("shrink_wrap: fast-path block bb${bi} is not frame/CSR-free")
+            }
+            // Independent definition check across EVERY instruction in `bi` (including `Op.ExtractResult`,
+            // `Op.Param`, and `Op.Phi`, never bypassing via `inst_emits_zero_code`!).
+            let b_chk = f.blocks[bi]
+            let b_st_c = b_chk.inst_start.to_u64()
+            let b_en_c = b_st_c + b_chk.inst_len.to_u64()
+            for idx_c in b_st_c..b_en_c {
+                if alloc.fused_skip[idx_c] { continue }
+                let dloc_c = loc_in_block(alloc, bi_u32, idx_c.to_u32())
+                if dloc_c.kind == LOC_SPILL {
+                    return .Err("shrink_wrap: fast-path block bb${bi} defines spilled value %v${idx_c}")
+                }
+                if dloc_c.kind == LOC_REG {
+                    let dty_c = f.tys[idx_c]
+                    if dty_c == Ty.V256 {
+                        return .Err("shrink_wrap: fast-path block bb${bi} defines V256 value %v${idx_c}")
+                    }
+                    let dcls_c = ty_class(dty_c)
+                    if dcls_c == CLASS_GPR {
+                        if dloc_c.reg >= 31 || (v_forb_gpr & (1u32 << dloc_c.reg.to_u32())) != 0 {
+                            return .Err("shrink_wrap: fast-path block bb${bi} writes forbidden GPR x${dloc_c.reg} at %v${idx_c}")
+                        }
+                    } else if dcls_c == CLASS_FPR {
+                        if dloc_c.reg >= 32 || (v_forb_fpr & (1u32 << dloc_c.reg.to_u32())) != 0 {
+                            return .Err("shrink_wrap: fast-path block bb${bi} writes forbidden FPR v${dloc_c.reg} at %v${idx_c}")
+                        }
+                    } else {
+                        return .Err("shrink_wrap: fast-path block bb${bi} defines non-GPR/FPR reg value %v${idx_c}")
+                    }
+                }
+            }
+            let vp = v_preds[bi]
+            for pi in 0..vp.len() {
+                if !alloc.shrink_wrap_fast[vp[pi].to_u64()] {
+                    return .Err("shrink_wrap: fast-path block bb${bi} has external predecessor bb${vp[pi]}")
+                }
+            }
+            f_indeg[bi] = vp.len().to_u32()
+            let b = f.blocks[bi]
+            if b.inst_len > 0 && f.ops[(b.inst_start + b.inst_len - 1).to_u64()] == Op.Ret {
+                f_ret_cnt += 1
+            }
+            let sc = succs_cache[bi]
+            for si in 0..sc.len() {
+                let t = sc[si]
+                if t.to_u64() >= nb || !alloc.blk_in_rpo[t.to_u64()] { continue }
+                if !alloc.shrink_wrap_fast[t.to_u64()] && t != s_blk {
+                    return .Err("shrink_wrap: fast-path block bb${bi} branches to second slow target bb${t} != bb${s_blk}")
+                }
+                if !sw_edge_moves_clean(f, alloc, tls_syms, bi_u32, t, v_forb_gpr, v_forb_fpr) {
+                    return .Err("shrink_wrap: fast-path edge bb${bi}->bb${t} moves touch CSR or stack")
+                }
+            }
+        }
+        if f_ret_cnt == 0 {
+            return .Err("shrink_wrap: fast-path prefix F has zero Op.Ret")
+        }
+        let q: Vec<u32> = []
+        for bi in 0..nb {
+            if alloc.shrink_wrap_fast[bi] && f_indeg[bi] == 0 {
+                q.push(bi.to_u32())
+            }
+        }
+        let visited_f: u64 = 0
+        let qi: u64 = 0
+        while qi < q.len() {
+            let u = q[qi].to_u64()
+            qi += 1
+            visited_f += 1
+            let sc = succs_cache[u]
+            for si in 0..sc.len() {
+                let v = sc[si].to_u64()
+                if v < nb && alloc.shrink_wrap_fast[v] {
+                    f_indeg[v] -= 1
+                    if f_indeg[v] == 0 { q.push(v.to_u32()) }
+                }
+            }
+        }
+        if visited_f != f_count {
+            return .Err("shrink_wrap: fast-path prefix F contains a cycle")
+        }
+        let sp = v_preds[su]
+        if sp.is_empty() {
+            return .Err("shrink_wrap: slow_blk bb${s_blk} has zero predecessors")
+        }
+        for pi in 0..sp.len() {
+            if !alloc.shrink_wrap_fast[sp[pi].to_u64()] {
+                return .Err("shrink_wrap: slow_blk bb${s_blk} has non-F predecessor bb${sp[pi]}")
+            }
+        }
+        for ek in 0..n {
+            if f.ops[ek] == Op.ExtractResult && !alloc.fused_skip[ek] {
+                let pid = f.arg0[ek].to_u64()
+                if pid < n && alloc.shrink_wrap_fast[f.inst_block[pid].to_u64()]
+                    && !alloc.shrink_wrap_fast[f.inst_block[ek].to_u64()] {
+                    return .Err("shrink_wrap: cross-block ExtractResult %v${ek} has producer %v${pid} inside F")
+                }
+            }
+        }
+    }
+
+    // Check #7 (Rung 9 Bet 3B): Independent pre-emit verification of every local GPR borrow
+    if !alloc.borrow_blk.is_empty() {
+        let nb_cnt = alloc.borrow_blk.len()
+        if alloc.borrow_val.len() != nb_cnt || alloc.borrow_reg.len() != nb_cnt
+            || alloc.borrow_first.len() != nb_cnt || alloc.borrow_last.len() != nb_cnt
+            || alloc.blk_borrow_start.len() != nb || alloc.blk_borrow_len.len() != nb {
+            return .Err("borrow: malformed flat SoA borrow arrays")
+        }
+        for ri in 0..alloc.rpo.len() {
+            let bi_u32 = alloc.rpo[ri]
+            let bi = bi_u32.to_u64()
+            let b_len = alloc.blk_borrow_len[bi].to_u64()
+            if b_len == 0 { continue }
+            if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[bi] {
+                return .Err("borrow: illegal borrow inside shrink-wrapped fast-path bb${bi}")
+            }
+            let b_st = alloc.blk_borrow_start[bi].to_u64()
+            if b_st + b_len > nb_cnt {
+                return .Err("borrow: bb${bi} slice [${b_st}, ${b_st + b_len}) out of bounds (${nb_cnt})")
+            }
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            let blen = b.inst_len.to_u64()
+            for r in 0u64..32 { gpr_owner[r] = INVALID_ID }
+            let busy_m: u32 = 0
+            let row = bi * nwords
+            for w in 0..nwords {
+                let bits = live_out[row + w]
+                while bits != 0 {
+                    let tz = bits.trailing_zeros()
+                    let v = (w << 6) + tz
+                    if v < n {
+                        let loc = loc_in_block(alloc, bi_u32, v.to_u32())
+                        if loc.kind == LOC_REG && ty_class(f.tys[v]) == CLASS_GPR {
+                            gpr_owner[loc.reg.to_u64()] = v.to_u32()
+                            busy_m = busy_m | (1u32 << loc.reg.to_u32())
+                        }
+                    }
+                    bits = bits & (bits - 1)
+                }
+            }
+            let v_busy: Vec<u32> = Vec.filled(blen, 0)
+            let idx_v = end
+            while idx_v > start {
+                idx_v -= 1
+                let li = idx_v - start
+                if f.ops[idx_v] == Op.Phi || alloc.fused_skip[idx_v] || er_producer[idx_v] != INVALID_ID || inst_emits_zero_code(f, alloc, idx_v) {
+                    v_busy[li] = busy_m
+                    continue
+                }
+                defs_buf.clear()
+                if f.tys[idx_v] != Ty.Void && !prod_only_er[idx_v] { defs_buf.push(idx_v.to_u32()) }
+                if has_er_children[idx_v] {
+                    let prod_u32 = idx_v.to_u32()
+                    for ek in (idx_v + 1)..end {
+                        if er_producer[ek] == prod_u32 && !alloc.fused_skip[ek] && f.tys[ek] != Ty.Void {
+                            defs_buf.push(ek.to_u32())
+                        }
+                    }
+                }
+                let dm: u32 = 0
+                for di in 0..defs_buf.len() {
+                    let dloc = loc_in_block(alloc, bi_u32, defs_buf[di])
+                    if dloc.kind == LOC_REG && ty_class(f.tys[defs_buf[di].to_u64()]) == CLASS_GPR {
+                        dm = dm | (1u32 << dloc.reg.to_u32())
+                    }
+                }
+                eff_uses.clear()
+                collect_root_eff_uses(f, idx_v, alloc.fused_skip.view_of(), mut eff_uses)
+                let um: u32 = 0
+                let ug: Vec<(u8, u32)> = []
+                let ui: u64 = 0
+                while ui < eff_uses.len() {
+                    let u_u32 = eff_uses[ui]
+                    let u = u_u32.to_u64()
+                    if alloc.fused_skip[u] {
+                        if f.ops[u] != Op.ExtractResult { collect_inst_uses(f, u, mut eff_uses) }
+                    } else if alloc.remat_ptr_base[u] != INVALID_ID {
+                        let rb = alloc.remat_ptr_base[u]
+                        if alloc.remat_ptr_base[rb.to_u64()] != INVALID_ID {
+                            return .Err("borrow: unflattened remat_ptr_base chain %v${u} -> %v${rb}")
+                        }
+                        let rloc = loc_in_block(alloc, bi_u32, rb)
+                        if rloc.kind == LOC_REG && ty_class(f.tys[rb.to_u64()]) == CLASS_GPR {
+                            um = um | (1u32 << rloc.reg.to_u32())
+                            ug.push((rloc.reg, rb))
+                        }
+                    } else if !prod_only_er[u] {
+                        let uloc = loc_in_block(alloc, bi_u32, u_u32)
+                        if uloc.kind == LOC_REG && ty_class(f.tys[u]) == CLASS_GPR {
+                            um = um | (1u32 << uloc.reg.to_u32())
+                            ug.push((uloc.reg, u_u32))
+                        }
+                    }
+                    ui += 1
+                }
+                v_busy[li] = busy_m | dm | um
+                for di in 0..defs_buf.len() {
+                    let dv = defs_buf[di]
+                    let dloc = loc_in_block(alloc, bi_u32, dv)
+                    if dloc.kind == LOC_REG && ty_class(f.tys[dv.to_u64()]) == CLASS_GPR {
+                        if gpr_owner[dloc.reg.to_u64()] == dv {
+                            gpr_owner[dloc.reg.to_u64()] = INVALID_ID
+                            busy_m = busy_m & (~(1u32 << dloc.reg.to_u32()))
+                        }
+                    }
+                }
+                for ui2 in 0..ug.len() {
+                    let (ur, uv) = ug[ui2]
+                    gpr_owner[ur.to_u64()] = uv
+                    busy_m = busy_m | (1u32 << ur.to_u32())
+                }
+            }
+            for k in b_st..(b_st + b_len) {
+                if alloc.borrow_blk[k] != bi_u32 {
+                    return .Err("borrow[${k}]: blk mismatch bb${alloc.borrow_blk[k]} != bb${bi}")
+                }
+                let bv = alloc.borrow_val[k]
+                let br = alloc.borrow_reg[k]
+                let bf = alloc.borrow_first[k].to_u64()
+                let bl = alloc.borrow_last[k].to_u64()
+                if bv.to_u64() >= n || ty_class(f.tys[bv.to_u64()]) != CLASS_GPR {
+                    return .Err("borrow[${k}]: val %v${bv} is not a GPR")
+                }
+                let bloc = loc_in_block(alloc, bi_u32, bv)
+                if bloc.kind != LOC_SPILL {
+                    return .Err("borrow[${k}]: val %v${bv} is not LOC_SPILL in bb${bi}")
+                }
+                if bloc.sp_off < 0 || bloc.sp_off > SC_ADDR_TRACK_MAX {
+                    return .Err("borrow[${k}]: val %v${bv} sp_off=${bloc.sp_off} out of range [0, ${SC_ADDR_TRACK_MAX}]")
+                }
+                if !(br <= 15 || (br >= 19 && br <= 28)) {
+                    return .Err("borrow[${k}]: illegal borrowed GPR x${br}")
+                }
+                let rbit = 1u32 << br.to_u32()
+                if (alloc.allowed_gpr_mask & rbit) == 0 {
+                    return .Err("borrow[${k}]: borrowed GPR x${br} violates allowed_gpr_mask / stress_regs")
+                }
+                if br >= 19 && br <= 28 && (saved_gpr_mask & rbit) == 0 {
+                    return .Err("borrow[${k}]: borrowed unsaved CSR x${br}")
+                }
+                if f.cc_contract != CC_STANDARD && br >= 9 && br <= 15 && (extra_saved_gpr_mask & rbit) == 0 {
+                    return .Err("borrow[${k}]: borrowed unsaved contract GPR x${br}")
+                }
+                let is_def_start = bf == bv.to_u64()
+                if bf < start || bl <= bf || bl >= end || (!is_def_start && bv.to_u64() >= bf && bv.to_u64() <= bl) {
+                    return .Err("borrow[${k}]: invalid range [${bf}, ${bl}] in bb${bi} [${start}, ${end}) for %v${bv}")
+                }
+                if is_def_start {
+                    if f.ops[bf] == Op.Intr || has_er_children[bf] || er_producer[bf] != INVALID_ID
+                        || alloc.fused_skip[bf] || inst_emits_zero_code(f, alloc, bf)
+                        || f.tys[bf] == Ty.Void || prod_only_er[bf] {
+                        return .Err("borrow[${k}]: invalid def-start borrow at %v${bf} in bb${bi}")
+                    }
+                }
+                let clean_cb = borrow_is_clean_trailing_condbr(f, alloc, bi_u32, end - 1, end)
+                for idx_c in bf..=bl {
+                    let is_brk = is_borrow_segment_breaker(f, tls_syms, idx_c)
+                    if is_brk && !(clean_cb && idx_c == bl && idx_c + 1 == end) {
+                        return .Err("borrow[${k}]: crosses segment breaker %v${idx_c} in bb${bi}")
+                    }
+                    if (v_busy[idx_c - start] & rbit) != 0 {
+                        return .Err("borrow[${k}]: borrowed GPR x${br} is live/clobbered at %v${idx_c} in bb${bi}")
+                    }
+                    v_busy[idx_c - start] = v_busy[idx_c - start] | rbit
+                }
+                for k2 in (k + 1)..(b_st + b_len) {
+                    if alloc.borrow_val[k2] == bv {
+                        let bf2 = alloc.borrow_first[k2].to_u64()
+                        let bl2 = alloc.borrow_last[k2].to_u64()
+                        if bf <= bl2 && bf2 <= bl {
+                            return .Err("borrow[${k}] and borrow[${k2}]: overlapping borrows for same val %v${bv} in bb${bi}")
+                        }
+                    }
                 }
             }
         }
@@ -13633,6 +15032,39 @@ priv fn sp_range_has_narrow_loop_store(alloc: FuncAlloc, lo: i64, hi: i64, loop_
     false
 }
 
+/// Helper for `try_find_mem_pair`: true iff pairing `(idx, k)` in block `blk` is safe w.r.t.
+/// all local GPR borrows in `blk` (no borrow starts/ends across `(idx, k)`, neither `idx` nor `k`
+/// is a def-start borrow, and for scalar GPR `LDP`, neither destination collides with an overlapping borrow reg).
+priv fn mem_pair_safe_with_borrows(alloc: FuncAlloc, blk: u32, idx: u64, k: u64, is_load: bool, cls: u8) -> bool {
+    let bu = blk.to_u64()
+    if alloc.blk_borrow_len.is_empty() || alloc.blk_borrow_len[bu] == 0 {
+        return true
+    }
+    let b_st = alloc.blk_borrow_start[bu].to_u64()
+    let b_cnt = alloc.blk_borrow_len[bu].to_u64()
+    let check_gpr_dst = is_load && (cls == PAIR_GPR64 || cls == PAIR_GPR32)
+    let r0 = if check_gpr_dst { alloc.locs[idx].reg } else { 255 }
+    let r1 = if check_gpr_dst { alloc.locs[k].reg } else { 255 }
+    for bi_l in 0..b_cnt {
+        let gbi = b_st + bi_l
+        let bf = alloc.borrow_first[gbi].to_u64()
+        let bl = alloc.borrow_last[gbi].to_u64()
+        if bf <= k && bl >= idx {
+            let bv = alloc.borrow_val[gbi].to_u64()
+            if bv == idx || bv == k || bf > idx || bl < k {
+                return false
+            }
+            if check_gpr_dst {
+                let br = alloc.borrow_reg[gbi]
+                if r0 == br || r1 == br {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Look ahead past strictly non-emitting instructions in the same block to find an adjacent
 /// scalar (`I64/Ptr`, `I32`, `F64`, `F32`) or `V128` Load/Store (`±stride` bytes from the same base,
 /// within AArch64 signed-offset `LDP`/`STP` range) to pair with `idx`.
@@ -13706,12 +15138,12 @@ priv fn try_find_mem_pair(f: Func, alloc: FuncAlloc, er_emitted: [bool], blk: u3
                             if cls == PAIR_V128 {
                                 let vt0 = dst_fpr(alloc, idx.to_u32(), VSCRATCH0)
                                 let vt1 = dst_fpr(alloc, k.to_u32(), VSCRATCH1)
-                                if vt0 != vt1 {
+                                if vt0 != vt1 && mem_pair_safe_with_borrows(alloc, blk, idx, k, true, cls) {
                                     return .Some((k, addr0, addr1))
                                 }
                             } else {
                                 // AArch64 UNPREDICTABLE/SIGILL if Rt1 == Rt2 on LDP!
-                                if alloc.locs[idx].reg != alloc.locs[k].reg {
+                                if alloc.locs[idx].reg != alloc.locs[k].reg && mem_pair_safe_with_borrows(alloc, blk, idx, k, true, cls) {
                                     return .Some((k, addr0, addr1))
                                 }
                             }
@@ -13742,7 +15174,8 @@ priv fn try_find_mem_pair(f: Func, alloc: FuncAlloc, er_emitted: [bool], blk: u3
                     if addr1.ok && addr1.use_sp == addr0.use_sp && addr1.base_id == addr0.base_id {
                         let is_adj = addr1.off == addr0.off + stride || addr0.off == addr1.off + stride
                         let pair_off = if addr0.off < addr1.off { addr0.off } else { addr1.off }
-                        if is_adj && pair_off >= min_off && pair_off <= max_off && (pair_off % stride) == 0 {
+                        if is_adj && pair_off >= min_off && pair_off <= max_off && (pair_off % stride) == 0
+                            && mem_pair_safe_with_borrows(alloc, blk, idx, k, false, cls) {
                             return .Some((k, addr0, addr1))
                         }
                     }
@@ -13817,7 +15250,7 @@ priv fn emit_madd_or_msub(
 /// ends in unconditional `Op.Br(target)` (`target != blk`), and has zero edge moves on `blk -> target`,
 /// returns `target`; otherwise returns `INVALID_ID`.
 priv fn block_pure_jump_target(f: Func, alloc: FuncAlloc, blk: u32) -> u32 {
-    if blk == 0 { return INVALID_ID }
+    if blk == 0 || blk == alloc.shrink_wrap_slow_blk { return INVALID_ID }
     let bu = blk.to_u64()
     if !alloc.blk_region.is_empty() && alloc.blk_region[bu] != 0 { return INVALID_ID }
     let b = f.blocks[bu]
@@ -13845,7 +15278,7 @@ priv fn emit_block(
     mut ec: EmitCtx,
     m: Module,
     f: Func,
-    alloc: FuncAlloc,
+    mut alloc: FuncAlloc,
     blk: u32,
     next_blk: u32,
     eff_next_blk: u32,
@@ -13932,7 +15365,95 @@ priv fn emit_block(
     let carry_out = false
     let tested_bool_cond: u32 = INVALID_ID
     let paired_skip: Vec<bool> = Vec.filled(end - start, false)
+
+    // Rung 9 Bet 3B: Local GPR borrow state for `blk` (zero heap work when block has 0 borrows!).
+    let has_blk_borrows = !alloc.blk_borrow_len.is_empty() && alloc.blk_borrow_len[blk.to_u64()] > 0
+    let b_st: u64 = if has_blk_borrows { alloc.blk_borrow_start[blk.to_u64()].to_u64() } else { 0 }
+    let b_cnt: u64 = if has_blk_borrows { alloc.blk_borrow_len[blk.to_u64()].to_u64() } else { 0 }
+    let b_active: Vec<bool> = if has_blk_borrows { Vec.filled(b_cnt, false) } else { [] }
+    let b_need_store: Vec<bool> = if has_blk_borrows { Vec.filled(b_cnt, false) } else { [] }
+    let b_is_def: Vec<bool> = if has_blk_borrows { Vec.filled(b_cnt, false) } else { [] }
+    let b_saved_loc: Vec<ValLoc> = if has_blk_borrows { Vec.filled(b_cnt, loc_none()) } else { [] }
+    let b_def_start: Vec<u64> = if has_blk_borrows { Vec.filled(b_cnt, 0) } else { [] }
+    let b_fill_start: Vec<u64> = if has_blk_borrows { Vec.filled(b_cnt, 0) } else { [] }
+    let b_fill_end: Vec<u64> = if has_blk_borrows { Vec.filled(b_cnt, 0) } else { [] }
+
     for idx in start..end {
+        if has_blk_borrows {
+            let idx_u32 = idx.to_u32()
+            // 0. Emit canonical 64-bit spill store-back right after a def-start borrow's defining instruction!
+            //    (All GPR spill slots in Oxozone are uniformly stored/reloaded as 64-bit X registers via `Ty.I64`.)
+            for bi_l in 0..b_cnt {
+                if b_active[bi_l] && b_need_store[bi_l] {
+                    let gbi = b_st + bi_l
+                    let br = alloc.borrow_reg[gbi]
+                    let sp_off = b_saved_loc[bi_l].sp_off
+                    sc_inval_sp(mut ec, sp_off)
+                    if sp_off > 32760 || (sp_off > 255 && (sp_off & 7) != 0) {
+                        sc_inval_reg(mut ec, SCRATCH0)
+                    }
+                    let fstart = codebuf_len(ec.cb)
+                    emit_store_mem(mut ec.cb, Ty.I64, br, SP, sp_off, SCRATCH0)
+                    let fend = codebuf_len(ec.cb)
+                    b_fill_start[bi_l] = fstart
+                    b_fill_end[bi_l] = fend
+                    b_need_store[bi_l] = false
+                }
+            }
+            // 1. Deactivate any borrow whose `last_use` strictly preceded `idx` (immune to `continue` arms!).
+            for bi_l in 0..b_cnt {
+                if b_active[bi_l] && alloc.borrow_last[b_st + bi_l] < idx_u32 {
+                    let gbi = b_st + bi_l
+                    let bv = alloc.borrow_val[gbi]
+                    let br = alloc.borrow_reg[gbi]
+                    if ec.verify_alloc {
+                        ec.borrow_checks.push(BorrowReplayCheck {
+                            blk_rpo: ec.cur_blk_rpo,
+                            def_start_off: if b_is_def[bi_l] { b_def_start[bi_l] } else { b_fill_start[bi_l] },
+                            fill_start_off: b_fill_start[bi_l],
+                            fill_end_off: b_fill_end[bi_l],
+                            end_code_off: codebuf_len(ec.cb),
+                            reg: br,
+                            val_id: bv,
+                            sp_off: b_saved_loc[bi_l].sp_off,
+                            is_def_store: b_is_def[bi_l],
+                            ends_at_condbr: false,
+                        })
+                    }
+                    alloc.locs[bv.to_u64()] = b_saved_loc[bi_l]
+                    b_active[bi_l] = false
+                }
+            }
+            // 2. Activate any borrow whose `first_use == idx` (either def-start or 1 canonical 64-bit reload).
+            for bi_l in 0..b_cnt {
+                if !b_active[bi_l] && alloc.borrow_first[b_st + bi_l] == idx_u32 {
+                    let gbi = b_st + bi_l
+                    let bv = alloc.borrow_val[gbi]
+                    let br = alloc.borrow_reg[gbi]
+                    let hloc = alloc.locs[bv.to_u64()]
+                    assert hloc.kind == LOC_SPILL
+                    b_saved_loc[bi_l] = hloc
+                    rco_inval_reg(mut ec, br)
+                    if bv == idx_u32 {
+                        assert !alloc.fused_skip[idx] && !ec.er_emitted[idx] && !paired_skip[idx - start]
+                        b_is_def[bi_l] = true
+                        b_need_store[bi_l] = true
+                        b_def_start[bi_l] = codebuf_len(ec.cb)
+                    } else {
+                        b_is_def[bi_l] = false
+                        b_need_store[bi_l] = false
+                        let fstart = codebuf_len(ec.cb)
+                        emit_load_mem(mut ec.cb, Ty.I64, br, SP, hloc.sp_off, br)
+                        let fend = codebuf_len(ec.cb)
+                        b_def_start[bi_l] = fstart
+                        b_fill_start[bi_l] = fstart
+                        b_fill_end[bi_l] = fend
+                    }
+                    alloc.locs[bv.to_u64()] = loc_reg(br)
+                    b_active[bi_l] = true
+                }
+            }
+        }
         if alloc.fused_skip[idx] || ec.er_emitted[idx] || paired_skip[idx - start] { continue }
         if !inst_emits_zero_code(f, alloc, idx) {
             let cur_op = f.ops[idx]
@@ -15852,8 +17373,28 @@ priv fn emit_block(
                 let cond_id = a0
                 let t_blk = a1
                 let f_blk = ax
+                // Compute edge moves from canonical (non-borrowed) spill locations so a coalesced
+                // Phi sharing `b_saved_loc` never sees a spurious `br -> [sp, #off]` edge move!
+                let any_active_cb_borrow = false
+                if has_blk_borrows {
+                    for bi_l in 0..b_cnt {
+                        if b_active[bi_l] {
+                            any_active_cb_borrow = true
+                            alloc.locs[alloc.borrow_val[b_st + bi_l].to_u64()] = b_saved_loc[bi_l]
+                        }
+                    }
+                }
                 let t_moves = collect_edge_moves(f, alloc, blk, t_blk)
                 let f_moves = collect_edge_moves(f, alloc, blk, f_blk)
+                if any_active_cb_borrow {
+                    assert t_moves.is_empty() && f_moves.is_empty()
+                    for bi_l in 0..b_cnt {
+                        if b_active[bi_l] {
+                            let gbi = b_st + bi_l
+                            alloc.locs[alloc.borrow_val[gbi].to_u64()] = loc_reg(alloc.borrow_reg[gbi])
+                        }
+                    }
+                }
                 let bypassed_mid = false
                 if cond_redir_from != INVALID_ID && t_blk != f_blk {
                     if t_blk == cond_redir_from {
@@ -16702,7 +18243,10 @@ priv fn emit_block(
                         }
                     }
                 }
-                if ec.use_shared_epilogue {
+                let is_fast_ret = !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[blk.to_u64()]
+                if is_fast_ret {
+                    emit_ret(mut ec.cb)
+                } else if ec.use_shared_epilogue {
                     if next_blk != INVALID_ID {
                         let off = codebuf_len(ec.cb)
                         emit_b(mut ec.cb, 0)
@@ -16715,6 +18259,33 @@ priv fn emit_block(
                 } else {
                     emit_epilogue(mut ec.cb, alloc)
                 }
+            }
+        }
+    }
+    if has_blk_borrows {
+        let term_is_cb = end > start && f.ops[end - 1] == Op.CondBr
+        for bi_l in 0..b_cnt {
+            if b_active[bi_l] {
+                let gbi = b_st + bi_l
+                let bv = alloc.borrow_val[gbi]
+                let br = alloc.borrow_reg[gbi]
+                assert !b_need_store[bi_l]
+                if ec.verify_alloc {
+                    ec.borrow_checks.push(BorrowReplayCheck {
+                        blk_rpo: ec.cur_blk_rpo,
+                        def_start_off: if b_is_def[bi_l] { b_def_start[bi_l] } else { b_fill_start[bi_l] },
+                        fill_start_off: b_fill_start[bi_l],
+                        fill_end_off: b_fill_end[bi_l],
+                        end_code_off: codebuf_len(ec.cb),
+                        reg: br,
+                        val_id: bv,
+                        sp_off: b_saved_loc[bi_l].sp_off,
+                        is_def_store: b_is_def[bi_l],
+                        ends_at_condbr: term_is_cb && alloc.borrow_last[gbi].to_u64() + 1 == end,
+                    })
+                }
+                alloc.locs[bv.to_u64()] = b_saved_loc[bi_l]
+                b_active[bi_l] = false
             }
         }
     }
@@ -16758,7 +18329,11 @@ priv fn emit_func_body_relaxed_sites_checked(
     }
     let ret_count: u64 = 0
     for ri in 0..alloc.rpo.len() {
-        let b = f.blocks[alloc.rpo[ri].to_u64()]
+        let rblk = alloc.rpo[ri].to_u64()
+        if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[rblk] {
+            continue
+        }
+        let b = f.blocks[rblk]
         if b.inst_len > 0 && f.ops[(b.inst_start + b.inst_len - 1).to_u64()] == Op.Ret {
             ret_count += 1
         }
@@ -16794,6 +18369,7 @@ priv fn emit_func_body_relaxed_sites_checked(
         verify_alloc: verify_alloc
         cur_blk_rpo: 0
         sc_hits: []
+        borrow_checks: []
         reg_copy_of: Vec.filled<u8>(32, 255)
         reg_copy_pos: 0
         reg_copy_active: false
@@ -16867,7 +18443,9 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
     }
 
-    emit_prologue(mut ec.cb, alloc)
+    if alloc.shrink_wrap_slow_blk == INVALID_ID {
+        emit_prologue(mut ec.cb, alloc)
+    }
 
     let carry_in = false
     for ri in 0..rpo_len {
@@ -16880,6 +18458,12 @@ priv fn emit_func_body_relaxed_sites_checked(
             carry_in = false
             continue
         }
+        if blk == alloc.shrink_wrap_slow_blk {
+            sc_clear(mut ec)
+            rco_clear(mut ec)
+            carry_in = false
+            emit_prologue(mut ec.cb, alloc)
+        }
         let rid = if !alloc.blk_region.is_empty() { alloc.blk_region[blk.to_u64()].to_u64() } else { 0 }
         if rid != 0 && rid < alloc.region_ovr_start.len() {
             let os = alloc.region_ovr_start[rid].to_u64()
@@ -16890,7 +18474,7 @@ priv fn emit_func_body_relaxed_sites_checked(
             }
         }
         carry_in = emit_block(
-            mut ec, m, f, alloc, blk, next_blk, eff_next_arr[ri],
+            mut ec, m, f, mut alloc, blk, next_blk, eff_next_arr[ri],
             cond_redir_from[ri], cond_redir_to[ri], ri, carry_in, local_syms, tls_syms,
         )
         if is_empty_ft[ri] {
@@ -17127,6 +18711,32 @@ priv fn emit_func_body_relaxed_sites_checked(
             ec.sc_hits.view_of(),
         ) is .Err(msg) {
             return .Err("ScratchCache emission replay failed in @${f.name}: ${msg}")
+        }
+    }
+    if verify_alloc && !ec.borrow_checks.is_empty() {
+        if verify_borrow_replay_for_func(
+            alloc,
+            code.view_of(),
+            ec.relocs.view_of(),
+            ec.blk_offsets.view_of(),
+            jt_data_ranges.view_of(),
+            ec.borrow_checks.view_of(),
+        ) is .Err(msg) {
+            return .Err("Local GPR borrow replay failed in @${f.name}: ${msg}")
+        }
+    }
+    if verify_alloc && alloc.shrink_wrap_slow_blk != INVALID_ID {
+        let s_off = ec.blk_offsets[alloc.shrink_wrap_slow_blk.to_u64()]
+        if verify_shrink_wrap_machine_code(
+            m,
+            f,
+            alloc,
+            code.view_of(),
+            ec.relocs.view_of(),
+            jt_data_ranges.view_of(),
+            s_off,
+        ) is .Err(msg) {
+            return .Err("ShrinkWrap machine-code verification failed in @${f.name}: ${msg}")
         }
     }
     .Ok(EmitBodyResult.Ok(code, ec.relocs, jt_data_ranges, ec.sc_hits))
@@ -17452,7 +19062,7 @@ priv fn verify_scratch_cache_hits_for_func(
         let cur_blk = alloc.rpo[ri]
         let cu = cur_blk.to_u64()
         let pu = prev_blk.to_u64()
-        if cur_blk == 0 || v_pred_cnt[cu] != 1 || v_unique_pred[cu] != prev_blk { continue }
+        if cur_blk == 0 || cur_blk == alloc.shrink_wrap_slow_blk || v_pred_cnt[cu] != 1 || v_unique_pred[cu] != prev_blk { continue }
         if !alloc.blk_region.is_empty() && alloc.blk_region[pu] != alloc.blk_region[cu] { continue }
         if !collect_edge_moves(f, alloc, prev_blk, cur_blk).is_empty() { continue }
         let pb = f.blocks[pu]
@@ -17545,8 +19155,8 @@ priv fn verify_scratch_cache_hits_for_func(
             let cur_blk = alloc.rpo[ri]
             let cu = cur_blk.to_u64()
             let pu = prev_blk.to_u64()
-            if cur_blk == 0 || v_pred_cnt[cu] != 1 || v_unique_pred[cu] != prev_blk {
-                return .Err("ScratchCache hit #${hi}: crossed non-single-pred boundary bb${prev_blk}->bb${cur_blk} (pred_cnt=${v_pred_cnt[cu]})")
+            if cur_blk == 0 || cur_blk == alloc.shrink_wrap_slow_blk || v_pred_cnt[cu] != 1 || v_unique_pred[cu] != prev_blk {
+                return .Err("ScratchCache hit #${hi}: crossed non-single-pred or shrink-wrap boundary bb${prev_blk}->bb${cur_blk} (pred_cnt=${v_pred_cnt[cu]})")
             }
             if !alloc.blk_region.is_empty() && alloc.blk_region[pu] != alloc.blk_region[cu] {
                 return .Err("ScratchCache hit #${hi}: crossed region boundary bb${prev_blk}(r${alloc.blk_region[pu]})->bb${cur_blk}(r${alloc.blk_region[cu]})")
@@ -17585,6 +19195,770 @@ priv fn verify_scratch_cache_hits_for_func(
         }
         if verify_scratch_cache_hit_range(code, hit, is_branch_target.view_of(), allow_cond_br_at.view_of(), init_tr) is .Err(msg) {
             return .Err("hit #${hi}: ${msg}")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Rung 9 Bet 3B: Zero-Trust Post-Emit `cc_decode_insn` Borrow Replay Verifier
+// ============================================================================
+
+/// Zero-trust replay verifier for a single local GPR borrow `(reg, sp_off, fill_start..fill_end..end_code_off)`:
+/// Verifies the fill sequence loads 64-bit `X<reg>` from `[SP + sp_off]` and replays every intervening
+/// AArch64 word in `[fill_end_off, end_code_off)` through `cc_decode_insn`, rejecting ANY write to `reg`
+/// (including 32-bit `W<reg>` aliases and `LDP`'s second destination), any branch/call, `SP` mod, or unknown opcode.
+pub fn verify_borrow_replay_range(
+    code: [u8],
+    chk: BorrowReplayCheck,
+    is_branch_target: [bool],
+) -> Result<(), str> {
+    if !(chk.reg <= 15 || (chk.reg >= 19 && chk.reg <= 28)) {
+        return .Err("invalid borrow reg x${chk.reg}")
+    }
+    if chk.sp_off < 0 || chk.sp_off > SC_ADDR_TRACK_MAX {
+        return .Err("invalid borrow sp_off=${chk.sp_off}")
+    }
+    if (chk.def_start_off & 3) != 0 || (chk.fill_start_off & 3) != 0 || (chk.fill_end_off & 3) != 0 || (chk.end_code_off & 3) != 0
+        || chk.def_start_off > chk.fill_start_off || (chk.is_def_store && chk.def_start_off >= chk.fill_start_off)
+        || chk.fill_start_off >= chk.fill_end_off || chk.fill_end_off > chk.end_code_off || chk.end_code_off > code.len() {
+        return .Err("invalid borrow range [+${sc_hex_u64(chk.def_start_off)}, +${sc_hex_u64(chk.fill_start_off)}, +${sc_hex_u64(chk.fill_end_off)}, +${sc_hex_u64(chk.end_code_off)})")
+    }
+    let reg_bit = 1u32 << chk.reg.to_u32()
+    let fill_bytes = chk.fill_end_off - chk.fill_start_off
+    if fill_bytes > 24 {
+        return .Err("borrow fill too long (${fill_bytes} bytes)")
+    }
+    // No branch target may land inside `(span_start, fill_end_off)` (and checked inside
+    // `[fill_end_off, end_code_off)` below up to the trailing `CondBr` branch sequence so a
+    // relaxed `B.!cond .+8; B t; B f`'s internal `.+8` target on `B f` is never falsely rejected).
+    let span_start = if chk.is_def_store { chk.def_start_off } else { chk.fill_start_off }
+    let check_off = span_start + 4
+    while check_off < chk.fill_end_off {
+        let ci = check_off / 4
+        if ci < is_branch_target.len() && is_branch_target[ci] {
+            return .Err("borrow reg=x${chk.reg} val=${chk.val_id}: branch target lands at +${sc_hex_u64(check_off)}")
+        }
+        check_off += 4
+    }
+    // For def-start borrows, verify `[def_start_off, fill_start_off)` is straight-line and actually writes `reg`!
+    if chk.is_def_store {
+        let def_wrote_reg = false
+        let doff = chk.def_start_off
+        while doff + 4 <= chk.fill_start_off {
+            let dw = cc_read_u32_le(code, doff)
+            let (dgm, _dfm, dk) = cc_decode_insn(dw)
+            if dk != 0 || ((dw >> 26) & 7) == 5 || a64_modifies_sp(dw) {
+                return .Err("borrow def-start reg=x${chk.reg} val=${chk.val_id}: forbidden insn w=${sc_hex_u64(dw.to_u64())} at +${sc_hex_u64(doff)}")
+            }
+            if (dgm & reg_bit) != 0 {
+                def_wrote_reg = true
+            }
+            doff += 4
+        }
+        if !def_wrote_reg {
+            return .Err("borrow def-start reg=x${chk.reg} val=${chk.val_id}: defining range [+${sc_hex_u64(chk.def_start_off)}, +${sc_hex_u64(chk.fill_start_off)}) never wrote x${chk.reg}")
+        }
+    }
+    // Validate the fill instruction(s) at `[fill_start_off, fill_end_off)` (either `LDR` reload or def-start `STR`).
+    let mem_w = cc_read_u32_le(code, chk.fill_end_off - 4)
+    let want_uimm_op: u32 = if chk.is_def_store { 0xF900_0000 } else { 0xF940_0000 }
+    let want_unsc_op: u32 = if chk.is_def_store { 0xF800_0000 } else { 0xF840_0000 }
+    let addr_reg: u8 = if chk.is_def_store { SCRATCH0 } else { chk.reg }
+    let addr_bit: u32 = 1u32 << addr_reg.to_u32()
+    if fill_bytes == 4 {
+        let ok_uimm = (mem_w & 0xFFC0_0000) == want_uimm_op
+            && (mem_w & 31).to_u8() == chk.reg
+            && ((mem_w >> 5) & 31).to_u8() == SP
+            && (((mem_w >> 10) & 0xFFF).to_i64() * 8) == chk.sp_off
+        let ok_unsc = (mem_w & 0xFFE0_0C00) == want_unsc_op
+            && (mem_w & 31).to_u8() == chk.reg
+            && ((mem_w >> 5) & 31).to_u8() == SP
+            && cc_sext((mem_w >> 12) & 0x1FF, 9) == chk.sp_off
+        if !ok_uimm && !ok_unsc {
+            return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: invalid 1-insn fill w=${sc_hex_u64(mem_w.to_u64())}")
+        }
+    } else {
+        let ok_tail = (mem_w & 0xFFC0_0000) == want_uimm_op
+            && (mem_w & 31).to_u8() == chk.reg
+            && ((mem_w >> 5) & 31).to_u8() == addr_reg
+            && ((mem_w >> 10) & 0xFFF) == 0
+        if !ok_tail {
+            return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: invalid large-frame fill tail w=${sc_hex_u64(mem_w.to_u64())}")
+        }
+        // Symbolically evaluate address computation into `addr_reg` and require exact `SP + chk.sp_off`!
+        let addr_is_sp = false
+        let addr_sp_off: i64 = 0
+        let addr_const_ok = false
+        let addr_const: u64 = 0
+        let aoff = chk.fill_start_off
+        while aoff + 4 < chk.fill_end_off {
+            let aw = cc_read_u32_le(code, aoff)
+            let (agm, afm, ak) = cc_decode_insn(aw)
+            if ak != 0 || ((aw >> 26) & 7) == 5 || a64_modifies_sp(aw) || afm != 0 || agm != addr_bit {
+                return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: invalid large-frame fill addr insn w=${sc_hex_u64(aw.to_u64())}")
+            }
+            if (aw & 0xFF80_0000) == 0x9100_0000 {
+                // ADD X<addr_reg>, SP|X<addr_reg>, #imm12 (optional LSL #12)
+                let rd = (aw & 31).to_u8()
+                let rn = ((aw >> 5) & 31).to_u8()
+                let sh = ((aw >> 22) & 1) != 0
+                let imm12 = ((aw >> 10) & 0xFFF).to_i64()
+                let d: i64 = if sh { imm12 << 12 } else { imm12 }
+                if rd == addr_reg && rn == SP {
+                    addr_is_sp = true
+                    addr_sp_off = d
+                    addr_const_ok = false
+                } else if rd == addr_reg && rn == addr_reg && addr_is_sp {
+                    addr_sp_off += d
+                    addr_const_ok = false
+                } else {
+                    return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: bad ADD imm in large-frame fill w=${sc_hex_u64(aw.to_u64())}")
+                }
+            } else if (aw & 0x9F80_0000) == 0x9280_0000 {
+                // MOVZ / MOVK 64-bit into addr_reg
+                let opc = (aw >> 29) & 3
+                let hw = ((aw >> 21) & 3).to_u64() * 16
+                let imm16 = ((aw >> 5) & 0xFFFF).to_u64()
+                let rd = (aw & 31).to_u8()
+                if rd != addr_reg || (opc != 2 && opc != 3) {
+                    return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: bad MOVZ/MOVK in large-frame fill w=${sc_hex_u64(aw.to_u64())}")
+                }
+                if opc == 2 {
+                    addr_const = imm16 << hw
+                    addr_const_ok = true
+                } else {
+                    if !addr_const_ok {
+                        return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: MOVK without prior MOVZ in large-frame fill w=${sc_hex_u64(aw.to_u64())}")
+                    }
+                    addr_const = (addr_const & (~(0xFFFFu64 << hw))) | (imm16 << hw)
+                }
+                addr_is_sp = false
+            } else if (aw & 0xFFE0_FC00) == 0x8B20_6000 {
+                // ADD X<addr_reg>, SP, X<addr_reg>, UXTX #0
+                let rd = (aw & 31).to_u8()
+                let rn = ((aw >> 5) & 31).to_u8()
+                let rm = ((aw >> 16) & 31).to_u8()
+                if rd == addr_reg && rn == SP && rm == addr_reg && addr_const_ok {
+                    addr_is_sp = true
+                    addr_sp_off = addr_const.to_i64()
+                    addr_const_ok = false
+                } else {
+                    return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: bad ADD ext in large-frame fill w=${sc_hex_u64(aw.to_u64())}")
+                }
+            } else {
+                return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: unrecognized large-frame fill addr insn w=${sc_hex_u64(aw.to_u64())}")
+            }
+            aoff += 4
+        }
+        if !addr_is_sp || addr_sp_off != chk.sp_off {
+            return .Err("borrow reg=x${chk.reg} sp=${chk.sp_off}: large-frame fill computed SP+${addr_sp_off} (is_sp=${addr_is_sp})")
+        }
+    }
+
+    // Replay every intervening AArch64 word in `[fill_end_off, end_code_off)` through `cc_decode_insn`.
+    let saw_tail_br = false
+    let off = chk.fill_end_off
+    while off + 4 <= chk.end_code_off {
+        let ci = off / 4
+        if !saw_tail_br && ci < is_branch_target.len() && is_branch_target[ci] {
+            return .Err("borrow reg=x${chk.reg} val=${chk.val_id}: branch target lands at +${sc_hex_u64(off)}")
+        }
+        let w = cc_read_u32_le(code, off)
+        let (gmask, _fmask, kind) = cc_decode_insn(w)
+        let is_pure_br = kind == 4 || a64_is_single_cond_br(w)
+        if chk.ends_at_condbr && is_pure_br {
+            saw_tail_br = true
+            off += 4
+            continue
+        }
+        if saw_tail_br {
+            return .Err("borrow replay reg=x${chk.reg} val=${chk.val_id}: non-branch insn w=${sc_hex_u64(w.to_u64())} after trailing CondBr branch at +${sc_hex_u64(off)}")
+        }
+        if kind != 0 {
+            return .Err("borrow replay reg=x${chk.reg} val=${chk.val_id}: forbidden control/unknown insn kind=${kind} w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        }
+        if ((w >> 26) & 7) == 5 {
+            return .Err("borrow replay reg=x${chk.reg} val=${chk.val_id}: forbidden branch/system insn w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        }
+        if a64_modifies_sp(w) {
+            return .Err("borrow replay reg=x${chk.reg} val=${chk.val_id}: SP modified by w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        }
+        if (gmask & reg_bit) != 0 {
+            return .Err("borrow replay reg=x${chk.reg} val=${chk.val_id}: borrowed register clobbered by w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)}")
+        }
+        off += 4
+    }
+    .Ok(())
+}
+
+/// Zero-trust post-emit replay verifier for all `BorrowReplayCheck`s in a compiled function.
+priv fn verify_borrow_replay_for_func(
+    alloc: FuncAlloc,
+    code: [u8],
+    relocs: [PendingReloc],
+    blk_offsets: [u64],
+    jt_ranges: [(u64, u64)],
+    checks: [BorrowReplayCheck],
+) -> Result<(), str> {
+    if checks.is_empty() { return .Ok(()) }
+    if (code.len() & 3) != 0 {
+        return .Err("borrow replay: unaligned code len ${code.len()}")
+    }
+    let n_insns = code.len() / 4
+    let is_branch_target: Vec<bool> = Vec.filled(n_insns, false)
+    let branch26_relocs: Set<u32> = Set.new()
+    for ri in 0..relocs.len() {
+        if relocs[ri].kind == RelocKind.Branch26 {
+            let _ = branch26_relocs.insert(relocs[ri].offset)
+        }
+    }
+    for ii in 0..n_insns {
+        let off = ii * 4
+        if cc_in_ranges(off, jt_ranges) { continue }
+        let w = cc_read_u32_le(code, off)
+        let is_ext = branch26_relocs.contains(off.to_u32())
+        match cc_decode_internal_branch_target(w, ii, n_insns, is_ext) {
+            CcBranchDecode.NotBranch => {}
+            CcBranchDecode.OutOfBounds(tgt) => {
+                return .Err("borrow replay: out-of-range branch target ${tgt} from +${sc_hex_u64(off)}")
+            }
+            CcBranchDecode.Target(tgt_ii) => {
+                is_branch_target[tgt_ii] = true
+            }
+        }
+    }
+    for dri in 0..jt_ranges.len() {
+        let (rs, re) = jt_ranges[dri]
+        let pos = rs
+        while pos + 4 <= re {
+            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+            let tgt_off = rs.to_i64() + delta
+            if tgt_off >= 0 && (tgt_off & 3) == 0 && tgt_off < code.len().to_i64() {
+                is_branch_target[tgt_off.to_u64() / 4] = true
+            }
+            pos += 4
+        }
+    }
+    for ci in 0..checks.len() {
+        let chk = checks[ci]
+        if chk.blk_rpo >= alloc.rpo.len() {
+            return .Err("borrow check #${ci}: invalid blk_rpo ${chk.blk_rpo}")
+        }
+        let blk = alloc.rpo[chk.blk_rpo].to_u64()
+        let b_start = blk_offsets[blk]
+        let b_end = if chk.blk_rpo + 1 < alloc.rpo.len() {
+            blk_offsets[alloc.rpo[chk.blk_rpo + 1].to_u64()]
+        } else {
+            code.len()
+        }
+        let min_off = if chk.is_def_store { chk.def_start_off } else { chk.fill_start_off }
+        if min_off < b_start || chk.end_code_off > b_end {
+            return .Err("borrow check #${ci}: range [+${sc_hex_u64(min_off)}, +${sc_hex_u64(chk.end_code_off)}) outside bb${blk} [+${sc_hex_u64(b_start)}, +${sc_hex_u64(b_end)})")
+        }
+        if verify_borrow_replay_range(code, chk, is_branch_target.view_of()) is .Err(msg) {
+            return .Err("borrow check #${ci}: ${msg}")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Rung 9 Bet 3A: Zero-Trust Post-Emit Machine-Code Shrink-Wrap Verifier
+// ============================================================================
+
+/// Conservative fail-closed check: true iff AArch64 instruction `w` reads `SP` or `FP` (`X29`).
+priv fn a64_reads_sp_or_fp(w: u32) -> bool {
+    let op0 = (w >> 25) & 0xF
+    // 1. DP-Immediate: ADD/SUB imm uses Rn=31 as SP; others use Rn=31 as XZR (still check FP=29).
+    if (op0 & 0xE) == 0x8 {
+        let rn = ((w >> 5) & 31).to_u8()
+        if (w & 0x1F00_0000) == 0x1100_0000 {
+            return rn == SP || rn == FP
+        }
+        if (w & 0x1F00_0000) == 0x1000_0000 || (w & 0x1F80_0000) == 0x1280_0000 {
+            return false // ADR/ADRP/MOVZ/MOVN/MOVK do not read Rn
+        }
+        if (w & 0x1F80_0000) == 0x1380_0000 {
+            let rm = ((w >> 16) & 31).to_u8()
+            return rn == FP || rm == FP
+        }
+        return rn == FP
+    }
+    // 2. Branches / System
+    if (op0 & 0xE) == 0xA {
+        if (w & 0x7E00_0000) == 0x3400_0000 || (w & 0x7E00_0000) == 0x3600_0000 {
+            return (w & 31).to_u8() == FP
+        }
+        return false
+    }
+    // 3. DP-Register
+    if (op0 & 0x7) == 0x5 {
+        let rn = ((w >> 5) & 31).to_u8()
+        let rm = ((w >> 16) & 31).to_u8()
+        if (w & 0x3FE0_0400) == 0x3A40_0000 {
+            // CCMP / CCMN: bit 11 == 1 encodes imm5 in bits 20..16 (not Rm!)
+            if (w & 0x0000_0800) != 0 {
+                return rn == FP
+            }
+            return rn == FP || rm == FP
+        }
+        if (w & 0x5FE0_0000) == 0x5AC0_0000 {
+            // Data-processing (1 source): RBIT/REV/CLZ/CLS read only Rn
+            return rn == FP
+        }
+        if (w & 0x1FE0_0000) == 0x0B20_0000 {
+            return rn == SP || rn == FP || rm == FP
+        }
+        if (w & 0x1F00_0000) == 0x1B00_0000 {
+            let ra = ((w >> 10) & 31).to_u8()
+            return rn == FP || rm == FP || ra == FP
+        }
+        return rn == FP || rm == FP
+    }
+    // 4. Loads and Stores (Load-literal uses imm19, not Rn; all other base-register forms treat Rn=31 as SP!)
+    if (op0 & 0x5) == 0x4 {
+        if (w & 0x3B00_0000) == 0x1800_0000 {
+            return false // Load register (literal): PC-relative imm19, does not read SP or FP
+        }
+        let rn = ((w >> 5) & 31).to_u8()
+        if rn == SP || rn == FP { return true }
+        if (w & 0x3A00_0000) == 0x2800_0000 {
+            let is_fp = ((w >> 26) & 1) != 0
+            let is_load = ((w >> 22) & 1) != 0
+            if !is_fp && !is_load {
+                let rt1 = (w & 31).to_u8()
+                let rt2 = ((w >> 10) & 31).to_u8()
+                return rt1 == FP || rt2 == FP
+            }
+            return false
+        }
+        if (w & 0x3F00_0000) == 0x0800_0000 {
+            let rs = ((w >> 16) & 31).to_u8()
+            let rt2 = ((w >> 10) & 31).to_u8()
+            let rt = (w & 31).to_u8()
+            let is_load = ((w >> 22) & 1) != 0
+            let is_pair = ((w >> 21) & 1) != 0
+            if !is_load && (rt == FP || (is_pair && rt2 == FP)) { return true }
+            if (w & 0x3F80_0000) == 0x0880_0000 && (rs == FP || rt == FP || (is_pair && rt2 == FP)) { return true }
+            if (w & 0xBFA0_7C00) == 0x0820_7C00 && (rs == FP || rs + 1 == FP || rt == FP || rt + 1 == FP) { return true } // CASP*
+            return false
+        }
+        if (w & 0x3A00_0000) == 0x3800_0000 {
+            let rm = ((w >> 16) & 31).to_u8()
+            if ((w & 0x3B20_0C00) == 0x3820_0800 || (w & 0x3B20_0C00) == 0x3820_0000) && rm == FP { return true }
+            let is_fp = ((w >> 26) & 1) != 0
+            if !is_fp && (w & 31).to_u8() == FP { return true }
+        }
+        return false
+    }
+    // 5. FP / SIMD GPR-source conversions/moves
+    if (op0 & 0x7) == 0x7 {
+        if (w & 0x7F20_0000) == 0x1E00_0000 || (w & 0x7F20_FC00) == 0x1E20_0000 {
+            let opcode = (w >> 16) & 7
+            if opcode == 2 || opcode == 3 || opcode == 7 {
+                return ((w >> 5) & 31).to_u8() == FP
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Zero-trust post-emit machine-code verifier for a shrink-wrapped function (BOTH `CC_STANDARD` and contracted):
+/// Walks the decoded AArch64 CFG from instruction 0 and verifies:
+///   1. Every `PRE_PROLOGUE` instruction (before `s_off`) has `SP_delta == 0`, reads/writes zero `SP`/`FP`/CSRs
+///      (and zero `X9..X15`/`V16..V27` when contracted), and makes zero calls.
+///   2. `s_off` executes a valid prologue transitioning `SP_delta: 0 -> -frame_size`, with no branch landing inside.
+///   3. Every `POST_PROLOGUE` instruction NEVER jumps or falls through back to `PRE_PROLOGUE` or `s_off`,
+///      and every `POST_PROLOGUE` exit (`RET` or external tail-call `B`) has a balanced epilogue matching `s_off`!
+priv fn verify_shrink_wrap_machine_code(
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    code: [u8],
+    relocs: [PendingReloc],
+    jt_ranges: [(u64, u64)],
+    s_off: u64,
+) -> Result<(), str> {
+    if (code.len() & 3) != 0 || (s_off & 3) != 0 || s_off == 0 || s_off >= code.len() {
+        return .Err("invalid shrink_wrap slow_off=+0x${sc_hex_u64(s_off)} for code len ${code.len()}")
+    }
+    let n_insns = code.len() / 4
+    let s_ii = s_off / 4
+
+    let branch26_relocs: Set<u32> = Set.new()
+    let branch26_sym: Map<u32, str> = Map.new()
+    for ri in 0..relocs.len() {
+        if relocs[ri].kind == RelocKind.Branch26 {
+            let _ = branch26_relocs.insert(relocs[ri].offset)
+            branch26_sym.insert(relocs[ri].offset, relocs[ri].sym_name.clone())
+        }
+    }
+    let sig_noreturn: Map<str, bool> = Map.new()
+    for si in 0..m.sigs.len() {
+        let s = m.sigs[si]
+        sig_noreturn.insert(s.name.clone(), s.is_noreturn)
+    }
+
+    // Collect all internal branch targets (incl. jump tables) for epilogue backward-scan safety & prologue interior check.
+    let is_branch_target: Vec<bool> = Vec.filled(n_insns, false)
+    for ii in 0..n_insns {
+        let off = ii * 4
+        if cc_in_ranges(off, jt_ranges) { continue }
+        let w = cc_read_u32_le(code, off)
+        let is_ext = branch26_relocs.contains(off.to_u32())
+        match cc_decode_internal_branch_target(w, ii, n_insns, is_ext) {
+            CcBranchDecode.NotBranch => {}
+            CcBranchDecode.OutOfBounds(tgt) => {
+                return .Err("out-of-bounds internal branch target ${tgt} at +0x${sc_hex_u64(off)}")
+            }
+            CcBranchDecode.Target(tgt_ii) => {
+                is_branch_target[tgt_ii] = true
+            }
+        }
+    }
+    for dri in 0..jt_ranges.len() {
+        let (rs, re) = jt_ranges[dri]
+        let pos = rs
+        while pos + 4 <= re {
+            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+            let tgt_off = rs.to_i64() + delta
+            if tgt_off < 0 || (tgt_off & 3) != 0 || tgt_off >= code.len().to_i64() {
+                return .Err("out-of-bounds jump-table entry at +0x${sc_hex_u64(pos)}")
+            }
+            is_branch_target[tgt_off.to_u64() / 4] = true
+            pos += 4
+        }
+    }
+
+    // Phase 1: Re-emit exact expected prologue via `emit_prologue`, verify word-for-word match at `s_off`
+    // (giving exact `p_end` that can never overrun into body or a loop header), and independently check SP_delta!
+    let exp_pro = codebuf_new()
+    emit_prologue(mut exp_pro, alloc)
+    let exp_pro_bytes = std.bytes.Bytes.into_vec(move exp_pro.bytes)
+    let pro_insns = exp_pro_bytes.len() / 4
+    if pro_insns == 0 || s_ii + pro_insns > n_insns {
+        return .Err("slow_off=+0x${sc_hex_u64(s_off)} expected prologue (${pro_insns} insns) does not fit in ${n_insns} insns")
+    }
+    let p_end = s_ii + pro_insns
+    let p_track = cc_track_new()
+    let p_gb: Vec<u8> = Vec.filled(7, 0)
+    let p_go: Vec<i64> = Vec.filled(7, 0)
+    let p_qb: Vec<u8> = Vec.filled(12, 0)
+    let p_qo: Vec<i64> = Vec.filled(12, 0)
+    for pk in 0..pro_insns {
+        let off = (s_ii + pk) * 4
+        if cc_in_ranges(off, jt_ranges) {
+            return .Err("shrink-wrapped prologue overlaps jump-table data at +0x${sc_hex_u64(off)}")
+        }
+        let w = cc_read_u32_le(code, off)
+        let want_w = cc_read_u32_le(exp_pro_bytes.view_of(), pk * 4)
+        if w != want_w {
+            return .Err("slow_off=+0x${sc_hex_u64(s_off)} prologue word #${pk} mismatch (got 0x${sc_hex_u64(w.to_u64())} != want 0x${sc_hex_u64(want_w.to_u64())})")
+        }
+        if !cc_track_step_addr(mut p_track, w) {
+            let _ = cc_record_save_or_restore(mut p_track, w, false, 0, mut p_gb, mut p_go, 0, mut p_qb, mut p_qo)
+        }
+    }
+    if p_track.sp_delta != -alloc.frame_size.to_i64() {
+        return .Err("slow_off=+0x${sc_hex_u64(s_off)} prologue SP delta ${p_track.sp_delta} != -${alloc.frame_size}")
+    }
+    for k in (s_ii + 1)..p_end {
+        if is_branch_target[k] {
+            return .Err("branch lands inside shrink-wrapped prologue at +0x${sc_hex_u64(k * 4)}")
+        }
+    }
+
+    // Phase 2: BFS `PRE_PROLOGUE` from `ii = 0` stopping at `s_ii`.
+    let forb_gpr = sw_forbidden_gpr_mask(f.cc_contract)
+    let forb_fpr = sw_forbidden_fpr_mask(f.cc_contract)
+    let sw_reg: Vec<u8> = Vec.filled(n_insns, 0) // 0=unvisited, 1=PRE, 2=POST
+    let q: Vec<u64> = []
+    sw_reg[0] = 1
+    q.push(0)
+    let reached_s = false
+    let fast_ret_cnt: u64 = 0
+    let qi: u64 = 0
+    while qi < q.len() {
+        let ii = q[qi]
+        qi += 1
+        if ii >= s_ii && ii < p_end {
+            return .Err("PRE_PROLOGUE entered prologue interior at +0x${sc_hex_u64(ii * 4)}")
+        }
+        let off = ii * 4
+        if cc_in_ranges(off, jt_ranges) {
+            return .Err("PRE_PROLOGUE entered jump-table data at +0x${sc_hex_u64(off)}")
+        }
+        let w = cc_read_u32_le(code, off)
+        let (gmask, fmask, kind) = cc_decode_insn(w)
+        if kind == CC_KIND_UNKNOWN {
+            return .Err("PRE_PROLOGUE unknown insn w=${sc_hex_u64(w.to_u64())} at +0x${sc_hex_u64(off)}")
+        }
+        if kind == 2 || kind == 3 {
+            return .Err("PRE_PROLOGUE forbidden call (BL/BLR) at +0x${sc_hex_u64(off)}")
+        }
+        if a64_modifies_sp(w) || a64_reads_sp_or_fp(w) {
+            return .Err("PRE_PROLOGUE touches SP/FP at +0x${sc_hex_u64(off)} w=${sc_hex_u64(w.to_u64())}")
+        }
+        if (gmask & forb_gpr) != 0 || (fmask & forb_fpr) != 0 {
+            return .Err("PRE_PROLOGUE writes forbidden reg (g=0x${gmask}, f=0x${fmask}) at +0x${sc_hex_u64(off)}")
+        }
+        if kind == 1 {
+            fast_ret_cnt += 1
+            continue
+        }
+        if kind == 5 {
+            continue // BRK
+        }
+        let is_ext = branch26_relocs.contains(off.to_u32())
+        if kind == 4 {
+            if is_ext {
+                return .Err("PRE_PROLOGUE forbidden external tail-call B at +0x${sc_hex_u64(off)}")
+            }
+            match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+                CcBranchDecode.Target(tgt) => {
+                    if tgt == s_ii {
+                        reached_s = true
+                    } else if sw_reg[tgt] == 0 {
+                        sw_reg[tgt] = 1
+                        q.push(tgt)
+                    }
+                }
+                _ => return .Err("PRE_PROLOGUE invalid B at +0x${sc_hex_u64(off)}")
+            }
+            continue
+        }
+        if kind == 6 {
+            // Jump-table dispatch in PRE_PROLOGUE: follow all entries of its jump table.
+            let jt_found = false
+            if ii >= 3 && !jt_ranges.is_empty() {
+                let adr_off = (ii - 3) * 4
+                let w0 = cc_read_u32_le(code, adr_off)
+                let immlo = (w0 >> 29) & 3
+                let immhi = (w0 >> 5) & 0x7FFFF
+                let tbl_tgt = adr_off.to_i64() + cc_sext((immhi << 2) | immlo, 21)
+                for dri in 0..jt_ranges.len() {
+                    let (rs, re) = jt_ranges[dri]
+                    if tbl_tgt >= 0 && tbl_tgt.to_u64() == rs {
+                        jt_found = true
+                        let pos = rs
+                        while pos + 4 <= re {
+                            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+                            let tgt = (rs.to_i64() + delta).to_u64() / 4
+                            if tgt == s_ii {
+                                reached_s = true
+                            } else if sw_reg[tgt] == 0 {
+                                sw_reg[tgt] = 1
+                                q.push(tgt)
+                            }
+                            pos += 4
+                        }
+                        break
+                    }
+                }
+            }
+            if !jt_found {
+                return .Err("PRE_PROLOGUE unrecognized BR at +0x${sc_hex_u64(off)}")
+            }
+            continue
+        }
+        // Conditional branch: follow both taken and fallthrough
+        match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+            CcBranchDecode.Target(tgt) => {
+                if tgt == s_ii {
+                    reached_s = true
+                } else if sw_reg[tgt] == 0 {
+                    sw_reg[tgt] = 1
+                    q.push(tgt)
+                }
+            }
+            CcBranchDecode.OutOfBounds(_) => return .Err("PRE_PROLOGUE OOB branch at +0x${sc_hex_u64(off)}")
+            CcBranchDecode.NotBranch => {}
+        }
+        let nxt = ii + 1
+        if nxt >= n_insns {
+            return .Err("PRE_PROLOGUE fell off end of function at +0x${sc_hex_u64(off)}")
+        }
+        if nxt == s_ii {
+            reached_s = true
+        } else if sw_reg[nxt] == 0 {
+            sw_reg[nxt] = 1
+            q.push(nxt)
+        }
+    }
+    if !reached_s || fast_ret_cnt == 0 {
+        return .Err("PRE_PROLOGUE did not reach slow_blk (${reached_s}) or had 0 fast RETs (${fast_ret_cnt})")
+    }
+
+    // Phase 3: BFS `POST_PROLOGUE` from `p_end`; verify zero edges back to `PRE_PROLOGUE` or `[s_ii, p_end)`,
+    // and verify every `POST_PROLOGUE` exit restores `SP_delta` back to 0!
+    let post_exits: Vec<u64> = []
+    q.clear()
+    if p_end < n_insns {
+        if sw_reg[p_end] == 1 {
+            return .Err("POST_PROLOGUE entry +0x${sc_hex_u64(p_end * 4)} overlaps PRE_PROLOGUE")
+        }
+        sw_reg[p_end] = 2
+        q.push(p_end)
+    }
+    qi = 0
+    while qi < q.len() {
+        let ii = q[qi]
+        qi += 1
+        let off = ii * 4
+        if cc_in_ranges(off, jt_ranges) {
+            return .Err("POST_PROLOGUE entered jump-table data at +0x${sc_hex_u64(off)}")
+        }
+        let w = cc_read_u32_le(code, off)
+        let (_gm, _fm, kind) = cc_decode_insn(w)
+        if kind == CC_KIND_UNKNOWN {
+            return .Err("POST_PROLOGUE unknown insn w=${sc_hex_u64(w.to_u64())} at +0x${sc_hex_u64(off)}")
+        }
+        if kind == 1 {
+            post_exits.push(ii)
+            continue
+        }
+        if kind == 5 { continue }
+        if kind == 2 {
+            // Noreturn `BL` is terminal (do not assume fallthrough into adjacent PRE_PROLOGUE or EOF).
+            let next_is_brk = if ii + 1 < n_insns && !cc_in_ranges((ii + 1) * 4, jt_ranges) {
+                let (_, _, nk) = cc_decode_insn(cc_read_u32_le(code, (ii + 1) * 4))
+                nk == 5
+            } else {
+                false
+            }
+            let callee_sym = branch26_sym.lookup(off.to_u32()) ?? ""
+            if next_is_brk || (sig_noreturn.lookup(callee_sym) ?? false) {
+                continue
+            }
+        }
+        let is_ext = branch26_relocs.contains(off.to_u32())
+        if kind == 4 {
+            if is_ext {
+                post_exits.push(ii)
+                continue
+            }
+            let delta_words = cc_sext(w & 0x03FF_FFFF, 26)
+            let tgt_i64 = ii.to_i64() + delta_words
+            if tgt_i64 < 0 || tgt_i64 >= n_insns.to_i64() {
+                return .Err("POST_PROLOGUE out-of-bounds non-relocated B at +0x${sc_hex_u64(off)} -> ${tgt_i64}")
+            }
+            let tgt = tgt_i64.to_u64()
+            if sw_reg[tgt] == 1 || (tgt >= s_ii && tgt < p_end) {
+                return .Err("POST_PROLOGUE at +0x${sc_hex_u64(off)} branches back to PRE/prologue +0x${sc_hex_u64(tgt * 4)}")
+            }
+            if sw_reg[tgt] == 0 {
+                sw_reg[tgt] = 2
+                q.push(tgt)
+            }
+            continue
+        }
+        if kind == 6 {
+            let jt_found_post = false
+            if ii >= 3 && !jt_ranges.is_empty() {
+                let adr_off = (ii - 3) * 4
+                let w0 = cc_read_u32_le(code, adr_off)
+                let immlo = (w0 >> 29) & 3
+                let immhi = (w0 >> 5) & 0x7FFFF
+                let tbl_tgt = adr_off.to_i64() + cc_sext((immhi << 2) | immlo, 21)
+                for dri in 0..jt_ranges.len() {
+                    let (rs, re) = jt_ranges[dri]
+                    if tbl_tgt >= 0 && tbl_tgt.to_u64() == rs {
+                        jt_found_post = true
+                        let pos = rs
+                        while pos + 4 <= re {
+                            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+                            let tgt = (rs.to_i64() + delta).to_u64() / 4
+                            if sw_reg[tgt] == 1 || (tgt >= s_ii && tgt < p_end) {
+                                return .Err("POST_PROLOGUE jump table targets PRE/prologue +0x${sc_hex_u64(tgt * 4)}")
+                            }
+                            if sw_reg[tgt] == 0 {
+                                sw_reg[tgt] = 2
+                                q.push(tgt)
+                            }
+                            pos += 4
+                        }
+                        break
+                    }
+                }
+            }
+            if !jt_found_post {
+                return .Err("POST_PROLOGUE unrecognized BR at +0x${sc_hex_u64(off)}")
+            }
+            continue
+        }
+        match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+            CcBranchDecode.Target(tgt) => {
+                if sw_reg[tgt] == 1 || (tgt >= s_ii && tgt < p_end) {
+                    return .Err("POST_PROLOGUE cond branch at +0x${sc_hex_u64(off)} targets PRE/prologue +0x${sc_hex_u64(tgt * 4)}")
+                }
+                if sw_reg[tgt] == 0 {
+                    sw_reg[tgt] = 2
+                    q.push(tgt)
+                }
+            }
+            CcBranchDecode.OutOfBounds(_) => return .Err("POST_PROLOGUE OOB branch at +0x${sc_hex_u64(off)}")
+            CcBranchDecode.NotBranch => {}
+        }
+        let nxt = ii + 1
+        if nxt >= n_insns {
+            return .Err("POST_PROLOGUE fell off end of function at +0x${sc_hex_u64(off)}")
+        }
+        if cc_in_ranges(nxt * 4, jt_ranges) {
+            return .Err("POST_PROLOGUE fell into jump-table data at +0x${sc_hex_u64(nxt * 4)}")
+        }
+        if sw_reg[nxt] == 1 || (nxt >= s_ii && nxt < p_end) {
+            return .Err("POST_PROLOGUE at +0x${sc_hex_u64(off)} falls through to PRE/prologue +0x${sc_hex_u64(nxt * 4)}")
+        }
+        if sw_reg[nxt] == 0 {
+            sw_reg[nxt] = 2
+            q.push(nxt)
+        }
+    }
+
+    // Verify EVERY POST_PROLOGUE exit (`RET`, shared epilogue, or tail-call `B`) is immediately preceded by
+    // the exact `emit_epilogue_restore(alloc)` sequence (restoring all CSRs/FP/LR + SP), with no mid-epilogue branch!
+    let exp_epi = codebuf_new()
+    emit_epilogue_restore(mut exp_epi, alloc)
+    let exp_epi_bytes = std.bytes.Bytes.into_vec(move exp_epi.bytes)
+    let epi_insns = exp_epi_bytes.len() / 4
+    if epi_insns == 0 {
+        return .Err("shrink_wrap: expected non-empty epilogue restore")
+    }
+    for ei in 0..post_exits.len() {
+        let exit_ii = post_exits[ei]
+        if exit_ii < p_end + epi_insns {
+            return .Err("POST_PROLOGUE exit +0x${sc_hex_u64(exit_ii * 4)} too close to prologue end +0x${sc_hex_u64(p_end * 4)}")
+        }
+        let epi_start = exit_ii - epi_insns
+        for k in (epi_start + 1)..=exit_ii {
+            if is_branch_target[k] {
+                return .Err("POST_PROLOGUE exit +0x${sc_hex_u64(exit_ii * 4)}: branch targets mid-epilogue +0x${sc_hex_u64(k * 4)}")
+            }
+        }
+        let e_track = cc_track_new()
+        for ek in 0..epi_insns {
+            let koff = (epi_start + ek) * 4
+            if cc_in_ranges(koff, jt_ranges) {
+                return .Err("POST_PROLOGUE epilogue overlaps jump-table data at +0x${sc_hex_u64(koff)}")
+            }
+            let kinsn = cc_read_u32_le(code, koff)
+            let want_w = cc_read_u32_le(exp_epi_bytes.view_of(), ek * 4)
+            if kinsn != want_w {
+                return .Err("POST_PROLOGUE exit +0x${sc_hex_u64(exit_ii * 4)} epilogue word #${ek} mismatch (got 0x${sc_hex_u64(kinsn.to_u64())} != want 0x${sc_hex_u64(want_w.to_u64())})")
+            }
+            if !cc_track_step_addr(mut e_track, kinsn) {
+                let _ = cc_record_save_or_restore(mut e_track, kinsn, true, 0, mut p_gb, mut p_go, 0, mut p_qb, mut p_qo)
+            }
+        }
+        let sp_balanced = if e_track.fp_valid {
+            p_track.fp_valid && (e_track.fp_sp_delta - e_track.sp_delta) == p_track.fp_sp_delta
+        } else {
+            (p_track.sp_delta + e_track.sp_delta) == 0
+        }
+        if !sp_balanced {
+            return .Err("POST_PROLOGUE exit +0x${sc_hex_u64(exit_ii * 4)} SP/FP mismatch (pro sp=${p_track.sp_delta} fp=${p_track.fp_sp_delta} vs epi sp=${e_track.sp_delta} fp=${e_track.fp_sp_delta})")
         }
     }
     .Ok(())
@@ -18486,19 +20860,8 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     let req_q_mask: u32 = (written_fpr & CONTRACT_PRESERVED_FPR_MASK)
         | (if has_ret_std_call { CONTRACT_PRESERVED_FPR_MASK } else { 0 })
 
-    // 3. Verify prologue saves cover EVERY required GPR in X9..X15 and EVERY required Q in Q16..Q27!
-    let miss_g = req_gpr_mask & (~p_gpr_mask)
-    if miss_g != 0 {
-        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing save for GPR mask 0x${miss_g} (req=0x${req_gpr_mask}, saved=0x${p_gpr_mask})")
-    }
-    let miss_q = req_q_mask & (~p_q_mask)
-    if miss_q != 0 {
-        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing 128-bit Q save for mask 0x${miss_q} (req=0x${req_q_mask}, saved=0x${p_q_mask})")
-    }
-
-    // Also include all jump-table targets as internal branch targets.
-    // `data_ranges` contains strictly jump-table byte ranges `(tbl_off, tbl_off + len * 4)`
-    // (alignment NOP padding is emitted before `tbl_off`, and oxozone emits no inline literal pools).
+    // Validate all jump-table data ranges and precompute `is_branch_target` BEFORE step 2b and step 4
+    // so step 2b never indexes an unvalidated jump-table target or overruns a branch target during prologue re-parse!
     for dri in 0..data_ranges.len() {
         let (rs, re) = data_ranges[dri]
         if (rs & 3) != 0 || (re & 3) != 0 || rs > re || re > code.len() {
@@ -18518,14 +20881,327 @@ pub fn verify_cc_contract_machine_code_with_ranges(
             pos += 4
         }
     }
-
-    // M1: Precompute all internal branch & jump-table target PCs BEFORE backward epilogue scans
-    // so the backward scan never crosses a branch target into an unrelated fallthrough predecessor.
     let is_branch_target: Vec<bool> = Vec.filled(n_insns, false)
     for bi in 0..internal_branches.len() {
         let (_src_ii, tgt_ii) = internal_branches[bi]
         is_branch_target[tgt_ii] = true
     }
+
+    // 2b. Support shrink-wrapped contracted functions: if offset 0 has no frame/save prologue
+    //     (`p_track.sp_delta == 0 && p_gpr_mask == 0 && p_q_mask == 0`, even if `ii=0` was a fast-path
+    //     `MOVZ/MOVN X16/X17` constant!), locate the unique slow-path prologue entry `sw_s_ii` whose
+    //     PRE_PROLOGUE touches zero preserved regs and zero stack/FP/calls, and re-parse the prologue at `sw_s_ii`!
+    let exit_is_fast_sw: Vec<bool> = Vec.filled(exit_sites.len(), false)
+    if p_track.sp_delta == 0 && p_gpr_mask == 0 && p_q_mask == 0 {
+        let has_any_sp_mod = false
+        for ii in 0..n_insns {
+            let off = ii * 4
+            if !cc_in_ranges(off, data_ranges) && a64_modifies_sp(cc_read_u32_le(code, off)) {
+                has_any_sp_mod = true
+                break
+            }
+        }
+        if has_any_sp_mod || req_gpr_mask != 0 || req_q_mask != 0 {
+            let pre_vis: Vec<u8> = Vec.filled(n_insns, 0)
+            let pre_q: Vec<u64> = []
+            pre_vis[0] = 1
+            pre_q.push(0)
+            let sw_s_ii: u64 = n_insns
+            let sw_ambig = false
+            let sw_pre_clean = true
+            let sw_forb_g = sw_forbidden_gpr_mask(f.cc_contract)
+            let sw_forb_f = sw_forbidden_fpr_mask(f.cc_contract)
+            let pqi: u64 = 0
+            while pqi < pre_q.len() && sw_pre_clean && !sw_ambig {
+                let ii = pre_q[pqi]
+                pqi += 1
+                let off = ii * 4
+                if cc_in_ranges(off, data_ranges) { sw_pre_clean = false; break }
+                let w = cc_read_u32_le(code, off)
+                // Detect prologue start at `ii > 0`: either direct SP-modifying `SUB SP` / `STP FP, LR, [SP, #-16]!`,
+                // or a large-frame `MOVZ/MOVN/MOVK X16/X17` sequence immediately followed by `SUB SP, SP, X16/X17`.
+                let is_pro_start = if ii > 0 && a64_modifies_sp(w) {
+                    true
+                } else if ii > 0 && (w & 0x9F80_0000) == 0x9280_0000 {
+                    let rd0 = (w & 31).to_u8()
+                    if rd0 == SCRATCH0 || rd0 == SCRATCH1 {
+                        let k_look = ii + 1
+                        let found_sub_sp = false
+                        while k_look < n_insns && k_look <= ii + 4 && !cc_in_ranges(k_look * 4, data_ranges) {
+                            let wk = cc_read_u32_le(code, k_look * 4)
+                            if (wk & 0x9F80_0000) == 0x9280_0000 && (wk & 31).to_u8() == rd0 {
+                                k_look += 1
+                                continue
+                            }
+                            if a64_modifies_sp(wk) {
+                                found_sub_sp = true
+                            }
+                            break
+                        }
+                        found_sub_sp
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if is_pro_start {
+                    if sw_s_ii == n_insns {
+                        sw_s_ii = ii
+                    } else if sw_s_ii != ii {
+                        sw_ambig = true
+                    }
+                    pre_vis[ii] = 2
+                    continue
+                }
+                let (gm, fm, kind) = cc_decode_insn(w)
+                if kind == 2 || kind == 3 || kind == CC_KIND_UNKNOWN || a64_modifies_sp(w) || a64_reads_sp_or_fp(w)
+                    || (gm & sw_forb_g) != 0 || (fm & sw_forb_f) != 0 {
+                    sw_pre_clean = false
+                    break
+                }
+                if kind == 1 || kind == 5 { continue }
+                let is_ext = reloc_by_off.contains(off.to_u32())
+                if kind == 4 {
+                    if is_ext { sw_pre_clean = false; break }
+                    match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+                        CcBranchDecode.Target(tgt) => {
+                            if pre_vis[tgt] == 0 { pre_vis[tgt] = 1; pre_q.push(tgt) }
+                        }
+                        _ => { sw_pre_clean = false }
+                    }
+                    continue
+                }
+                if kind == 6 {
+                    let jt_ok2 = false
+                    if ii >= 3 && !data_ranges.is_empty() {
+                        let adr_off = (ii - 3) * 4
+                        let w0 = cc_read_u32_le(code, adr_off)
+                        let immlo = (w0 >> 29) & 3
+                        let immhi = (w0 >> 5) & 0x7FFFF
+                        let tbl_tgt = adr_off.to_i64() + cc_sext((immhi << 2) | immlo, 21)
+                        for dri in 0..data_ranges.len() {
+                            let (rs, re) = data_ranges[dri]
+                            if tbl_tgt >= 0 && tbl_tgt.to_u64() == rs {
+                                jt_ok2 = true
+                                let pos = rs
+                                while pos + 4 <= re {
+                                    let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+                                    let tgt_off = rs.to_i64() + delta
+                                    if tgt_off < 0 || (tgt_off & 3) != 0 || tgt_off >= code.len().to_i64() {
+                                        sw_pre_clean = false
+                                        break
+                                    }
+                                    let tgt = tgt_off.to_u64() / 4
+                                    if pre_vis[tgt] == 0 { pre_vis[tgt] = 1; pre_q.push(tgt) }
+                                    pos += 4
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if !jt_ok2 { sw_pre_clean = false }
+                    continue
+                }
+                match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+                    CcBranchDecode.Target(tgt) => {
+                        if pre_vis[tgt] == 0 { pre_vis[tgt] = 1; pre_q.push(tgt) }
+                    }
+                    CcBranchDecode.OutOfBounds(_) => { sw_pre_clean = false }
+                    CcBranchDecode.NotBranch => {}
+                }
+                if ii + 1 >= n_insns {
+                    sw_pre_clean = false
+                } else if pre_vis[ii + 1] == 0 {
+                    pre_vis[ii + 1] = 1
+                    pre_q.push(ii + 1)
+                }
+            }
+            if sw_pre_clean && !sw_ambig && sw_s_ii < n_insns {
+                p_track = cc_track_new()
+                p_end = sw_s_ii
+                while p_end < n_insns {
+                    if p_end > sw_s_ii && is_branch_target[p_end] { break }
+                    let off = p_end * 4
+                    if cc_in_ranges(off, data_ranges) { break }
+                    let insn = cc_read_u32_le(code, off)
+                    // Never absorb epilogue `MOV SP, FP` (`ADD SP, FP, #0` = 0x9100_03BF) or SP-restoring `ADD SP`!
+                    if insn == 0x9100_03BF { break }
+                    let next_tr = CcFrameTrack {
+                        sp_delta: p_track.sp_delta,
+                        fp_valid: p_track.fp_valid,
+                        fp_sp_delta: p_track.fp_sp_delta,
+                        x16_base: p_track.x16_base,
+                        x16_off: p_track.x16_off,
+                        x16_const_ok: p_track.x16_const_ok,
+                        x16_const: p_track.x16_const,
+                        x17_const_ok: p_track.x17_const_ok,
+                        x17_const: p_track.x17_const,
+                    }
+                    if cc_track_step_addr(mut next_tr, insn) {
+                        if next_tr.sp_delta > p_track.sp_delta { break }
+                        p_track = next_tr
+                        p_end += 1
+                        continue
+                    }
+                    let (ok, ngm, nqm) = cc_record_save_or_restore(
+                        mut p_track, insn, false,
+                        p_gpr_mask, mut p_gpr_base, mut p_gpr_off,
+                        p_q_mask, mut p_q_base, mut p_q_off,
+                    )
+                    if ok {
+                        p_gpr_mask = ngm
+                        p_q_mask = nqm
+                        p_end += 1
+                        continue
+                    }
+                    break
+                }
+                if p_end <= sw_s_ii || p_end >= n_insns {
+                    return .Err("contract cc=${f.cc_contract} @${f.name}: invalid shrink-wrap prologue range [+0x${sw_s_ii * 4}, +0x${p_end * 4})")
+                }
+                for k in (sw_s_ii + 1)..p_end {
+                    if pre_vis[k] != 0 || is_branch_target[k] {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: branch/PRE enters shrink-wrap prologue interior at +0x${k * 4}")
+                    }
+                }
+                if pre_vis[p_end] == 1 {
+                    return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE entry +0x${p_end * 4} overlaps PRE_PROLOGUE")
+                }
+                // Walk POST_PROLOGUE forward from `p_end` and reject ANY branch or fallthrough back into
+                // `PRE_PROLOGUE` (`pre_vis == 1`) or `[sw_s_ii, p_end)` so slow-path code can never reach
+                // an exempted fast-path `RET` or re-execute the prologue!
+                let post_vis: Vec<bool> = Vec.filled(n_insns, false)
+                let post_q: Vec<u64> = []
+                post_vis[p_end] = true
+                post_q.push(p_end)
+                let poqi: u64 = 0
+                while poqi < post_q.len() {
+                    let ii = post_q[poqi]
+                    poqi += 1
+                    let off = ii * 4
+                    if cc_in_ranges(off, data_ranges) {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE entered data range at +0x${off}")
+                    }
+                    let w = cc_read_u32_le(code, off)
+                    let (_gm, _fm, kind) = cc_decode_insn(w)
+                    if kind == CC_KIND_UNKNOWN {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE unknown insn at +0x${off}")
+                    }
+                    if kind == 1 || kind == 5 { continue }
+                    if kind == 2 {
+                        let next_is_brk = if ii + 1 < n_insns && !cc_in_ranges((ii + 1) * 4, data_ranges) {
+                            let (_, _, nk) = cc_decode_insn(cc_read_u32_le(code, (ii + 1) * 4))
+                            nk == 5
+                        } else {
+                            false
+                        }
+                        let callee_sym = reloc_by_off.lookup(off.to_u32()) ?? ""
+                        if next_is_brk || (sig_noreturn.lookup(callee_sym) ?? false) {
+                            continue
+                        }
+                    }
+                    let is_ext = reloc_by_off.contains(off.to_u32())
+                    if kind == 4 {
+                        if is_ext { continue }
+                        let delta_words = cc_sext(w & 0x03FF_FFFF, 26)
+                        let tgt_i64 = ii.to_i64() + delta_words
+                        if tgt_i64 < 0 || tgt_i64 >= n_insns.to_i64() {
+                            continue // OOB tail-call B already validated in step 2 & step 4
+                        }
+                        let tgt = tgt_i64.to_u64()
+                        if pre_vis[tgt] == 1 || (tgt >= sw_s_ii && tgt < p_end) {
+                            return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE at +0x${off} branches back to PRE/prologue +0x${tgt * 4}")
+                        }
+                        if !post_vis[tgt] {
+                            post_vis[tgt] = true
+                            post_q.push(tgt)
+                        }
+                        continue
+                    }
+                    if kind == 6 {
+                        let jt_post_ok = false
+                        if ii >= 3 && !data_ranges.is_empty() {
+                            let adr_off = (ii - 3) * 4
+                            let w0 = cc_read_u32_le(code, adr_off)
+                            let immlo = (w0 >> 29) & 3
+                            let immhi = (w0 >> 5) & 0x7FFFF
+                            let tbl_tgt = adr_off.to_i64() + cc_sext((immhi << 2) | immlo, 21)
+                            for dri in 0..data_ranges.len() {
+                                let (rs, re) = data_ranges[dri]
+                                if tbl_tgt >= 0 && tbl_tgt.to_u64() == rs {
+                                    jt_post_ok = true
+                                    let pos = rs
+                                    while pos + 4 <= re {
+                                        let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+                                        let tgt = (rs.to_i64() + delta).to_u64() / 4
+                                        if pre_vis[tgt] == 1 || (tgt >= sw_s_ii && tgt < p_end) {
+                                            return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE jump table targets PRE/prologue +0x${tgt * 4}")
+                                        }
+                                        if !post_vis[tgt] {
+                                            post_vis[tgt] = true
+                                            post_q.push(tgt)
+                                        }
+                                        pos += 4
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        if !jt_post_ok {
+                            return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE unrecognized BR at +0x${off}")
+                        }
+                        continue
+                    }
+                    match cc_decode_internal_branch_target(w, ii, n_insns, false) {
+                        CcBranchDecode.Target(tgt) => {
+                            if pre_vis[tgt] == 1 || (tgt >= sw_s_ii && tgt < p_end) {
+                                return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE cond branch at +0x${off} targets PRE/prologue +0x${tgt * 4}")
+                            }
+                            if !post_vis[tgt] {
+                                post_vis[tgt] = true
+                                post_q.push(tgt)
+                            }
+                        }
+                        CcBranchDecode.OutOfBounds(_) => {
+                            return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE OOB branch at +0x${off}")
+                        }
+                        CcBranchDecode.NotBranch => {}
+                    }
+                    let nxt = ii + 1
+                    if nxt >= n_insns {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE fell off end of function at +0x${off}")
+                    }
+                    if cc_in_ranges(nxt * 4, data_ranges) {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE fell into data range at +0x${nxt * 4}")
+                    }
+                    if pre_vis[nxt] == 1 || (nxt >= sw_s_ii && nxt < p_end) {
+                        return .Err("contract cc=${f.cc_contract} @${f.name}: shrink-wrap POST_PROLOGUE at +0x${off} falls through to PRE/prologue +0x${nxt * 4}")
+                    }
+                    if !post_vis[nxt] {
+                        post_vis[nxt] = true
+                        post_q.push(nxt)
+                    }
+                }
+                for ei in 0..exit_sites.len() {
+                    if pre_vis[exit_sites[ei]] == 1 {
+                        exit_is_fast_sw[ei] = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Verify prologue saves cover EVERY required GPR in X9..X15 and EVERY required Q in Q16..Q27!
+    let miss_g = req_gpr_mask & (~p_gpr_mask)
+    if miss_g != 0 {
+        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing save for GPR mask 0x${miss_g} (req=0x${req_gpr_mask}, saved=0x${p_gpr_mask})")
+    }
+    let miss_q = req_q_mask & (~p_q_mask)
+    if miss_q != 0 {
+        return .Err("contract cc=${f.cc_contract} @${f.name}: prologue missing 128-bit Q save for mask 0x${miss_q} (req=0x${req_q_mask}, saved=0x${p_q_mask})")
+    }
+
     for ti in 0..tlv_interior_insns.len() {
         let tii = tlv_interior_insns[ti]
         if is_branch_target[tii] {
@@ -18544,6 +21220,10 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     let dummy_qo: Vec<i64> = Vec.filled(12, 0)
     for ei in 0..exit_sites.len() {
         let exit_ii = exit_sites[ei]
+        if exit_is_fast_sw[ei] {
+            // Fast-path shrink-wrapped RET in verified clean PRE_PROLOGUE (SP_delta == 0, 0 CSR/contract writes)
+            continue
+        }
         // Scan backwards to find the start of the contiguous epilogue sequence, stopping as soon as
         // `epi_start` is an internal branch target (includes `epi_start`, never steps past it).
         let epi_start = exit_ii
