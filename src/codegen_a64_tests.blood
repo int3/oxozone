@@ -9846,6 +9846,7 @@ test "wave_j3_1_remat_cost3_cannot_evict_loop_var" {
         ty: Ty.I64
         crosses_call: false
         crosses_std_call: false
+        hot_std_call_cnt: 0
         crosses_contract_call: false
         crosses_tls: false
         remat_fallback: true
@@ -15495,6 +15496,743 @@ define <16 x i8> @fc_neg_v16i8_bad_ck(<16 x i8> %x) {
     }
     assert has_sub4 && has_cmhs4
 }
+
+test "rung9_hot_spine_call_crossing_vs_cold_split_filecheck" {
+    provide { std.sys.Host } {
+        let ll = """
+target triple = "arm64-apple-macosx15.0"
+
+declare i64 @ext_hot1(i64, i64)
+declare i64 @ext_hot2(i64, i64)
+declare i64 @ext_cold_slow(i64) cold
+
+; 1. eval_proj_col-shaped: 5 params crossing 2 sequential hot-spine calls (entry + hot ok continuation)
+;    -> ALL 5 params must allocate to callee-saved X19..X28 with ZERO per-call caller-save spills!
+define i64 @hot_two_spine_calls(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) noinline {
+entry:
+  %r1 = call i64 @ext_hot1(i64 %a, i64 %b)
+  %err = icmp ne i64 %r1, 0
+  br i1 %err, label %early_err, label %ok_cont
+early_err:
+  ret i64 %r1
+ok_cont:
+  %r2 = call i64 @ext_hot2(i64 %c, i64 %d)
+  %c2 = icmp eq i64 %r2, 0
+  br i1 %c2, label %zero_path, label %done_path
+zero_path:
+  %z0 = add i64 %a, %e
+  ret i64 %z0
+done_path:
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %c, %d
+  %s2 = add i64 %e, %r2
+  %s3 = add i64 %s0, %s1
+  %res = add i64 %s3, %s2
+  ret i64 %res
+}
+
+; 2. Genuinely cold call on slow path -> params MUST stay caller-saved (0 callee-saved prologue saves)
+;    and use cold-call caller-save splitting at the cold call site!
+define i64 @cold_call_fast_path(i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  %cond = icmp eq i64 %a, 0
+  br i1 %cond, label %slow, label %fast
+slow:
+  %r = call i64 @ext_cold_slow(i64 %b) cold
+  %sc = add i64 %r, %a
+  %sc2 = add i64 %sc, %b
+  %sc3 = add i64 %sc2, %c
+  ret i64 %sc3
+fast:
+  %f0 = add i64 %a, %b
+  %f1 = add i64 %f0, %c
+  ret i64 %f1
+}
+
+; 3. Switch with mutually exclusive sibling call arms + leaf case 0 -> off-spine sibling calls MUST NOT
+;    force callee-saved prologue saves onto the leaf case!
+define i64 @switch_sibling_calls(i64 %tag, i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  switch i64 %tag, label %c0 [
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+c0:
+  %l0 = add i64 %a, %b
+  %l1 = add i64 %l0, %c
+  ret i64 %l1
+c1:
+  %r1 = call i64 @ext_hot1(i64 %a, i64 %b)
+  %o1 = add i64 %r1, %a
+  %o1b = add i64 %o1, %b
+  %o1c = add i64 %o1b, %c
+  ret i64 %o1c
+c2:
+  %r2 = call i64 @ext_hot2(i64 %b, i64 %c)
+  %o2 = add i64 %r2, %a
+  %o2b = add i64 %o2, %b
+  %o2c = add i64 %o2b, %c
+  ret i64 %o2c
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms: Set<str> = Set.new()
+        let copts = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+
+        // 1. hot_two_spine_calls: all 5 params in callee-saved X19..X28, 0 call-save spills!
+        let f0 = m.funcs[0]
+        assert f0.name == "hot_two_spine_calls"
+        let a0 = allocate_func_with_opts(m, f0, local_syms, empty_syms, copts)
+        assert verify_alloc(m, f0, a0) is .Ok(_)
+        assert a0.used_callee_gprs.len() >= 5
+        for idx in 0..f0.ops.len() {
+            if f0.ops[idx] == Op.Param {
+                assert a0.locs[idx].kind == LOC_REG
+                assert a0.locs[idx].reg >= 19 && a0.locs[idx].reg <= 28
+            }
+        }
+        for ci in 0..a0.call_save_gpr_mask.len() {
+            assert a0.call_save_gpr_mask[ci] == 0
+        }
+
+        // 2. cold_call_fast_path: 0 callee-saved GPRs opened, cold call uses call-save split!
+        let f1 = m.funcs[1]
+        assert f1.name == "cold_call_fast_path"
+        let a1 = allocate_func_with_opts(m, f1, local_syms, empty_syms, copts)
+        assert verify_alloc(m, f1, a1) is .Ok(_)
+        assert a1.used_callee_gprs.is_empty()
+        let has_cold_split = false
+        for ci in 0..a1.call_save_gpr_mask.len() {
+            if a1.call_save_gpr_mask[ci] != 0 { has_cold_split = true }
+        }
+        assert has_cold_split
+
+        // 3. switch_sibling_calls: mutually exclusive sibling arms stay off-spine -> 0 callee-saved GPRs!
+        let f2 = m.funcs[2]
+        assert f2.name == "switch_sibling_calls"
+        let a2 = allocate_func_with_opts(m, f2, local_syms, empty_syms, copts)
+        assert verify_alloc(m, f2, a2) is .Ok(_)
+        assert a2.used_callee_gprs.is_empty()
+
+        // 4. Native clang-differential execution of all 3 functions!
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t hot_two_spine_calls(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t cold_call_fast_path(int64_t, int64_t, int64_t);
+extern int64_t switch_sibling_calls(int64_t, int64_t, int64_t, int64_t);
+int64_t ext_hot1(int64_t x, int64_t y) { return (x == 99) ? 777 : 0; }
+int64_t ext_hot2(int64_t x, int64_t y) { return x * 3 + y * 5 + 11; }
+int64_t ext_cold_slow(int64_t x) { return x * 13 + 7; }
+int main(void) {
+    printf("h0=%lld h1=%lld c0=%lld c1=%lld s0=%lld s1=%lld s2=%lld\\n",
+        (long long)hot_two_spine_calls(1, 2, 3, 4, 5),
+        (long long)hot_two_spine_calls(99, 2, 3, 4, 5),
+        (long long)cold_call_fast_path(0, 10, 20),
+        (long long)cold_call_fast_path(5, 10, 20),
+        (long long)switch_sibling_calls(0, 3, 4, 5),
+        (long long)switch_sibling_calls(1, 3, 4, 5),
+        (long long)switch_sibling_calls(2, 3, 4, 5));
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-hot-call", ll, c_driver, 3, copts)?
+    }
+}
+
+test "rung9_phi_spill_slot_coalescing_filecheck" {
+    provide { std.sys.Host } {
+        // High-pressure loop where multiple Phis spill under stress_regs=6:
+        // Each spilled loop Phi and its non-overlapping backedge incoming value must share
+        // the EXACT same [sp, #off] spill slot with ZERO spill-to-spill backedge copies!
+        let ll = """
+target triple = "arm64-apple-macosx15.0"
+
+declare i64 @opaque_step(i64)
+
+define i64 @spilled_loop_phis(i64 %n, i64 %s0, i64 %s1, i64 %s2, i64 %s3, i64 %s4, i64 %s5, i64 %s6) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %latch ]
+  %p0 = phi i64 [ %s0, %entry ], [ %n0, %latch ]
+  %p1 = phi i64 [ %s1, %entry ], [ %n1, %latch ]
+  %p2 = phi i64 [ %s2, %entry ], [ %n2, %latch ]
+  %p3 = phi i64 [ %s3, %entry ], [ %n3, %latch ]
+  %p4 = phi i64 [ %s4, %entry ], [ %n4, %latch ]
+  %p5 = phi i64 [ %s5, %entry ], [ %n5, %latch ]
+  %p6 = phi i64 [ %s6, %entry ], [ %n6, %latch ]
+  %k = call i64 @opaque_step(i64 %i)
+  %n0 = add i64 %p0, %k
+  %n1 = xor i64 %p1, %k
+  %n2 = add i64 %p2, 3
+  %n3 = add i64 %p3, 5
+  %n4 = add i64 %p4, 7
+  %n5 = add i64 %p5, 11
+  %n6 = add i64 %p6, 13
+  %i_next = add i64 %i, 1
+  br label %latch
+latch:
+  %done = icmp uge i64 %i_next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  %a0 = add i64 %n0, %n1
+  %a1 = add i64 %n2, %n3
+  %a2 = add i64 %n4, %n5
+  %a3 = add i64 %a0, %a1
+  %a4 = add i64 %a2, %n6
+  %res = add i64 %a3, %a4
+  ret i64 %res
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms: Set<str> = Set.new()
+        let f = m.funcs[0]
+        assert f.name == "spilled_loop_phis"
+
+        // Verify soundness across stress_regs = 4, 5, 6, 8, 0
+        let stress_list: [u8; 5] = [4, 5, 6, 8, 0]
+        for si in 0u64..5 {
+            let co = CompileOpts { verify_alloc: true, stress_regs: stress_list[si], ml_branch: true, verify_each: true }
+            let al = allocate_func_with_opts(m, f, local_syms, empty_syms, co)
+            assert verify_alloc(m, f, al) is .Ok(_)
+            assert compile_func_checked(m, f, local_syms, empty_syms, co) is .Ok(_)
+        }
+
+        // Under stress_regs=6: verify spilled loop Phis coalesce with their backedge incoming values
+        // AND zero `LDR X16, [SP, #a]; STR X16, [SP, #b]` spill-to-spill copy pairs are emitted!
+        let co6 = CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true }
+        let alloc6 = allocate_func_with_opts(m, f, local_syms, empty_syms, co6)
+        let coalesced_spilled_phis: u64 = 0
+        let uncoalesced_spilled_phis: u64 = 0
+        for idx in 0..f.ops.len() {
+            if f.ops[idx] != Op.Phi { continue }
+            let ploc = alloc6.locs[idx]
+            if ploc.kind != LOC_SPILL { continue }
+            let pc = f.arg0[idx].to_u64()
+            let ax = f.aux[idx].to_u64()
+            for k in 0..pc {
+                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                let vloc = alloc6.locs[pv]
+                if vloc.kind == LOC_SPILL {
+                    if vloc.sp_off == ploc.sp_off {
+                        coalesced_spilled_phis += 1
+                    } else {
+                        uncoalesced_spilled_phis += 1
+                    }
+                }
+            }
+        }
+        assert coalesced_spilled_phis >= 3
+        assert uncoalesced_spilled_phis == 0
+
+        let .Ok((code6, _)) = compile_func_checked(m, f, local_syms, empty_syms, co6) else { assert false; return }
+        let s2s_pairs: u64 = 0
+        let n_insns = code6.len() / 4
+        if n_insns >= 2 {
+            for ii in 0..(n_insns - 1) {
+                let w0 = cc_read_u32_le(code6.view_of(), ii * 4)
+                let w1 = cc_read_u32_le(code6.view_of(), (ii + 1) * 4)
+                // LDR X16, [SP, #imm12*8]: 0xF940_03F0 masked with 0xFFC0_03FF
+                // STR X16, [SP, #imm12*8]: 0xF900_03F0 masked with 0xFFC0_03FF
+                if (w0 & 0xFFC0_03FF) == 0xF940_03F0 && (w1 & 0xFFC0_03FF) == 0xF900_03F0 {
+                    s2s_pairs += 1
+                }
+            }
+        }
+        assert s2s_pairs == 0
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t spilled_loop_phis(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int64_t opaque_step(int64_t i) { return i * 17 + 3; }
+int main(void) {
+    printf("r=%lld\\n", (long long)spilled_loop_phis(12, 10, 20, 30, 40, 50, 60, 70));
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-phispill-s6", ll, c_driver, 3, co6)?
+    }
+}
+
+test "rung9_spilled_phi_swap_cycle_stress4_exec" {
+    provide { std.sys.Host } {
+        // Simultaneous Phi swap 2-cycle (a, b = b, a) and 3-cycle (c, d, e = d, e, c) all spilled
+        // under stress_regs=4: overlapping Phis MUST get DISTINCT spill slots and execute with 0 clobbering!
+        let ll = """
+target triple = "arm64-apple-macosx15.0"
+
+declare i64 @opaque_mix(i64, i64)
+
+define i64 @phi_swap_cycles(i64 %n, i64 %a0, i64 %b0, i64 %c0, i64 %d0, i64 %e0) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %a = phi i64 [ %a0, %entry ], [ %b, %loop ]
+  %b = phi i64 [ %b0, %entry ], [ %a, %loop ]
+  %c = phi i64 [ %c0, %entry ], [ %d, %loop ]
+  %d = phi i64 [ %d0, %entry ], [ %e, %loop ]
+  %e = phi i64 [ %e0, %entry ], [ %c, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %loop ]
+  %m = call i64 @opaque_mix(i64 %a, i64 %c)
+  %t0 = mul i64 %b, 3
+  %t1 = xor i64 %d, %e
+  %t2 = add i64 %m, %t0
+  %t3 = add i64 %t2, %t1
+  %acc1 = add i64 %acc, %t3
+  %i1 = add i64 %i, 1
+  %cont = icmp ult i64 %i1, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %f0 = add i64 %acc1, %a
+  %f1 = mul i64 %b, 7
+  %f2 = add i64 %f0, %f1
+  %f3 = xor i64 %c, %d
+  %f4 = add i64 %f2, %f3
+  %res = add i64 %f4, %e
+  ret i64 %res
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms: Set<str> = Set.new()
+        let f = m.funcs[0]
+        assert f.name == "phi_swap_cycles"
+
+        let co4 = CompileOpts { verify_alloc: true, stress_regs: 4, ml_branch: true, verify_each: true }
+        let alloc4 = allocate_func_with_opts(m, f, local_syms, empty_syms, co4)
+        assert verify_alloc(m, f, alloc4) is .Ok(_)
+        // Every pair of spilled Phis in the loop header must have DISTINCT spill offsets!
+        let phi_offs: Vec<i64> = []
+        for idx in 0..f.ops.len() {
+            if f.ops[idx] == Op.Phi && alloc4.locs[idx].kind == LOC_SPILL {
+                let off = alloc4.locs[idx].sp_off
+                for j in 0..phi_offs.len() {
+                    assert phi_offs[j] != off
+                }
+                phi_offs.push(off)
+            }
+        }
+        assert phi_offs.len() >= 3
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t phi_swap_cycles(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int64_t opaque_mix(int64_t x, int64_t y) { return (x * 11) ^ (y * 29 + 7); }
+int main(void) {
+    for (int n = 1; n <= 7; n++) {
+        printf("n%d=%lld\\n", n, (long long)phi_swap_cycles(n, 101, 202, 303, 404, 505));
+    }
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-swap-s4", ll, c_driver, 3, co4)?
+        assert_diff_exec_opts("oxo-r9-swap-s6", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true })?
+        assert_diff_exec_opts("oxo-r9-swap-def", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true })?
+    }
+}
+
+test "rung9_returns_twice_no_spill_slot_reuse_exec" {
+    provide { std.sys.Host } {
+        // Opus H1 regression: in a `returns_twice` (`setjmp`) function, `%x` has a lifetime hole
+        // across `loop` (live in `entry` and `back`). Coalescing `%y` into `%x`'s spill slot would
+        // clobber `%x` when `may_longjmp` invokes `longjmp` on iteration 2!
+        // ALL spill-slot reuse & coalescing MUST be disabled when `has_returns_twice` is true.
+        let ll = """
+target triple = "arm64-apple-macosx15.0"
+
+declare i32 @setjmp(ptr) returns_twice
+declare void @may_longjmp(ptr, i64)
+
+define i64 @setjmp_hole_test(ptr %jb, i64 %k0, i64 %k1, i64 %k2, i64 %k3, i64 %k4, i64 %k5, i64 %x) noinline {
+entry:
+  %r = call i32 @setjmp(ptr %jb) returns_twice
+  %z = icmp eq i32 %r, 0
+  br i1 %z, label %loop, label %back
+loop:
+  %y = phi i64 [ %x, %entry ], [ %y1, %loop ]
+  %p0 = phi i64 [ %k0, %entry ], [ %n0, %loop ]
+  %p1 = phi i64 [ %k1, %entry ], [ %n1, %loop ]
+  call void @may_longjmp(ptr %jb, i64 %y)
+  %t0 = xor i64 %y, %k2
+  %t0b = add i64 %t0, %k2
+  %t1 = add i64 %t0b, %k3
+  %t1b = xor i64 %t1, %k3
+  %t2 = xor i64 %t1b, %k4
+  %t3 = add i64 %t2, %k5
+  %y1 = add i64 %y, 1
+  %n0 = add i64 %p0, %t3
+  %n1 = xor i64 %p1, %n0
+  %c = icmp ult i64 %y1, 100
+  br i1 %c, label %loop, label %done
+done:
+  %d0 = add i64 %y1, %n0
+  %d1 = add i64 %d0, %n1
+  ret i64 %d1
+back:
+  %b0 = add i64 %x, %k0
+  %b1 = add i64 %b0, %k1
+  %b2 = add i64 %b1, %k2
+  %b3 = add i64 %b2, %k3
+  %b4 = add i64 %b3, %k4
+  %b5 = add i64 %b4, %k5
+  ret i64 %b5
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms: Set<str> = Set.new()
+        let f = m.funcs[0]
+        assert f.name == "setjmp_hole_test"
+
+        let co4 = CompileOpts { verify_alloc: true, stress_regs: 4, ml_branch: true, verify_each: true }
+        let alloc4 = allocate_func_with_opts(m, f, local_syms, empty_syms, co4)
+        assert verify_alloc(m, f, alloc4) is .Ok(_)
+        // Verify `%x` (Param 7) AND `%y` (first loop Phi) actually spill under stress_regs=4
+        // AND every spilled value in a `returns_twice` function has a strictly unique spill slot!
+        let x_spilled = false
+        let y_spilled = false
+        let spill_offs: Vec<i64> = []
+        for idx in 0..f.ops.len() {
+            if f.ops[idx] == Op.Param && f.arg0[idx] == 7 {
+                assert alloc4.locs[idx].kind == LOC_SPILL
+                x_spilled = true
+            }
+            if f.ops[idx] == Op.Phi && alloc4.locs[idx].kind == LOC_SPILL {
+                y_spilled = true
+            }
+            if alloc4.locs[idx].kind == LOC_SPILL {
+                let off = alloc4.locs[idx].sp_off
+                for j in 0..spill_offs.len() {
+                    assert spill_offs[j] != off
+                }
+                spill_offs.push(off)
+            }
+        }
+        assert x_spilled
+        assert y_spilled
+        assert spill_offs.len() >= 3
+
+        let c_driver = """
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t setjmp_hole_test(jmp_buf *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+static int g_calls = 0;
+static int g_jumped = 0;
+void may_longjmp(jmp_buf *jb, int64_t y) {
+    g_calls++;
+    if (g_calls == 2) {
+        g_jumped++;
+        longjmp(*jb, 1);
+    }
+    (void)y;
+}
+int main(void) {
+    jmp_buf jb;
+    g_calls = 0;
+    g_jumped = 0;
+    int64_t r1 = setjmp_hole_test(&jb, 11, 22, 33, 44, 55, 66, 50);
+    int j1 = g_jumped;
+    if (j1 != 1 || r1 != 281) {
+        fprintf(stderr, "FAIL: expected j1=1 r1=281, got j1=%d r1=%lld\\n", j1, (long long)r1);
+        return 1;
+    }
+    g_calls = 10;
+    int64_t r2 = setjmp_hole_test(&jb, 11, 22, 33, 44, 55, 66, 95);
+    printf("j1=%d r1=%lld r2=%lld\\n", j1, (long long)r1, (long long)r2);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-setjmp-s4", ll, c_driver, 3, co4)?
+        assert_diff_exec_opts("oxo-r9-setjmp-s6", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true })?
+        assert_diff_exec_opts("oxo-r9-setjmp-def", ll, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true })?
+    }
+}
+
+test "rung9_cast_elision_and_fp_vec_spill_coalescing_exec" {
+    provide { std.sys.Host } {
+        // Exercises all 4 identical-spill cast elision arms + narrowing/widening safety + FPR/V128 coalescing:
+        // 1. PtrToInt(ptr->i64) same-slot elision vs PtrToInt(ptr->i32) narrowing (MUST truncate upper 32 bits!).
+        // 2. IntToPtr(i64->ptr) same-slot elision vs IntToPtr(i32->ptr) with dirty upper 32 bits (MUST zero-extend!).
+        // 3. Bitcast GPR->GPR (i64->i64) & FPR->FPR (f64->f64, <4 x i32>-><2 x i64>) same-slot elision.
+        // 4. Spilled FPR and V128 loop Phis coalescing with backedge incoming values under stress_regs=4.
+        let ll_casts = """
+target triple = "arm64-apple-macosx15.0"
+
+declare i64 @opaque_i64(i64)
+declare double @opaque_f64(double)
+declare i64 @opaque_ptr_to_i64(ptr)
+
+define i64 @cast_elision_same_slot(i64 %k0, i64 %k1, i64 %k2, i64 %k3, i64 %k4, ptr %p0, ptr %p1, i32 %raw32, i64 %x0) noinline {
+entry:
+  %u0 = call i64 @opaque_i64(i64 %k0)
+  %w0 = add i64 %k0, %k1
+  %w1 = add i64 %k2, %k3
+  %w2 = add i64 %w0, %k4
+  %u1 = call i64 @opaque_i64(i64 %w2)
+  %u1b = call i64 @opaque_i64(i64 %k0)
+  %pi64 = ptrtoint ptr %p0 to i64
+  %u2 = call i64 @opaque_i64(i64 %k1)
+  %u2b = call i64 @opaque_i64(i64 %k2)
+  %bc_gpr = bitcast i64 %pi64 to i64
+  %u3 = call i64 @opaque_i64(i64 %k3)
+  %u3b = call i64 @opaque_i64(i64 %k4)
+  %ip64 = inttoptr i64 %x0 to ptr
+  %u4 = call i64 @opaque_i64(i64 %k3)
+  %u4b = call i64 @opaque_i64(i64 %k4)
+  %ip64_val = call i64 @opaque_ptr_to_i64(ptr %ip64)
+  %pi32 = ptrtoint ptr %p1 to i32
+  %z32 = zext i32 %pi32 to i64
+  %ip_raw = inttoptr i32 %raw32 to ptr
+  %ip_raw_val = call i64 @opaque_ptr_to_i64(ptr %ip_raw)
+  %s0 = add i64 %u0, %u1
+  %s0b = add i64 %s0, %u1b
+  %s1 = add i64 %s0b, %u2
+  %s1b = add i64 %s1, %u2b
+  %s2 = add i64 %s1b, %u3
+  %s2b = add i64 %s2, %u3b
+  %s3 = add i64 %s2b, %u4
+  %s3b = add i64 %s3, %u4b
+  %s4 = add i64 %s3b, %bc_gpr
+  %s5 = add i64 %s4, %ip64_val
+  %s6 = add i64 %s5, %z32
+  %s7 = add i64 %s6, %ip_raw_val
+  %s8 = add i64 %s7, %w1
+  %s9 = add i64 %s8, %k0
+  %s10 = add i64 %s9, %k1
+  %s11 = add i64 %s10, %k2
+  %s12 = add i64 %s11, %k3
+  %res = add i64 %s12, %k4
+  ret i64 %res
+}
+
+define double @fp_bitcast_same_slot(double %d1, double %d2, double %d3, double %d4, double %d5, double %d6, double %d7, double %d8, double %d9, double %d10, double %d0) noinline {
+entry:
+  %u0 = call double @opaque_f64(double %d1)
+  %w1 = fadd double %d1, %d2
+  %w2 = fadd double %d3, %d4
+  %w3 = fadd double %d5, %d6
+  %w4 = fadd double %d7, %d8
+  %w5 = fadd double %d9, %d10
+  %u1 = call double @opaque_f64(double %w1)
+  %u1b = call double @opaque_f64(double %w4)
+  %bc = bitcast double %d0 to double
+  %u2 = call double @opaque_f64(double %w2)
+  %u3 = call double @opaque_f64(double %w3)
+  %u4 = call double @opaque_f64(double %w5)
+  %s0 = fadd double %u0, %u1
+  %s0b = fadd double %s0, %u1b
+  %s1 = fadd double %s0b, %u2
+  %s2 = fadd double %s1, %u3
+  %s2b = fadd double %s2, %u4
+  %s3 = fadd double %s2b, %bc
+  %s4 = fadd double %s3, %w4
+  %s5 = fadd double %s4, %w5
+  %s6 = fadd double %s5, %d1
+  %s7 = fadd double %s6, %d2
+  %s8 = fadd double %s7, %d3
+  %s9 = fadd double %s8, %d4
+  %s10 = fadd double %s9, %d5
+  %s11 = fadd double %s10, %d6
+  %s12 = fadd double %s11, %d7
+  %s13 = fadd double %s12, %d8
+  %s14 = fadd double %s13, %d9
+  %res = fadd double %s14, %d10
+  ret double %res
+}
+
+define i64 @v128_bitcast_and_loop_phis(i64 %n, <4 x i32> %v0, <4 x i32> %v1, <4 x i32> %v2) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %p0 = phi <4 x i32> [ %v0, %entry ], [ %n0, %loop ]
+  %p1 = phi <4 x i32> [ %v1, %entry ], [ %n1, %loop ]
+  %p2 = phi <4 x i32> [ %v2, %entry ], [ %n2, %loop ]
+  %k0 = call i64 @opaque_i64(i64 %i)
+  %k1 = call i64 @opaque_i64(i64 %k0)
+  %k2 = call i64 @opaque_i64(i64 %k1)
+  %k3 = call i64 @opaque_i64(i64 %k2)
+  %k32 = trunc i64 %k3 to i32
+  %kv = insertelement <4 x i32> %p0, i32 %k32, i32 0
+  %n0 = add <4 x i32> %p0, %kv
+  %n1 = xor <4 x i32> %p1, %p2
+  %n2 = add <4 x i32> %p2, %p0
+  %k4 = call i64 @opaque_i64(i64 %k3)
+  %k5 = call i64 @opaque_i64(i64 %k4)
+  %i1 = add i64 %i, 1
+  %cont = icmp ult i64 %i1, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %mix = add <4 x i32> %n0, %n1
+  %mix2 = add <4 x i32> %mix, %n2
+  %c0 = call i64 @opaque_i64(i64 %k5)
+  %c0b = call i64 @opaque_i64(i64 %c0)
+  %bc = bitcast <4 x i32> %mix2 to <2 x i64>
+  %c1 = call i64 @opaque_i64(i64 %c0b)
+  %c1b = call i64 @opaque_i64(i64 %c1)
+  %e0 = extractelement <2 x i64> %bc, i32 0
+  %e1 = extractelement <2 x i64> %bc, i32 1
+  %s0 = add i64 %e0, %e1
+  %res = add i64 %s0, %c1b
+  ret i64 %res
+}
+
+define double @spilled_fp_loop_phis(i64 %n, double %a0, double %a1, double %a2, double %a3, double %a4, double %a5, double %a6, double %a7, double %a8, double %a9) noinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %f0 = phi double [ %a0, %entry ], [ %nf0, %loop ]
+  %f1 = phi double [ %a1, %entry ], [ %nf1, %loop ]
+  %f2 = phi double [ %a2, %entry ], [ %nf2, %loop ]
+  %f3 = phi double [ %a3, %entry ], [ %nf3, %loop ]
+  %f4 = phi double [ %a4, %entry ], [ %nf4, %loop ]
+  %f5 = phi double [ %a5, %entry ], [ %nf5, %loop ]
+  %f6 = phi double [ %a6, %entry ], [ %nf6, %loop ]
+  %f7 = phi double [ %a7, %entry ], [ %nf7, %loop ]
+  %f8 = phi double [ %a8, %entry ], [ %nf8, %loop ]
+  %f9 = phi double [ %a9, %entry ], [ %nf9, %loop ]
+  %k0 = call double @opaque_f64(double %f0)
+  %k1 = call double @opaque_f64(double %k0)
+  %k2 = call double @opaque_f64(double %k1)
+  %k3 = call double @opaque_f64(double %k2)
+  %nf0 = fadd double %f0, %k3
+  %nf1 = fadd double %f1, 1.5
+  %nf2 = fadd double %f2, 2.5
+  %nf3 = fadd double %f3, 3.5
+  %nf4 = fadd double %f4, 4.5
+  %nf5 = fadd double %f5, 5.5
+  %nf6 = fadd double %f6, 6.5
+  %nf7 = fadd double %f7, 7.5
+  %nf8 = fadd double %f8, 8.5
+  %nf9 = fadd double %f9, 9.5
+  %k4 = call double @opaque_f64(double %k3)
+  %k5 = call double @opaque_f64(double %k4)
+  %k6 = call double @opaque_f64(double %k5)
+  %k7 = call double @opaque_f64(double %k6)
+  %i1 = add i64 %i, 1
+  %cont = icmp ult i64 %i1, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  %s0 = fadd double %nf0, %nf1
+  %s1 = fadd double %nf2, %nf3
+  %s2 = fadd double %nf4, %nf5
+  %s3 = fadd double %nf6, %nf7
+  %s4 = fadd double %nf8, %nf9
+  %s5 = fadd double %s0, %s1
+  %s6 = fadd double %s2, %s3
+  %s7 = fadd double %s5, %s6
+  %s8 = fadd double %s7, %s4
+  %res = fadd double %s8, %k7
+  ret double %res
+}
+"""
+        // At -O0 (no mid-end folding of identity bitcasts / casts), assert EVERY cast elision arm
+        // actually triggers a same-slot spill pair AND FPR/V128 loop Phis actually coalesce!
+        let m0 = parse_llvm_ir(ll_casts) catch { ParseError { .. } => { assert false; module_new() } }
+        let local_syms0 = collect_module_local_syms(m0)
+        let empty_syms: Set<str> = Set.new()
+        let co4 = CompileOpts { verify_alloc: true, stress_regs: 4, ml_branch: true, verify_each: true }
+
+        let hit_ptrtoint64 = false
+        let hit_inttoptr64 = false
+        let hit_bc_gpr = false
+        let hit_bc_fpr = false
+        let hit_bc_v128 = false
+        let fp_phi_coalesced: u64 = 0
+        let v128_phi_coalesced: u64 = 0
+
+        for fi in 0..m0.funcs.len() {
+            let f = m0.funcs[fi]
+            let al = allocate_func_with_opts(m0, f, local_syms0, empty_syms, co4)
+            assert verify_alloc(m0, f, al) is .Ok(_)
+            for idx in 0..f.ops.len() {
+                let op = f.ops[idx]
+                let dloc = al.locs[idx]
+                if dloc.kind != LOC_SPILL { continue }
+                if op == Op.PtrToInt && f.tys[idx] == Ty.I64 && dloc == al.locs[f.arg0[idx].to_u64()] {
+                    hit_ptrtoint64 = true
+                } else if op == Op.IntToPtr && f.tys[f.arg0[idx].to_u64()] == Ty.I64 && dloc == al.locs[f.arg0[idx].to_u64()] {
+                    hit_inttoptr64 = true
+                } else if op == Op.Bitcast && dloc == al.locs[f.arg0[idx].to_u64()] {
+                    let cls = ty_class(f.tys[idx])
+                    if cls == CLASS_GPR { hit_bc_gpr = true }
+                    else if f.tys[idx] == Ty.F64 { hit_bc_fpr = true }
+                    else if f.tys[idx] == Ty.V128 { hit_bc_v128 = true }
+                } else if op == Op.Phi {
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    for k in 0..pc {
+                        let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                        if al.locs[pv].kind == LOC_SPILL && al.locs[pv].sp_off == dloc.sp_off {
+                            if f.tys[idx] == Ty.F64 { fp_phi_coalesced += 1 }
+                            else if f.tys[idx] == Ty.V128 { v128_phi_coalesced += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        assert hit_ptrtoint64
+        assert hit_inttoptr64
+        assert hit_bc_gpr
+        assert hit_bc_fpr
+        assert hit_bc_v128
+        assert fp_phi_coalesced >= 2
+        assert v128_phi_coalesced >= 2
+
+        // Also verify all 4 functions pass -O3 + verify_alloc!
+        let m3 = parse_llvm_ir(ll_casts) catch { ParseError { .. } => { assert false; module_new() } }
+        assert optimize_module_checked(mut m3, 3, true) is .Ok(_)
+        let local_syms3 = collect_module_local_syms(m3)
+        for fi in 0..m3.funcs.len() {
+            let al = allocate_func_with_opts(m3, m3.funcs[fi], local_syms3, empty_syms, co4)
+            assert verify_alloc(m3, m3.funcs[fi], al) is .Ok(_)
+        }
+
+        // Native clang-differential execution at BOTH -O0 (exercising every cast elision!) and -O3!
+        // Note: `raw32` is declared as `uint64_t` in the C caller with dirty upper 32 bits (`0xDEADBEEF_CAFEBABE`)
+        // to prove `inttoptr i32 %raw32 to ptr` MUST zero-extend (never elided!).
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+typedef int32_t v4i32 __attribute__((vector_size(16)));
+extern int64_t cast_elision_same_slot(int64_t, int64_t, int64_t, int64_t, int64_t, void *, void *, uint64_t, int64_t);
+extern double fp_bitcast_same_slot(double, double, double, double, double, double, double, double, double, double, double);
+extern int64_t v128_bitcast_and_loop_phis(int64_t, v4i32, v4i32, v4i32);
+extern double spilled_fp_loop_phis(int64_t, double, double, double, double, double, double, double, double, double, double);
+int64_t opaque_i64(int64_t x) { return x * 7 + 3; }
+double opaque_f64(double x) { return x * 0.25 + 1.0; }
+int64_t opaque_ptr_to_i64(void *p) { return (int64_t)(uintptr_t)p; }
+int main(void) {
+    void *p0 = (void *)(uintptr_t)0x123456789ABCDEF0ULL;
+    void *p1 = (void *)(uintptr_t)0xFEDCBA9876543210ULL;
+    uint64_t dirty_i32 = 0xDEADBEEFCAFEBABEULL;
+    int64_t c1 = cast_elision_same_slot(10, 20, 30, 40, 50, p0, p1, dirty_i32, 0x0102030405060708LL);
+    double fb = fp_bitcast_same_slot(1.25, 2.5, 3.75, 4.5, 5.25, 6.5, 7.25, 8.5, 9.75, 10.5, 11.25);
+    v4i32 v0 = {1, 2, 3, 4}, v1 = {10, 20, 30, 40}, v2 = {100, 200, 300, 400};
+    int64_t vr = v128_bitcast_and_loop_phis(6, v0, v1, v2);
+    double d1 = spilled_fp_loop_phis(8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+    printf("c1=%llx fb=%.6f vr=%llx d1=%.6f\\n", (unsigned long long)c1, fb, (unsigned long long)vr, d1);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-casts-o0-s4", ll_casts, c_driver, 0, co4)?
+        assert_diff_exec_opts("oxo-r9-casts-o3-s4", ll_casts, c_driver, 3, co4)?
+        assert_diff_exec_opts("oxo-r9-casts-o3-def", ll_casts, c_driver, 3, CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true })?
+    }
+}
+
 
 
 

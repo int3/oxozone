@@ -695,6 +695,7 @@ priv struct Interval {
     ty: Ty
     crosses_call: bool
     crosses_std_call: bool
+    hot_std_call_cnt: u16
     crosses_contract_call: bool
     crosses_tls: bool
     remat_fallback: bool
@@ -1236,6 +1237,11 @@ priv fn compute_rpo_dfs_layout(
 /// loop contiguous `[hdr..latch]` before its exits (eliminating false interval overlap on outer IVs!)
 /// and `layout_rpo` sinks `[cold]` / `unreachable` / `trap` blocks (and ML-predicted cold blocks) to the end for tight hot layout.
 priv fn compute_rpo(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u8>, Vec<u32>, Vec<bool>, Vec<bool>, Vec<u32>) {
+    let (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt, _) = compute_rpo_full(m, f, ml_branch)
+    (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt)
+}
+
+priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u8>, Vec<u32>, Vec<bool>, Vec<bool>, Vec<u32>, Vec<u32>) {
     let nb = f.blocks.len()
     let succs_cache: Vec<Vec<u32>> = Vec.with_capacity(nb)
     let is_cold_blk: Vec<bool> = Vec.with_capacity(nb)
@@ -1244,7 +1250,7 @@ priv fn compute_rpo(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>,
         is_cold_blk.push(is_block_cold_or_trap(m, f, bi.to_u32()))
     }
     if nb == 0 {
-        return ([], [], [], succs_cache, [], [], is_cold_blk, [], [])
+        return ([], [], [], succs_cache, [], [], is_cold_blk, [], [], [])
     }
 
     let empty_depth: Vec<u8> = []
@@ -1612,7 +1618,7 @@ priv fn compute_rpo(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>,
         }
     }
 
-    (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt)
+    (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt, ml_pref_succ)
 }
 
 /// Collect effective non-Phi SSA operand InstIds read by `idx` (matching codegen emission).
@@ -3190,6 +3196,100 @@ priv fn ivs_overlap(a: Interval, b: Interval, seg_starts: [u32], seg_ends: [u32]
     false
 }
 
+/// Exact segment-list overlap check between two SSA value IDs `a` and `b` using flat SoA segments.
+priv fn val_ivs_overlap(
+    a: u64,
+    b: u64,
+    iv_start: [u32],
+    iv_end: [u32],
+    iv_seg_off: [u32],
+    val_seg_cnt: [u32],
+    seg_starts: [u32],
+    seg_ends: [u32],
+) -> bool {
+    let as0 = iv_start[a]
+    let ae0 = iv_end[a]
+    let bs0 = iv_start[b]
+    let be0 = iv_end[b]
+    if ae0 <= bs0 || be0 <= as0 { return false }
+    let alen = val_seg_cnt[a].to_u64()
+    let blen = val_seg_cnt[b].to_u64()
+    if alen <= 1 && blen <= 1 { return true }
+    if alen <= 1 {
+        let boff = iv_seg_off[b].to_u64()
+        let lo: u64 = 0
+        let hi: u64 = blen
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if seg_ends[boff + mid] <= as0 { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < blen && seg_starts[boff + lo] < ae0
+    }
+    if blen <= 1 {
+        let aoff = iv_seg_off[a].to_u64()
+        let lo: u64 = 0
+        let hi: u64 = alen
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if seg_ends[aoff + mid] <= bs0 { lo = mid + 1 } else { hi = mid }
+        }
+        return lo < alen && seg_starts[aoff + lo] < be0
+    }
+    let aoff = iv_seg_off[a].to_u64()
+    let boff = iv_seg_off[b].to_u64()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < alen && j < blen {
+        let sa = seg_starts[aoff + i]
+        let ea = seg_ends[aoff + i]
+        let sb = seg_starts[boff + j]
+        let eb = seg_ends[boff + j]
+        if ea <= sb {
+            i += 1
+        } else if eb <= sa {
+            j += 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Return true iff spilled value `v` (class `size_cls`) can share spill slot `sid` without
+/// overlapping any value currently assigned to `sid` (preserving strict class separation & V256 `<`).
+priv fn spill_slot_can_accept(
+    v: u64,
+    size_cls: u8,
+    sid: u64,
+    slot_cls: [u8],
+    slot_max_end: [u32],
+    slot_head: [u32],
+    val_slot_next: [u32],
+    iv_start: [u32],
+    iv_end: [u32],
+    iv_seg_off: [u32],
+    val_seg_cnt: [u32],
+    seg_starts: [u32],
+    seg_ends: [u32],
+) -> bool {
+    if slot_cls[sid] != size_cls { return false }
+    if size_cls == 3 {
+        return slot_max_end[sid] < iv_start[v]
+    }
+    if slot_max_end[sid] <= iv_start[v] {
+        return true
+    }
+    let cur = slot_head[sid]
+    while cur != INVALID_ID {
+        let cu = cur.to_u64()
+        if val_ivs_overlap(v, cu, iv_start, iv_end, iv_seg_off, val_seg_cnt, seg_starts, seg_ends) {
+            return false
+        }
+        cur = val_slot_next[cu]
+    }
+    true
+}
+
 /// Cooper-Harvey-Kennedy iterative immediate dominators over reachable RPO blocks.
 priv fn compute_doms_rpo(nb: u64, rpo: [u32], preds: [Vec<u32>], rpo_pos: [u32]) -> Vec<u32> {
     let idom: Vec<u32> = Vec.filled(nb, INVALID_ID)
@@ -3491,7 +3591,7 @@ priv fn allocate_func(m: Module, f: Func, tls_syms: Set<str>) -> FuncAlloc {
 priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str>, opts: CompileOpts) -> FuncAlloc {
     let n = f.ops.len()
     let nb = f.blocks.len()
-    let (layout_rpo, dfs_rpo, blk_in_rpo, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt) = compute_rpo(m, f, opts.ml_branch)
+    let (layout_rpo, dfs_rpo, blk_in_rpo, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt, ml_pref_succ) = compute_rpo_full(m, f, opts.ml_branch)
     // Use loop-body-first topological `dfs_rpo` for Pass 4a (linear positions & live intervals)
     // so every loop `[hdr..latch]` is contiguous before its exits and cold dead-ends stay adjacent
     // to their predecessor, while `FuncAlloc.rpo = layout_rpo` sinks cold/trap blocks to the end!
@@ -3500,6 +3600,68 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let rpo_pos_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
     for ri in 0..rpo.len() {
         rpo_pos_blk[rpo[ri].to_u64()] = ri.to_u32()
+    }
+
+    // Walk the unique sequential hot spine from entry block 0: at each spine block, advance only
+    // to its unique non-cold forward successor, past a 1-block diamond (`if (c) side; join` -> `join`),
+    // past an early-exit return arm (`if (err) return; cont` -> `cont`), or along `ml_pref_succ`.
+    // Mutually exclusive switch/if-else arms and conditional side/drop blocks stay off-spine,
+    // so only genuinely sequential hot-path calls justify prologue callee-saved saves!
+    let is_hot_spine: Vec<bool> = Vec.filled(nb, false)
+    if nb > 0 && blk_in_rpo[0] && !is_cold_blk[0] && !ml_cold_blk[0] {
+        let cur: u32 = 0
+        while cur != INVALID_ID {
+            let cu = cur.to_u64()
+            if is_hot_spine[cu] { break }
+            is_hot_spine[cu] = true
+            let sc = succs_cache[cu]
+            let nxt: u32 = INVALID_ID
+            let hot_cnt: u32 = 0
+            let h0: u32 = INVALID_ID
+            let h1: u32 = INVALID_ID
+            for si in 0..sc.len() {
+                let s = sc[si]
+                let su = s.to_u64()
+                if su < nb && blk_in_rpo[su] && !is_cold_blk[su] && !ml_cold_blk[su] && rpo_pos_blk[su] > rpo_pos_blk[cu] {
+                    if hot_cnt == 0 { h0 = s }
+                    else if hot_cnt == 1 { h1 = s }
+                    hot_cnt += 1
+                }
+            }
+            if hot_cnt == 1 {
+                nxt = h0
+            } else if hot_cnt == 2 {
+                let h0u = h0.to_u64()
+                let h1u = h1.to_u64()
+                let h0_to_h1 = succs_cache[h0u].contains(h1)
+                let h1_to_h0 = succs_cache[h1u].contains(h0)
+                if h0_to_h1 && !h1_to_h0 {
+                    nxt = h1
+                } else if h1_to_h0 && !h0_to_h1 {
+                    nxt = h0
+                } else {
+                    let s0 = succs_cache[h0u]
+                    let s1 = succs_cache[h1u]
+                    let exit0 = s0.is_empty() || (s0.len() == 1 && s0[0].to_u64() < nb && succs_cache[s0[0].to_u64()].is_empty())
+                    let exit1 = s1.is_empty() || (s1.len() == 1 && s1[0].to_u64() < nb && succs_cache[s1[0].to_u64()].is_empty())
+                    if exit0 && !exit1 {
+                        nxt = h1
+                    } else if exit1 && !exit0 {
+                        nxt = h0
+                    } else if cu < ml_pref_succ.len() && ml_pref_succ[cu] != INVALID_ID {
+                        let ps = ml_pref_succ[cu]
+                        if ps == h0 || ps == h1 { nxt = ps }
+                    }
+                }
+            } else if cu < ml_pref_succ.len() && ml_pref_succ[cu] != INVALID_ID {
+                let ps = ml_pref_succ[cu]
+                let psu = ps.to_u64()
+                if psu < nb && blk_in_rpo[psu] && !is_cold_blk[psu] && !ml_cold_blk[psu] && rpo_pos_blk[psu] > rpo_pos_blk[cu] {
+                    nxt = ps
+                }
+            }
+            cur = nxt
+        }
     }
 
     // 1. Count SSA uses, max loop depth, non-fusible loop const uses, and loop-weighted use counts.
@@ -4489,6 +4651,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     // only marks `val_crosses_tls` (clobbering only X0, preserving X1..X15 and Q0..Q31)!
     let val_crosses_call: Vec<bool> = Vec.filled(n, false)
     let val_crosses_std_call: Vec<bool> = Vec.filled(n, false)
+    let val_hot_std_call_cnt: Vec<u16> = Vec.filled(n, 0)
     let val_crosses_contract_call: Vec<bool> = Vec.filled(n, false)
     let val_crosses_tls: Vec<bool> = Vec.filled(n, false)
     let val_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
@@ -4525,11 +4688,13 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             // Mark every value live right AFTER this returning clobbering call / TLS lookup!
             if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
                 let is_tls = inst_is_tls_addr(f, idx, tls_syms)
-                let call_w: u64 = if is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx) {
+                let is_cold_site = is_cold_blk[bi] || is_cold_call_site(m, f, bi, idx)
+                let is_ml_cold_site = !is_cold_site && ml_cold_blk[bi]
+                let call_w: u64 = if is_cold_site {
                     1
                 } else {
                     let w = depth_weight_mult(blk_loop_depth[bi])
-                    if ml_cold_blk[bi] && w > 2 { 2 } else { w }
+                    if is_ml_cold_site && w > 2 { 2 } else { w }
                 }
                 if is_tls {
                     for sw in 0..nsum {
@@ -4569,6 +4734,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     } else {
                                         val_crosses_std_call[v] = true
                                         val_std_call_cross_weight[v] += call_w
+                                        if !is_cold_site && !is_ml_cold_site && is_hot_spine[bi] && val_hot_std_call_cnt[v] < 255 {
+                                            val_hot_std_call_cnt[v] += 1
+                                        }
                                     }
                                 }
                                 bits = bits & (bits - 1)
@@ -5080,6 +5248,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             ty: ty
             crosses_call: val_crosses_call[idx]
             crosses_std_call: val_crosses_std_call[idx]
+            hot_std_call_cnt: val_hot_std_call_cnt[idx]
             crosses_contract_call: val_crosses_contract_call[idx]
             crosses_tls: val_crosses_tls[idx]
             remat_fallback: remat_fallback[idx]
@@ -5221,7 +5390,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         if sh1 != INVALID_ID && locs[sh1.to_u64()].kind == LOC_REG {
             cand_regs[5] = locs[sh1.to_u64()].reg
         }
-        let cold_std_only = iv.crosses_std_call && !has_returns_twice && iv.std_call_cross_weight <= 2
+        let cold_std_only = iv.crosses_std_call && iv.hot_std_call_cnt < 2 && !has_returns_twice && iv.std_call_cross_weight <= 2
         let cheap_remat = iv.remat_fallback && (iv.remat_cost <= 1 || max_loop_depth[iid] == 0)
         for ci in 0u64..6 {
             let hr = cand_regs[ci]
@@ -7015,52 +7184,220 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         sp_cursor += max_call_save_bytes
     }
 
-    // 8a. Free-list spill-slot coloring with SEPARATE GPR/FPR 8B free lists (Opus Fix #1)
+    // 8a. Free-list spill-slot coloring with Phi/copy spill-slot coalescing (exact segment-list
+    // non-overlap via `val_ivs_overlap`), SEPARATE GPR/FPR/V128/V256 slot classes (Opus Fix #1),
     // and strict `end < start` reuse for V256 32B slots (Opus Fix #4)!
-    spill_items.sort_by { a, b =>
-        if a.start < b.start { .Less } else if a.start > b.start { .Greater }
-        else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
-    }
-    let active_spills: Vec<(u32, u8, i64)> = []
-    let free_gpr_8: Vec<i64> = []
-    let free_fpr_8: Vec<i64> = []
-    let free_16: Vec<i64> = []
-    let free_32: Vec<i64> = []
-    for si in 0..spill_items.len() {
-        let item = spill_items[si]
-        let keep_s: Vec<(u32, u8, i64)> = []
-        for ai in 0..active_spills.len() {
-            let (aend, asc, aoff) = active_spills[ai]
-            let expired = if asc == 3 { aend < item.start } else { aend <= item.start }
-            if expired {
-                if asc == 0 { free_gpr_8.push(aoff) }
-                else if asc == 1 { free_fpr_8.push(aoff) }
-                else if asc == 2 { free_16.push(aoff) }
-                else { free_32.push(aoff) }
-            } else {
-                keep_s.push((aend, asc, aoff))
+    // In `returns_twice` (`setjmp`) functions, disable ALL spill-slot reuse & lifetime-hole
+    // coalescing (matching LLVM StackSlotColoring) because `longjmp` re-enters along an
+    // unmodeled abnormal CFG edge where lifetime holes and expired slots are not dead!
+    if !spill_items.is_empty() {
+        spill_items.sort_by { a, b =>
+            if a.start < b.start { .Less } else if a.start > b.start { .Greater }
+            else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
+        }
+        let is_spilled_cls: Vec<u8> = Vec.filled(n, 255)
+        for si in 0..spill_items.len() {
+            let item = spill_items[si]
+            is_spilled_cls[item.inst.to_u64()] = item.size_cls
+        }
+        // Pre-reserve earlier spilled partners' slots until their non-overlapping later Phi/copy
+        // partner completes so unrelated spills don't steal the slot before coalescing!
+        let reserve_until: Vec<u32> = Vec.filled(n, 0)
+        if !has_returns_twice {
+            for si in 0..spill_items.len() {
+                let item = spill_items[si]
+                if item.size_cls == 3 { continue }
+                let v = item.inst.to_u64()
+                let partners: [u32; 3] = [phi_out_partner[v], phi_in_partner[v], copy_src_partner[v]]
+                for pi in 0u64..3 {
+                    let p = partners[pi]
+                    if p == INVALID_ID { continue }
+                    let pu = p.to_u64()
+                    if pu != v && is_spilled_cls[pu] == item.size_cls && iv_start[pu] <= item.start {
+                        if !val_ivs_overlap(
+                            v, pu,
+                            iv_start.view_of(), iv_end.view_of(),
+                            iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                            seg_starts.view_of(), seg_ends.view_of(),
+                        ) {
+                            if item.end > reserve_until[pu] {
+                                reserve_until[pu] = item.end
+                            }
+                        }
+                    }
+                }
+                if f.ops[v] == Op.Phi {
+                    let pc = f.arg0[v].to_u64()
+                    let ax = f.aux[v].to_u64()
+                    for k in 0..pc {
+                        let pv = f.aux_pool[ax + k * 2 + 1]
+                        let pvu = pv.to_u64()
+                        if pvu < n && pvu != v && is_spilled_cls[pvu] == item.size_cls && iv_start[pvu] <= item.start {
+                            if !val_ivs_overlap(
+                                v, pvu,
+                                iv_start.view_of(), iv_end.view_of(),
+                                iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                seg_starts.view_of(), seg_ends.view_of(),
+                            ) {
+                                if item.end > reserve_until[pvu] {
+                                    reserve_until[pvu] = item.end
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
-        active_spills = keep_s
 
-        let slot_off: i64 = if item.size_cls == 0 && !free_gpr_8.is_empty() {
-            free_gpr_8.pop() catch { NotFound => 0 }
-        } else if item.size_cls == 1 && !free_fpr_8.is_empty() {
-            free_fpr_8.pop() catch { NotFound => 0 }
-        } else if item.size_cls == 2 && !free_16.is_empty() {
-            free_16.pop() catch { NotFound => 0 }
-        } else if item.size_cls == 3 && !free_32.is_empty() {
-            free_32.pop() catch { NotFound => 0 }
-        } else {
-            let sz: u64 = if item.size_cls <= 1 { 8 } else if item.size_cls == 2 { 16 } else { 32 }
-            let al: u64 = if item.size_cls <= 1 { 8 } else { 16 }
-            sp_cursor = align_up_u64(sp_cursor, al)
-            let off = sp_cursor.to_i64()
-            sp_cursor += sz
-            off
+        let val_spill_slot: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let val_slot_next: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let slot_off_tbl: Vec<i64> = []
+        let slot_cls_tbl: Vec<u8> = []
+        let slot_max_end: Vec<u32> = []
+        let slot_res_end: Vec<u32> = []
+        let slot_head: Vec<u32> = []
+        let slot_in_free: Vec<bool> = []
+        let active_slots: Vec<u32> = []
+        let free_gpr_8: Vec<u32> = []
+        let free_fpr_8: Vec<u32> = []
+        let free_16: Vec<u32> = []
+        let free_32: Vec<u32> = []
+
+        for si in 0..spill_items.len() {
+            let item = spill_items[si]
+            let v = item.inst.to_u64()
+            assert item.start == iv_start[v] && item.end == iv_end[v]
+            assert val_seg_cnt[v] >= 1
+            assert val_spill_slot[v] == INVALID_ID
+            if !has_returns_twice {
+                let keep_s: Vec<u32> = []
+                for ai in 0..active_slots.len() {
+                    let sid = active_slots[ai]
+                    let sidu = sid.to_u64()
+                    let asc = slot_cls_tbl[sidu]
+                    let eff_end = if slot_res_end[sidu] > slot_max_end[sidu] { slot_res_end[sidu] } else { slot_max_end[sidu] }
+                    let expired = if asc == 3 { eff_end < item.start } else { eff_end <= item.start }
+                    if expired {
+                        slot_in_free[sidu] = true
+                        if asc == 0 { free_gpr_8.push(sid) }
+                        else if asc == 1 { free_fpr_8.push(sid) }
+                        else if asc == 2 { free_16.push(sid) }
+                        else { free_32.push(sid) }
+                    } else {
+                        keep_s.push(sid)
+                    }
+                }
+                active_slots = keep_s
+            }
+
+            // 1. Try coalescing with an already-assigned Phi or copy partner of the same slot class
+            let chosen_sid: u32 = INVALID_ID
+            if !has_returns_twice && item.size_cls <= 2 {
+                let partners: [u32; 3] = [phi_out_partner[v], phi_in_partner[v], copy_src_partner[v]]
+                for pi in 0u64..3 {
+                    let p = partners[pi]
+                    if p == INVALID_ID { continue }
+                    let cand_sid = val_spill_slot[p.to_u64()]
+                    if cand_sid == INVALID_ID { continue }
+                    if spill_slot_can_accept(
+                        v, item.size_cls, cand_sid.to_u64(),
+                        slot_cls_tbl.view_of(), slot_max_end.view_of(),
+                        slot_head.view_of(), val_slot_next.view_of(),
+                        iv_start.view_of(), iv_end.view_of(),
+                        iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                        seg_starts.view_of(), seg_ends.view_of(),
+                    ) {
+                        chosen_sid = cand_sid
+                        break
+                    }
+                }
+                if chosen_sid == INVALID_ID && f.ops[v] == Op.Phi {
+                    let pc = f.arg0[v].to_u64()
+                    let ax = f.aux[v].to_u64()
+                    for k in 0..pc {
+                        let pv = f.aux_pool[ax + k * 2 + 1]
+                        let pvu = pv.to_u64()
+                        if pvu >= n || pvu == v { continue }
+                        let cand_sid = val_spill_slot[pvu]
+                        if cand_sid == INVALID_ID { continue }
+                        if spill_slot_can_accept(
+                            v, item.size_cls, cand_sid.to_u64(),
+                            slot_cls_tbl.view_of(), slot_max_end.view_of(),
+                            slot_head.view_of(), val_slot_next.view_of(),
+                            iv_start.view_of(), iv_end.view_of(),
+                            iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                            seg_starts.view_of(), seg_ends.view_of(),
+                        ) {
+                            chosen_sid = cand_sid
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 2. Otherwise pop a free slot from the matching class free list
+            while !has_returns_twice && chosen_sid == INVALID_ID {
+                let fsid: u32 = if item.size_cls == 0 {
+                    if free_gpr_8.is_empty() { break }
+                    free_gpr_8.pop() catch { NotFound => INVALID_ID }
+                } else if item.size_cls == 1 {
+                    if free_fpr_8.is_empty() { break }
+                    free_fpr_8.pop() catch { NotFound => INVALID_ID }
+                } else if item.size_cls == 2 {
+                    if free_16.is_empty() { break }
+                    free_16.pop() catch { NotFound => INVALID_ID }
+                } else {
+                    if free_32.is_empty() { break }
+                    free_32.pop() catch { NotFound => INVALID_ID }
+                }
+                if fsid == INVALID_ID { break }
+                let fsidu = fsid.to_u64()
+                if !slot_in_free[fsidu] { continue }
+                if spill_slot_can_accept(
+                    v, item.size_cls, fsidu,
+                    slot_cls_tbl.view_of(), slot_max_end.view_of(),
+                    slot_head.view_of(), val_slot_next.view_of(),
+                    iv_start.view_of(), iv_end.view_of(),
+                    iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                    seg_starts.view_of(), seg_ends.view_of(),
+                ) {
+                    chosen_sid = fsid
+                    break
+                }
+            }
+
+            if chosen_sid != INVALID_ID {
+                let sidu = chosen_sid.to_u64()
+                if slot_in_free[sidu] {
+                    slot_in_free[sidu] = false
+                    active_slots.push(chosen_sid)
+                }
+                val_slot_next[v] = slot_head[sidu]
+                slot_head[sidu] = item.inst
+                if item.end > slot_max_end[sidu] { slot_max_end[sidu] = item.end }
+                if reserve_until[v] > slot_res_end[sidu] { slot_res_end[sidu] = reserve_until[v] }
+                val_spill_slot[v] = chosen_sid
+                locs[v] = loc_spill(slot_off_tbl[sidu])
+            } else {
+                let sz: u64 = if item.size_cls <= 1 { 8 } else if item.size_cls == 2 { 16 } else { 32 }
+                let al: u64 = if item.size_cls <= 1 { 8 } else { 16 }
+                sp_cursor = align_up_u64(sp_cursor, al)
+                let off = sp_cursor.to_i64()
+                sp_cursor += sz
+                let new_sid = slot_off_tbl.len().to_u32()
+                slot_off_tbl.push(off)
+                slot_cls_tbl.push(item.size_cls)
+                slot_max_end.push(item.end)
+                slot_res_end.push(if reserve_until[v] > item.end { reserve_until[v] } else { item.end })
+                slot_head.push(item.inst)
+                slot_in_free.push(false)
+                if !has_returns_twice {
+                    active_slots.push(new_sid)
+                }
+                val_spill_slot[v] = new_sid
+                locs[v] = loc_spill(off)
+            }
         }
-        locs[item.inst.to_u64()] = loc_spill(slot_off)
-        active_spills.push((item.end, item.size_cls, slot_off))
     }
 
     // 8a2. Dedicated 8-byte evacuation slots for H3c Tier-2 evacuated cold live-through values
@@ -14290,6 +14627,9 @@ priv fn emit_block(
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sty = f.tys[a0.to_u64()]
                 assert sty == Ty.Ptr && ty_is_scalar_int(ty)
+                if ty == Ty.I64 && alloc.locs[idx].kind == LOC_SPILL && alloc.locs[idx] == alloc.locs[a0.to_u64()] {
+                    continue
+                }
                 let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 if ty_is_subword(ty) {
@@ -14305,6 +14645,9 @@ priv fn emit_block(
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sty = f.tys[a0.to_u64()]
                 assert ty_is_scalar_int(sty) && ty == Ty.Ptr
+                if sty == Ty.I64 && alloc.locs[idx].kind == LOC_SPILL && alloc.locs[idx] == alloc.locs[a0.to_u64()] {
+                    continue
+                }
                 let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 if ty_is_subword(sty) && !is_already_zext(m, f, a0.to_u64(), sty) {
@@ -14326,6 +14669,9 @@ priv fn emit_block(
                 let scls = ty_class(sty)
                 let dcls = ty_class(ty)
                 if scls == CLASS_GPR && dcls == CLASS_GPR {
+                    if alloc.locs[idx].kind == LOC_SPILL && alloc.locs[idx] == alloc.locs[a0.to_u64()] {
+                        continue
+                    }
                     let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                     let rd = dst_gpr(alloc, id, SCRATCH0)
                     if rd != ra { emit_mov_reg(mut ec.cb, sf, rd, ra) }
@@ -14346,6 +14692,9 @@ priv fn emit_block(
                     }
                     commit_gpr(mut ec, f, alloc, id, rd)
                 } else if scls == CLASS_FPR && dcls == CLASS_FPR {
+                    if sty == ty && alloc.locs[idx].kind == LOC_SPILL && alloc.locs[idx] == alloc.locs[a0.to_u64()] {
+                        continue
+                    }
                     let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
                     let vd = dst_fpr(alloc, id, VSCRATCH0)
                     emit_mov_v128(mut ec.cb, vd, va)
