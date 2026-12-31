@@ -805,6 +805,7 @@ SUPPORTED_VEC_INTRS = {
     "vpack_trunc8", "vpack_trunc16", "vpack_trunc32",
     "usub_sat_v16", "uadd_sat_v16",
     "vreduce_add", "vreduce_or",
+    "vreduce_smax", "vreduce_smin", "vreduce_umax", "vreduce_umin",
 }
 
 OVF_INTRS = {
@@ -945,11 +946,11 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
                                 or func.inst_by_vid[inst.args[0]].ty != "v128"
                                 or func.inst_by_vid[inst.args[1]].ty != "v128"):
                             return f"vec_intr_ty:{sname}", set(), set(), False, False
-                    else:  # vreduce_add / vreduce_or
+                    else:  # vreduce_add / vreduce_or / vreduce_{s,u}{max,min}
                         if len(inst.args) != 1 or func.inst_by_vid[inst.args[0]].ty != "v128":
                             return f"vreduce_ty:{sname}", set(), set(), False, False
-                        if sname == "vreduce_add" and inst.ty not in ("i8", "i16", "i32", "i64"):
-                            return f"vreduce_add_ret:{inst.ty}", set(), set(), False, False
+                        if sname in ("vreduce_add", "vreduce_smax", "vreduce_smin", "vreduce_umax", "vreduce_umin") and inst.ty not in ("i8", "i16", "i32", "i64"):
+                            return f"{sname}_ret:{inst.ty}", set(), set(), False, False
                         if sname == "vreduce_or" and inst.ty not in ("bool", "i8", "i16", "i32", "i64"):
                             return f"vreduce_or_ret:{inst.ty}", set(), set(), False, False
                 elif sname in ("memcpy", "memmove", "memset"):
@@ -1295,6 +1296,21 @@ def encode_vec_intr(sname: str, args: List[str], ret_ty: str) -> str:
         acc = vec_lane_extract(va, 0, w)
         for i in range(1, nlanes):
             acc = f"(bvor {acc} {vec_lane_extract(va, i, w)})"
+        return acc
+    if sname in ("vreduce_smax", "vreduce_smin", "vreduce_umax", "vreduce_umin"):
+        va = args[0]
+        w = TY_BITS[ret_ty]
+        nlanes = 128 // w
+        cmp_op = {
+            "vreduce_smax": "bvsgt",
+            "vreduce_smin": "bvslt",
+            "vreduce_umax": "bvugt",
+            "vreduce_umin": "bvult",
+        }[sname]
+        acc = vec_lane_extract(va, 0, w)
+        for i in range(1, nlanes):
+            lane = vec_lane_extract(va, i, w)
+            acc = f"(ite ({cmp_op} {lane} {acc}) {lane} {acc})"
         return acc
     raise ValueError(f"Unhandled vector intr {sname}")
 
@@ -2357,6 +2373,22 @@ declare i8 @llvm.vector.reduce.or.v16i8(<16 x i8>)
 declare i16 @llvm.vector.reduce.or.v8i16(<8 x i16>)
 declare i32 @llvm.vector.reduce.or.v4i32(<4 x i32>)
 declare i64 @llvm.vector.reduce.or.v2i64(<2 x i64>)
+declare i8 @llvm.vector.reduce.smax.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.smax.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.smax.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.smax.v2i64(<2 x i64>)
+declare i8 @llvm.vector.reduce.smin.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.smin.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.smin.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.smin.v2i64(<2 x i64>)
+declare i8 @llvm.vector.reduce.umax.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.umax.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.umax.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.umax.v2i64(<2 x i64>)
+declare i8 @llvm.vector.reduce.umin.v16i8(<16 x i8>)
+declare i16 @llvm.vector.reduce.umin.v8i16(<8 x i16>)
+declare i32 @llvm.vector.reduce.umin.v4i32(<4 x i32>)
+declare i64 @llvm.vector.reduce.umin.v2i64(<2 x i64>)
 """
 
 BUILTIN_CORPUS: Dict[str, str] = {
@@ -5217,6 +5249,39 @@ define <16 x i8> @r9_vec_sub_cmp_negatives(<16 x i8> %v) {
   ret <16 x i8> %t4
 }
 """,
+    # 19. Rung 11 Bet 4: VReduce{SMax,SMin,UMax,UMin} across i8/i16/i32/i64
+    "r11_bet4_vec_reduce_minmax_all": """
+define i64 @r11_bet4_vec_reduce_minmax_all(<16 x i8> %v8, <8 x i16> %v16, <4 x i32> %v32, <2 x i64> %v64) {
+  %a8 = call i8 @llvm.vector.reduce.smax.v16i8(<16 x i8> %v8)
+  %b8 = call i8 @llvm.vector.reduce.umin.v16i8(<16 x i8> %v8)
+  %a16 = call i16 @llvm.vector.reduce.smin.v8i16(<8 x i16> %v16)
+  %b16 = call i16 @llvm.vector.reduce.umax.v8i16(<8 x i16> %v16)
+  %a32 = call i32 @llvm.vector.reduce.smax.v4i32(<4 x i32> %v32)
+  %b32 = call i32 @llvm.vector.reduce.smin.v4i32(<4 x i32> %v32)
+  %c32 = call i32 @llvm.vector.reduce.umax.v4i32(<4 x i32> %v32)
+  %d32 = call i32 @llvm.vector.reduce.umin.v4i32(<4 x i32> %v32)
+  %a64 = call i64 @llvm.vector.reduce.smax.v2i64(<2 x i64> %v64)
+  %b64 = call i64 @llvm.vector.reduce.umin.v2i64(<2 x i64> %v64)
+  %z0 = zext i8 %a8 to i64
+  %z1 = zext i8 %b8 to i64
+  %z2 = zext i16 %a16 to i64
+  %z3 = zext i16 %b16 to i64
+  %z4 = zext i32 %a32 to i64
+  %z5 = zext i32 %b32 to i64
+  %z6 = zext i32 %c32 to i64
+  %z7 = zext i32 %d32 to i64
+  %r0 = xor i64 %z0, %z1
+  %r1 = add i64 %r0, %z2
+  %r2 = xor i64 %r1, %z3
+  %r3 = add i64 %r2, %z4
+  %r4 = xor i64 %r3, %z5
+  %r5 = add i64 %r4, %z6
+  %r6 = xor i64 %r5, %z7
+  %r7 = add i64 %r6, %a64
+  %r8 = xor i64 %r7, %b64
+  ret i64 %r8
+}
+""",
 }
 
 LOOP_CORPUS: Dict[str, str] = {
@@ -5675,6 +5740,132 @@ exit:
   ret i64 %res
 }
 """,
+    # Rung 11 Bet 4: Predicated nested diamond + predicated add reduction (cut_weigh shape)
+    "r11_bet4_vec_diamond_pred_add": """
+define i32 @r11_bet4_vec_diamond_pred_add(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %padd = phi i32 [ 0, %entry ], [ %padd2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %p, align 4
+  %nz = icmp ugt i32 %v, 0
+  br i1 %nz, label %then_nz, label %merge
+then_nz:
+  %gt1 = icmp ugt i32 %v, 1
+  br i1 %gt1, label %then_hi, label %join_nz
+then_hi:
+  %hi_val = add i32 %v, 3
+  br label %join_nz
+join_nz:
+  %w = phi i32 [ %hi_val, %then_hi ], [ 1, %then_nz ]
+  %padd_inc = add i32 %padd, %w
+  br label %merge
+merge:
+  %padd2 = phi i32 [ %padd_inc, %join_nz ], [ %padd, %body ]
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %padd
+}
+""",
+    # Rung 11 Bet 4: Unsigned UMax + UMin reductions with predicated diamond
+    "r11_bet4_vec_umax_umin_diamond": """
+define i32 @r11_bet4_vec_umax_umin_diamond(ptr %a, i64 %n, i32 %init_mx, i32 %init_mn) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %mx = phi i32 [ %init_mx, %entry ], [ %mx2, %merge ]
+  %mn = phi i32 [ %init_mn, %entry ], [ %mn2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %p, align 4
+  %nz = icmp ugt i32 %v, 0
+  br i1 %nz, label %then_nz, label %else_z
+then_nz:
+  %v1 = add i32 %v, 1
+  br label %merge
+else_z:
+  br label %merge
+merge:
+  %val = phi i32 [ %v1, %then_nz ], [ 42, %else_z ]
+  %gt = icmp ugt i32 %val, %mx
+  %mx2 = select i1 %gt, i32 %val, i32 %mx
+  %lt = icmp ult i32 %val, %mn
+  %mn2 = select i1 %lt, i32 %val, i32 %mn
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %out = xor i32 %mx, %mn
+  ret i32 %out
+}
+""",
+    # Rung 11 Bet 4: Signed SMin + SMax reduction with predicated triangle
+    "r11_bet4_vec_smin_smax_triangle": """
+define i32 @r11_bet4_vec_smin_smax_triangle(ptr %a, i64 %n, i32 %init_lo, i32 %init_hi) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %mn = phi i32 [ %init_lo, %entry ], [ %mn2, %merge ]
+  %mx = phi i32 [ %init_hi, %entry ], [ %mx2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %p, align 4
+  %neg = icmp slt i32 %v, 0
+  br i1 %neg, label %fix, label %merge
+fix:
+  %adj = add i32 %v, 5
+  br label %merge
+merge:
+  %val = phi i32 [ %adj, %fix ], [ %v, %body ]
+  %lt = icmp slt i32 %val, %mn
+  %mn2 = select i1 %lt, i32 %val, i32 %mn
+  %gt = icmp sgt i32 %val, %mx
+  %mx2 = select i1 %gt, i32 %val, i32 %mx
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %out = xor i32 %mn, %mx
+  ret i32 %out
+}
+""",
+    # Rung 11 Bet 4 Negative: conditional store inside diamond MUST NOT speculatively execute
+    "r11_bet4_vec_neg_cond_store": """
+define i32 @r11_bet4_vec_neg_cond_store(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %pa, align 4
+  %nz = icmp ne i32 %v, 0
+  br i1 %nz, label %do_store, label %merge
+do_store:
+  %v1 = add i32 %v, 1
+  store i32 %v1, ptr %pa, align 4
+  br label %merge
+merge:
+  %sum2 = add i32 %sum, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %sum
+}
+""",
 }
 
 
@@ -5786,7 +5977,7 @@ entry:
             sat_part = f"  %sat = call <16 x i8> @llvm.{sat_op}(<16 x i8> %sh, <16 x i8> %b)\n  %use = xor <16 x i8> %sh, %sat"
         else:
             sat_part = f"  %use = add {vty} %sh, %b"
-        red_op = rng.choice(["add", "or"])
+        red_op = rng.choice(["add", "or", "smax", "smin", "umax", "umin"])
         return fname, f"""
 define {ety} @{fname}({vty} %a, {vty} %b, {ety} %x) {{
 entry:

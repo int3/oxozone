@@ -13467,12 +13467,12 @@ entry:
     assert sig_verify_detail(bad_ro).contains("arg_readonly_mask")
 
     let ll_decl_mismatch = """
-declare void @ext_clobber()
+declare void @ext_clobber(ptr)
 declare i64 @ro_mismatch(ptr noalias readonly %p)
 define i64 @ro_mismatch(ptr noalias %p) {
 entry:
   %v0 = load i64, ptr %p, align 8
-  call void @ext_clobber()
+  call void @ext_clobber(ptr %p)
   %v1 = load i64, ptr %p, align 8
   %s = add i64 %v0, %v1
   ret i64 %s
@@ -18240,10 +18240,33 @@ exit:
     }
     // Positive 1: 4 lockstep Add(p, 1) Phis -> 1 Phi!
     assert cnt_phis[0] == 1
-    // Positive 2: %i + 2 lockstep Select(c, Add(p, 1), p) Phis -> 2 Phis (%i and %p1)!
-    assert cnt_phis[1] == 2
-    // Positive 3: %i + 2 lockstep inner-join Phis -> 2 header Phis + 1 join Phi = 3 Phis (or 2 if if-converted)!
-    assert cnt_phis[2] <= 3
+    // Positive 2: %i + 2 lockstep Select(c, Add(p, 1), p) Phis -> 2 scalar Phis in scalar hdr (%i and %p1)!
+    // (May also NEON-vectorize into uhdr_blk with 1 scalar iv_v + 2 V128 reduction Phis = 5 total.)
+    let f1 = m.funcs[1]
+    let f1_max_scalar_blk_phis: u64 = 0
+    for bi in 0..f1.blocks.len() {
+        let st = f1.blocks[bi].inst_start.to_u64()
+        let en = st + f1.blocks[bi].inst_len.to_u64()
+        let c: u64 = 0
+        for idx in st..en {
+            if f1.ops[idx] == Op.Phi && f1.tys[idx] != Ty.V128 { c += 1 }
+        }
+        if c > f1_max_scalar_blk_phis { f1_max_scalar_blk_phis = c }
+    }
+    assert f1_max_scalar_blk_phis == 2
+    // Positive 3: %i + 2 lockstep inner-join Phis -> 2 scalar Phis in scalar hdr!
+    let f2 = m.funcs[2]
+    let f2_max_scalar_blk_phis: u64 = 0
+    for bi in 0..f2.blocks.len() {
+        let st = f2.blocks[bi].inst_start.to_u64()
+        let en = st + f2.blocks[bi].inst_len.to_u64()
+        let c: u64 = 0
+        for idx in st..en {
+            if f2.ops[idx] == Op.Phi && f2.tys[idx] != Ty.V128 { c += 1 }
+        }
+        if c > f2_max_scalar_blk_phis { f2_max_scalar_blk_phis = c }
+    }
+    assert f2_max_scalar_blk_phis == 2
     // Negative 1: differing init values -> 2 Phis preserved (not collapsed to 1 / sub != 0)!
     assert cnt_phis[3] >= 2
     // Negative 2: differing step constants -> 2 Phis preserved!
@@ -18453,6 +18476,426 @@ entry:
     assert_equiv(m_before, m_after, caller_fi, [17], [])
     assert_equiv(m_before, m_after, caller_fi, [42], [])
 }
+
+priv fn r11b4_find_sig(m: Module, name: str) -> u64 {
+    for si in 0..m.sigs.len() {
+        if m.sigs[si].name == name { return si }
+    }
+    assert false
+    0
+}
+
+priv fn r11b4_has_v128(m: Module, fname: str) -> bool {
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].name == fname {
+            let f = m.funcs[fi]
+            for idx in 0..f.ops.len() {
+                if f.tys[idx] == Ty.V128 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn r11b4_has_intr(m: Module, fname: str, want: ArchIntr) -> bool {
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].name == fname {
+            let f = m.funcs[fi]
+            for idx in 0..f.ops.len() {
+                if (f.flags[idx] & INST_DEAD) == 0 && f.ops[idx] == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == want {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+test "rung11_bet4_ipa_intra_module_and_negatives" {
+    // Verify intra-module (--lto off) closed-world readonly/nocapture inference:
+    //  - Positive chain: @ro_leaf (with local alloca spill + null check) -> @ro_mid -> unlocks GVN in @caller_ro
+    //  - Existing LLVM readonly/nocapture bits on external decl are preserved (never cleared)
+    //  - Negatives: store via GEP/Phi/Select, memcpy dst, capture via store-as-value / ret / ptrtoint / non-null icmp,
+    //    weak linkage, varargs, and recursive cycle MUST NOT infer readonly (or nocapture when captured)!
+    let ll = """
+@g_cap = internal global ptr null, align 8
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare i64 @ext_llvm_ro(ptr readonly nocapture)
+
+define hidden i64 @ro_leaf(ptr %p) noinline {
+entry:
+  %sp = alloca ptr, align 8
+  store ptr %p, ptr %sp, align 8
+  %q = load ptr, ptr %sp, align 8
+  %nz = icmp ne ptr %q, null
+  %z = zext i1 %nz to i64
+  %v = load i64, ptr %q, align 8
+  %r = add i64 %v, %z
+  ret i64 %r
+}
+
+define hidden i64 @ro_mid(ptr %p) noinline {
+entry:
+  %a = call i64 @ro_leaf(ptr %p)
+  %b = call i64 @ext_llvm_ro(ptr %p)
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+
+define hidden i64 @neg_store_gep(ptr %p) noinline {
+entry:
+  %g = getelementptr inbounds i64, ptr %p, i64 1
+  store i64 5, ptr %g, align 8
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define hidden i64 @neg_store_phi(ptr %p, ptr %q, i1 %c) noinline {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %m
+b:
+  br label %m
+m:
+  %u = phi ptr [ %p, %a ], [ %q, %b ]
+  store i64 6, ptr %u, align 8
+  ret i64 0
+}
+
+define hidden i64 @neg_store_sel(ptr %p, ptr %q, i1 %c) noinline {
+entry:
+  %u = select i1 %c, ptr %p, ptr %q
+  store i64 7, ptr %u, align 8
+  ret i64 0
+}
+
+define hidden i64 @neg_memcpy_dst(ptr %dst, ptr %src) noinline {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+  ret i64 0
+}
+
+define hidden i64 @neg_cap_store(ptr %p) noinline {
+entry:
+  store ptr %p, ptr @g_cap, align 8
+  ret i64 0
+}
+
+define hidden ptr @neg_cap_ret(ptr %p) noinline {
+entry:
+  ret ptr %p
+}
+
+define hidden i64 @neg_cap_p2i(ptr %p) noinline {
+entry:
+  %x = ptrtoint ptr %p to i64
+  ret i64 %x
+}
+
+define hidden i64 @neg_cap_icmp(ptr %p, ptr %q) noinline {
+entry:
+  %c = icmp eq ptr %p, %q
+  %z = zext i1 %c to i64
+  ret i64 %z
+}
+
+define weak i64 @neg_weak(ptr %p) noinline {
+entry:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define hidden i64 @neg_vararg(ptr %p, ...) noinline {
+entry:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define hidden i64 @neg_rec_a(ptr %p, i64 %n) noinline {
+entry:
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %done, label %step
+done:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+step:
+  %n1 = sub i64 %n, 1
+  %r = call i64 @neg_rec_b(ptr %p, i64 %n1)
+  ret i64 %r
+}
+
+define hidden i64 @neg_rec_b(ptr %p, i64 %n) noinline {
+entry:
+  %r = call i64 @neg_rec_a(ptr %p, i64 %n)
+  ret i64 %r
+}
+
+define i64 @caller_ro(ptr noalias %p) noinline {
+entry:
+  %v1 = load i64, ptr %p, align 8
+  %c = call i64 @ro_mid(ptr %p)
+  %v2 = load i64, ptr %p, align 8
+  %s = add i64 %v1, %v2
+  %out = add i64 %s, %c
+  ret i64 %out
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+
+    // Positives: ro_leaf, ro_mid, and caller_ro (param 0) all inferred readonly & nocapture!
+    let s_leaf = m.sigs[r11b4_find_sig(m, "ro_leaf")]
+    assert (s_leaf.arg_readonly_mask & 1) != 0
+    assert (s_leaf.arg_nocapture_mask & 1) != 0
+    let s_mid = m.sigs[r11b4_find_sig(m, "ro_mid")]
+    assert (s_mid.arg_readonly_mask & 1) != 0
+    assert (s_mid.arg_nocapture_mask & 1) != 0
+    // Existing LLVM attrs on external decl preserved!
+    let s_ext = m.sigs[r11b4_find_sig(m, "ext_llvm_ro")]
+    assert (s_ext.arg_readonly_mask & 1) != 0
+    assert (s_ext.arg_nocapture_mask & 1) != 0
+
+    // Caller GVN: `v2` load in `@caller_ro` MUST be forwarded to `v1` (only 1 load left)!
+    let caller_loads: u64 = 0
+    for fi in 0..m.funcs.len() {
+        if m.funcs[fi].name == "caller_ro" {
+            let cf = m.funcs[fi]
+            for idx in 0..cf.ops.len() {
+                if cf.ops[idx] == Op.Load { caller_loads += 1 }
+            }
+        }
+    }
+    assert caller_loads == 1
+
+    // Negatives: NONE of these may infer readonly on param 0!
+    assert (m.sigs[r11b4_find_sig(m, "neg_store_gep")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_store_phi")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_store_sel")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_memcpy_dst")].arg_readonly_mask & 1) == 0
+    // Capture negatives: neither nocapture nor readonly!
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_store")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_store")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_ret")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_ret")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_p2i")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_p2i")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_icmp")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_cap_icmp")].arg_readonly_mask & 1) == 0
+    // Weak, vararg, and recursive SCC MUST NOT infer readonly!
+    assert (m.sigs[r11b4_find_sig(m, "neg_weak")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_weak")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_vararg")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_vararg")].arg_nocapture_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_rec_a")].arg_readonly_mask & 1) == 0
+    assert (m.sigs[r11b4_find_sig(m, "neg_rec_b")].arg_readonly_mask & 1) == 0
+}
+
+test "rung11_bet4_vec_predicated_diamond_and_minmax_red" {
+    // Positive 1: cut_weigh-shaped nested predicated diamond + sum + umax + predicated add reduction
+    // Positive 2: signed smin + smax + umin reductions across predicated triangle
+    // Negative 1: conditional store inside diamond MUST NOT vectorize
+    // Negative 2: conditional load inside diamond MUST NOT vectorize
+    // Negative 3: conditional trap inside diamond MUST NOT vectorize
+    let ll = """
+declare void @trap_ext() noreturn
+
+define i32 @pos_diamond_umax_pred_add(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %mx = phi i32 [ 0, %entry ], [ %mx2, %merge ]
+  %padd = phi i32 [ 0, %entry ], [ %padd2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %p, align 4
+  %nz = icmp ugt i32 %v, 0
+  br i1 %nz, label %then_nz, label %merge
+then_nz:
+  %gt1 = icmp ugt i32 %v, 1
+  br i1 %gt1, label %then_hi, label %join_nz
+then_hi:
+  %sh = lshr i32 %v, 1
+  %hi_val = add i32 %sh, 3
+  br label %join_nz
+join_nz:
+  %w = phi i32 [ %hi_val, %then_hi ], [ 1, %then_nz ]
+  %padd_inc = add i32 %padd, %w
+  br label %merge
+merge:
+  %padd2 = phi i32 [ %padd_inc, %join_nz ], [ %padd, %body ]
+  %sum2 = add i32 %sum, %v
+  %is_gt = icmp ugt i32 %v, %mx
+  %mx2 = select i1 %is_gt, i32 %v, i32 %mx
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %t0 = add i32 %sum, %mx
+  %out = xor i32 %t0, %padd
+  ret i32 %out
+}
+
+define i32 @pos_smin_smax_umin(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %smn = phi i32 [ 2147483647, %entry ], [ %smn2, %merge ]
+  %smx = phi i32 [ -2147483648, %entry ], [ %smx2, %merge ]
+  %umn = phi i32 [ -1, %entry ], [ %umn2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %p, align 4
+  %neg = icmp slt i32 %v, 0
+  br i1 %neg, label %fix, label %merge
+fix:
+  %adj = add i32 %v, 7
+  br label %merge
+merge:
+  %val = phi i32 [ %adj, %fix ], [ %v, %body ]
+  %lt = icmp slt i32 %val, %smn
+  %smn2 = select i1 %lt, i32 %val, i32 %smn
+  %gt = icmp sgt i32 %val, %smx
+  %smx2 = select i1 %gt, i32 %val, i32 %smx
+  %ult = icmp ult i32 %val, %umn
+  %umn2 = select i1 %ult, i32 %val, i32 %umn
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %t = xor i32 %smn, %smx
+  %out = add i32 %t, %umn
+  ret i32 %out
+}
+
+define i32 @neg_cond_store(ptr %a, ptr %b, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %pa, align 4
+  %nz = icmp ne i32 %v, 0
+  br i1 %nz, label %do_st, label %merge
+do_st:
+  %pb = getelementptr inbounds i32, ptr %b, i64 %i
+  store i32 %v, ptr %pb, align 4
+  br label %merge
+merge:
+  %sum2 = add i32 %sum, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %sum
+}
+
+define i32 @neg_cond_load(ptr %a, ptr %b, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %pa, align 4
+  %nz = icmp ne i32 %v, 0
+  br i1 %nz, label %do_ld, label %merge
+do_ld:
+  %pb = getelementptr inbounds i32, ptr %b, i64 %i
+  %w = load i32, ptr %pb, align 4
+  br label %merge
+merge:
+  %pick = phi i32 [ %w, %do_ld ], [ 0, %body ]
+  %sum2 = add i32 %sum, %pick
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %sum
+}
+
+define i32 @neg_cond_trap(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %pa, align 4
+  %bad = icmp eq i32 %v, 9999
+  br i1 %bad, label %trap, label %merge
+trap:
+  call void @trap_ext()
+  unreachable
+merge:
+  %sum2 = add i32 %sum, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %sum
+}
+
+define i32 @neg_minmax_cmp_used_by_other_phi(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %merge ]
+  %mx = phi i32 [ 0, %entry ], [ %mx2, %merge ]
+  %sum = phi i32 [ 0, %entry ], [ %sum2, %merge ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %pa = getelementptr inbounds i32, ptr %a, i64 %i
+  %v = load i32, ptr %pa, align 4
+  %gt = icmp ugt i32 %v, %mx
+  br i1 %gt, label %then, label %merge
+then:
+  br label %merge
+merge:
+  %mx2 = phi i32 [ %v, %then ], [ %mx, %body ]
+  %w = phi i32 [ 5, %then ], [ 1, %body ]
+  %sum2 = add i32 %sum, %w
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %out = add i32 %mx, %sum
+  ret i32 %out
+}
+"""
+    let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m, 3, true) is .Ok(_)
+
+    // Positives MUST vectorize with V128 + horizontal VReduce{Add,UMax,SMin,SMax,UMin}!
+    assert r11b4_has_v128(m, "pos_diamond_umax_pred_add")
+    assert r11b4_has_intr(m, "pos_diamond_umax_pred_add", ArchIntr.VReduceAdd)
+    assert r11b4_has_intr(m, "pos_diamond_umax_pred_add", ArchIntr.VReduceUMax)
+
+    assert r11b4_has_v128(m, "pos_smin_smax_umin")
+    assert r11b4_has_intr(m, "pos_smin_smax_umin", ArchIntr.VReduceSMin)
+    assert r11b4_has_intr(m, "pos_smin_smax_umin", ArchIntr.VReduceSMax)
+    assert r11b4_has_intr(m, "pos_smin_smax_umin", ArchIntr.VReduceUMin)
+
+    // Negatives MUST NOT vectorize (zero V128 ops)!
+    assert !r11b4_has_v128(m, "neg_cond_store")
+    assert !r11b4_has_v128(m, "neg_cond_load")
+    assert !r11b4_has_v128(m, "neg_cond_trap")
+    assert !r11b4_has_v128(m, "neg_minmax_cmp_used_by_other_phi")
+}
+
 
 
 

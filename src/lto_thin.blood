@@ -37,6 +37,8 @@ pub struct LtoStats {
     pub agg_proj_cons: u64
     pub agg_proj_sites: u64
     pub agg_bytes_saved: u64
+    pub ipa_ro_bits: u64
+    pub ipa_nc_bits: u64
     pub parse_ns: u64
     pub plan_ns: u64
     pub opt_codegen_ns: u64
@@ -62,6 +64,8 @@ pub fn lto_stats_new() -> LtoStats {
         agg_proj_cons: 0,
         agg_proj_sites: 0,
         agg_bytes_saved: 0,
+        ipa_ro_bits: 0,
+        ipa_nc_bits: 0,
         parse_ns: 0,
         plan_ns: 0,
         opt_codegen_ns: 0,
@@ -106,10 +110,12 @@ priv struct LtoFnInfo {
     is_vararg: bool
     is_interposable: bool
     has_frame_addr: bool
+    has_returns_twice: bool
     reads_mem: bool
     writes_mem: bool
     effects: u32
     desc_ro_nocap_mask: u64
+    arg_readonly_mask: u64
     arg_nocapture_mask: u64
     is_leaf: bool
     noncold_calls: u32
@@ -951,6 +957,7 @@ priv fn lto_func_local_effects(
                             | ArchIntr.USubSatV16 | ArchIntr.USubSatV32
                             | ArchIntr.UAddSatV16 | ArchIntr.UAddSatV32
                             | ArchIntr.VReduceAdd | ArchIntr.VReduceOr
+                            | ArchIntr.VReduceSMax | ArchIntr.VReduceSMin | ArchIntr.VReduceUMax | ArchIntr.VReduceUMin
                             | ArchIntr.A64Sha256H | ArchIntr.A64Sha256H2
                             | ArchIntr.A64Sha256Su0 | ArchIntr.A64Sha256Su1
                             | ArchIntr.FrameAddr
@@ -1040,8 +1047,15 @@ priv fn lto_propagate_summaries_to_sigs(
                 }
                 if exact {
                     modules[uid].sigs[si].effects = modules[uid].sigs[si].effects & info.effects
-                    modules[uid].sigs[si].desc_ro_nocap_mask = modules[uid].sigs[si].desc_ro_nocap_mask | info.desc_ro_nocap_mask
-                    modules[uid].sigs[si].arg_nocapture_mask = modules[uid].sigs[si].arg_nocapture_mask | info.arg_nocapture_mask
+                    if !modules[uid].sigs[si].is_vararg && !info.is_vararg && !info.has_returns_twice {
+                        let pm = opt_sig_ptr_param_mask(modules[uid].sigs[si])
+                        let ro_bits = info.arg_readonly_mask & pm
+                        let nc_bits = info.arg_nocapture_mask & pm
+                        let dr_bits = (info.desc_ro_nocap_mask | (ro_bits & nc_bits)) & pm
+                        modules[uid].sigs[si].arg_readonly_mask = modules[uid].sigs[si].arg_readonly_mask | ro_bits
+                        modules[uid].sigs[si].arg_nocapture_mask = modules[uid].sigs[si].arg_nocapture_mask | nc_bits
+                        modules[uid].sigs[si].desc_ro_nocap_mask = modules[uid].sigs[si].desc_ro_nocap_mask | dr_bits
+                    }
                 }
                 let duid = info.uid.to_u64()
                 let dfi = info.fi.to_u64()
@@ -1759,6 +1773,8 @@ priv fn lto_thin_compile_to_units(
             let sig_hint = false
             let sig_vararg = false
             let sig_eff = f.effects
+            let sig_ro_mask: u64 = 0
+            let sig_nc_mask: u64 = 0
             if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
                 let s = m.sigs[f.sig_id.to_u64()]
                 sig_cold = s.is_cold
@@ -1768,9 +1784,15 @@ priv fn lto_thin_compile_to_units(
                 sig_hint = s.is_inlinehint
                 sig_vararg = s.is_vararg
                 sig_eff = s.effects
+                if !s.is_vararg {
+                    let pm = opt_sig_ptr_param_mask(s)
+                    sig_ro_mask = s.arg_readonly_mask & pm
+                    sig_nc_mask = s.arg_nocapture_mask & pm
+                }
             }
 
             let is_interposable = linkage_is_interposable(f.linkage)
+            let has_rt = opt_func_has_returns_twice(m, f)
             fns.push(LtoFnInfo {
                 uid: uid.to_u32(),
                 fi: fi.to_u32(),
@@ -1792,11 +1814,13 @@ priv fn lto_thin_compile_to_units(
                 is_vararg: sig_vararg,
                 is_interposable: is_interposable,
                 has_frame_addr: lto_func_has_frame_addr(f),
+                has_returns_twice: has_rt,
                 reads_mem: true,
                 writes_mem: true,
                 effects: sig_eff,
-                desc_ro_nocap_mask: 0,
-                arg_nocapture_mask: 0,
+                desc_ro_nocap_mask: sig_ro_mask & sig_nc_mask,
+                arg_readonly_mask: sig_ro_mask,
+                arg_nocapture_mask: sig_nc_mask,
                 is_leaf: false,
                 noncold_calls: 0,
                 cost: opt_func_cost_empty(),
@@ -2109,26 +2133,31 @@ priv fn lto_thin_compile_to_units(
     // (O(total sigs) instead of O(F * S) inside the SCC loop!).
     let mod_sig_target: Vec<Vec<u32>> = Vec.with_capacity(modules.len())
     let mod_sig_desc_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
+    let mod_sig_ro_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
     let mod_sig_nocap_masks: Vec<Vec<u64>> = Vec.with_capacity(modules.len())
     for uid in 0..modules.len() {
         let nsigs = modules[uid].sigs.len()
         let tgts: Vec<u32> = Vec.with_capacity(nsigs)
         let masks: Vec<u64> = Vec.with_capacity(nsigs)
+        let romasks: Vec<u64> = Vec.with_capacity(nsigs)
         let ncmasks: Vec<u64> = Vec.with_capacity(nsigs)
         for si in 0..nsigs {
             let csig = modules[uid].sigs[si]
             let tgt = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, csig.name)
             tgts.push(tgt)
-            if tgt != INVALID_ID && fns[tgt.to_u64()].live {
+            if (tgt != INVALID_ID && fns[tgt.to_u64()].live) || csig.is_vararg {
                 masks.push(0)
+                romasks.push(0)
                 ncmasks.push(0)
             } else {
                 masks.push(csig.desc_ro_nocap_mask | (csig.arg_readonly_mask & csig.arg_nocapture_mask))
+                romasks.push(csig.arg_readonly_mask)
                 ncmasks.push(csig.arg_nocapture_mask)
             }
         }
         mod_sig_target.push(move tgts)
         mod_sig_desc_masks.push(move masks)
+        mod_sig_ro_masks.push(move romasks)
         mod_sig_nocap_masks.push(move ncmasks)
     }
 
@@ -2193,43 +2222,78 @@ priv fn lto_thin_compile_to_units(
                 let n_ops = f_ref.ops.len()
                 let nsigs = mod_sig_target[uid].len()
                 for ii in 0..n_ops {
-                    if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Call {
+                    if (f_ref.flags[ii] & INST_DEAD) == 0 && (f_ref.ops[ii] == Op.Call || f_ref.ops[ii] == Op.TailCall) {
                         let csid = f_ref.arg0[ii].to_u64()
                         if csid < nsigs {
                             let tgt = mod_sig_target[uid][csid]
                             if tgt != INVALID_ID && fns[tgt.to_u64()].live {
                                 let tinfo = fns[tgt.to_u64()]
-                                if lto_fn_has_exact_def(tinfo, is_closed_world_plan) {
+                                if lto_fn_has_exact_def(tinfo, is_closed_world_plan) && !tinfo.is_vararg && !tinfo.has_returns_twice {
                                     mod_sig_desc_masks[uid][csid] = tinfo.desc_ro_nocap_mask
+                                    mod_sig_ro_masks[uid][csid] = tinfo.arg_readonly_mask
                                     mod_sig_nocap_masks[uid][csid] = tinfo.arg_nocapture_mask
                                 } else {
                                     mod_sig_desc_masks[uid][csid] = 0
+                                    mod_sig_ro_masks[uid][csid] = 0
                                     mod_sig_nocap_masks[uid][csid] = 0
                                 }
                             }
                         }
                     }
                 }
-                let dm = opt_analyze_func_desc_ro_nocap(f_ref, mod_sig_desc_masks[uid].view_of(), is_closed_world_plan)
-                let ncm = opt_analyze_func_nocapture(f_ref, mod_sig_nocap_masks[uid].view_of(), is_closed_world_plan) | dm
-                fns[gid].desc_ro_nocap_mask = dm
-                fns[gid].arg_nocapture_mask = ncm
+                if !fns[gid].is_vararg && !fns[gid].has_returns_twice {
+                    let prev_ro = fns[gid].arg_readonly_mask
+                    let prev_nc = fns[gid].arg_nocapture_mask
+                    let (inf_ro, inf_nc, dm) = opt_analyze_func_param_masks(
+                        f_ref,
+                        mod_sig_ro_masks[uid].view_of(),
+                        mod_sig_nocap_masks[uid].view_of(),
+                        mod_sig_desc_masks[uid].view_of(),
+                        is_closed_world_plan,
+                        false,
+                    )
+                    let new_ro = prev_ro | inf_ro
+                    let new_nc = prev_nc | inf_nc
+                    let new_dm = fns[gid].desc_ro_nocap_mask | dm | (new_ro & new_nc)
+                    fns[gid].arg_readonly_mask = new_ro
+                    fns[gid].arg_nocapture_mask = new_nc
+                    fns[gid].desc_ro_nocap_mask = new_dm
+                    let added_ro = new_ro & (prev_ro ^ std.u64.MAX)
+                    let added_nc = new_nc & (prev_nc ^ std.u64.MAX)
+                    if added_ro != 0 {
+                        let tmp_r = added_ro
+                        while tmp_r != 0 {
+                            stats.ipa_ro_bits += 1
+                            tmp_r = tmp_r & (tmp_r - 1)
+                        }
+                    }
+                    if added_nc != 0 {
+                        let tmp_c = added_nc
+                        while tmp_c != 0 {
+                            stats.ipa_nc_bits += 1
+                            tmp_c = tmp_c & (tmp_c - 1)
+                        }
+                    }
+                }
             }
         }
         // Sound greatest-fixpoint nocapture summary for recursive / multi-node SCCs (size <= 256, exact defs only).
+        // Recursive SCCs keep conservative `0` for newly inferred `arg_readonly_mask` (preserving existing LLVM bits).
         if (mems.len() > 1 || (mems.len() == 1 && fns[mems[0].to_u64()].in_recursive_scc)) && mems.len() <= 256 {
             let scc_ok = true
             for k in 0..mems.len() {
                 let g = mems[k].to_u64()
-                if !lto_fn_has_exact_def(fns[g], is_closed_world_plan) {
+                if !lto_fn_has_exact_def(fns[g], is_closed_world_plan) || fns[g].is_vararg || fns[g].has_returns_twice {
                     scc_ok = false
                     break
                 }
             }
             if scc_ok {
+                let scc_base_nc = Vec.filled<u64>(mems.len(), 0)
                 let scc_nc = Vec.filled<u64>(mems.len(), 0)
                 for k in 0..mems.len() {
                     let g = mems[k].to_u64()
+                    scc_base_nc[k] = fns[g].arg_nocapture_mask
                     let f_ref = modules[fns[g].uid.to_u64()].funcs[fns[g].fi.to_u64()]
                     let pm: u64 = 0
                     for ii in 0..f_ref.ops.len() {
@@ -2255,13 +2319,13 @@ priv fn lto_thin_compile_to_units(
                         let f_ref = modules[uid].funcs[fns[g].fi.to_u64()]
                         let nsigs = mod_sig_target[uid].len()
                         for ii in 0..f_ref.ops.len() {
-                            if (f_ref.flags[ii] & INST_DEAD) == 0 && f_ref.ops[ii] == Op.Call {
+                            if (f_ref.flags[ii] & INST_DEAD) == 0 && (f_ref.ops[ii] == Op.Call || f_ref.ops[ii] == Op.TailCall) {
                                 let csid = f_ref.arg0[ii].to_u64()
                                 if csid < nsigs {
                                     let tgt = mod_sig_target[uid][csid]
                                     if tgt != INVALID_ID && fns[tgt.to_u64()].live {
                                         let tinfo = fns[tgt.to_u64()]
-                                        if lto_fn_has_exact_def(tinfo, is_closed_world_plan) {
+                                        if lto_fn_has_exact_def(tinfo, is_closed_world_plan) && !tinfo.is_vararg && !tinfo.has_returns_twice {
                                             mod_sig_nocap_masks[uid][csid] = tinfo.arg_nocapture_mask
                                         } else {
                                             mod_sig_nocap_masks[uid][csid] = 0
@@ -2282,7 +2346,18 @@ priv fn lto_thin_compile_to_units(
                     }
                 }
                 for k in 0..mems.len() {
-                    fns[mems[k].to_u64()].arg_nocapture_mask = if scc_conv { scc_nc[k] } else { 0 }
+                    let g = mems[k].to_u64()
+                    let final_nc = scc_base_nc[k] | (if scc_conv { scc_nc[k] } else { 0 })
+                    fns[g].arg_nocapture_mask = final_nc
+                    fns[g].desc_ro_nocap_mask = fns[g].desc_ro_nocap_mask | (fns[g].arg_readonly_mask & final_nc)
+                    let added_nc = final_nc & (scc_base_nc[k] ^ std.u64.MAX)
+                    if added_nc != 0 {
+                        let tmp_c = added_nc
+                        while tmp_c != 0 {
+                            stats.ipa_nc_bits += 1
+                            tmp_c = tmp_c & (tmp_c - 1)
+                        }
+                    }
                 }
             }
         }
@@ -4710,10 +4785,12 @@ priv fn lto_thin_compile_to_units(
                             is_vararg: false,
                             is_interposable: false,
                             has_frame_addr: false,
+                            has_returns_twice: pinfo.has_returns_twice,
                             reads_mem: pinfo.reads_mem,
                             writes_mem: pinfo.writes_mem,
                             effects: pinfo.effects,
                             desc_ro_nocap_mask: pinfo.desc_ro_nocap_mask >> 1,
+                            arg_readonly_mask: pinfo.arg_readonly_mask >> 1,
                             arg_nocapture_mask: pinfo.arg_nocapture_mask >> 1,
                             is_leaf: pinfo.is_leaf,
                             noncold_calls: pinfo.noncold_calls,
@@ -4835,6 +4912,7 @@ priv fn lto_thin_compile_to_units(
                             let nf_alloca = lto_func_alloca_bytes(nf_cons)
                             let nf_cb = opt_compute_cold_blocks(modules[c_uid], nf_cons)
                             let new_dr = nsig_cons.desc_ro_nocap_mask
+                            let nsig_cons_ro = nsig_cons.arg_readonly_mask
                             let nsig_cons_nc = nsig_cons.arg_nocapture_mask
                             modules[c_uid].sigs.push(move nsig_cons)
                             mod_sig_target[c_uid].push(new_gid)
@@ -4880,10 +4958,12 @@ priv fn lto_thin_compile_to_units(
                                 is_vararg: false,
                                 is_interposable: false,
                                 has_frame_addr: false,
+                                has_returns_twice: cinfo.has_returns_twice,
                                 reads_mem: cinfo.reads_mem,
                                 writes_mem: cinfo.writes_mem,
                                 effects: cinfo.effects,
                                 desc_ro_nocap_mask: new_dr,
+                                arg_readonly_mask: nsig_cons_ro,
                                 arg_nocapture_mask: nsig_cons_nc,
                                 is_leaf: cinfo.is_leaf,
                                 noncold_calls: cinfo.noncold_calls,
@@ -6067,7 +6147,7 @@ pub fn lto_thin_batch_run(
                     let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
                     let d_str = lto_fmt_ms(t_d1 - t_d0)
                     let tot_str = lto_fmt_ms(t_d1 - t0)
-                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
+                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} call_slots_elided=${stats.call_slots_elided} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B ipa_ro=${stats.ipa_ro_bits} ipa_nc=${stats.ipa_nc_bits} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
                 }
                 return 0
             }

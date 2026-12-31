@@ -202,6 +202,18 @@ _cc_decode_corpus:
     tbl v24.16b, {v25.16b}, v26.16b
     addp v27.16b, v28.16b, v29.16b
     addv b30, v31.16b
+    smaxv b0, v1.16b
+    smaxv h2, v3.8h
+    smaxv s4, v5.4s
+    sminv b6, v7.16b
+    sminv h8, v9.8h
+    sminv s10, v11.4s
+    umaxv b12, v13.16b
+    umaxv h14, v15.8h
+    umaxv s16, v17.4s
+    uminv b18, v19.16b
+    uminv h20, v21.8h
+    uminv s22, v23.4s
     cnt v0.16b, v1.16b
     rev32 v2.16b, v3.16b
     rev16 v4.16b, v5.16b
