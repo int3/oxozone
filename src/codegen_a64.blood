@@ -793,9 +793,15 @@ priv struct FuncAlloc {
     extra_save_q_sp_off: Vec<i64>
     call_save_sp_off: i64         // SP offset of shared per-call caller-save scratch area
     call_save_idx: Vec<u32>       // empty if no call saves; else len n (INVALID_ID if none at idx)
-    call_save_gpr_mask: Vec<u32>  // bit r (0..=15) => save/restore Xr
-    call_save_fpr_mask: Vec<u32>  // bit r (0..=7, 16..=27) => save/restore Dr (64-bit)
-    call_save_v128_mask: Vec<u32> // bit r (0..=7, 16..=27) => save/restore Qr (128-bit)
+    call_save_gpr_mask: Vec<u32>  // layout mask: bit r (0..=15) => slot for Xr
+    call_save_fpr_mask: Vec<u32>  // layout mask: bit r (0..=7, 16..=27) => slot for Dr (64-bit)
+    call_save_v128_mask: Vec<u32> // layout mask: bit r (0..=7, 16..=27) => slot for Qr (128-bit)
+    call_save_emit_gpr_mask: Vec<u32>  // empty => same as layout; else Xr saved before call
+    call_save_emit_fpr_mask: Vec<u32>  // empty => same as layout; else Dr saved before call
+    call_save_emit_v128_mask: Vec<u32> // empty => same as layout; else Qr saved before call
+    call_rest_emit_gpr_mask: Vec<u32>  // empty => same as layout; else Xr restored after call
+    call_rest_emit_fpr_mask: Vec<u32>  // empty => same as layout; else Dr restored after call
+    call_rest_emit_v128_mask: Vec<u32> // empty => same as layout; else Qr restored after call
     dyn_vec_sp_off: i64           // 16B-aligned scratch SP offset for dynamic VInsert/VExtract (-1 if unused)
     frame_size: u64               // 16-byte aligned total frame bytes (0 for frameless leaf)
     fp_lr_sp_off: u64             // positive SP offset where (FP, LR) is saved when save_fp_lr
@@ -5318,6 +5324,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let val_crosses_tls: Vec<bool> = Vec.filled(n, false)
     let val_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let val_std_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
+    let val_noncold_std_call_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let val_tls_cross_weight: Vec<u64> = Vec.filled(n, 0)
     let cur_live: Vec<u64> = Vec.filled(nwords, 0)
     let cur_nz: Vec<u64> = Vec.filled(nsum, 0)
@@ -5396,8 +5403,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     } else {
                                         val_crosses_std_call[v] = true
                                         val_std_call_cross_weight[v] += call_w
-                                        if !is_cold_site && !is_ml_cold_site && is_hot_spine[bi] && val_hot_std_call_cnt[v] < 255 {
-                                            val_hot_std_call_cnt[v] += 1
+                                        if !is_cold_site && !is_ml_cold_site {
+                                            val_noncold_std_call_cross_weight[v] += call_w
+                                            if is_hot_spine[bi] && val_hot_std_call_cnt[v] < 255 {
+                                                val_hot_std_call_cnt[v] += 1
+                                            }
                                         }
                                     }
                                 }
@@ -6350,6 +6360,135 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             } else {
                 locs[iid] = loc_spill(0)
                 spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: 0 })
+            }
+        }
+    }
+
+    // 7-post-GPR: Caller<->Callee GPR Call-Save Swap & Multi-Call Escalation (Part C2)
+    // Pure register-ID bijection on X9..X15 <-> X19..X28: preserves 100% exact non-interference,
+    // never touches X0..X8 ABI/TLS regs, and respects `allowed_gpr_mask` & `CC_STANDARD`.
+    if !has_returns_twice && f.cc_contract == CC_STANDARD {
+        let reg_std_cost: Vec<u64> = Vec.filled(29, 0)
+        let reg_noncold_cost: Vec<u64> = Vec.filled(29, 0)
+        let reg_any_val: Vec<bool> = Vec.filled(29, false)
+        let any_x9_15_call_cost = false
+        for gi in 0..gpr_ivs.len() {
+            let v = gpr_ivs[gi].inst.to_u64()
+            let vl = locs[v]
+            if vl.kind == LOC_REG {
+                let r = vl.reg.to_u64()
+                if r < 29 {
+                    reg_any_val[r] = true
+                    let sc = val_std_call_cross_weight[v] * 2
+                    let nsc = val_noncold_std_call_cross_weight[v] * 2
+                    reg_std_cost[r] += sc
+                    reg_noncold_cost[r] += nsc
+                    if r >= 9 && r <= 15 && sc > 0 {
+                        any_x9_15_call_cost = true
+                    }
+                }
+            }
+        }
+        if any_x9_15_call_cost {
+            let gpr_remap: Vec<u8> = Vec.with_capacity(29)
+            for r in 0u8..29 { gpr_remap.push(r) }
+            let did_remap = false
+            // C2a: Zero-prologue-cost swap between X9..X15 and already-opened X19..X28
+            let cur_cost: Vec<u64> = Vec.with_capacity(29)
+            let cur_nc_cost: Vec<u64> = Vec.with_capacity(29)
+            for r in 0u64..29 {
+                cur_cost.push(reg_std_cost[r])
+                cur_nc_cost.push(reg_noncold_cost[r])
+            }
+            let keep_swapping = true
+            while keep_swapping {
+                keep_swapping = false
+                let best_caller: u64 = 255
+                let best_caller_c: u64 = 0
+                for rc in 9u64..16 {
+                    if (allowed_gpr_mask & (1u32 << rc.to_u32())) == 0 { continue }
+                    if cur_cost[rc] > best_caller_c {
+                        best_caller_c = cur_cost[rc]
+                        best_caller = rc
+                    }
+                }
+                if best_caller == 255 { break }
+                let best_callee: u64 = 255
+                let best_callee_c: u64 = best_caller_c
+                for rcs in 19u64..29 {
+                    let rbit = 1u32 << rcs.to_u32()
+                    if (allowed_gpr_mask & rbit) == 0 { continue }
+                    if (used_callee_gpr_mask & rbit) == 0 { continue }
+                    if cur_cost[rcs] < best_callee_c {
+                        best_callee_c = cur_cost[rcs]
+                        best_callee = rcs
+                    }
+                }
+                if best_callee != 255 {
+                    for orig in 0u64..29 {
+                        if gpr_remap[orig] == best_caller.to_u8() {
+                            gpr_remap[orig] = best_callee.to_u8()
+                        } else if gpr_remap[orig] == best_callee.to_u8() {
+                            gpr_remap[orig] = best_caller.to_u8()
+                        }
+                    }
+                    let tc = cur_cost[best_caller]
+                    cur_cost[best_caller] = cur_cost[best_callee]
+                    cur_cost[best_callee] = tc
+                    let tnc = cur_nc_cost[best_caller]
+                    cur_nc_cost[best_caller] = cur_nc_cost[best_callee]
+                    cur_nc_cost[best_callee] = tnc
+                    did_remap = true
+                    keep_swapping = true
+                }
+            }
+            // C2b: Escalate remaining X9..X15 with >= 3 non-cold std calls (cost >= 6) into
+            // an unused X19..X28 (preserves shrink-wrap / cold-only fast paths at 0% regression!).
+            for _round in 0u64..7 {
+                let best_caller: u64 = 255
+                let best_nc: u64 = 5
+                for rc in 9u64..16 {
+                    if (allowed_gpr_mask & (1u32 << rc.to_u32())) == 0 { continue }
+                    if cur_nc_cost[rc] > best_nc {
+                        best_nc = cur_nc_cost[rc]
+                        best_caller = rc
+                    }
+                }
+                if best_caller == 255 { break }
+                let free_callee: u64 = 255
+                for k in 0..n_gpr_callee {
+                    let rcs = gpr_callee_order[k].to_u64()
+                    let rbit = 1u32 << rcs.to_u32()
+                    if (allowed_gpr_mask & rbit) != 0 && (used_callee_gpr_mask & rbit) == 0 && !reg_any_val[rcs] {
+                        free_callee = rcs
+                        break
+                    }
+                }
+                if free_callee == 255 { break }
+                for orig in 0u64..29 {
+                    if gpr_remap[orig] == best_caller.to_u8() {
+                        gpr_remap[orig] = free_callee.to_u8()
+                    }
+                }
+                cur_cost[free_callee] = cur_cost[best_caller]
+                cur_cost[best_caller] = 0
+                cur_nc_cost[free_callee] = cur_nc_cost[best_caller]
+                cur_nc_cost[best_caller] = 0
+                reg_any_val[free_callee] = true
+                used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << free_callee.to_u32())
+                did_remap = true
+            }
+            if did_remap {
+                for gi in 0..gpr_ivs.len() {
+                    let v = gpr_ivs[gi].inst.to_u64()
+                    let vl = locs[v]
+                    if vl.kind == LOC_REG && vl.reg < 29 {
+                        let nr = gpr_remap[vl.reg.to_u64()]
+                        if nr != vl.reg {
+                            locs[v] = loc_reg(nr)
+                        }
+                    }
+                }
             }
         }
     }
@@ -7695,9 +7834,18 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let call_save_gpr_mask: Vec<u32> = []
     let call_save_fpr_mask: Vec<u32> = []
     let call_save_v128_mask: Vec<u32> = []
+    let call_save_emit_gpr_mask: Vec<u32> = []
+    let call_save_emit_fpr_mask: Vec<u32> = []
+    let call_save_emit_v128_mask: Vec<u32> = []
+    let call_rest_emit_gpr_mask: Vec<u32> = []
+    let call_rest_emit_fpr_mask: Vec<u32> = []
+    let call_rest_emit_v128_mask: Vec<u32> = []
     let max_call_save_bytes: u64 = 0
     if any_caller_call_save {
         call_save_idx = Vec.filled(n, INVALID_ID)
+        let blk_call_insts: Vec<u32> = []
+        let blk_call_cis: Vec<u32> = []
+        let blk_call_is_tls: Vec<bool> = []
         for ri in 0..rpo.len() {
             let bi = rpo[ri].to_u64()
             if !blk_has_ret_call[bi] { continue }
@@ -7706,6 +7854,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             let b = f.blocks[bi]
             let start = b.inst_start.to_u64()
             let end = start + b.inst_len.to_u64()
+            blk_call_insts.clear()
+            blk_call_cis.clear()
+            blk_call_is_tls.clear()
             let idx = end
             while idx > start {
                 idx -= 1
@@ -7724,8 +7875,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                 }
-                if !sib_tail_call[idx] && inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms) {
-                    let is_tls = inst_is_tls_addr(f, idx, tls_syms)
+                let is_tls_call = inst_is_tls_addr(f, idx, tls_syms)
+                if !sib_tail_call[idx] && (is_tls_call || inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms)) {
+                    let is_tls = is_tls_call
                     let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
                     let gmask: u32 = 0
                     let fmask: u32 = 0
@@ -7780,18 +7932,31 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             sm = sm & (sm - 1)
                         }
                     }
+                    let ci_rec: u32 = INVALID_ID
                     if gmask != 0 || fmask != 0 || vmask != 0 {
                         let ci = call_save_gpr_mask.len().to_u32()
+                        ci_rec = ci
                         call_save_idx[idx] = ci
                         call_save_gpr_mask.push(gmask)
                         call_save_fpr_mask.push(fmask)
                         call_save_v128_mask.push(vmask)
+                        if !call_save_emit_gpr_mask.is_empty() {
+                            call_save_emit_gpr_mask.push(gmask)
+                            call_save_emit_fpr_mask.push(fmask)
+                            call_save_emit_v128_mask.push(vmask)
+                            call_rest_emit_gpr_mask.push(gmask)
+                            call_rest_emit_fpr_mask.push(fmask)
+                            call_rest_emit_v128_mask.push(vmask)
+                        }
                         let bytes = align_up_u64(
                             popcount_u32(vmask) * 16 + popcount_u32(gmask) * 8 + popcount_u32(fmask) * 8,
                             16,
                         )
                         if bytes > max_call_save_bytes { max_call_save_bytes = bytes }
                     }
+                    blk_call_insts.push(idx.to_u32())
+                    blk_call_cis.push(ci_rec)
+                    blk_call_is_tls.push(is_tls)
                 }
                 eff_uses.clear()
                 collect_root_eff_uses(f, idx, fused_skip.view_of(), mut eff_uses)
@@ -7814,6 +7979,224 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 }
             }
             cur_live_reset(mut cur_live, mut cur_nz, nsum)
+
+            // Part C1: Same-block consecutive call-save span merging.
+            // If a caller-saved register is live across adjacent non-TLS calls `c_prev` and `c_next`
+            // in block `bi` with ZERO intervening reads or writes (including `c_prev` defs and
+            // `c_next` argument uses/defs), keep it saved in a fixed union-layout scratch slot
+            // across `[c_prev .. c_next]` — saving ONCE before the run and restoring ONCE after!
+            let nc = blk_call_insts.len()
+            if !has_returns_twice && nc >= 2 {
+                // Reverse into forward instruction order `c_0 < c_1 < ... < c_{nc-1}`
+                let lo: u64 = 0
+                let hi: u64 = nc - 1
+                while lo < hi {
+                    let ti = blk_call_insts[lo]
+                    blk_call_insts[lo] = blk_call_insts[hi]
+                    blk_call_insts[hi] = ti
+                    let tc = blk_call_cis[lo]
+                    blk_call_cis[lo] = blk_call_cis[hi]
+                    blk_call_cis[hi] = tc
+                    let tt = blk_call_is_tls[lo]
+                    blk_call_is_tls[lo] = blk_call_is_tls[hi]
+                    blk_call_is_tls[hi] = tt
+                    lo += 1
+                    hi -= 1
+                }
+                let def_in_g: Vec<u32> = Vec.filled(nc, 0)
+                let def_in_f: Vec<u32> = Vec.filled(nc, 0)
+                let def_in_v: Vec<u32> = Vec.filled(nc, 0)
+                let def_out_g: Vec<u32> = Vec.filled(nc, 0)
+                let def_out_f: Vec<u32> = Vec.filled(nc, 0)
+                let def_out_v: Vec<u32> = Vec.filled(nc, 0)
+                let span_id: Vec<u32> = Vec.filled(nc, 0)
+                let span_lay_g: Vec<u32> = Vec.with_capacity(nc)
+                let span_lay_f: Vec<u32> = Vec.with_capacity(nc)
+                let span_lay_v: Vec<u32> = Vec.with_capacity(nc)
+                let any_blk_merged = false
+
+                let cur_sid: u32 = 0
+                for ci_k in 0..nc {
+                    let c_ci = blk_call_cis[ci_k]
+                    let lg: u32 = if c_ci != INVALID_ID { call_save_gpr_mask[c_ci.to_u64()] } else { 0 }
+                    let lf: u32 = if c_ci != INVALID_ID { call_save_fpr_mask[c_ci.to_u64()] } else { 0 }
+                    let lv: u32 = if c_ci != INVALID_ID { call_save_v128_mask[c_ci.to_u64()] } else { 0 }
+                    if ci_k == 0 {
+                        span_id[0] = 0
+                        span_lay_g.push(lg)
+                        span_lay_f.push(lf)
+                        span_lay_v.push(lv)
+                        continue
+                    }
+                    let prev_ci = blk_call_cis[ci_k - 1]
+                    let can_try = !blk_call_is_tls[ci_k - 1] && !blk_call_is_tls[ci_k]
+                        && prev_ci != INVALID_ID && c_ci != INVALID_ID
+                    let merged = false
+                    if can_try {
+                        let pg = call_save_gpr_mask[prev_ci.to_u64()]
+                        let pf = call_save_fpr_mask[prev_ci.to_u64()]
+                        let pv = call_save_v128_mask[prev_ci.to_u64()]
+                        let cand_dg = pg & lg
+                        let cand_df = pf & lf
+                        let cand_dv = pv & lv
+                        if (cand_dg | cand_df | cand_dv) != 0 {
+                            let c_prev = blk_call_insts[ci_k - 1].to_u64()
+                            let c_next = blk_call_insts[ci_k].to_u64()
+                            let touch_g: u32 = 0
+                            let touch_f: u32 = 0
+                            // 1. Defs of `c_prev` (including ExtractResult children)
+                            if f.tys[c_prev] != Ty.Void && !prod_only_er[c_prev] {
+                                let dl = loc_in_region_id(rid.to_u32(), c_prev.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                if dl.kind == LOC_REG {
+                                    if ty_class(f.tys[c_prev]) == CLASS_GPR { touch_g = touch_g | (1u32 << dl.reg.to_u32()) }
+                                    else { touch_f = touch_f | (1u32 << dl.reg.to_u32()) }
+                                }
+                            }
+                            if has_er_children[c_prev] {
+                                let pu = c_prev.to_u32()
+                                for ek in (c_prev + 1)..end {
+                                    if er_producer[ek] == pu && !fused_skip[ek] && f.tys[ek] != Ty.Void {
+                                        let dl = loc_in_region_id(rid.to_u32(), ek.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                        if dl.kind == LOC_REG {
+                                            if ty_class(f.tys[ek]) == CLASS_GPR { touch_g = touch_g | (1u32 << dl.reg.to_u32()) }
+                                            else { touch_f = touch_f | (1u32 << dl.reg.to_u32()) }
+                                        }
+                                    }
+                                }
+                            }
+                            // 2. All defs and effective uses strictly between `c_prev` and `c_next`,
+                            //    PLUS effective uses & defs of `c_next`!
+                            for k in (c_prev + 1)..(c_next + 1) {
+                                if fused_skip[k] || always_remat[k] || er_producer[k] != INVALID_ID { continue }
+                                // Defs of `k`
+                                if f.tys[k] != Ty.Void && !prod_only_er[k] {
+                                    let dl = loc_in_region_id(rid.to_u32(), k.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                    if dl.kind == LOC_REG {
+                                        if ty_class(f.tys[k]) == CLASS_GPR { touch_g = touch_g | (1u32 << dl.reg.to_u32()) }
+                                        else { touch_f = touch_f | (1u32 << dl.reg.to_u32()) }
+                                    }
+                                }
+                                if has_er_children[k] {
+                                    let pu = k.to_u32()
+                                    for ek in (k + 1)..end {
+                                        if er_producer[ek] == pu && !fused_skip[ek] && f.tys[ek] != Ty.Void {
+                                            let dl = loc_in_region_id(rid.to_u32(), ek.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                            if dl.kind == LOC_REG {
+                                                if ty_class(f.tys[ek]) == CLASS_GPR { touch_g = touch_g | (1u32 << dl.reg.to_u32()) }
+                                                else { touch_f = touch_f | (1u32 << dl.reg.to_u32()) }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Effective uses of `k`
+                                eff_uses.clear()
+                                collect_root_eff_uses(f, k, fused_skip.view_of(), mut eff_uses)
+                                let ui: u64 = 0
+                                while ui < eff_uses.len() {
+                                    let u = eff_uses[ui].to_u64()
+                                    if fused_skip[u] {
+                                        if f.ops[u] != Op.ExtractResult {
+                                            collect_inst_uses(f, u, mut eff_uses)
+                                        }
+                                    } else if remat_ptr_base[u] != INVALID_ID {
+                                        let rb = remat_ptr_base[u].to_u64()
+                                        if !always_remat[rb] {
+                                            let ul = loc_in_region_id(rid.to_u32(), rb.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                            if ul.kind == LOC_REG {
+                                                if ty_class(f.tys[rb]) == CLASS_GPR { touch_g = touch_g | (1u32 << ul.reg.to_u32()) }
+                                                else { touch_f = touch_f | (1u32 << ul.reg.to_u32()) }
+                                            }
+                                        }
+                                    } else if !always_remat[u] && !prod_only_er[u] {
+                                        let ul = loc_in_region_id(rid.to_u32(), u.to_u32(), locs.view_of(), region_ovr_start.view_of(), region_ovr_len.view_of(), region_ovr_val.view_of(), region_ovr_loc.view_of())
+                                        if ul.kind == LOC_REG {
+                                            if ty_class(f.tys[u]) == CLASS_GPR { touch_g = touch_g | (1u32 << ul.reg.to_u32()) }
+                                            else { touch_f = touch_f | (1u32 << ul.reg.to_u32()) }
+                                        }
+                                    }
+                                    ui += 1
+                                }
+                            }
+                            let dg = cand_dg & (touch_g ^ 0xFFFF_FFFF)
+                            let df = cand_df & (touch_f ^ 0xFFFF_FFFF)
+                            let dv = cand_dv & (touch_f ^ 0xFFFF_FFFF)
+                            if (dg | df | dv) != 0 {
+                                let su = cur_sid.to_u64()
+                                let u_g = span_lay_g[su] | lg
+                                let u_f = span_lay_f[su] | lf
+                                let u_v = span_lay_v[su] | lv
+                                let u_bytes = popcount_u32(u_v) * 16 + popcount_u32(u_g) * 8 + popcount_u32(u_f) * 8
+                                if (u_v & u_f) == 0 && u_bytes <= 504 {
+                                    span_id[ci_k] = cur_sid
+                                    span_lay_g[su] = u_g
+                                    span_lay_f[su] = u_f
+                                    span_lay_v[su] = u_v
+                                    def_out_g[ci_k - 1] = dg
+                                    def_out_f[ci_k - 1] = df
+                                    def_out_v[ci_k - 1] = dv
+                                    def_in_g[ci_k] = dg
+                                    def_in_f[ci_k] = df
+                                    def_in_v[ci_k] = dv
+                                    merged = true
+                                    any_blk_merged = true
+                                }
+                            }
+                        }
+                    }
+                    if !merged {
+                        cur_sid += 1
+                        span_id[ci_k] = cur_sid
+                        span_lay_g.push(lg)
+                        span_lay_f.push(lf)
+                        span_lay_v.push(lv)
+                    }
+                }
+                if any_blk_merged {
+                    if call_save_emit_gpr_mask.is_empty() {
+                        let mlen = call_save_gpr_mask.len()
+                        call_save_emit_gpr_mask = Vec.with_capacity(mlen)
+                        call_save_emit_fpr_mask = Vec.with_capacity(mlen)
+                        call_save_emit_v128_mask = Vec.with_capacity(mlen)
+                        call_rest_emit_gpr_mask = Vec.with_capacity(mlen)
+                        call_rest_emit_fpr_mask = Vec.with_capacity(mlen)
+                        call_rest_emit_v128_mask = Vec.with_capacity(mlen)
+                        for mi in 0..mlen {
+                            call_save_emit_gpr_mask.push(call_save_gpr_mask[mi])
+                            call_save_emit_fpr_mask.push(call_save_fpr_mask[mi])
+                            call_save_emit_v128_mask.push(call_save_v128_mask[mi])
+                            call_rest_emit_gpr_mask.push(call_save_gpr_mask[mi])
+                            call_rest_emit_fpr_mask.push(call_save_fpr_mask[mi])
+                            call_rest_emit_v128_mask.push(call_save_v128_mask[mi])
+                        }
+                    }
+                    for ci_k in 0..nc {
+                        let c_ci = blk_call_cis[ci_k]
+                        if c_ci == INVALID_ID { continue }
+                        let cu = c_ci.to_u64()
+                        let su = span_id[ci_k].to_u64()
+                        let live_g = call_save_gpr_mask[cu]
+                        let live_f = call_save_fpr_mask[cu]
+                        let live_v = call_save_v128_mask[cu]
+                        let lay_g = span_lay_g[su]
+                        let lay_f = span_lay_f[su]
+                        let lay_v = span_lay_v[su]
+                        call_save_gpr_mask[cu] = lay_g
+                        call_save_fpr_mask[cu] = lay_f
+                        call_save_v128_mask[cu] = lay_v
+                        call_save_emit_gpr_mask[cu] = live_g & (def_in_g[ci_k] ^ 0xFFFF_FFFF)
+                        call_save_emit_fpr_mask[cu] = live_f & (def_in_f[ci_k] ^ 0xFFFF_FFFF)
+                        call_save_emit_v128_mask[cu] = live_v & (def_in_v[ci_k] ^ 0xFFFF_FFFF)
+                        call_rest_emit_gpr_mask[cu] = live_g & (def_out_g[ci_k] ^ 0xFFFF_FFFF)
+                        call_rest_emit_fpr_mask[cu] = live_f & (def_out_f[ci_k] ^ 0xFFFF_FFFF)
+                        call_rest_emit_v128_mask[cu] = live_v & (def_out_v[ci_k] ^ 0xFFFF_FFFF)
+                        let sbytes = align_up_u64(
+                            popcount_u32(lay_v) * 16 + popcount_u32(lay_g) * 8 + popcount_u32(lay_f) * 8,
+                            16,
+                        )
+                        if sbytes > max_call_save_bytes { max_call_save_bytes = sbytes }
+                    }
+                }
+            }
         }
     }
 
@@ -7858,43 +8241,87 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             else if a.inst < b.inst { .Less } else if a.inst > b.inst { .Greater } else { .Equal }
         }
         let is_spilled_cls: Vec<u8> = Vec.filled(n, 255)
+        let spill_rank: Vec<u32> = Vec.filled(n, INVALID_ID)
         for si in 0..spill_items.len() {
             let item = spill_items[si]
-            is_spilled_cls[item.inst.to_u64()] = item.size_cls
+            let vu = item.inst.to_u64()
+            is_spilled_cls[vu] = item.size_cls
+            spill_rank[vu] = si.to_u32()
         }
-        // Pre-reserve earlier spilled partners' slots until their non-overlapping later Phi/copy
-        // partner completes so unrelated spills don't steal the slot before coalescing!
+        // Build multi-edge weighted spill coalescing graph across ALL spilled-to-spilled Phi edges
+        // (both incoming edges of every spilled Phi AND 1-hop non-overlapping co-operands of small
+        // spilled join Phis so e.g. `buf_grow` results coalesce with the pre-grow value BEFORE the
+        // join Phi is visited!) + copy partners, prioritizing hot backedges over cold entry edges.
+        // Also pre-reserve earlier spilled partners' slots until their non-overlapping later partner
+        // completes, and track each value's hottest future non-overlapping partner so a cold entry
+        // edge cannot trap a loop-header Phi in a slot that blocks its hot backedge partner!
         let reserve_until: Vec<u32> = Vec.filled(n, 0)
+        let sp_edge_head: Vec<u32> = if !has_returns_twice { Vec.filled(n, INVALID_ID) } else { [] }
+        let sp_edge_dst: Vec<u32> = []
+        let sp_edge_w: Vec<u64> = []
+        let sp_edge_next: Vec<u32> = []
+        let sp_fut_best_partner: Vec<u32> = if !has_returns_twice { Vec.filled(n, INVALID_ID) } else { [] }
+        let sp_fut_best_w: Vec<u64> = if !has_returns_twice { Vec.filled(n, 0) } else { [] }
         if !has_returns_twice {
             for si in 0..spill_items.len() {
                 let item = spill_items[si]
                 if item.size_cls == 3 { continue }
                 let v = item.inst.to_u64()
-                let partners: [u32; 3] = [phi_out_partner[v], phi_in_partner[v], copy_src_partner[v]]
-                for pi in 0u64..3 {
-                    let p = partners[pi]
-                    if p == INVALID_ID { continue }
-                    let pu = p.to_u64()
-                    if pu != v && is_spilled_cls[pu] == item.size_cls && iv_start[pu] <= item.start {
-                        if !val_ivs_overlap(
-                            v, pu,
-                            iv_start.view_of(), iv_end.view_of(),
-                            iv_seg_off.view_of(), val_seg_cnt.view_of(),
-                            seg_starts.view_of(), seg_ends.view_of(),
-                        ) {
-                            if item.end > reserve_until[pu] {
-                                reserve_until[pu] = item.end
+                let v_rank = spill_rank[v]
+                // 1. Copy-source edge (weight 1)
+                let cs = copy_src_partner[v]
+                if cs != INVALID_ID {
+                    let csu = cs.to_u64()
+                    if csu < n && csu != v && is_spilled_cls[csu] == item.size_cls {
+                        let cs_rank = spill_rank[csu]
+                        if cs_rank < v_rank {
+                            let eid = sp_edge_dst.len().to_u32()
+                            sp_edge_dst.push(cs)
+                            sp_edge_w.push(1)
+                            sp_edge_next.push(sp_edge_head[v])
+                            sp_edge_head[v] = eid
+                            if !val_ivs_overlap(
+                                v, csu,
+                                iv_start.view_of(), iv_end.view_of(),
+                                iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                seg_starts.view_of(), seg_ends.view_of(),
+                            ) {
+                                if item.end > reserve_until[csu] {
+                                    reserve_until[csu] = item.end
+                                }
+                                if 1 > sp_fut_best_w[csu] {
+                                    sp_fut_best_w[csu] = 1
+                                    sp_fut_best_partner[csu] = item.inst
+                                }
                             }
                         }
                     }
                 }
+                // 2. All spilled-to-spilled Phi edges for every spilled Op.Phi (oriented from
+                //    higher-rank -> lower-rank so BOTH Phi->in and in->Phi coalescing run in
+                //    descending loop-depth/backedge weight order!)
                 if f.ops[v] == Op.Phi {
+                    let p_blk = f.inst_block[v].to_u64()
+                    let p_rpo = if p_blk < nb { rpo_pos_blk[p_blk] } else { 0 }
                     let pc = f.arg0[v].to_u64()
                     let ax = f.aux[v].to_u64()
+                    let sib_vals: Vec<u32> = []
+                    let sib_ws: Vec<u64> = []
                     for k in 0..pc {
+                        let pb = f.aux_pool[ax + k * 2].to_u64()
                         let pv = f.aux_pool[ax + k * 2 + 1]
                         let pvu = pv.to_u64()
-                        if pvu < n && pvu != v && is_spilled_cls[pvu] == item.size_cls && iv_start[pvu] <= item.start {
+                        if pvu >= n || pvu == v || is_spilled_cls[pvu] != item.size_cls { continue }
+                        let is_back = pb < nb && blk_in_rpo[pb] && rpo_pos_blk[pb] >= p_rpo
+                        let d_w = if pb < nb { depth_weight_mult(blk_loop_depth[pb]) } else { 1 }
+                        let edge_w: u64 = d_w * (if is_back { 4 } else { 1 })
+                        let pv_rank = spill_rank[pvu]
+                        if pv_rank < v_rank {
+                            let eid = sp_edge_dst.len().to_u32()
+                            sp_edge_dst.push(pv)
+                            sp_edge_w.push(edge_w)
+                            sp_edge_next.push(sp_edge_head[v])
+                            sp_edge_head[v] = eid
                             if !val_ivs_overlap(
                                 v, pvu,
                                 iv_start.view_of(), iv_end.view_of(),
@@ -7903,6 +8330,75 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             ) {
                                 if item.end > reserve_until[pvu] {
                                     reserve_until[pvu] = item.end
+                                }
+                                if edge_w > sp_fut_best_w[pvu] {
+                                    sp_fut_best_w[pvu] = edge_w
+                                    sp_fut_best_partner[pvu] = item.inst
+                                }
+                            }
+                            if pc <= 8 {
+                                sib_vals.push(pv)
+                                sib_ws.push(edge_w)
+                            }
+                        } else if pv_rank > v_rank {
+                            let eid = sp_edge_dst.len().to_u32()
+                            sp_edge_dst.push(item.inst)
+                            sp_edge_w.push(edge_w)
+                            sp_edge_next.push(sp_edge_head[pvu])
+                            sp_edge_head[pvu] = eid
+                            if !val_ivs_overlap(
+                                v, pvu,
+                                iv_start.view_of(), iv_end.view_of(),
+                                iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                seg_starts.view_of(), seg_ends.view_of(),
+                            ) {
+                                if iv_end[pvu] > reserve_until[v] {
+                                    reserve_until[v] = iv_end[pvu]
+                                }
+                                if edge_w > sp_fut_best_w[v] {
+                                    sp_fut_best_w[v] = edge_w
+                                    sp_fut_best_partner[v] = pv
+                                }
+                            }
+                        }
+                    }
+                    // 1-hop sibling coalescing: if two non-overlapping spilled operands `a`, `b`
+                    // both feed this spilled join Phi `v` and are both visited before `v`, link
+                    // the later operand to the earlier operand so all three (`a`, `b`, `v`) land
+                    // in ONE spill slot with zero copies on either branch!
+                    if sib_vals.len() >= 2 {
+                        for i in 0..sib_vals.len() {
+                            let va = sib_vals[i]
+                            let vau = va.to_u64()
+                            let ra = spill_rank[vau]
+                            for j in (i + 1)..sib_vals.len() {
+                                let vb = sib_vals[j]
+                                if va == vb { continue }
+                                let vbu = vb.to_u64()
+                                let rb = spill_rank[vbu]
+                                let (eu, lu, e_id, l_id, sw) = if ra < rb {
+                                    (vau, vbu, va, vb, sib_ws[j])
+                                } else {
+                                    (vbu, vau, vb, va, sib_ws[i])
+                                }
+                                if !val_ivs_overlap(
+                                    eu, lu,
+                                    iv_start.view_of(), iv_end.view_of(),
+                                    iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                    seg_starts.view_of(), seg_ends.view_of(),
+                                ) {
+                                    let eid = sp_edge_dst.len().to_u32()
+                                    sp_edge_dst.push(e_id)
+                                    sp_edge_w.push(sw)
+                                    sp_edge_next.push(sp_edge_head[lu])
+                                    sp_edge_head[lu] = eid
+                                    if iv_end[lu] > reserve_until[eu] {
+                                        reserve_until[eu] = iv_end[lu]
+                                    }
+                                    if sw > sp_fut_best_w[eu] {
+                                        sp_fut_best_w[eu] = sw
+                                        sp_fut_best_partner[eu] = l_id
+                                    }
                                 }
                             }
                         }
@@ -7952,48 +8448,48 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 active_slots = keep_s
             }
 
-            // 1. Try coalescing with an already-assigned Phi or copy partner of the same slot class
+            // 1. Try coalescing with the highest-weight already-assigned Phi/sibling/copy partner
+            //    of the same slot class (protecting hotter future backedge partners from cold-edge
+            //    slot pollution).
             let chosen_sid: u32 = INVALID_ID
             if !has_returns_twice && item.size_cls <= 2 {
-                let partners: [u32; 3] = [phi_out_partner[v], phi_in_partner[v], copy_src_partner[v]]
-                for pi in 0u64..3 {
-                    let p = partners[pi]
-                    if p == INVALID_ID { continue }
-                    let cand_sid = val_spill_slot[p.to_u64()]
-                    if cand_sid == INVALID_ID { continue }
-                    if spill_slot_can_accept(
-                        v, item.size_cls, cand_sid.to_u64(),
-                        slot_cls_tbl.view_of(), slot_max_end.view_of(),
-                        slot_head.view_of(), val_slot_next.view_of(),
-                        iv_start.view_of(), iv_end.view_of(),
-                        iv_seg_off.view_of(), val_seg_cnt.view_of(),
-                        seg_starts.view_of(), seg_ends.view_of(),
-                    ) {
-                        chosen_sid = cand_sid
-                        break
-                    }
-                }
-                if chosen_sid == INVALID_ID && f.ops[v] == Op.Phi {
-                    let pc = f.arg0[v].to_u64()
-                    let ax = f.aux[v].to_u64()
-                    for k in 0..pc {
-                        let pv = f.aux_pool[ax + k * 2 + 1]
-                        let pvu = pv.to_u64()
-                        if pvu >= n || pvu == v { continue }
-                        let cand_sid = val_spill_slot[pvu]
-                        if cand_sid == INVALID_ID { continue }
-                        if spill_slot_can_accept(
-                            v, item.size_cls, cand_sid.to_u64(),
-                            slot_cls_tbl.view_of(), slot_max_end.view_of(),
-                            slot_head.view_of(), val_slot_next.view_of(),
-                            iv_start.view_of(), iv_end.view_of(),
-                            iv_seg_off.view_of(), val_seg_cnt.view_of(),
-                            seg_starts.view_of(), seg_ends.view_of(),
-                        ) {
-                            chosen_sid = cand_sid
-                            break
+                let best_w: u64 = 0
+                let fut_p = sp_fut_best_partner[v]
+                let fut_w = sp_fut_best_w[v]
+                let cur_e = sp_edge_head[v]
+                while cur_e != INVALID_ID {
+                    let eu = cur_e.to_u64()
+                    let ew = sp_edge_w[eu]
+                    if ew > best_w {
+                        let p = sp_edge_dst[eu]
+                        let cand_sid = val_spill_slot[p.to_u64()]
+                        if cand_sid != INVALID_ID {
+                            let ok_fut = if fut_p != INVALID_ID && fut_w > ew {
+                                spill_slot_can_accept(
+                                    fut_p.to_u64(), item.size_cls, cand_sid.to_u64(),
+                                    slot_cls_tbl.view_of(), slot_max_end.view_of(),
+                                    slot_head.view_of(), val_slot_next.view_of(),
+                                    iv_start.view_of(), iv_end.view_of(),
+                                    iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                    seg_starts.view_of(), seg_ends.view_of(),
+                                )
+                            } else {
+                                true
+                            }
+                            if ok_fut && spill_slot_can_accept(
+                                v, item.size_cls, cand_sid.to_u64(),
+                                slot_cls_tbl.view_of(), slot_max_end.view_of(),
+                                slot_head.view_of(), val_slot_next.view_of(),
+                                iv_start.view_of(), iv_end.view_of(),
+                                iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                seg_starts.view_of(), seg_ends.view_of(),
+                            ) {
+                                chosen_sid = cand_sid
+                                best_w = ew
+                            }
                         }
                     }
+                    cur_e = sp_edge_next[eu]
                 }
             }
 
@@ -8497,6 +8993,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         call_save_gpr_mask: call_save_gpr_mask
         call_save_fpr_mask: call_save_fpr_mask
         call_save_v128_mask: call_save_v128_mask
+        call_save_emit_gpr_mask: call_save_emit_gpr_mask
+        call_save_emit_fpr_mask: call_save_emit_fpr_mask
+        call_save_emit_v128_mask: call_save_emit_v128_mask
+        call_rest_emit_gpr_mask: call_rest_emit_gpr_mask
+        call_rest_emit_fpr_mask: call_rest_emit_fpr_mask
+        call_rest_emit_v128_mask: call_rest_emit_v128_mask
         dyn_vec_sp_off: dyn_vec_sp_off
         frame_size: frame_size
         fp_lr_sp_off: fp_lr_sp_off
@@ -11142,6 +11644,29 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         }
     }
 
+    let has_returns_twice = false
+    for ri in 0..alloc.rpo.len() {
+        let bi = alloc.rpo[ri].to_u64()
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            let op = f.ops[idx]
+            if (op == Op.Call || op == Op.TailCall) && !is_inline_llvm_call(m, f.arg0[idx]) {
+                let sid = f.arg0[idx].to_u64()
+                if sid < m.sigs.len() {
+                    let cname = m.sigs[sid].name
+                    if cname == "setjmp" || cname == "_setjmp" || cname == "sigsetjmp" || cname == "__sigsetjmp" {
+                        has_returns_twice = true
+                    }
+                }
+            }
+        }
+    }
+    if has_returns_twice && !alloc.call_save_emit_gpr_mask.is_empty() {
+        return .Err("returns_twice function must not use split/deferred call-save spans")
+    }
+
     // Compute exact call_save scratch area size for frame-area disjointness checks.
     let max_cs_bytes_u: u64 = 0
     for ci in 0..alloc.call_save_gpr_mask.len() {
@@ -11476,6 +12001,13 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         let b = f.blocks[bi]
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
+        let cs_def_g: u32 = 0
+        let cs_def_f: u32 = 0
+        let cs_def_v: u32 = 0
+        let cs_def_lay_g: u32 = 0
+        let cs_def_lay_f: u32 = 0
+        let cs_def_lay_v: u32 = 0
+        let has_split_cs_masks = !alloc.call_save_emit_gpr_mask.is_empty()
         let idx = end
         while idx > start {
             idx -= 1
@@ -11506,6 +12038,16 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     if dloc.kind == LOC_REG || dloc.kind == LOC_SPILL {
                         verify_add_live_val(f, bi_u32, "def %v${idx}", dv, dloc, mut gpr_owner, mut fpr_owner, mut live_spills)?
                     }
+                    if dloc.kind == LOC_REG && (cs_def_g | cs_def_f | cs_def_v) != 0 {
+                        let dcls = ty_class(f.tys[dv.to_u64()])
+                        let rbit = 1u32 << dloc.reg.to_u32()
+                        if dcls == CLASS_GPR && (cs_def_g & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: def %v${dv} writes deferred call-save GPR x${dloc.reg}")
+                        }
+                        if dcls == CLASS_FPR && ((cs_def_f | cs_def_v) & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: def %v${dv} writes deferred call-save FPR v${dloc.reg}")
+                        }
+                    }
                 }
             }
             // Remove defs from `cur_live`
@@ -11525,14 +12067,64 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             let is_tls = inst_is_tls_addr(f, idx, tls_syms)
             if !alloc.sib_tail_call[idx] && (is_tls || inst_clobbers_caller_regs_returning(m, f, bi_u32, idx, tls_syms)) {
                 let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
-                let gmask: u32 = 0
-                let fmask: u32 = 0
-                let vmask: u32 = 0
+                let lay_g: u32 = 0
+                let lay_f: u32 = 0
+                let lay_v: u32 = 0
+                let save_g: u32 = 0
+                let save_f: u32 = 0
+                let save_v: u32 = 0
+                let rest_g: u32 = 0
+                let rest_f: u32 = 0
+                let rest_v: u32 = 0
                 if !alloc.call_save_idx.is_empty() && alloc.call_save_idx[idx] != INVALID_ID {
                     let ci = alloc.call_save_idx[idx].to_u64()
-                    gmask = alloc.call_save_gpr_mask[ci]
-                    fmask = alloc.call_save_fpr_mask[ci]
-                    vmask = alloc.call_save_v128_mask[ci]
+                    lay_g = alloc.call_save_gpr_mask[ci]
+                    lay_f = alloc.call_save_fpr_mask[ci]
+                    lay_v = alloc.call_save_v128_mask[ci]
+                    if has_split_cs_masks {
+                        save_g = alloc.call_save_emit_gpr_mask[ci]
+                        save_f = alloc.call_save_emit_fpr_mask[ci]
+                        save_v = alloc.call_save_emit_v128_mask[ci]
+                        rest_g = alloc.call_rest_emit_gpr_mask[ci]
+                        rest_f = alloc.call_rest_emit_fpr_mask[ci]
+                        rest_v = alloc.call_rest_emit_v128_mask[ci]
+                    } else {
+                        save_g = lay_g
+                        save_f = lay_f
+                        save_v = lay_v
+                        rest_g = lay_g
+                        rest_f = lay_f
+                        rest_v = lay_v
+                    }
+                }
+                if (lay_v & lay_f) != 0 {
+                    return .Err("bb${bi_u32} call %v${idx}: overlapping call_save layout V128 and FPR masks")
+                }
+                if (save_g & (lay_g ^ 0xFFFF_FFFF)) != 0 || (rest_g & (lay_g ^ 0xFFFF_FFFF)) != 0
+                    || (save_f & (lay_f ^ 0xFFFF_FFFF)) != 0 || (rest_f & (lay_f ^ 0xFFFF_FFFF)) != 0
+                    || (save_v & (lay_v ^ 0xFFFF_FFFF)) != 0 || (rest_v & (lay_v ^ 0xFFFF_FFFF)) != 0
+                {
+                    return .Err("bb${bi_u32} call %v${idx}: call_save emit/restore mask exceeds layout mask")
+                }
+                if (cs_def_g | cs_def_f | cs_def_v) != 0 {
+                    if has_returns_twice {
+                        return .Err("bb${bi_u32} call %v${idx}: deferred call-save forbidden in returns_twice function")
+                    }
+                    if is_tls {
+                        return .Err("bb${bi_u32} tls %v${idx}: deferred call-save crosses TLS call")
+                    }
+                    if (rest_g & cs_def_g) != 0 || (rest_f & cs_def_f) != 0 || (rest_v & cs_def_v) != 0 {
+                        return .Err("bb${bi_u32} call %v${idx}: call_save restores register already deferred to later call")
+                    }
+                    if lay_g != cs_def_lay_g || lay_f != cs_def_lay_f || lay_v != cs_def_lay_v {
+                        return .Err("bb${bi_u32} call %v${idx}: deferred call-save layout mask mismatch across span")
+                    }
+                }
+                let gmask = rest_g | cs_def_g
+                let fmask = rest_f | cs_def_f
+                let vmask = rest_v | cs_def_v
+                if (save_g & (gmask ^ 0xFFFF_FFFF)) != 0 || (save_f & (fmask ^ 0xFFFF_FFFF)) != 0 || (save_v & (vmask ^ 0xFFFF_FFFF)) != 0 {
+                    return .Err("bb${bi_u32} call %v${idx}: call_save saves register neither restored nor deferred")
                 }
                 if is_tls {
                     let lv = gpr_owner[0]
@@ -11587,6 +12179,15 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                         }
                     }
                 }
+                // Update deferred-in masks propagating backward to any earlier call in this block
+                cs_def_g = gmask & (save_g ^ 0xFFFF_FFFF)
+                cs_def_f = fmask & (save_f ^ 0xFFFF_FFFF)
+                cs_def_v = vmask & (save_v ^ 0xFFFF_FFFF)
+                if (cs_def_g | cs_def_f | cs_def_v) != 0 {
+                    cs_def_lay_g = lay_g
+                    cs_def_lay_f = lay_f
+                    cs_def_lay_v = lay_v
+                }
             }
 
             // Check #1 & #3 for all effective operands of `idx`
@@ -11612,6 +12213,16 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     let rb = rb_u32.to_u64()
                     let rloc = loc_in_block(alloc, bi_u32, rb_u32)
                     verify_val_loc(f, alloc, tls_syms, max_cs_bytes, rb_u32, rloc)?
+                    if rloc.kind == LOC_REG && (cs_def_g | cs_def_f | cs_def_v) != 0 {
+                        let ucls = ty_class(f.tys[rb])
+                        let rbit = 1u32 << rloc.reg.to_u32()
+                        if ucls == CLASS_GPR && (cs_def_g & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: use %v${rb} reads deferred call-save GPR x${rloc.reg}")
+                        }
+                        if ucls == CLASS_FPR && ((cs_def_f | cs_def_v) & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: use %v${rb} reads deferred call-save FPR v${rloc.reg}")
+                        }
+                    }
                     if (rloc.kind == LOC_REG || rloc.kind == LOC_SPILL) && !bitset_has(cur_live.view_of(), 0, rb) {
                         verify_add_live_val(f, bi_u32, "use@%v${idx}", rb_u32, rloc, mut gpr_owner, mut fpr_owner, mut live_spills)?
                         let _ = bitset_set(mut cur_live, 0, rb)
@@ -11619,6 +12230,16 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 } else if !prod_only_er[u] {
                     let uloc = loc_in_block(alloc, bi_u32, u_u32)
                     verify_val_loc(f, alloc, tls_syms, max_cs_bytes, u_u32, uloc)?
+                    if uloc.kind == LOC_REG && (cs_def_g | cs_def_f | cs_def_v) != 0 {
+                        let ucls = ty_class(f.tys[u])
+                        let rbit = 1u32 << uloc.reg.to_u32()
+                        if ucls == CLASS_GPR && (cs_def_g & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: use %v${u} reads deferred call-save GPR x${uloc.reg}")
+                        }
+                        if ucls == CLASS_FPR && ((cs_def_f | cs_def_v) & rbit) != 0 {
+                            return .Err("bb${bi_u32} inst %v${idx}: use %v${u} reads deferred call-save FPR v${uloc.reg}")
+                        }
+                    }
                     if check_rmw_no_reuse && uloc.kind != LOC_REMAT && !defs_buf.is_empty() {
                         let d0 = defs_buf[0]
                         let d0loc = loc_in_block(alloc, bi_u32, d0)
@@ -11633,6 +12254,9 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 }
                 ui += 1
             }
+        }
+        if (cs_def_g | cs_def_f | cs_def_v) != 0 {
+            return .Err("bb${bi_u32}: deferred call-save register unsaved at block entry")
         }
 
         // Block entry check: all Phis in `bi` must be pairwise non-interfering with remaining `cur_live` and each other
@@ -13223,7 +13847,28 @@ priv fn emit_call_save_or_restore(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64, i
     let vmask = alloc.call_save_v128_mask[cu]
     let gmask = alloc.call_save_gpr_mask[cu]
     let fmask = alloc.call_save_fpr_mask[cu]
-    if vmask == 0 && gmask == 0 && fmask == 0 { return }
+    let avmask: u32 = if alloc.call_save_emit_v128_mask.is_empty() {
+        vmask
+    } else if is_save {
+        alloc.call_save_emit_v128_mask[cu]
+    } else {
+        alloc.call_rest_emit_v128_mask[cu]
+    }
+    let agmask: u32 = if alloc.call_save_emit_gpr_mask.is_empty() {
+        gmask
+    } else if is_save {
+        alloc.call_save_emit_gpr_mask[cu]
+    } else {
+        alloc.call_rest_emit_gpr_mask[cu]
+    }
+    let afmask: u32 = if alloc.call_save_emit_fpr_mask.is_empty() {
+        fmask
+    } else if is_save {
+        alloc.call_save_emit_fpr_mask[cu]
+    } else {
+        alloc.call_rest_emit_fpr_mask[cu]
+    }
+    if avmask == 0 && agmask == 0 && afmask == 0 { return }
 
     let total_bytes = (popcount_u32(vmask) * 16 + popcount_u32(gmask) * 8 + popcount_u32(fmask) * 8).to_i64()
     assert total_bytes <= 504
@@ -13236,76 +13881,97 @@ priv fn emit_call_save_or_restore(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64, i
         off = 0
     }
 
-    // 1. V128 (Q regs, 16-byte aligned)
+    // 1. V128 (Q regs, 16-byte aligned, preserving fixed span layout offsets)
     let vm = vmask.to_u64()
+    let av = avmask.to_u64()
     while vm != 0 {
         let r0 = vm.trailing_zeros().to_u8()
+        let b0 = 1u64 << r0.to_u64()
         vm = vm & (vm - 1)
-        if vm != 0 {
-            let r1 = vm.trailing_zeros().to_u8()
-            vm = vm & (vm - 1)
-            if is_save {
-                emit_stp_q_off(mut cb, r0, r1, base, off.to_i16())
-            } else {
-                emit_ldp_q_off(mut cb, r0, r1, base, off.to_i16())
+        if (av & b0) != 0 {
+            if vm != 0 {
+                let r1 = vm.trailing_zeros().to_u8()
+                let b1 = 1u64 << r1.to_u64()
+                if (av & b1) != 0 {
+                    vm = vm & (vm - 1)
+                    if is_save {
+                        emit_stp_q_off(mut cb, r0, r1, base, off.to_i16())
+                    } else {
+                        emit_ldp_q_off(mut cb, r0, r1, base, off.to_i16())
+                    }
+                    off += 32
+                    continue
+                }
             }
-            off += 32
-        } else {
             if is_save {
                 emit_str_q(mut cb, r0, base, off.to_u32())
             } else {
                 emit_ldr_q(mut cb, r0, base, off.to_u32())
             }
-            off += 16
         }
+        off += 16
     }
 
-    // 2. GPRs (X regs, 8-byte aligned)
+    // 2. GPRs (X regs, 8-byte aligned, preserving fixed span layout offsets)
     let gm = gmask.to_u64()
+    let ag = agmask.to_u64()
     while gm != 0 {
         let r0 = gm.trailing_zeros().to_u8()
+        let b0 = 1u64 << r0.to_u64()
         gm = gm & (gm - 1)
-        if gm != 0 {
-            let r1 = gm.trailing_zeros().to_u8()
-            gm = gm & (gm - 1)
-            if is_save {
-                emit_stp_off(mut cb, r0, r1, base, off.to_i16())
-            } else {
-                emit_ldp_off(mut cb, r0, r1, base, off.to_i16())
+        if (ag & b0) != 0 {
+            if gm != 0 {
+                let r1 = gm.trailing_zeros().to_u8()
+                let b1 = 1u64 << r1.to_u64()
+                if (ag & b1) != 0 {
+                    gm = gm & (gm - 1)
+                    if is_save {
+                        emit_stp_off(mut cb, r0, r1, base, off.to_i16())
+                    } else {
+                        emit_ldp_off(mut cb, r0, r1, base, off.to_i16())
+                    }
+                    off += 16
+                    continue
+                }
             }
-            off += 16
-        } else {
             if is_save {
                 emit_str(mut cb, true, r0, base, off.to_u32())
             } else {
                 emit_ldr(mut cb, true, r0, base, off.to_u32())
             }
-            off += 8
         }
+        off += 8
     }
 
-    // 3. FPR64 (D regs, 8-byte aligned)
+    // 3. FPR64 (D regs, 8-byte aligned, preserving fixed span layout offsets)
     let fm = fmask.to_u64()
+    let af = afmask.to_u64()
     while fm != 0 {
         let r0 = fm.trailing_zeros().to_u8()
+        let b0 = 1u64 << r0.to_u64()
         fm = fm & (fm - 1)
-        if fm != 0 {
-            let r1 = fm.trailing_zeros().to_u8()
-            fm = fm & (fm - 1)
-            if is_save {
-                emit_stp_d_off(mut cb, r0, r1, base, off.to_i16())
-            } else {
-                emit_ldp_d_off(mut cb, r0, r1, base, off.to_i16())
+        if (af & b0) != 0 {
+            if fm != 0 {
+                let r1 = fm.trailing_zeros().to_u8()
+                let b1 = 1u64 << r1.to_u64()
+                if (af & b1) != 0 {
+                    fm = fm & (fm - 1)
+                    if is_save {
+                        emit_stp_d_off(mut cb, r0, r1, base, off.to_i16())
+                    } else {
+                        emit_ldp_d_off(mut cb, r0, r1, base, off.to_i16())
+                    }
+                    off += 16
+                    continue
+                }
             }
-            off += 16
-        } else {
             if is_save {
                 emit_str_fp(mut cb, true, r0, base, off.to_u32())
             } else {
                 emit_ldr_fp(mut cb, true, r0, base, off.to_u32())
             }
-            off += 8
         }
+        off += 8
     }
 }
 

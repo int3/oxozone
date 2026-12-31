@@ -5609,6 +5609,72 @@ exit:
   ret i64 %acc
 }
 """,
+    # Rung 11 Bet 2: Lockstep / congruent loop-Phi unification (Add, Select, and negative diff-step/init)
+    "loop_r11_bet2_lockstep_add_phis": """
+define i64 @loop_r11_bet2_lockstep_add_phis(i64 %n, i64 %init) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %l1 = phi i64 [ %init, %entry ], [ %l1_n, %body ]
+  %l2 = phi i64 [ %init, %entry ], [ %l2_n, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %i1 = add i64 %i, 1
+  %l1_n = add i64 %l1, 1
+  %l2_n = add i64 %l2, 1
+  br label %hdr
+exit:
+  %res = add i64 %l1, %l2
+  ret i64 %res
+}
+""",
+    "loop_r11_bet2_lockstep_select_phis": """
+define i64 @loop_r11_bet2_lockstep_select_phis(i64 %n, i64 %mask) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %p1 = phi i64 [ 0, %entry ], [ %p1_n, %body ]
+  %p2 = phi i64 [ 0, %entry ], [ %p2_n, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %bit = and i64 %i, %mask
+  %take = icmp ne i64 %bit, 0
+  %p1_a = add i64 %p1, 1
+  %p2_a = add i64 %p2, 1
+  %p1_n = select i1 %take, i64 %p1_a, i64 %p1
+  %p2_n = select i1 %take, i64 %p2_a, i64 %p2
+  %i1 = add i64 %i, 1
+  br label %hdr
+exit:
+  %res = xor i64 %p1, %p2
+  %out = add i64 %res, %p1
+  ret i64 %out
+}
+""",
+    "loop_r11_bet2_lockstep_neg_diff_step": """
+define i64 @loop_r11_bet2_lockstep_neg_diff_step(i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %p1 = phi i64 [ 0, %entry ], [ %p1_n, %body ]
+  %p2 = phi i64 [ 0, %entry ], [ %p2_n, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %i1 = add i64 %i, 1
+  %p1_n = add i64 %p1, 1
+  %p2_n = add i64 %p2, 2
+  br label %hdr
+exit:
+  %res = sub i64 %p2, %p1
+  ret i64 %res
+}
+""",
 }
 
 
@@ -6787,6 +6853,50 @@ bb3:
 }
 """,
         ),
+        # --- Rung 11 Bet 2 negative mutation test: unsound merging of Phis with differing step constants (+1 vs +2) ---
+        (
+            "r11_bet2_unsound_diff_step_phi_merge_bug",
+            """func global loops @t(i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = const 0
+  %v2: i64 = const 1
+  %v3: i64 = const 2
+  br bb1
+bb1 [loop_hdr]:
+  %v4: i64 = phi [bb0: %v1], [bb2: %v7]
+  %v5: i64 = phi [bb0: %v1], [bb2: %v8]
+  %v6: bool = icmp.ult %v4, %v0
+  cond_br %v6, bb2, bb3
+bb2:
+  %v7: i64 = add %v4, %v2
+  %v8: i64 = add %v5, %v3
+  br bb1
+bb3:
+  %v9: i64 = sub %v5, %v4
+  ret %v9
+}
+""",
+            """func global loops @t(i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = const 0
+  %v2: i64 = const 1
+  %v3: i64 = const 2
+  br bb1
+bb1 [loop_hdr]:
+  %v4: i64 = phi [bb0: %v1], [bb2: %v7]
+  %v6: bool = icmp.ult %v4, %v0
+  cond_br %v6, bb2, bb3
+bb2:
+  %v7: i64 = add %v4, %v2
+  br bb1
+bb3:
+  %v9: i64 = sub %v4, %v4
+  ret %v9
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
@@ -6814,7 +6924,7 @@ CORPUS_PROOF_FLOORS: Dict[str, int] = {
     "scalar_adversarial": 51,   # +2 Rung 10 Bet 4 diamond GVN + switch fold cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout
     "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
     "vector_adversarial": 16,   # 16/18 (+4 Rung 9 V128 signed-range sub-cmp cases; 2 known 5s Z3 lane/sat timeouts)
-    "bounded_loops": 15,        # 16/17 provable (+3 Rung 10 Bet 5 counted NEON vectorizer cases; 1 known Z3 unknown on dyn_ovf)
+    "bounded_loops": 18,        # 19/20 provable (+3 Rung 11 Bet 2 lockstep-IV Phi cases; 1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
     "random_scalar_dags": 0.90,

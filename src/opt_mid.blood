@@ -14327,18 +14327,65 @@ priv fn gvn_join_clobber_mem_entries(
     }
 }
 
-/// Compute an order-independent 64-bit hash for a same-block `Op.Phi` instruction,
-/// mapping self-references (`v == phi_id`) to a canonical sentinel so identical self-referential
-/// loop Phis hash identically regardless of predecessor ordering.
-priv fn gvn_hash_phi(f: Func, idx: u64) -> u64 {
+/// Return a non-zero opcode tag iff `op` is a strictly pure, side-effect-free, non-trapping,
+/// deterministic scalar integer op eligible for lockstep / congruent Phi structural bisimulation.
+priv fn gvn_congruent_op_tag(op: Op) -> u64 {
+    match op {
+        Op.Add => 1
+        Op.Sub => 2
+        Op.Mul => 3
+        Op.And => 4
+        Op.Or => 5
+        Op.Xor => 6
+        Op.Shl => 7
+        Op.LShr => 8
+        Op.AShr => 9
+        Op.Select => 10
+        Op.ICmp => 11
+        Op.ZExt => 12
+        Op.SExt => 13
+        Op.Trunc => 14
+        Op.Phi => 15
+        _ => 0
+    }
+}
+
+/// Compute an order-independent 64-bit structural hash for a same-block `Op.Phi` instruction.
+/// For scalar integer Phis (`Bool`/`I8`/`I16`/`I32`/`I64`), maps self-references to a canonical
+/// sentinel, constants to their masked value, and pure congruent step ops to their opcode (+ block
+/// for inner Phis) so lockstep Phis (`p1 = phi [e: 0, b: add(p1, 1)]` and
+/// `p2 = phi [e: 0, b: add(p2, 1)]`) hash into the exact same bucket in O(np).
+/// For non-scalar-int Phis, preserves the exact incoming-value hash of `gvn_hash_phi`.
+priv fn gvn_hash_phi(f: Func, val_fwd: [u32], idx: u64) -> u64 {
     let np = f.arg0[idx].to_u64()
     let ax = f.aux[idx].to_u64()
+    let is_int = ty_is_scalar_int(f.tys[idx])
+    let n_insts = f.ops.len()
     let sum_h: u64 = 0
     for k in 0..np {
         let pb = f.aux_pool[ax + k * 2]
-        let pv = f.aux_pool[ax + k * 2 + 1]
-        let kv: u64 = if pv.to_u64() == idx { 0xFFFF_FFFF } else { pv.to_u64() }
-        let x = (pb.to_u64() << 32) | kv
+        let pv = peep_resolve_ro(val_fwd, f.aux_pool[ax + k * 2 + 1])
+        let pvu = pv.to_u64()
+        let kv: u64 = if pvu == idx {
+            0xFFFF_FFFF
+        } else if is_int && pvu < n_insts {
+            let pop = f.ops[pvu]
+            if pop == Op.Const {
+                let cv = mask_val(f.consts[f.arg0[pvu].to_u64()], f.tys[pvu])
+                0x4000_0000 ^ (cv ^ (cv >> 32))
+            } else {
+                let tag = gvn_congruent_op_tag(pop)
+                if tag != 0 {
+                    let btag: u64 = if pop == Op.Phi { f.inst_block[pvu].to_u64() & 0xFFFF } else { 0 }
+                    0x8000_0000 | (tag << 16) | btag
+                } else {
+                    pvu
+                }
+            }
+        } else {
+            pvu
+        }
+        let x = (pb.to_u64() << 32) | (kv & 0xFFFF_FFFF)
         let m1 = wrap_mul_u64(x ^ (x >> 30), 0xbf58_476d_1ce4_e5b9)
         let m2 = wrap_mul_u64(m1 ^ (m1 >> 27), 0x94d0_49bb_1331_11eb)
         let eh = m2 ^ (m2 >> 31)
@@ -14348,6 +14395,248 @@ priv fn gvn_hash_phi(f: Func, idx: u64) -> u64 {
         | ((np & 0xFFFF) << 8)
         | (((f.flags[idx] & INST_V128_F32).to_u64()) << 24)
     wrap_add_u64(sum_h, wrap_mul_u64(meta, 0x9e37_79b9_7f4a_7c15))
+}
+
+priv struct GvnCongrBudget {
+    rem: u32
+}
+
+priv fn gvn_truncate_pairs(mut pair_a: Vec<u32>, mut pair_b: Vec<u32>, mark: u64) {
+    while pair_a.len() > mark {
+        let _ = pair_a.pop() catch { NotFound { .. } => 0 }
+        let _ = pair_b.pop() catch { NotFound { .. } => 0 }
+    }
+}
+
+/// Recursive bounded structural bisimulation check: returns true iff `v1_raw` and `v2_raw`
+/// compute identical values on every dynamic execution under the active same-block Phi
+/// congruence hypotheses `(pair_a[i] <-> pair_b[i])`.
+/// Strictly restricted to pure, side-effect-free, non-trapping, deterministic scalar integer ops
+/// (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `Shl`, `LShr`, `AShr`, `Select`, `ICmp`, `ZExt`,
+/// `SExt`, `Trunc`, `Const`, and same-block `Phi`), bounded in depth (`<= 6`), pair count (`<= 12`),
+/// and total recursive visit budget (`<= 128`).
+priv fn gvn_exprs_congruent(
+    f: Func,
+    val_fwd: [u32],
+    v1_raw: u32,
+    v2_raw: u32,
+    mut pair_a: Vec<u32>,
+    mut pair_b: Vec<u32>,
+    mut budget: GvnCongrBudget,
+    depth: u32,
+) -> bool {
+    if budget.rem == 0 {
+        return false
+    }
+    budget.rem -= 1
+    let v1 = peep_resolve_ro(val_fwd, v1_raw)
+    let v2 = peep_resolve_ro(val_fwd, v2_raw)
+    if v1 == v2 {
+        // Reject if either side is part of an active bisimulation pair (e.g. `p1` vs `p1` when
+        // checking `v2 == p1` for a mutual/swap reference!).
+        for k in 0..pair_a.len() {
+            if pair_a[k] == v1 || pair_b[k] == v1 {
+                return false
+            }
+        }
+        return true
+    }
+    for k in 0..pair_a.len() {
+        let pa = pair_a[k]
+        let pb = pair_b[k]
+        if pa == v1 && pb == v2 {
+            return true
+        }
+        if pa == v1 || pb == v2 || pa == v2 || pb == v1 {
+            return false
+        }
+    }
+    if depth >= 6 {
+        return false
+    }
+    let u1 = v1.to_u64()
+    let u2 = v2.to_u64()
+    let n = f.ops.len()
+    if u1 >= n || u2 >= n {
+        return false
+    }
+    if (f.flags[u1] & INST_DEAD) != 0 || (f.flags[u2] & INST_DEAD) != 0 {
+        return false
+    }
+    let ty1 = f.tys[u1]
+    if ty1 != f.tys[u2] || !ty_is_scalar_int(ty1) {
+        return false
+    }
+    let op1 = f.ops[u1]
+    if op1 != f.ops[u2] {
+        return false
+    }
+    match op1 {
+        Op.Const => {
+            mask_val(f.consts[f.arg0[u1].to_u64()], ty1) == mask_val(f.consts[f.arg0[u2].to_u64()], ty1)
+        }
+        Op.ZExt | Op.SExt | Op.Trunc => {
+            let a1 = peep_resolve_ro(val_fwd, f.arg0[u1])
+            let a2 = peep_resolve_ro(val_fwd, f.arg0[u2])
+            if a1.to_u64() >= n || a2.to_u64() >= n || f.tys[a1.to_u64()] != f.tys[a2.to_u64()] {
+                return false
+            }
+            gvn_exprs_congruent(f, val_fwd, a1, a2, mut pair_a, mut pair_b, mut budget, depth + 1)
+        }
+        Op.Add | Op.Mul | Op.And | Op.Or | Op.Xor => {
+            if f.aux[u1] != f.aux[u2] {
+                return false
+            }
+            let mark = pair_a.len()
+            if gvn_exprs_congruent(f, val_fwd, f.arg0[u1], f.arg0[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.arg1[u1], f.arg1[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+            {
+                return true
+            }
+            gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+            if gvn_exprs_congruent(f, val_fwd, f.arg0[u1], f.arg1[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.arg1[u1], f.arg0[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+            {
+                return true
+            }
+            gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+            false
+        }
+        Op.Sub | Op.Shl | Op.LShr | Op.AShr => {
+            if f.aux[u1] != f.aux[u2] {
+                return false
+            }
+            let mark = pair_a.len()
+            if gvn_exprs_congruent(f, val_fwd, f.arg0[u1], f.arg0[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.arg1[u1], f.arg1[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+            {
+                return true
+            }
+            gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+            false
+        }
+        Op.ICmp => {
+            if f.aux[u1] != f.aux[u2] {
+                return false
+            }
+            let a1 = peep_resolve_ro(val_fwd, f.arg0[u1])
+            let a2 = peep_resolve_ro(val_fwd, f.arg0[u2])
+            if a1.to_u64() >= n || a2.to_u64() >= n || f.tys[a1.to_u64()] != f.tys[a2.to_u64()] {
+                return false
+            }
+            let mark = pair_a.len()
+            if gvn_exprs_congruent(f, val_fwd, a1, a2, mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.arg1[u1], f.arg1[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+            {
+                return true
+            }
+            gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+            false
+        }
+        Op.Select => {
+            let mark = pair_a.len()
+            if gvn_exprs_congruent(f, val_fwd, f.arg0[u1], f.arg0[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.arg1[u1], f.arg1[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+                && gvn_exprs_congruent(f, val_fwd, f.aux[u1], f.aux[u2], mut pair_a, mut pair_b, mut budget, depth + 1)
+            {
+                return true
+            }
+            gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+            false
+        }
+        Op.Phi => {
+            if f.inst_block[u1] != f.inst_block[u2] || pair_a.len() >= 12 {
+                return false
+            }
+            let np1 = f.arg0[u1].to_u64()
+            let np2 = f.arg0[u2].to_u64()
+            if np1 != np2 || np1 == 0 || np1 > 32 {
+                return false
+            }
+            let mark = pair_a.len()
+            pair_a.push(v1)
+            pair_b.push(v2)
+            let ax1 = f.aux[u1].to_u64()
+            let ax2 = f.aux[u2].to_u64()
+
+            // Fast path: identical predecessor ordering.
+            let same_order = true
+            for k in 0..np1 {
+                if f.aux_pool[ax1 + k * 2] != f.aux_pool[ax2 + k * 2] {
+                    same_order = false
+                    break
+                }
+            }
+            if same_order {
+                let ok = for k in 0..np1 {
+                    let arm1 = f.aux_pool[ax1 + k * 2 + 1]
+                    let arm2 = f.aux_pool[ax2 + k * 2 + 1]
+                    if !gvn_exprs_congruent(f, val_fwd, arm1, arm2, mut pair_a, mut pair_b, mut budget, depth + 1) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok {
+                    return true
+                }
+                gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+                return false
+            }
+
+            // General path: 1-to-1 bijection across reordered predecessors (`np1 <= 32`).
+            let used1: u64 = 0
+            for k2 in 0..np2 {
+                let pb2 = f.aux_pool[ax2 + k2 * 2]
+                let arm2 = f.aux_pool[ax2 + k2 * 2 + 1]
+                let matched = false
+                for k1 in 0..np1 {
+                    let bit = 1u64 << k1
+                    if (used1 & bit) != 0 { continue }
+                    if f.aux_pool[ax1 + k1 * 2] != pb2 { continue }
+                    let sub_mark = pair_a.len()
+                    let arm1 = f.aux_pool[ax1 + k1 * 2 + 1]
+                    if gvn_exprs_congruent(f, val_fwd, arm1, arm2, mut pair_a, mut pair_b, mut budget, depth + 1) {
+                        used1 = used1 | bit
+                        matched = true
+                        break
+                    }
+                    gvn_truncate_pairs(mut pair_a, mut pair_b, sub_mark)
+                }
+                if !matched {
+                    gvn_truncate_pairs(mut pair_a, mut pair_b, mark)
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// True iff two live scalar-integer `Op.Phi` instructions `p1` (earlier) and `p2` (later) in the
+/// same block are congruent by structural induction (coinductive bisimulation): on every incoming
+/// edge `pred -> b`, either their incoming values are identical, `(p1, p2)`, or structurally
+/// congruent pure scalar expressions (including lockstep inner-block Phis) under `{p1 <-> p2}`.
+priv fn gvn_phis_congruent(f: Func, val_fwd: [u32], p1: u64, p2: u64) -> bool {
+    if p1 == p2 || f.ops[p1] != Op.Phi || f.ops[p2] != Op.Phi {
+        return false
+    }
+    if f.inst_block[p1] != f.inst_block[p2] {
+        return false
+    }
+    if f.tys[p1] != f.tys[p2] || !ty_is_scalar_int(f.tys[p1]) {
+        return false
+    }
+    let np1 = f.arg0[p1].to_u64()
+    let np2 = f.arg0[p2].to_u64()
+    if np1 != np2 || np1 == 0 || np1 > 32 {
+        return false
+    }
+    let pair_a: Vec<u32> = Vec.with_capacity(4)
+    let pair_b: Vec<u32> = Vec.with_capacity(4)
+    let budget = GvnCongrBudget { rem: 128 }
+    gvn_exprs_congruent(f, val_fwd, p1.to_u32(), p2.to_u32(), mut pair_a, mut pair_b, mut budget, 0)
 }
 
 /// True iff two live `Op.Phi` instructions `p1` (earlier) and `p2` (later) in the same block
@@ -15192,15 +15481,19 @@ priv fn run_dom_gvn_with_cfg(
                     continue
                 }
                 if np > 0 {
-                    let ph = gvn_hash_phi(f, idx)
-                    let use_hash_filter = !any_phi_fwd_in_blk || blk_phis.len() > 32
+                    let ph = gvn_hash_phi(f, val_fwd.view_of(), idx)
+                    let use_hash_filter = !any_phi_fwd_in_blk || blk_phis.len() > 64
+                    let is_int_phi = ty_is_scalar_int(ty)
                     let matched_phi: u32 = INVALID_ID
                     for pi in 0..blk_phis.len() {
                         if use_hash_filter && blk_phi_hashes[pi] != ph {
                             continue
                         }
                         let cand = blk_phis[pi]
-                        if gvn_phis_identical(f, val_fwd.view_of(), cand.to_u64(), idx) {
+                        let cu = cand.to_u64()
+                        if gvn_phis_identical(f, val_fwd.view_of(), cu, idx)
+                            || (is_int_phi && gvn_phis_congruent(f, val_fwd.view_of(), cu, idx))
+                        {
                             matched_phi = cand
                             break
                         }
