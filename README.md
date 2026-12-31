@@ -12,7 +12,7 @@
 
 ## Motivation
 
-Oxozone sets out to answer a simple question:
+Oxozone sets out to answer this question:
 
 > **How fast can we compile an optimized program that matches or beats LLVM `-O3` if we drop most of the abstractions, rethink the compilation model, and only focus on targeting 1–2 machine architectures?**
 
@@ -20,7 +20,7 @@ Traditional optimizing toolchains like LLVM pay an enormous wall-clock tax for g
 
 Compiler theory draws a sharp boundary between **abstractions you can collapse** and **information-flow constraints you cannot**: global optimizations (LICM, liveness and register allocation, dead-store elimination, loop fixpoints) depend on future tokens, backward dataflow, or cyclic equations, so pure streaming cannot reach `-O3`. **Oxozone's bet** is to collapse everything *except* those hard dependencies — and exploit vertical integration from parse to signed executable: **one flat Structure-of-Arrays SSA IR (`OxoIR`)**, **zero MachineIR**, **~5 fused macro-stages**, **in-memory zero-bitcode ThinLTO**, **whole-program calling-convention & aggregate-representation synthesis**, and an **in-process closed-world executable linker** that emits signed ARM64 binaries straight from compiled atoms.
 
-Today, Oxozone acts as a drop-in replacement for [Blood's](https://github.com/anomalyco/blood) emitted LLVM IR so we can benchmark apples-to-apples against `clang -flto=thin`. Longer term, `OxoIR` is designed to be targeted directly from higher-level frontend IRs like Blood's `BIR`—bypassing LLVM IR serialization and letting language-specific facts (ownership, borrowing, effects, enum layout) flow straight into the optimizer.
+Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blood](https://github.com/anomalyco/blood) emits. This makes it easy for us to benchmark our performance against `clang -flto=thin`. Longer term, `OxoIR` is designed to be targeted directly from higher-level frontend IRs like Blood's `BIR`—bypassing LLVM IR serialization and letting language-specific facts (ownership, borrowing, effects, enum layout) flow straight into the optimizer.
 
 ---
 
