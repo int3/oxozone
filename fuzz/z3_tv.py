@@ -898,8 +898,14 @@ def analyze_support_and_slots(func: FuncIR, topo: List[int]) -> Tuple[Optional[s
                 src_ty = func.inst_by_vid[inst.args[0]].ty
                 if inst.ty == "v128" or src_ty == "v128":
                     if op == "bitcast":
-                        if inst.ty != "v128" or src_ty != "v128":
+                        ok_bc = (
+                            (inst.ty == "v128" and src_ty in ("v128", "i32", "i64"))
+                            or (src_ty == "v128" and inst.ty in ("i32", "i64"))
+                        )
+                        if not ok_bc:
                             return f"vec_bitcast:{src_ty}->{inst.ty}", set(), set(), False, False
+                        if inst.aux is not None and ((inst.aux & 255) == 1 or ((inst.aux >> 8) & 255) == 1):
+                            return f"vec_bitcast_i1:{inst.aux}", set(), set(), False, False
                     elif op in ("trunc", "zext", "sext"):
                         if inst.ty != "v128" or src_ty != "v128" or inst.aux is None:
                             return f"vec_cast:{op}:{src_ty}->{inst.ty}", set(), set(), False, False
@@ -4489,6 +4495,17 @@ def validate_ll_file(
         af = after_map[fname]
         bf_in = inline_simple_calls_for_tv(bf, before_map)
         af_in = inline_simple_calls_for_tv(af, after_map)
+        if fname.startswith("r10_bet5_vec_"):
+            has_v128 = any(
+                inst.ty == "v128"
+                for blk in af_in.blocks.values()
+                for inst in blk.insts
+            )
+            if not has_v128:
+                res = TvResult(fname, "ERROR", detail="expected V128 vectorization in optimized IR")
+                results.append(res)
+                print(f"  [ERROR] @{fname}: {res.detail}", flush=True)
+                continue
         res = verify_function_pair(
             bf_in, af_in, z3_path=z3_path, timeout_sec=timeout_sec, unroll_k=unroll_k,
             noalias_params=noalias_map.get(fname),
@@ -5516,6 +5533,77 @@ body:
   %t = xor i64 %acc, %s
   %acc2 = add i64 %t, %i
   %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
+    # Rung 10 Bet 5: Counted Mixed-Width NEON Vectorizer (VF=4 so K=5 exercises 1x vector + 1x scalar epilogue!)
+    "r10_bet5_vec_u32_to_u64_mixed": """
+define void @r10_bet5_vec_u32_to_u64_mixed(ptr noalias %src, ptr noalias %dst, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %sp = getelementptr inbounds i32, ptr %src, i64 %i
+  %v32 = load i32, ptr %sp, align 4
+  %lt = icmp ult i32 %v32, 32768
+  %cl = select i1 %lt, i32 %v32, i32 0
+  %z = zext i32 %cl to i64
+  %s1 = shl i64 %z, 2
+  %o1 = or i64 %s1, 3
+  %tr = trunc i64 %o1 to i8
+  %dp = getelementptr inbounds i8, ptr %dst, i64 %i
+  store i8 %tr, ptr %dp, align 1
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+""",
+    "r10_bet5_vec_bounds_checked": """
+define i64 @r10_bet5_vec_bounds_checked(ptr noalias %src, ptr noalias %dst, i64 %n, i64 %buf_len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %ok ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %oob = icmp uge i64 %i, %buf_len
+  br i1 %oob, label %trap, label %ok
+trap:
+  unreachable
+ok:
+  %sp = getelementptr inbounds i64, ptr %src, i64 %i
+  %v = load i64, ptr %sp, align 8
+  %v2 = add i64 %v, 11
+  %tr = trunc i64 %v2 to i16
+  %dp = getelementptr inbounds i16, ptr %dst, i64 %i
+  store i16 %tr, ptr %dp, align 2
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 0
+}
+""",
+    "r10_bet5_vec_i64_sum_reduce": """
+define i64 @r10_bet5_vec_i64_sum_reduce(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i64, ptr %a, i64 %i
+  %v = load i64, ptr %p, align 8
+  %acc2 = add i64 %acc, %v
+  %inext = add i64 %i, 1
   br label %hdr
 exit:
   ret i64 %acc
@@ -6726,7 +6814,7 @@ CORPUS_PROOF_FLOORS: Dict[str, int] = {
     "scalar_adversarial": 51,   # +2 Rung 10 Bet 4 diamond GVN + switch fold cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout
     "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
     "vector_adversarial": 16,   # 16/18 (+4 Rung 9 V128 signed-range sub-cmp cases; 2 known 5s Z3 lane/sat timeouts)
-    "bounded_loops": 12,        # 13/14 provable (+2 Rung 10 Bet 4 loop slot promo & param LICM cases; 1 known Z3 unknown on dyn_ovf)
+    "bounded_loops": 15,        # 16/17 provable (+3 Rung 10 Bet 5 counted NEON vectorizer cases; 1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
     "random_scalar_dags": 0.90,

@@ -21134,6 +21134,10 @@ priv fn run_optimize_loops_cached(
             any_changed = true
             maybe_verify_pass(f, verify_each, "loops:vectorize_f64_2x")?
         }
+        if run_vectorize_counted_neon(mut f, mut stats, mut vec_hdrs, mut cache, verify_each)? {
+            any_changed = true
+            maybe_verify_pass(f, verify_each, "loops:vectorize_counted_neon")?
+        }
         if run_runtime_unroll_4x(mut f, mut stats, vec_hdrs, mut cache, verify_each)? {
             any_changed = true
             maybe_verify_pass(f, verify_each, "loops:runtime_unroll_4x")?
@@ -26645,7 +26649,7 @@ priv fn vectorize_f64_2x_loop(
 
     let lim_ok: u32 = INVALID_ID
     if is_signed {
-        let smin_cidx = func_add_const(mut f, mask_val(ty_smin(iv_ty).to_u64(), iv_ty))
+        let smin_cidx = func_add_const(mut f, mask_val(std.i64.cast_unsigned(ty_smin(iv_ty)), iv_ty))
         let smin_c = raw_emit(mut f, guard_blk, Op.Const, iv_ty, smin_cidx, INVALID_ID, INVALID_ID)
         let min_lim = raw_emit(mut f, guard_blk, Op.Add, iv_ty, smin_c, cgk, INVALID_ID)
         lim_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, min_lim, icmp_pred_to_u32(ICmpPred.Sge))
@@ -27017,6 +27021,2671 @@ priv fn vectorize_f64_2x_loop(
     let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
     compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
     uhdr_blk
+}
+
+// ============================================================================
+// Counted Mixed-Width NEON Loop Vectorizer (u8/u16/u32/u64/f32/f64, 4x/8x/16x)
+// ============================================================================
+
+@derive(Copy)
+priv struct VecPtrStream {
+    pub base_ptr: u32
+    pub inv_elem_off: u32
+    pub inv_elem_neg: bool
+    pub inv_byte_off: u32
+    pub coff: i64
+    pub ebytes: u64
+    pub reg_id: u16
+    pub align: u32
+    pub is_store: bool
+}
+
+@derive(Copy)
+priv struct VecBoundsChk {
+    pub idx_off_id: u32
+    pub buf_len_id: u32
+}
+
+@derive(Copy)
+priv struct VecRedPhi {
+    pub phi_id: u32
+    pub init_id: u32
+    pub back_id: u32
+    pub val_id: u32
+    pub op: Op
+    pub ty: Ty
+}
+
+@derive(Copy)
+priv struct VecIvVal {
+    pub scalar_id: u32
+    pub base_inv: u32
+    pub target_eb: u32
+    pub vphi0: u32
+    pub vphi1: u32
+}
+
+priv fn vec_scalar_ty_bits(ty: Ty) -> u32 {
+    match ty {
+        Ty.I8 => 8
+        Ty.I16 => 16
+        Ty.I32 | Ty.F32 => 32
+        Ty.I64 | Ty.F64 => 64
+        _ => 0
+    }
+}
+
+priv fn vec_int_ty_for_bits(eb: u32) -> Ty {
+    if eb == 8 { Ty.I8 }
+    else if eb == 16 { Ty.I16 }
+    else if eb == 32 { Ty.I32 }
+    else { Ty.I64 }
+}
+
+priv fn vec_is_inv(f: Func, cfg: CfgInfo, hdr: u32, in_loop: [u8], val_id: u32) -> bool {
+    let vb = f.inst_block[val_id.to_u64()]
+    in_loop[vb.to_u64()] == 0 && cfg_dominates(cfg, vb, hdr)
+}
+
+priv fn vec_is_inv_or_const(f: Func, cfg: CfgInfo, hdr: u32, in_loop: [u8], val_id: u32) -> bool {
+    let op = f.ops[val_id.to_u64()]
+    op == Op.Const || op == Op.FConst || vec_is_inv(f, cfg, hdr, in_loop, val_id)
+}
+
+priv fn vec_streams_same_addr(a: VecPtrStream, b: VecPtrStream) -> bool {
+    a.base_ptr == b.base_ptr
+        && a.inv_elem_off == b.inv_elem_off
+        && a.inv_elem_neg == b.inv_elem_neg
+        && a.inv_byte_off == b.inv_byte_off
+        && a.coff == b.coff
+        && a.ebytes == b.ebytes
+}
+
+/// Match an affine unit-stride pointer `base + inv_elem_off*ebytes + inv_byte_off + coff + ext(iv)*ebytes`.
+priv fn match_vec_unit_stride_ptr(
+    f: Func,
+    cfg: CfgInfo,
+    hdr: u32,
+    in_loop: [u8],
+    iv_phi: u32,
+    is_signed: bool,
+    ptr_id: u32,
+    ebytes: u64,
+    reg_id: u16,
+    align: u32,
+    is_store: bool,
+) -> Option<VecPtrStream> {
+    let cur = ptr_id
+    let coff: i64 = 0
+    let inv_byte_off: u32 = INVALID_ID
+    let iv_term: u32 = INVALID_ID
+
+    for _step in 0..4 {
+        let cu = cur.to_u64()
+        if in_loop[f.inst_block[cu].to_u64()] == 0 {
+            break
+        }
+        if f.ops[cu] != Op.PtrAdd {
+            return .None
+        }
+        let pa = f.arg0[cu]
+        let pb = f.arg1[cu]
+        let pbu = pb.to_u64()
+        if f.ops[pbu] == Op.Const {
+            coff = coff.wrapping_add(std.u64.cast_signed(f.consts[f.arg0[pbu].to_u64()]))
+            cur = pa
+        } else if vec_is_inv(f, cfg, hdr, in_loop, pb) {
+            if inv_byte_off != INVALID_ID || f.tys[pbu] != Ty.I64 {
+                return .None
+            }
+            inv_byte_off = pb
+            cur = pa
+        } else if iv_term == INVALID_ID {
+            iv_term = pb
+            cur = pa
+        } else {
+            return .None
+        }
+    }
+
+    if !vec_is_inv(f, cfg, hdr, in_loop, cur) || iv_term == INVALID_ID {
+        return .None
+    }
+    let ivt_u = iv_term.to_u64()
+    if f.tys[ivt_u] != Ty.I64 {
+        return .None
+    }
+
+    // Optional byte offset added to scaled IV: `Add(scaled_iv, inv_byte)`
+    if in_loop[f.inst_block[ivt_u].to_u64()] != 0 && f.ops[ivt_u] == Op.Add && (f.aux[ivt_u] == INVALID_ID || f.aux[ivt_u] == 0) {
+        let a0 = f.arg0[ivt_u]
+        let a1 = f.arg1[ivt_u]
+        let peeled_byte = false
+        if ebytes > 1 {
+            if f.ops[a1.to_u64()] == Op.Const {
+                coff = coff.wrapping_add(std.u64.cast_signed(f.consts[f.arg0[a1.to_u64()].to_u64()]))
+                iv_term = a0
+                peeled_byte = true
+            } else if f.ops[a0.to_u64()] == Op.Const {
+                coff = coff.wrapping_add(std.u64.cast_signed(f.consts[f.arg0[a0.to_u64()].to_u64()]))
+                iv_term = a1
+                peeled_byte = true
+            } else if inv_byte_off == INVALID_ID && vec_is_inv(f, cfg, hdr, in_loop, a1) {
+                inv_byte_off = a1
+                iv_term = a0
+                peeled_byte = true
+            } else if inv_byte_off == INVALID_ID && vec_is_inv(f, cfg, hdr, in_loop, a0) {
+                inv_byte_off = a0
+                iv_term = a1
+                peeled_byte = true
+            }
+        }
+        let _ = peeled_byte
+    }
+
+    // Unwrap element scaling (`ebytes` in {1, 2, 4, 8})
+    let idx64: u32 = INVALID_ID
+    let t_u = iv_term.to_u64()
+    if ebytes == 1 {
+        idx64 = iv_term
+    } else {
+        let need_sh: u64 = if ebytes == 2 { 1 } else if ebytes == 4 { 2 } else { 3 }
+        let top = f.ops[t_u]
+        if top == Op.Shl && (f.aux[t_u] == INVALID_ID || f.aux[t_u] == 0) {
+            let sa1 = f.arg1[t_u].to_u64()
+            if f.ops[sa1] == Op.Const && f.consts[f.arg0[sa1].to_u64()] == need_sh {
+                idx64 = f.arg0[t_u]
+            }
+        } else if top == Op.Mul && (f.aux[t_u] == INVALID_ID || f.aux[t_u] == 0) {
+            let ma0 = f.arg0[t_u]
+            let ma1 = f.arg1[t_u]
+            if f.ops[ma1.to_u64()] == Op.Const && f.consts[f.arg0[ma1.to_u64()].to_u64()] == ebytes {
+                idx64 = ma0
+            } else if f.ops[ma0.to_u64()] == Op.Const && f.consts[f.arg0[ma0.to_u64()].to_u64()] == ebytes {
+                idx64 = ma1
+            }
+        }
+    }
+    if idx64 == INVALID_ID {
+        return .None
+    }
+
+    let iv_ty = f.tys[iv_phi.to_u64()]
+    let inv_elem_off: u32 = INVALID_ID
+    let inv_elem_neg = false
+    if iv_ty == Ty.I32 {
+        let xi = idx64.to_u64()
+        let need_ext = if is_signed { Op.SExt } else { Op.ZExt }
+        if f.ops[xi] != need_ext || f.arg0[xi] != iv_phi || in_loop[f.inst_block[xi].to_u64()] == 0 {
+            return .None
+        }
+    } else if iv_ty == Ty.I64 {
+        if idx64 != iv_phi {
+            let xi = idx64.to_u64()
+            if in_loop[f.inst_block[xi].to_u64()] == 0 || (f.aux[xi] != INVALID_ID && f.aux[xi] != 0) {
+                return .None
+            }
+            let xop = f.ops[xi]
+            if xop == Op.Add {
+                let a0 = f.arg0[xi]
+                let a1 = f.arg1[xi]
+                let other: u32 = if a0 == iv_phi { a1 } else if a1 == iv_phi { a0 } else { INVALID_ID }
+                if other == INVALID_ID || !vec_is_inv_or_const(f, cfg, hdr, in_loop, other) {
+                    return .None
+                }
+                if f.ops[other.to_u64()] == Op.Const {
+                    let c = std.u64.cast_signed(f.consts[f.arg0[other.to_u64()].to_u64()])
+                    coff = coff.wrapping_add(c.wrapping_mul(ebytes.to_i64()))
+                } else {
+                    inv_elem_off = other
+                    inv_elem_neg = false
+                }
+            } else if xop == Op.Sub && f.arg0[xi] == iv_phi {
+                let other = f.arg1[xi]
+                if !vec_is_inv_or_const(f, cfg, hdr, in_loop, other) {
+                    return .None
+                }
+                if f.ops[other.to_u64()] == Op.Const {
+                    let c = std.u64.cast_signed(f.consts[f.arg0[other.to_u64()].to_u64()])
+                    coff = coff.wrapping_sub(c.wrapping_mul(ebytes.to_i64()))
+                } else {
+                    inv_elem_off = other
+                    inv_elem_neg = true
+                }
+            } else {
+                return .None
+            }
+        }
+    } else {
+        return .None
+    }
+
+    .Some(VecPtrStream {
+        base_ptr: cur,
+        inv_elem_off: inv_elem_off,
+        inv_elem_neg: inv_elem_neg,
+        inv_byte_off: inv_byte_off,
+        coff: coff,
+        ebytes: ebytes,
+        reg_id: reg_id,
+        align: align,
+        is_store: is_store,
+    })
+}
+
+/// Match a linear IV data expression inside `body`:
+/// - `iv_phi` itself (`base_inv = INVALID_ID, target_eb = ty_bits(iv_ty)`)
+/// - `Trunc(iv_phi)` -> `target_eb` in {8, 16, 32}
+/// - `Add(inv, iv_phi)` or `Add(iv_phi, inv)` -> `base_inv = inv, target_eb = ty_bits(iv_ty)`
+/// - `Trunc(Add(inv, iv_phi))` -> `base_inv = inv, target_eb` in {8, 16, 32}
+priv fn match_vec_iv_expr(
+    f: Func,
+    cfg: CfgInfo,
+    hdr: u32,
+    in_loop: [u8],
+    iv_phi: u32,
+    val_id: u32,
+) -> Option<(u32, u32)> {
+    let iv_ty = f.tys[iv_phi.to_u64()]
+    let iv_eb = vec_scalar_ty_bits(iv_ty)
+    if val_id == iv_phi {
+        return .Some((INVALID_ID, iv_eb))
+    }
+    let vu = val_id.to_u64()
+    if in_loop[f.inst_block[vu].to_u64()] == 0 {
+        return .None
+    }
+    let op = f.ops[vu]
+    let dty = f.tys[vu]
+    let deb = vec_scalar_ty_bits(dty)
+    if deb == 0 || ty_is_scalar_fp(dty) {
+        return .None
+    }
+    if op == Op.Trunc {
+        let src = f.arg0[vu]
+        if src == iv_phi {
+            return .Some((INVALID_ID, deb))
+        }
+        let su = src.to_u64()
+        if in_loop[f.inst_block[su].to_u64()] != 0 && f.ops[su] == Op.Add && f.tys[su] == iv_ty && (f.aux[su] == INVALID_ID || f.aux[su] == 0) {
+            let a0 = f.arg0[su]
+            let a1 = f.arg1[su]
+            let other: u32 = if a0 == iv_phi { a1 } else if a1 == iv_phi { a0 } else { INVALID_ID }
+            if other != INVALID_ID && vec_is_inv_or_const(f, cfg, hdr, in_loop, other) {
+                return .Some((other, deb))
+            }
+        }
+        return .None
+    }
+    if op == Op.Add && dty == iv_ty && (f.aux[vu] == INVALID_ID || f.aux[vu] == 0) {
+        let a0 = f.arg0[vu]
+        let a1 = f.arg1[vu]
+        let other: u32 = if a0 == iv_phi { a1 } else if a1 == iv_phi { a0 } else { INVALID_ID }
+        if other != INVALID_ID && vec_is_inv_or_const(f, cfg, hdr, in_loop, other) {
+            return .Some((other, iv_eb))
+        }
+    }
+    .None
+}
+
+/// Build a 128-bit splat constant `(w0, w1)` for scalar `raw_val` replicated across lanes of `eb` bits.
+priv fn vec_splat_const_words(raw_val: u64, eb: u32) -> (u64, u64) {
+    let w: u64 = if eb == 8 {
+        (raw_val & 0xFF).wrapping_mul(0x0101_0101_0101_0101)
+    } else if eb == 16 {
+        (raw_val & 0xFFFF).wrapping_mul(0x0001_0001_0001_0001)
+    } else if eb == 32 {
+        let s = raw_val & 0xFFFF_FFFF
+        s | (s << 32)
+    } else {
+        raw_val
+    }
+    (w, w)
+}
+
+/// Build a 128-bit ramp constant `[start, start+1, ..., start+lanes-1]` for lanes of `eb` bits.
+priv fn vec_ramp_words(eb: u32, start: u64) -> (u64, u64) {
+    if eb == 8 {
+        let w0: u64 = 0
+        let w1: u64 = 0
+        for k in 0u64..8 {
+            w0 = w0 | (((start + k) & 0xFF) << (k * 8))
+            w1 = w1 | (((start + 8 + k) & 0xFF) << (k * 8))
+        }
+        (w0, w1)
+    } else if eb == 16 {
+        let w0: u64 = 0
+        let w1: u64 = 0
+        for k in 0u64..4 {
+            w0 = w0 | (((start + k) & 0xFFFF) << (k * 16))
+            w1 = w1 | (((start + 4 + k) & 0xFFFF) << (k * 16))
+        }
+        (w0, w1)
+    } else if eb == 32 {
+        let w0 = ((start + 0) & 0xFFFF_FFFF) | (((start + 1) & 0xFFFF_FFFF) << 32)
+        let w1 = ((start + 2) & 0xFFFF_FFFF) | (((start + 3) & 0xFFFF_FFFF) << 32)
+        (w0, w1)
+    } else {
+        (start, start + 1)
+    }
+}
+
+/// Emit a V128 splat of scalar `sv` (of bit width `eb`) inside `blk_id`, appending insts to `blk_list`.
+priv fn vec_emit_splat(
+    mut f: Func,
+    blk_id: u32,
+    mut blk_list: Vec<u32>,
+    sv: u32,
+    eb: u32,
+    vzero_in: u32,
+    lane0_in: u32,
+) -> (u32, u32, u32) {
+    let vzero_id = vzero_in
+    let lane0_c = lane0_in
+    let svu = sv.to_u64()
+    if f.ops[svu] == Op.Const || f.ops[svu] == Op.FConst {
+        let bits = f.consts[f.arg0[svu].to_u64()]
+        let (w0, w1) = vec_splat_const_words(bits, eb)
+        let vidx = func_add_vconst(mut f, w0, w1, 0, 0, false)
+        let vc = raw_emit(mut f, blk_id, Op.VConst, Ty.V128, vidx, 2, INVALID_ID)
+        blk_list.push(vc)
+        return (vc, vzero_id, lane0_c)
+    }
+    if vzero_id == INVALID_ID {
+        let zidx = func_add_vconst(mut f, 0, 0, 0, 0, false)
+        vzero_id = raw_emit(mut f, blk_id, Op.VConst, Ty.V128, zidx, 2, INVALID_ID)
+        blk_list.push(vzero_id)
+    }
+    if lane0_c == INVALID_ID {
+        let c0_idx = func_add_const(mut f, 0)
+        lane0_c = raw_emit(mut f, blk_id, Op.Const, Ty.I32, c0_idx, INVALID_ID, INVALID_ID)
+        blk_list.push(lane0_c)
+    }
+    let ins_ax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(lane0_c)
+    f.aux_pool.push(eb)
+    let vins = raw_emit(mut f, blk_id, Op.VInsert, Ty.V128, vzero_id, sv, ins_ax)
+    let lanes: u32 = 128 / eb
+    let shuf_ax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(lanes)
+    f.aux_pool.push(eb)
+    for _k in 0..lanes {
+        f.aux_pool.push(0)
+    }
+    let vshuf = raw_emit(mut f, blk_id, Op.VShuffle, Ty.V128, vins, vzero_id, shuf_ax)
+    blk_list.push(vins)
+    blk_list.push(vshuf)
+    (vshuf, vzero_id, lane0_c)
+}
+
+/// Widen a `(v0, v1)` vector bundle from `src_eb` to `dst_eb` (`src_eb < dst_eb`) for vector factor `vf`.
+priv fn vec_emit_widen(
+    mut f: Func,
+    blk_id: u32,
+    mut blk_list: Vec<u32>,
+    v0_in: u32,
+    v1_in: u32,
+    src_eb: u32,
+    dst_eb: u32,
+    vf: u32,
+    is_sext: bool,
+) -> (u32, u32) {
+    let ext_op = if is_sext { Op.SExt } else { Op.ZExt }
+    let cur_eb = src_eb
+    let c0 = v0_in
+    let c1 = v1_in
+    while cur_eb < dst_eb {
+        let next_eb = cur_eb * 2
+        let ax_lo = cur_eb | (next_eb << 8)
+        let ax_hi = ax_lo | (1u32 << 16)
+        if next_eb * vf <= 128 {
+            // Single V128 result: widen low half of c0
+            let n0 = raw_emit(mut f, blk_id, ext_op, Ty.V128, c0, INVALID_ID, ax_lo)
+            blk_list.push(n0)
+            c0 = n0
+            c1 = INVALID_ID
+        } else {
+            // 1xV128 -> 2xV128 (UXTL + UXTL2 / SXTL + SXTL2)
+            let n0 = raw_emit(mut f, blk_id, ext_op, Ty.V128, c0, INVALID_ID, ax_lo)
+            let n1 = raw_emit(mut f, blk_id, ext_op, Ty.V128, c0, INVALID_ID, ax_hi)
+            blk_list.push(n0)
+            blk_list.push(n1)
+            c0 = n0
+            c1 = n1
+        }
+        cur_eb = next_eb
+    }
+    (c0, c1)
+}
+
+/// Narrow a `(v0, v1)` vector bundle from `src_eb` to `dst_eb` (`src_eb > dst_eb`) for vector factor `vf`.
+priv fn vec_emit_narrow(
+    mut f: Func,
+    blk_id: u32,
+    mut blk_list: Vec<u32>,
+    v0_in: u32,
+    v1_in: u32,
+    src_eb: u32,
+    dst_eb: u32,
+    vf: u32,
+) -> (u32, u32) {
+    let cur_eb = src_eb
+    let c0 = v0_in
+    let c1 = v1_in
+    while cur_eb > dst_eb {
+        let next_eb = cur_eb / 2
+        if cur_eb * vf == 256 {
+            // 2xV128 -> 1xV128 via VPackTrunc{8,16,32} (XTN + XTN2)
+            let intr = if next_eb == 8 {
+                ArchIntr.VPackTrunc8
+            } else if next_eb == 16 {
+                ArchIntr.VPackTrunc16
+            } else {
+                ArchIntr.VPackTrunc32
+            }
+            let pax = f.aux_pool.len().to_u32()
+            f.aux_pool.push(c0)
+            f.aux_pool.push(c1)
+            let n0 = raw_emit(mut f, blk_id, Op.Intr, Ty.V128, arch_intr_to_u32(intr), 2, pax)
+            blk_list.push(n0)
+            c0 = n0
+            c1 = INVALID_ID
+        } else {
+            // 1xV128 (or sub-128) -> sub-128 via Op.Trunc (XTN)
+            let ax = cur_eb | (next_eb << 8)
+            let n0 = raw_emit(mut f, blk_id, Op.Trunc, Ty.V128, c0, INVALID_ID, ax)
+            blk_list.push(n0)
+            c0 = n0
+            c1 = INVALID_ID
+        }
+        cur_eb = next_eb
+    }
+    (c0, c1)
+}
+
+/// General counted mixed-width NEON loop vectorizer (`u8`/`u16`/`u32`/`u64`/`f32`/`f64`, `VF = 4`/`8`/`16`).
+/// Handles straight-line loops (including Blood bounds-checked loops via exact pre-loop guards),
+/// mixed-width widening/narrowing (`UXTL`/`UXTL2`/`XTN`/`XTN2`), float<->int casts (`SCVTF`/`UCVTF`),
+/// linear IV values, multiple output streams, and bit-exact integer `Add`/`Or`/`Xor` reductions,
+/// with exact overflow-safe runtime non-overlap guards and untouched scalar epilogue fallback.
+priv fn run_vectorize_counted_neon(
+    mut f: Func,
+    mut stats: OptStats,
+    mut vec_hdrs: Vec<u32>,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    if !f.has_loops || f.is_cold {
+        return .Ok(false)
+    }
+    let any_vec = false
+    let skip_hdr = Vec.filled<u8>(f.blocks.len(), 0)
+    for k in 0..vec_hdrs.len() {
+        let vh = vec_hdrs[k].to_u64()
+        if vh < skip_hdr.len() {
+            skip_hdr[vh] = 1
+        }
+    }
+
+    for _round in 0..8 {
+        opt_cache_ensure_loops(f, mut cache, verify_each, "vec_counted_neon")?
+        if cache.loops.is_empty() {
+            break
+        }
+        while skip_hdr.len() < f.blocks.len() {
+            skip_hdr.push(0)
+        }
+        if !run_vectorize_counted_neon_step(mut f, cache.cfg, cache.loops, mut skip_hdr, mut vec_hdrs, mut stats) {
+            break
+        }
+        any_vec = true
+        opt_cache_invalidate(mut cache)
+    }
+
+    .Ok(any_vec)
+}
+
+priv fn run_vectorize_counted_neon_step(
+    mut f: Func,
+    cfg: CfgInfo,
+    loops: Vec<NaturalLoop>,
+    mut skip_hdr: Vec<u8>,
+    mut vec_hdrs: Vec<u32>,
+    mut stats: OptStats,
+) -> bool {
+    let nl = loops.len()
+    let nb = f.blocks.len()
+    let is_inner = Vec.filled<u8>(nl, 1)
+    for li in 0..nl {
+        for lj in 0..nl {
+            if li == lj { continue }
+            let oh = loops[lj].header
+            for k in 0..loops[li].blocks.len() {
+                if loops[li].blocks[k] == oh {
+                    is_inner[li] = 0
+                    break
+                }
+            }
+        }
+    }
+
+    let did_one = for li in 0..nl {
+        if is_inner[li] == 0 {
+            continue
+        }
+        let lp = loops[li]
+        let hdr = lp.header
+        if hdr == 0 || skip_hdr[hdr.to_u64()] != 0 || f.blocks[hdr.to_u64()].is_cold {
+            continue
+        }
+        if lp.blocks.len() < 2 || lp.blocks.len() > 5 || lp.tails.len() != 1 || lp.outside_preds.len() != 1 {
+            continue
+        }
+        let pre = lp.outside_preds[0]
+        let latch = lp.tails[0]
+        if latch == hdr {
+            continue
+        }
+
+        let in_loop = Vec.filled<u8>(nb, 0)
+        for k in 0..lp.blocks.len() {
+            in_loop[lp.blocks[k].to_u64()] = 1
+        }
+
+        // 1. Validate header: 1..3 Phis (1 IV + 0..2 reductions) + 1 ICmp + 1 CondBr
+        let hb = f.blocks[hdr.to_u64()]
+        if hb.inst_len < 3 || hb.inst_len > 5 {
+            continue
+        }
+        let hstart = hb.inst_start.to_u64()
+        let hend = hstart + hb.inst_len.to_u64()
+        let hterm = hend - 1
+        let cond_idx = hend - 2
+        if f.ops[hterm] != Op.CondBr || f.ops[cond_idx] != Op.ICmp || f.arg0[hterm] != cond_idx.to_u32() {
+            continue
+        }
+        let hdr_phis: Vec<u32> = []
+        let hdr_ok = for idx in hstart..cond_idx {
+            if f.ops[idx] != Op.Phi || f.arg0[idx] != 2 {
+                break false
+            }
+            hdr_phis.push(idx.to_u32())
+        } else {
+            true
+        }
+        if !hdr_ok || hdr_phis.is_empty() || hdr_phis.len() > 3 {
+            continue
+        }
+
+        // Validate header branch target `body0` vs `exit_blk`
+        let t_blk = f.arg1[hterm]
+        let f_blk = f.aux[hterm]
+        let loop_on_true = false
+        let body0: u32 = INVALID_ID
+        if in_loop[t_blk.to_u64()] != 0 && t_blk != hdr && in_loop[f_blk.to_u64()] == 0 {
+            loop_on_true = true
+            body0 = t_blk
+        } else if in_loop[f_blk.to_u64()] != 0 && f_blk != hdr && in_loop[t_blk.to_u64()] == 0 {
+            loop_on_true = false
+            body0 = f_blk
+        } else {
+            continue
+        }
+
+        // Validate exit ICmp: `iv_phi < limit` or `iv_phi <= limit`
+        if f.tys[cond_idx] != Ty.Bool || ((f.aux[cond_idx] >> 8) & 0xff) != 0 {
+            continue
+        }
+        let pred = icmp_pred_from_u32(f.aux[cond_idx] & 255)
+        if !loop_on_true {
+            pred = invert_icmp_pred(pred)
+        }
+        let clhs = f.arg0[cond_idx]
+        let crhs = f.arg1[cond_idx]
+        let iv_phi: u32 = INVALID_ID
+        let limit_id: u32 = INVALID_ID
+        for pk in 0..hdr_phis.len() {
+            if hdr_phis[pk] == clhs {
+                iv_phi = clhs
+                limit_id = crhs
+                break
+            }
+            if hdr_phis[pk] == crhs {
+                iv_phi = crhs
+                limit_id = clhs
+                pred = flip_icmp_pred(pred)
+                break
+            }
+        }
+        if iv_phi == INVALID_ID || !vec_is_inv(f, cfg, hdr, in_loop.view_of(), limit_id) {
+            continue
+        }
+        if pred != ICmpPred.Slt && pred != ICmpPred.Sle && pred != ICmpPred.Ult && pred != ICmpPred.Ule {
+            continue
+        }
+        let is_signed = pred == ICmpPred.Slt || pred == ICmpPred.Sle
+        let is_inclusive = pred == ICmpPred.Sle || pred == ICmpPred.Ule
+        let iv_ty = f.tys[iv_phi.to_u64()]
+        if iv_ty != Ty.I32 && iv_ty != Ty.I64 {
+            continue
+        }
+
+        // Extract IV Phi incoming values {pre, latch} and verify unit step `iv_back == Add(iv_phi, 1)`
+        let iv_ax = f.aux[iv_phi.to_u64()].to_u64()
+        let iv_init: u32 = INVALID_ID
+        let iv_back: u32 = INVALID_ID
+        for k in 0..2 {
+            let pb = f.aux_pool[iv_ax + k * 2]
+            let pv = f.aux_pool[iv_ax + k * 2 + 1]
+            if pb == pre { iv_init = pv }
+            if pb == latch { iv_back = pv }
+        }
+        if iv_init == INVALID_ID || iv_back == INVALID_ID {
+            continue
+        }
+        let bi_back = iv_back.to_u64()
+        if f.ops[bi_back] != Op.Add || in_loop[f.inst_block[bi_back].to_u64()] == 0 || f.inst_block[bi_back] == hdr || (f.aux[bi_back] != INVALID_ID && f.aux[bi_back] != 0) {
+            continue
+        }
+        let step_id: u32 = if f.arg0[bi_back] == iv_phi {
+            f.arg1[bi_back]
+        } else if f.arg1[bi_back] == iv_phi {
+            f.arg0[bi_back]
+        } else {
+            INVALID_ID
+        }
+        if step_id == INVALID_ID || f.ops[step_id.to_u64()] != Op.Const {
+            continue
+        }
+        if mask_val(f.consts[f.arg0[step_id.to_u64()].to_u64()], iv_ty) != 1 {
+            continue
+        }
+
+        // 2. Walk straight-line body chain `body0 -> ... -> latch -> hdr`, collecting bounds checks
+        let body_blks: Vec<u32> = []
+        let body_insts: Vec<u32> = []
+        let bounds_chks: Vec<VecBoundsChk> = []
+        let bchk_cond_ids: Vec<u32> = []
+        let cur_b = body0
+        let chain_ok = for _step in 0..5 {
+            let cu = cur_b.to_u64()
+            if in_loop[cu] == 0 || cur_b == hdr {
+                break false
+            }
+            let pcnt = cfg.pred_off[cu + 1] - cfg.pred_off[cu]
+            if pcnt != 1 || block_has_phi(f, cu) {
+                break false
+            }
+            body_blks.push(cur_b)
+            let cb = f.blocks[cu]
+            let cst = cb.inst_start.to_u64()
+            let cen = cst + cb.inst_len.to_u64()
+            let cterm = cen - 1
+            for ii in cst..cterm {
+                body_insts.push(ii.to_u32())
+            }
+            if body_insts.len() > 64 {
+                break false
+            }
+            let top = f.ops[cterm]
+            if top == Op.Br && f.arg0[cterm] == hdr {
+                break cur_b == latch && body_blks.len() + 1 == lp.blocks.len()
+            }
+            if top == Op.CondBr {
+                if is_signed || iv_ty != Ty.I64 {
+                    break false
+                }
+                let bt = f.arg1[cterm]
+                let bf = f.aux[cterm]
+                let trap_blk: u32 = INVALID_ID
+                let next_blk: u32 = INVALID_ID
+                let trap_on_true = false
+                if in_loop[bt.to_u64()] == 0 && in_loop[bf.to_u64()] != 0 && bf != hdr {
+                    trap_blk = bt
+                    next_blk = bf
+                    trap_on_true = true
+                } else if in_loop[bf.to_u64()] == 0 && in_loop[bt.to_u64()] != 0 && bt != hdr {
+                    trap_blk = bf
+                    next_blk = bt
+                    trap_on_true = false
+                } else {
+                    break false
+                }
+                // Trap block must terminate in Unreachable (exact trap fallback via pre-loop guard)
+                let tb_blk = f.blocks[trap_blk.to_u64()]
+                if tb_blk.inst_len == 0 || f.ops[(tb_blk.inst_start + tb_blk.inst_len - 1).to_u64()] != Op.Unreachable {
+                    break false
+                }
+                // Match bounds check `idx >= buf_len`
+                let bc_id = f.arg0[cterm]
+                let bcu = bc_id.to_u64()
+                if f.ops[bcu] != Op.ICmp || f.tys[bcu] != Ty.Bool || ((f.aux[bcu] >> 8) & 0xff) != 0 {
+                    break false
+                }
+                let bpred = icmp_pred_from_u32(f.aux[bcu] & 255)
+                if !trap_on_true {
+                    bpred = invert_icmp_pred(bpred)
+                }
+                let blhs = f.arg0[bcu]
+                let brhs = f.arg1[bcu]
+                let bidx: u32 = INVALID_ID
+                let blen: u32 = INVALID_ID
+                if bpred == ICmpPred.Uge {
+                    bidx = blhs
+                    blen = brhs
+                } else if bpred == ICmpPred.Ule {
+                    bidx = brhs
+                    blen = blhs
+                } else {
+                    break false
+                }
+                if f.tys[bidx.to_u64()] != Ty.I64 || f.tys[blen.to_u64()] != Ty.I64 || !vec_is_inv(f, cfg, hdr, in_loop.view_of(), blen) {
+                    break false
+                }
+                let idx_off_id: u32 = INVALID_ID
+                if bidx == iv_phi {
+                    idx_off_id = INVALID_ID
+                } else {
+                    let bxu = bidx.to_u64()
+                    if f.ops[bxu] == Op.Add && (f.aux[bxu] == INVALID_ID || f.aux[bxu] == 0) {
+                        let ba0 = f.arg0[bxu]
+                        let ba1 = f.arg1[bxu]
+                        if ba0 == iv_phi && vec_is_inv(f, cfg, hdr, in_loop.view_of(), ba1) {
+                            idx_off_id = ba1
+                        } else if ba1 == iv_phi && vec_is_inv(f, cfg, hdr, in_loop.view_of(), ba0) {
+                            idx_off_id = ba0
+                        } else {
+                            break false
+                        }
+                    } else {
+                        break false
+                    }
+                }
+                bounds_chks.push(VecBoundsChk { idx_off_id: idx_off_id, buf_len_id: blen })
+                bchk_cond_ids.push(bc_id)
+                cur_b = next_blk
+            } else {
+                break false
+            }
+        } else {
+            false
+        }
+        if !chain_ok || body_insts.is_empty() {
+            continue
+        }
+
+        // Map instruction id -> index in `body_insts` (INVALID_ID if not in body)
+        let n_insts = f.ops.len()
+        let body_pos = Vec.filled<u32>(n_insts, INVALID_ID)
+        for bi in 0..body_insts.len() {
+            body_pos[body_insts[bi].to_u64()] = bi.to_u32()
+        }
+
+        // 3. Validate reduction Phis (if any) in header
+        let red_phis: Vec<VecRedPhi> = []
+        let is_red_back = Vec.filled<u8>(body_insts.len(), 0)
+        let reds_ok = for pk in 0..hdr_phis.len() {
+            let pid = hdr_phis[pk]
+            if pid == iv_phi {
+                continue
+            }
+            let rty = f.tys[pid.to_u64()]
+            if rty != Ty.I8 && rty != Ty.I16 && rty != Ty.I32 && rty != Ty.I64 {
+                break false
+            }
+            let rax = f.aux[pid.to_u64()].to_u64()
+            let rinit: u32 = INVALID_ID
+            let rback: u32 = INVALID_ID
+            for k in 0..2 {
+                let pb = f.aux_pool[rax + k * 2]
+                let pv = f.aux_pool[rax + k * 2 + 1]
+                if pb == pre { rinit = pv }
+                if pb == latch { rback = pv }
+            }
+            if rinit == INVALID_ID || rback == INVALID_ID {
+                break false
+            }
+            let rbp = body_pos[rback.to_u64()]
+            if rbp == INVALID_ID || is_red_back[rbp.to_u64()] != 0 {
+                break false
+            }
+            let rop = f.ops[rback.to_u64()]
+            if rop != Op.Add && rop != Op.Or && rop != Op.Xor {
+                break false
+            }
+            if f.tys[rback.to_u64()] != rty || (f.aux[rback.to_u64()] != INVALID_ID && f.aux[rback.to_u64()] != 0) {
+                break false
+            }
+            let ra0 = f.arg0[rback.to_u64()]
+            let ra1 = f.arg1[rback.to_u64()]
+            let rval: u32 = if ra0 == pid && ra1 != pid {
+                ra1
+            } else if ra1 == pid && ra0 != pid {
+                ra0
+            } else {
+                INVALID_ID
+            }
+            if rval == INVALID_ID || f.tys[rval.to_u64()] != rty {
+                break false
+            }
+            if rval != iv_phi && body_pos[rval.to_u64()] == INVALID_ID && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), rval) {
+                break false
+            }
+            // Verify `pid` is NOT used anywhere else in `body_insts` except `rback`!
+            let uses_tmp: Vec<u32> = []
+            let only_red_use = for bi in 0..body_insts.len() {
+                let ii = body_insts[bi]
+                if ii == rback { continue }
+                uses_tmp.clear()
+                opt_collect_inst_uses(f, ii.to_u64(), mut uses_tmp)
+                let hit = for uk in 0..uses_tmp.len() {
+                    if uses_tmp[uk] == pid { break true }
+                } else {
+                    false
+                }
+                if hit { break false }
+            } else {
+                true
+            }
+            if !only_red_use {
+                break false
+            }
+            is_red_back[rbp.to_u64()] = 1
+            red_phis.push(VecRedPhi {
+                phi_id: pid,
+                init_id: rinit,
+                back_id: rback,
+                val_id: rval,
+                op: rop,
+                ty: rty,
+            })
+        } else {
+            true
+        }
+        if !reds_ok {
+            continue
+        }
+
+        // 4. Verify NO instruction in `body_insts` escapes the loop (except `iv_back` / `red_back` feeding hdr Phis),
+        //    and `cond_idx` is NOT used inside `body_insts`.
+        let uses_buf: Vec<u32> = []
+        let no_escape = for ri in 0..cfg.rpo.len() {
+            let b = cfg.rpo[ri]
+            if in_loop[b.to_u64()] != 0 && b != hdr {
+                continue
+            }
+            let blk = f.blocks[b.to_u64()]
+            let st = blk.inst_start.to_u64()
+            let en = st + blk.inst_len.to_u64()
+            let ok_b = for idx in st..en {
+                let is_hdr_phi = b == hdr && f.ops[idx] == Op.Phi
+                if is_hdr_phi { continue }
+                uses_buf.clear()
+                opt_collect_inst_uses(f, idx, mut uses_buf)
+                let ok_u = for uk in 0..uses_buf.len() {
+                    let u = uses_buf[uk]
+                    if body_pos[u.to_u64()] != INVALID_ID {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !ok_u { break false }
+            } else {
+                true
+            }
+            if !ok_b { break false }
+        } else {
+            true
+        }
+        if !no_escape {
+            continue
+        }
+        let cond_u32 = cond_idx.to_u32()
+        let cond_used_in_body = for bi in 0..body_insts.len() {
+            uses_buf.clear()
+            opt_collect_inst_uses(f, body_insts[bi].to_u64(), mut uses_buf)
+            let hit = for uk in 0..uses_buf.len() {
+                if uses_buf[uk] == cond_u32 { break true }
+            } else {
+                false
+            }
+            if hit { break true }
+        } else {
+            false
+        }
+        if cond_used_in_body {
+            continue
+        }
+
+        // 5. Scan memory ops & reject unsafe side effects in body
+        let store_pos: Vec<u32> = []
+        let load_pos: Vec<u32> = []
+        let mem_scan_ok = for bi in 0..body_insts.len() {
+            let idx = body_insts[bi].to_u64()
+            let op = f.ops[idx]
+            let flg = f.flags[idx]
+            if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                break false
+            }
+            if op == Op.Store {
+                let vty = f.tys[f.arg1[idx].to_u64()]
+                if vec_scalar_ty_bits(vty) == 0 {
+                    break false
+                }
+                store_pos.push(bi.to_u32())
+            } else if op == Op.Load {
+                if vec_scalar_ty_bits(f.tys[idx]) == 0 {
+                    break false
+                }
+                load_pos.push(bi.to_u32())
+            } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall
+                || op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence
+                || op == Op.UDiv || op == Op.SDiv || op == Op.URem || op == Op.SRem || op == Op.FRem
+                || op == Op.VExtract || op == Op.VInsert || op == Op.VShuffle || op == Op.VConst
+                || op == Op.PtrToInt || op == Op.IntToPtr || op == Op.SlotAddr || op == Op.GlobalAddr || op == Op.TlsAddr
+            {
+                break false
+            } else if op == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[idx])
+                if intr != ArchIntr.Fma || (f.tys[idx] != Ty.F32 && f.tys[idx] != Ty.F64) || f.arg1[idx] != 3 {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if !mem_scan_ok || (store_pos.is_empty() && red_phis.is_empty()) || (store_pos.is_empty() && load_pos.is_empty()) || store_pos.len() > 4 || load_pos.len() > 8 {
+            continue
+        }
+        // Skip pure uniform-byte constant-fill loops without bounds checks (already handled by `run_memset_idiom`;
+        // prevents vectorizing `run_memset_idiom`'s unreachable overflow-fallback loop!).
+        if store_pos.len() == 1 && load_pos.is_empty() && red_phis.is_empty() && bounds_chks.is_empty() {
+            let sv = f.arg1[body_insts[store_pos[0].to_u64()].to_u64()]
+            if f.ops[sv.to_u64()] == Op.Const {
+                let sv_ty = f.tys[sv.to_u64()]
+                let raw = mask_val(f.consts[f.arg0[sv.to_u64()].to_u64()], sv_ty)
+                let b0 = raw & 0xFF
+                let is_ub = match sv_ty {
+                    Ty.I8 => true
+                    Ty.I16 => raw == (b0 | (b0 << 8))
+                    Ty.I32 => raw == b0.wrapping_mul(0x0101_0101)
+                    Ty.I64 => raw == b0.wrapping_mul(0x0101_0101_0101_0101)
+                    _ => false
+                }
+                if is_ub {
+                    continue
+                }
+            }
+        }
+
+        // 6. Match EVERY Load & Store to an affine unit-stride stream
+        let streams: Vec<VecPtrStream> = []
+        let inst_stream = Vec.filled<u32>(body_insts.len(), INVALID_ID)
+        let ptrs_ok = for bi in 0..body_insts.len() {
+            let idx = body_insts[bi].to_u64()
+            let op = f.ops[idx]
+            if op != Op.Load && op != Op.Store {
+                continue
+            }
+            let is_st = op == Op.Store
+            let mty = if is_st { f.tys[f.arg1[idx].to_u64()] } else { f.tys[idx] }
+            let eb = (vec_scalar_ty_bits(mty) / 8).to_u64()
+            let align_v = if is_st { f.aux[idx] } else { f.arg1[idx] }
+            let st_opt = match_vec_unit_stride_ptr(
+                f,
+                cfg,
+                hdr,
+                in_loop.view_of(),
+                iv_phi,
+                is_signed,
+                f.arg0[idx],
+                eb,
+                f.regions[idx],
+                align_v,
+                is_st,
+            )
+            let st = match st_opt {
+                .Some(s) => s
+                .None => break false
+            }
+            let sid: u32 = INVALID_ID
+            for si in 0..streams.len() {
+                if vec_streams_same_addr(streams[si], st) {
+                    let cur_s = streams[si]
+                    let merged_align = if cur_s.align == 0 || st.align == 0 {
+                        0
+                    } else if cur_s.align < st.align {
+                        cur_s.align
+                    } else {
+                        st.align
+                    }
+                    let merged_reg: u16 = if cur_s.reg_id == st.reg_id { cur_s.reg_id } else { 0 }
+                    streams[si] = VecPtrStream {
+                        base_ptr: cur_s.base_ptr,
+                        inv_elem_off: cur_s.inv_elem_off,
+                        inv_elem_neg: cur_s.inv_elem_neg,
+                        inv_byte_off: cur_s.inv_byte_off,
+                        coff: cur_s.coff,
+                        ebytes: cur_s.ebytes,
+                        reg_id: merged_reg,
+                        align: merged_align,
+                        is_store: cur_s.is_store || is_st,
+                    }
+                    sid = si.to_u32()
+                    break
+                }
+            }
+            if sid == INVALID_ID {
+                sid = streams.len().to_u32()
+                streams.push(st)
+            }
+            inst_stream[bi] = sid
+        } else {
+            true
+        }
+        if !ptrs_ok || streams.len() > 8 {
+            continue
+        }
+
+        // 7. Backward mark data-compute instructions (`need_vec`) vs pure address/IV-step instructions
+        let need_vec = Vec.filled<u8>(body_insts.len(), 0)
+        let is_iv_val = Vec.filled<u8>(body_insts.len(), 0)
+        let iv_val_base = Vec.filled<u32>(body_insts.len(), INVALID_ID)
+        let iv_val_eb = Vec.filled<u32>(body_insts.len(), 0)
+        let use_iv_directly = false
+
+        for sk in 0..store_pos.len() {
+            let sbi = store_pos[sk].to_u64()
+            let sv = f.arg1[body_insts[sbi].to_u64()]
+            if sv == iv_phi {
+                use_iv_directly = true
+            } else {
+                let svp = body_pos[sv.to_u64()]
+                if svp != INVALID_ID {
+                    need_vec[svp.to_u64()] = 1
+                }
+            }
+        }
+        for rk in 0..red_phis.len() {
+            let rv = red_phis[rk].val_id
+            if rv == iv_phi {
+                use_iv_directly = true
+            } else {
+                let rvp = body_pos[rv.to_u64()]
+                if rvp != INVALID_ID {
+                    need_vec[rvp.to_u64()] = 1
+                }
+            }
+        }
+
+        let bwd_bi = body_insts.len()
+        while bwd_bi > 0 {
+            bwd_bi -= 1
+            if need_vec[bwd_bi] == 0 {
+                continue
+            }
+            let ii = body_insts[bwd_bi]
+            // Check if this instruction is a linear IV expression (`trunc(iv)` or `trunc(inv+iv)` or `inv+iv`)
+            if match_vec_iv_expr(f, cfg, hdr, in_loop.view_of(), iv_phi, ii) is .Some((binv, teb)) {
+                is_iv_val[bwd_bi] = 1
+                iv_val_base[bwd_bi] = binv
+                iv_val_eb[bwd_bi] = teb
+                continue
+            }
+            let iiu = ii.to_u64()
+            let op = f.ops[iiu]
+            if op == Op.Load || op == Op.Const || op == Op.FConst {
+                continue
+            }
+            uses_buf.clear()
+            opt_collect_inst_uses(f, iiu, mut uses_buf)
+            for uk in 0..uses_buf.len() {
+                let u = uses_buf[uk]
+                if u == iv_phi {
+                    use_iv_directly = true
+                } else {
+                    let up = body_pos[u.to_u64()]
+                    if up != INVALID_ID {
+                        need_vec[up.to_u64()] = 1
+                    }
+                }
+            }
+        }
+
+        // Reject unused loads (never drop potentially-faulting loads)
+        let all_loads_used = for lk in 0..load_pos.len() {
+            if need_vec[load_pos[lk].to_u64()] == 0 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_loads_used {
+            continue
+        }
+
+        // 8. Validate every `need_vec == 1` instruction, compute `mask_eb` for Bool ops, and find `min_eb`/`max_eb`
+        let mask_eb = Vec.filled<u32>(body_insts.len(), 0)
+        let min_eb: u32 = 64
+        let max_eb: u32 = 0
+        if use_iv_directly {
+            let ieb = vec_scalar_ty_bits(iv_ty)
+            if ieb < min_eb { min_eb = ieb }
+            if ieb > max_eb { max_eb = ieb }
+        }
+        for sk in 0..store_pos.len() {
+            let seb = vec_scalar_ty_bits(f.tys[f.arg1[body_insts[store_pos[sk].to_u64()].to_u64()].to_u64()])
+            if seb < min_eb { min_eb = seb }
+            if seb > max_eb { max_eb = seb }
+        }
+        for rk in 0..red_phis.len() {
+            let reb = vec_scalar_ty_bits(red_phis[rk].ty)
+            if reb < min_eb { min_eb = reb }
+            if reb > max_eb { max_eb = reb }
+        }
+
+        let ops_ok = for bi in 0..body_insts.len() {
+            let ii = body_insts[bi]
+            let iiu = ii.to_u64()
+            let op = f.ops[iiu]
+            if need_vec[bi] == 0 {
+                // Must only be Store, red_back, iv_back, bounds-check ICmp, or pure address/const op
+                let ok_nonvec = op == Op.Store || ii == iv_back || is_red_back[bi] != 0
+                    || op == Op.PtrAdd || op == Op.Add || op == Op.Sub || op == Op.Shl || op == Op.Mul
+                    || op == Op.SExt || op == Op.ZExt || op == Op.Const || op == Op.FConst
+                    || op == Op.ICmp
+                if !ok_nonvec {
+                    break false
+                }
+                continue
+            }
+            if is_iv_val[bi] != 0 {
+                let teb = iv_val_eb[bi]
+                if teb < min_eb { min_eb = teb }
+                if teb > max_eb { max_eb = teb }
+                continue
+            }
+            let dty = f.tys[iiu]
+            let deb = vec_scalar_ty_bits(dty)
+            if op == Op.Load || op == Op.Const || op == Op.FConst {
+                if deb == 0 { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.Add || op == Op.Sub || op == Op.And || op == Op.Or || op == Op.Xor {
+                if dty == Ty.Bool {
+                    // Only bitwise And/Or/Xor preserve 0 / -1 vector lane masks (Add/Sub on i1 do not!)
+                    if op != Op.And && op != Op.Or && op != Op.Xor {
+                        break false
+                    }
+                    let p0 = body_pos[f.arg0[iiu].to_u64()]
+                    let p1 = body_pos[f.arg1[iiu].to_u64()]
+                    if p0 == INVALID_ID || p1 == INVALID_ID || mask_eb[p0.to_u64()] == 0 || mask_eb[p0.to_u64()] != mask_eb[p1.to_u64()] {
+                        break false
+                    }
+                    mask_eb[bi] = mask_eb[p0.to_u64()]
+                } else {
+                    if deb == 0 || ty_is_scalar_fp(dty) || (f.aux[iiu] != INVALID_ID && f.aux[iiu] != 0) {
+                        break false
+                    }
+                    let a0 = f.arg0[iiu]
+                    let a1 = f.arg1[iiu]
+                    let ok0 = f.tys[a0.to_u64()] == dty && (body_pos[a0.to_u64()] != INVALID_ID || a0 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0))
+                    let ok1 = f.tys[a1.to_u64()] == dty && (body_pos[a1.to_u64()] != INVALID_ID || a1 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a1))
+                    if !ok0 || !ok1 { break false }
+                    if deb < min_eb { min_eb = deb }
+                    if deb > max_eb { max_eb = deb }
+                }
+            } else if op == Op.Mul {
+                // Native NEON MUL exists for 8/16/32-bit; avoid scalarized 64-bit vector MUL!
+                if dty != Ty.I8 && dty != Ty.I16 && dty != Ty.I32 {
+                    break false
+                }
+                if f.aux[iiu] != INVALID_ID && f.aux[iiu] != 0 { break false }
+                let a0 = f.arg0[iiu]
+                let a1 = f.arg1[iiu]
+                let ok0 = f.tys[a0.to_u64()] == dty && (body_pos[a0.to_u64()] != INVALID_ID || a0 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0))
+                let ok1 = f.tys[a1.to_u64()] == dty && (body_pos[a1.to_u64()] != INVALID_ID || a1 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a1))
+                if !ok0 || !ok1 { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.Shl || op == Op.LShr || op == Op.AShr {
+                if deb == 0 || ty_is_scalar_fp(dty) || (f.aux[iiu] != INVALID_ID && f.aux[iiu] != 0) {
+                    break false
+                }
+                let a0 = f.arg0[iiu]
+                let a1 = f.arg1[iiu]
+                // Require constant shift amount `0 <= c < deb` of matching type for 1-insn immediate NEON SHL/USHR/SSHR
+                if f.ops[a1.to_u64()] != Op.Const || f.tys[a1.to_u64()] != dty {
+                    break false
+                }
+                let sh = mask_val(f.consts[f.arg0[a1.to_u64()].to_u64()], dty)
+                if sh >= deb.to_u64() {
+                    break false
+                }
+                let ok0 = f.tys[a0.to_u64()] == dty && (body_pos[a0.to_u64()] != INVALID_ID || a0 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0))
+                if !ok0 { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.FAdd || op == Op.FSub || op == Op.FMul || op == Op.FDiv {
+                if dty != Ty.F32 && dty != Ty.F64 { break false }
+                let a0 = f.arg0[iiu]
+                let a1 = f.arg1[iiu]
+                let ok0 = f.tys[a0.to_u64()] == dty && (body_pos[a0.to_u64()] != INVALID_ID || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0))
+                let ok1 = f.tys[a1.to_u64()] == dty && (body_pos[a1.to_u64()] != INVALID_ID || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a1))
+                if !ok0 || !ok1 { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.FNeg {
+                if dty != Ty.F32 && dty != Ty.F64 { break false }
+                let a0 = f.arg0[iiu]
+                if f.tys[a0.to_u64()] != dty || (body_pos[a0.to_u64()] == INVALID_ID && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0)) {
+                    break false
+                }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.Intr {
+                if arch_intr_from_u32(f.arg0[iiu]) != ArchIntr.Fma || (dty != Ty.F32 && dty != Ty.F64) || f.arg1[iiu] != 3 {
+                    break false
+                }
+                let ax = f.aux[iiu].to_u64()
+                let ok3 = for k in 0..3 {
+                    let av = f.aux_pool[ax + k]
+                    if f.tys[av.to_u64()] != dty || (body_pos[av.to_u64()] == INVALID_ID && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), av)) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !ok3 { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.ZExt || op == Op.SExt {
+                if deb == 0 || ty_is_scalar_fp(dty) { break false }
+                let a0 = f.arg0[iiu]
+                let sty = f.tys[a0.to_u64()]
+                if sty == Ty.Bool {
+                    let p0 = body_pos[a0.to_u64()]
+                    if p0 == INVALID_ID || mask_eb[p0.to_u64()] == 0 {
+                        break false
+                    }
+                } else {
+                    let seb = vec_scalar_ty_bits(sty)
+                    if seb == 0 || ty_is_scalar_fp(sty) || seb >= deb {
+                        break false
+                    }
+                    if body_pos[a0.to_u64()] == INVALID_ID && a0 != iv_phi && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0) {
+                        break false
+                    }
+                    if seb < min_eb { min_eb = seb }
+                }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.Trunc {
+                if deb == 0 || ty_is_scalar_fp(dty) { break false }
+                let a0 = f.arg0[iiu]
+                let sty = f.tys[a0.to_u64()]
+                let seb = vec_scalar_ty_bits(sty)
+                if seb == 0 || ty_is_scalar_fp(sty) || seb <= deb {
+                    break false
+                }
+                if body_pos[a0.to_u64()] == INVALID_ID && a0 != iv_phi && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0) {
+                    break false
+                }
+                if deb < min_eb { min_eb = deb }
+                if seb > max_eb { max_eb = seb }
+            } else if op == Op.SIToFP || op == Op.UIToFP {
+                if dty != Ty.F32 && dty != Ty.F64 { break false }
+                let a0 = f.arg0[iiu]
+                let sty = f.tys[a0.to_u64()]
+                let seb = vec_scalar_ty_bits(sty)
+                if seb == 0 || ty_is_scalar_fp(sty) || seb > deb {
+                    break false
+                }
+                if body_pos[a0.to_u64()] == INVALID_ID && a0 != iv_phi && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0) {
+                    break false
+                }
+                if seb < min_eb { min_eb = seb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.FPToSI || op == Op.FPToUI {
+                if dty != Ty.I32 && dty != Ty.I64 { break false }
+                let a0 = f.arg0[iiu]
+                let sty = f.tys[a0.to_u64()]
+                if !((sty == Ty.F32 && dty == Ty.I32) || (sty == Ty.F64 && dty == Ty.I64)) {
+                    break false
+                }
+                if body_pos[a0.to_u64()] == INVALID_ID && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0) {
+                    break false
+                }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.Bitcast {
+                let a0 = f.arg0[iiu]
+                let sty = f.tys[a0.to_u64()]
+                let ok_bc = (sty == Ty.F32 && dty == Ty.I32) || (sty == Ty.I32 && dty == Ty.F32)
+                    || (sty == Ty.F64 && dty == Ty.I64) || (sty == Ty.I64 && dty == Ty.F64)
+                if !ok_bc { break false }
+                if body_pos[a0.to_u64()] == INVALID_ID && !vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0) {
+                    break false
+                }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else if op == Op.ICmp {
+                if dty != Ty.Bool || ((f.aux[iiu] >> 8) & 0xff) != 0 { break false }
+                let a0 = f.arg0[iiu]
+                let a1 = f.arg1[iiu]
+                let cty = f.tys[a0.to_u64()]
+                let ceb = vec_scalar_ty_bits(cty)
+                if ceb == 0 || ty_is_scalar_fp(cty) || f.tys[a1.to_u64()] != cty {
+                    break false
+                }
+                let ok0 = body_pos[a0.to_u64()] != INVALID_ID || a0 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0)
+                let ok1 = body_pos[a1.to_u64()] != INVALID_ID || a1 == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a1)
+                if !ok0 || !ok1 { break false }
+                mask_eb[bi] = ceb
+                if ceb < min_eb { min_eb = ceb }
+                if ceb > max_eb { max_eb = ceb }
+            } else if op == Op.FCmp {
+                if dty != Ty.Bool { break false }
+                let a0 = f.arg0[iiu]
+                let a1 = f.arg1[iiu]
+                let cty = f.tys[a0.to_u64()]
+                if (cty != Ty.F32 && cty != Ty.F64) || f.tys[a1.to_u64()] != cty {
+                    break false
+                }
+                let ok0 = body_pos[a0.to_u64()] != INVALID_ID || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a0)
+                let ok1 = body_pos[a1.to_u64()] != INVALID_ID || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), a1)
+                if !ok0 || !ok1 { break false }
+                let ceb = vec_scalar_ty_bits(cty)
+                mask_eb[bi] = ceb
+                if ceb < min_eb { min_eb = ceb }
+                if ceb > max_eb { max_eb = ceb }
+            } else if op == Op.Select {
+                if deb == 0 { break false }
+                let c_id = f.arg0[iiu]
+                let t_id = f.arg1[iiu]
+                let f_id = f.aux[iiu]
+                let cp = body_pos[c_id.to_u64()]
+                if cp == INVALID_ID || mask_eb[cp.to_u64()] == 0 {
+                    break false
+                }
+                let ok_t = f.tys[t_id.to_u64()] == dty && (body_pos[t_id.to_u64()] != INVALID_ID || t_id == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), t_id))
+                let ok_f = f.tys[f_id.to_u64()] == dty && (body_pos[f_id.to_u64()] != INVALID_ID || f_id == iv_phi || vec_is_inv_or_const(f, cfg, hdr, in_loop.view_of(), f_id))
+                if !ok_t || !ok_f { break false }
+                if deb < min_eb { min_eb = deb }
+                if deb > max_eb { max_eb = deb }
+            } else {
+                break false
+            }
+        } else {
+            true
+        }
+        if !ops_ok || max_eb == 0 || min_eb > max_eb {
+            continue
+        }
+
+        // 9. Select Vector Factor (`VF` in {4, 8, 16}) so every lane width uses 1x or 2x V128
+        let vf: u32 = if max_eb == 8 {
+            16
+        } else if max_eb == 16 {
+            8
+        } else if max_eb == 32 {
+            if min_eb <= 16 || (body_insts.len() <= 20 && streams.len() <= 4) {
+                8
+            } else {
+                4
+            }
+        } else {
+            4
+        }
+
+        // Reduction Phis require full 128-bit or 256-bit vectors (no partial garbage lanes in ADDV/VReduceOr!)
+        let red_widths_ok = for rk in 0..red_phis.len() {
+            let reb = vec_scalar_ty_bits(red_phis[rk].ty)
+            if reb * vf < 128 || reb * vf > 256 {
+                break false
+            }
+            if red_phis[rk].op == Op.Xor && reb * vf > 256 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !red_widths_ok {
+            continue
+        }
+
+        // Skip if constant trip count < VF
+        if f.ops[iv_init.to_u64()] == Op.Const && f.ops[limit_id.to_u64()] == Op.Const {
+            let iv0 = mask_val(f.consts[f.arg0[iv_init.to_u64()].to_u64()], iv_ty)
+            let lim0 = mask_val(f.consts[f.arg0[limit_id.to_u64()].to_u64()], iv_ty)
+            let cur = iv0
+            let can_run_vf = for _k in 0..vf {
+                let ok_it = match eval_icmp(pred, iv_ty, cur, lim0) {
+                    .Some(r) => r != 0
+                    .None => false
+                }
+                if !ok_it { break false }
+                cur = match eval_int_binop(Op.Add, iv_ty, cur, 1) {
+                    .Some(v) => v
+                    .None => break false
+                }
+            } else {
+                true
+            }
+            if !can_run_vf {
+                continue
+            }
+        }
+
+        // 10. Check pairwise stream aliasing & cross-iteration dependence!
+        let ov_a: Vec<u32> = []
+        let ov_b: Vec<u32> = []
+        let alias_ok = for si in 0..streams.len() {
+            if !streams[si].is_store {
+                continue
+            }
+            let sa = streams[si]
+            let inner_ok = for sj in 0..streams.len() {
+                if sj == si { continue }
+                if streams[sj].is_store && sj < si { continue }
+                let sb = streams[sj]
+                if vec_bases_statically_disjoint(f, sa.base_ptr, sa.reg_id, sb.base_ptr, sb.reg_id) {
+                    continue
+                }
+                // Detect guaranteed cross-iteration stencil overlap (e.g. a[i] = a[i - 1] + 1)
+                if sa.base_ptr == sb.base_ptr
+                    && sa.inv_elem_off == sb.inv_elem_off
+                    && sa.inv_elem_neg == sb.inv_elem_neg
+                    && sa.inv_byte_off == sb.inv_byte_off
+                {
+                    let ua = std.i64.cast_unsigned(sa.coff)
+                    let ub = std.i64.cast_unsigned(sb.coff)
+                    let diff_u: u64 = if sa.coff >= sb.coff { wrap_sub_u64(ua, ub) } else { wrap_sub_u64(ub, ua) }
+                    let max_eb_pair = if sa.ebytes > sb.ebytes { sa.ebytes } else { sb.ebytes }
+                    if diff_u < vf.to_u64() * max_eb_pair {
+                        break false
+                    }
+                }
+                ov_a.push(si.to_u32())
+                ov_b.push(sj.to_u32())
+            } else {
+                true
+            }
+            if !inner_ok { break false }
+        } else {
+            true
+        }
+        if !alias_ok || ov_a.len() > 8 {
+            continue
+        }
+
+        // 11. Collect unique linear IV data values needed inside the vector loop
+        let iv_vals: Vec<VecIvVal> = []
+        let inst_iv_idx = Vec.filled<u32>(body_insts.len(), INVALID_ID)
+        let direct_iv_idx: u32 = INVALID_ID
+        if use_iv_directly {
+            direct_iv_idx = 0
+            iv_vals.push(VecIvVal {
+                scalar_id: iv_phi,
+                base_inv: INVALID_ID,
+                target_eb: vec_scalar_ty_bits(iv_ty),
+                vphi0: INVALID_ID,
+                vphi1: INVALID_ID,
+            })
+        }
+        for bi in 0..body_insts.len() {
+            if is_iv_val[bi] == 0 { continue }
+            let binv = iv_val_base[bi]
+            let teb = iv_val_eb[bi]
+            let found: u32 = INVALID_ID
+            for k in 0..iv_vals.len() {
+                if iv_vals[k].base_inv == binv && iv_vals[k].target_eb == teb {
+                    found = k.to_u32()
+                    break
+                }
+            }
+            if found == INVALID_ID {
+                found = iv_vals.len().to_u32()
+                iv_vals.push(VecIvVal {
+                    scalar_id: body_insts[bi],
+                    base_inv: binv,
+                    target_eb: teb,
+                    vphi0: INVALID_ID,
+                    vphi1: INVALID_ID,
+                })
+            }
+            inst_iv_idx[bi] = found
+        }
+        if iv_vals.len() > 4 {
+            continue
+        }
+
+        let uhdr_new = vectorize_counted_neon_loop(
+            mut f,
+            hdr,
+            latch,
+            pre,
+            iv_phi,
+            iv_init,
+            iv_back,
+            limit_id,
+            pred,
+            is_signed,
+            is_inclusive,
+            vf,
+            body_insts,
+            body_pos,
+            need_vec,
+            is_iv_val,
+            inst_iv_idx,
+            direct_iv_idx,
+            mask_eb,
+            streams,
+            inst_stream,
+            ov_a,
+            ov_b,
+            bounds_chks,
+            red_phis,
+            mut iv_vals,
+        )
+        let n_new_blks: u64 = if red_phis.is_empty() { 3 } else { 4 }
+        skip_hdr[hdr.to_u64()] = 1
+        for _nb_k in 0..n_new_blks {
+            skip_hdr.push(1)
+        }
+        vec_hdrs.push(uhdr_new)
+        stats.loops_unrolled += 1
+        break true
+    } else {
+        false
+    }
+    did_one
+}
+
+/// Emit the general counted mixed-width NEON loop + overflow/bounds/alias-safe `guard_blk` +
+/// optional `vexit_blk` reduction epilogue, falling back cleanly to the untouched scalar loop `hdr`.
+priv fn vectorize_counted_neon_loop(
+    mut f: Func,
+    hdr: u32,
+    latch: u32,
+    pre: u32,
+    iv_phi: u32,
+    iv_init: u32,
+    iv_back: u32,
+    limit_id: u32,
+    pred: ICmpPred,
+    is_signed: bool,
+    is_inclusive: bool,
+    vf: u32,
+    body_insts: Vec<u32>,
+    body_pos: Vec<u32>,
+    need_vec: Vec<u8>,
+    is_iv_val: Vec<u8>,
+    inst_iv_idx: Vec<u32>,
+    direct_iv_idx: u32,
+    mask_eb: Vec<u32>,
+    streams: Vec<VecPtrStream>,
+    inst_stream: Vec<u32>,
+    ov_a: Vec<u32>,
+    ov_b: Vec<u32>,
+    bounds_chks: Vec<VecBoundsChk>,
+    red_phis: Vec<VecRedPhi>,
+    mut iv_vals: Vec<VecIvVal>,
+) -> u32 {
+    let old_nb = f.blocks.len()
+    let iv_ty = f.tys[iv_phi.to_u64()]
+    let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+    let has_reds = !red_phis.is_empty()
+    let guard_k: u64 = if is_inclusive { vf.to_u64() } else { (vf - 1).to_u64() }
+
+    let blk_insts = extract_blk_insts(f)
+    let guard_blk = old_nb.to_u32()
+    let uhdr_blk = (old_nb + 1).to_u32()
+    let ubody_blk = (old_nb + 2).to_u32()
+    let vexit_blk: u32 = if has_reds { (old_nb + 3).to_u32() } else { hdr }
+    let guard_list: Vec<u32> = []
+    let uhdr_list: Vec<u32> = []
+    let ubody_list: Vec<u32> = []
+    let vexit_list: Vec<u32> = []
+
+    // 1. Redirect `pre -> hdr` to `pre -> guard_blk`
+    let pb = f.blocks[pre.to_u64()]
+    let pterm = (pb.inst_start + pb.inst_len - 1).to_u64()
+    let ptop = f.ops[pterm]
+    if ptop == Op.Br {
+        if f.arg0[pterm] == hdr { f.arg0[pterm] = guard_blk }
+    } else if ptop == Op.CondBr {
+        if f.arg1[pterm] == hdr { f.arg1[pterm] = guard_blk }
+        if f.aux[pterm] == hdr { f.aux[pterm] = guard_blk }
+    } else if ptop == Op.Switch {
+        if f.arg1[pterm] == hdr { f.arg1[pterm] = guard_blk }
+        let ax = f.aux[pterm].to_u64()
+        let ncases = f.aux_pool[ax].to_u64()
+        for ci in 0..ncases {
+            if f.aux_pool[ax + 1 + ci * 2 + 1] == hdr {
+                f.aux_pool[ax + 1 + ci * 2 + 1] = guard_blk
+            }
+        }
+    }
+
+    // 2. Build `guard_blk`:
+    //    (a) Overflow-safe `limit_k = limit - guard_k`, `lim_ok`, and `has_vf = pred(iv_init, limit_k)`
+    let cvf_idx = func_add_const(mut f, vf.to_u64())
+    let cvf = raw_emit(mut f, guard_blk, Op.Const, iv_ty, cvf_idx, INVALID_ID, INVALID_ID)
+    guard_list.push(cvf)
+    let cgk_idx = func_add_const(mut f, guard_k)
+    let cgk = raw_emit(mut f, guard_blk, Op.Const, iv_ty, cgk_idx, INVALID_ID, INVALID_ID)
+    guard_list.push(cgk)
+    let limit_k = raw_emit(mut f, guard_blk, Op.Sub, iv_ty, limit_id, cgk, INVALID_ID)
+    guard_list.push(limit_k)
+
+    let lim_ok: u32 = INVALID_ID
+    if is_signed {
+        let smin_cidx = func_add_const(mut f, mask_val(std.i64.cast_unsigned(ty_smin(iv_ty)), iv_ty))
+        let smin_c = raw_emit(mut f, guard_blk, Op.Const, iv_ty, smin_cidx, INVALID_ID, INVALID_ID)
+        let min_lim = raw_emit(mut f, guard_blk, Op.Add, iv_ty, smin_c, cgk, INVALID_ID)
+        lim_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, min_lim, icmp_pred_to_u32(ICmpPred.Sge))
+        guard_list.push(smin_c)
+        guard_list.push(min_lim)
+        guard_list.push(lim_ok)
+    } else {
+        lim_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, cgk, icmp_pred_to_u32(ICmpPred.Uge))
+        guard_list.push(lim_ok)
+    }
+
+    let has_vf = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, iv_init, limit_k, icmp_pred_to_u32(pred))
+    let safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, lim_ok, has_vf, INVALID_ID)
+    guard_list.push(has_vf)
+    guard_list.push(safe_ok)
+
+    //    (b) Pre-loop Blood bounds-check guards (if any bounds checks were hoisted from the loop body!)
+    for bk in 0..bounds_chks.len() {
+        let bc = bounds_chks[bk]
+        let cmp_pred = if is_inclusive { ICmpPred.Ult } else { ICmpPred.Ule }
+        if bc.idx_off_id == INVALID_ID {
+            let b_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, bc.buf_len_id, icmp_pred_to_u32(cmp_pred))
+            safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, safe_ok, b_ok, INVALID_ID)
+            guard_list.push(b_ok)
+            guard_list.push(safe_ok)
+        } else {
+            let off_le = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, bc.idx_off_id, bc.buf_len_id, icmp_pred_to_u32(ICmpPred.Ule))
+            let rem_len = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, bc.buf_len_id, bc.idx_off_id, INVALID_ID)
+            let lim_le = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, rem_len, icmp_pred_to_u32(cmp_pred))
+            let both_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, off_le, lim_le, INVALID_ID)
+            safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, safe_ok, both_ok, INVALID_ID)
+            guard_list.push(off_le)
+            guard_list.push(rem_len)
+            guard_list.push(lim_le)
+            guard_list.push(both_ok)
+            guard_list.push(safe_ok)
+        }
+    }
+
+    //    (c) Compute effective invariant base pointer for each stream
+    let eff_bases: Vec<u32> = Vec.with_capacity<u32>(streams.len())
+    let c0_i64: u32 = INVALID_ID
+    for si in 0..streams.len() {
+        let st = streams[si]
+        let bp = st.base_ptr
+        if st.inv_elem_off != INVALID_ID {
+            let eoff = st.inv_elem_off
+            if st.inv_elem_neg {
+                if c0_i64 == INVALID_ID {
+                    let z = func_add_const(mut f, 0)
+                    c0_i64 = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, z, INVALID_ID, INVALID_ID)
+                    guard_list.push(c0_i64)
+                }
+                let neg_e = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, c0_i64, eoff, INVALID_ID)
+                guard_list.push(neg_e)
+                eoff = neg_e
+            }
+            let boff = if st.ebytes == 1 {
+                eoff
+            } else {
+                let sh_v: u64 = if st.ebytes == 2 { 1 } else if st.ebytes == 4 { 2 } else { 3 }
+                let sh_c = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, sh_v), INVALID_ID, INVALID_ID)
+                let sh_id = raw_emit(mut f, guard_blk, Op.Shl, Ty.I64, eoff, sh_c, INVALID_ID)
+                guard_list.push(sh_c)
+                guard_list.push(sh_id)
+                sh_id
+            }
+            let np = raw_emit(mut f, guard_blk, Op.PtrAdd, Ty.Ptr, bp, boff, INVALID_ID)
+            guard_list.push(np)
+            bp = np
+        }
+        if st.inv_byte_off != INVALID_ID {
+            let np = raw_emit(mut f, guard_blk, Op.PtrAdd, Ty.Ptr, bp, st.inv_byte_off, INVALID_ID)
+            guard_list.push(np)
+            bp = np
+        }
+        if st.coff != 0 {
+            let oc = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, std.i64.cast_unsigned(st.coff)), INVALID_ID, INVALID_ID)
+            let np = raw_emit(mut f, guard_blk, Op.PtrAdd, Ty.Ptr, bp, oc, INVALID_ID)
+            guard_list.push(oc)
+            guard_list.push(np)
+            bp = np
+        }
+        eff_bases.push(bp)
+    }
+
+    //    (d) Exact overflow-safe runtime non-overlap guard for all unproved (Store, Load/Store) pairs
+    if !ov_a.is_empty() {
+        let init64 = if iv_ty == Ty.I64 {
+            iv_init
+        } else {
+            let e = raw_emit(mut f, guard_blk, ext_op, Ty.I64, iv_init, INVALID_ID, INVALID_ID)
+            guard_list.push(e)
+            e
+        }
+        let lim64 = if iv_ty == Ty.I64 {
+            limit_id
+        } else {
+            let e = raw_emit(mut f, guard_blk, ext_op, Ty.I64, limit_id, INVALID_ID, INVALID_ID)
+            guard_list.push(e)
+            e
+        }
+        let diff64 = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, lim64, init64, INVALID_ID)
+        guard_list.push(diff64)
+        let n_elems = if is_inclusive {
+            let c1 = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+            let ne = raw_emit(mut f, guard_blk, Op.Add, Ty.I64, diff64, c1, INVALID_ID)
+            guard_list.push(c1)
+            guard_list.push(ne)
+            ne
+        } else {
+            diff64
+        }
+        if iv_ty == Ty.I64 {
+            // Ensure `n_elems * 8` (and `diff64 + 1`) cannot overflow u64!
+            let max_e = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 0x0fff_ffff_ffff_fffe), INVALID_ID, INVALID_ID)
+            let ne_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, diff64, max_e, icmp_pred_to_u32(ICmpPred.Ule))
+            safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, safe_ok, ne_ok, INVALID_ID)
+            guard_list.push(max_e)
+            guard_list.push(ne_ok)
+            guard_list.push(safe_ok)
+        }
+
+        let init_is_zero = f.ops[iv_init.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[iv_init.to_u64()].to_u64()], iv_ty) == 0
+        let st_start = Vec.filled<u32>(streams.len(), INVALID_ID)
+        let st_end = Vec.filled<u32>(streams.len(), INVALID_ID)
+        let st_need = Vec.filled<u8>(streams.len(), 0)
+        for pk in 0..ov_a.len() {
+            st_need[ov_a[pk].to_u64()] = 1
+            st_need[ov_b[pk].to_u64()] = 1
+        }
+        for si in 0..streams.len() {
+            if st_need[si] == 0 { continue }
+            let eb = streams[si].ebytes
+            let p0 = if init_is_zero {
+                eff_bases[si]
+            } else {
+                let iboff = if eb == 1 {
+                    init64
+                } else {
+                    let sh_v: u64 = if eb == 2 { 1 } else if eb == 4 { 2 } else { 3 }
+                    let sh_c = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, sh_v), INVALID_ID, INVALID_ID)
+                    let sh_id = raw_emit(mut f, guard_blk, Op.Shl, Ty.I64, init64, sh_c, INVALID_ID)
+                    guard_list.push(sh_c)
+                    guard_list.push(sh_id)
+                    sh_id
+                }
+                let sp = raw_emit(mut f, guard_blk, Op.PtrAdd, Ty.Ptr, eff_bases[si], iboff, INVALID_ID)
+                guard_list.push(sp)
+                sp
+            }
+            let nbytes = if eb == 1 {
+                n_elems
+            } else {
+                let sh_v: u64 = if eb == 2 { 1 } else if eb == 4 { 2 } else { 3 }
+                let sh_c = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, sh_v), INVALID_ID, INVALID_ID)
+                let nb_id = raw_emit(mut f, guard_blk, Op.Shl, Ty.I64, n_elems, sh_c, INVALID_ID)
+                guard_list.push(sh_c)
+                guard_list.push(nb_id)
+                nb_id
+            }
+            let s_start = raw_emit(mut f, guard_blk, Op.PtrToInt, Ty.I64, p0, INVALID_ID, INVALID_ID)
+            let s_end = raw_emit(mut f, guard_blk, Op.Add, Ty.I64, s_start, nbytes, INVALID_ID)
+            let s_nowrap = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, s_end, s_start, icmp_pred_to_u32(ICmpPred.Uge))
+            safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, safe_ok, s_nowrap, INVALID_ID)
+            guard_list.push(s_start)
+            guard_list.push(s_end)
+            guard_list.push(s_nowrap)
+            guard_list.push(safe_ok)
+            st_start[si] = s_start
+            st_end[si] = s_end
+        }
+        for pk in 0..ov_a.len() {
+            let ia = ov_a[pk].to_u64()
+            let ib = ov_b[pk].to_u64()
+            let a_le_b = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, st_end[ia], st_start[ib], icmp_pred_to_u32(ICmpPred.Ule))
+            let b_le_a = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, st_end[ib], st_start[ia], icmp_pred_to_u32(ICmpPred.Ule))
+            let disj = raw_emit(mut f, guard_blk, Op.Or, Ty.Bool, a_le_b, b_le_a, INVALID_ID)
+            safe_ok = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, safe_ok, disj, INVALID_ID)
+            guard_list.push(a_le_b)
+            guard_list.push(b_le_a)
+            guard_list.push(disj)
+            guard_list.push(safe_ok)
+        }
+    }
+
+    //    (e) Splat helper state & precomputed invariant/constant splat cache in `guard_blk`
+    let splat_src: Vec<u32> = []
+    let splat_eb: Vec<u32> = []
+    let splat_vec: Vec<u32> = []
+    let vzero_id: u32 = INVALID_ID
+    let lane0_c: u32 = INVALID_ID
+
+    // Pre-splat linear IV values' initial vector states and step constants in `guard_blk`
+    let iv_init0: Vec<u32> = []
+    let iv_init1: Vec<u32> = []
+    let iv_step_vec: Vec<u32> = []
+    for k in 0..iv_vals.len() {
+        let ivv = iv_vals[k]
+        let teb = ivv.target_eb
+        let start_iv = if ivv.base_inv == INVALID_ID {
+            iv_init
+        } else {
+            let base_v = if f.ops[ivv.base_inv.to_u64()] == Op.Const {
+                let raw_c = mask_val(f.consts[f.arg0[ivv.base_inv.to_u64()].to_u64()], iv_ty)
+                let fc_id = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, raw_c), INVALID_ID, INVALID_ID)
+                guard_list.push(fc_id)
+                fc_id
+            } else {
+                ivv.base_inv
+            }
+            let s = raw_emit(mut f, guard_blk, Op.Add, iv_ty, base_v, iv_init, INVALID_ID)
+            guard_list.push(s)
+            s
+        }
+        let start_t = if vec_scalar_ty_bits(iv_ty) > teb {
+            let tr = raw_emit(mut f, guard_blk, Op.Trunc, vec_int_ty_for_bits(teb), start_iv, INVALID_ID, INVALID_ID)
+            guard_list.push(tr)
+            tr
+        } else {
+            start_iv
+        }
+        let (vstart, vz1, l01) = vec_emit_splat(mut f, guard_blk, mut guard_list, start_t, teb, vzero_id, lane0_c)
+        vzero_id = vz1
+        lane0_c = l01
+        let (rw0, rw1) = vec_ramp_words(teb, 0)
+        let r0_vc = raw_emit(mut f, guard_blk, Op.VConst, Ty.V128, func_add_vconst(mut f, rw0, rw1, 0, 0, false), 2, INVALID_ID)
+        let vi0 = raw_emit(mut f, guard_blk, Op.Add, Ty.V128, vstart, r0_vc, teb)
+        guard_list.push(r0_vc)
+        guard_list.push(vi0)
+        iv_init0.push(vi0)
+
+        if teb * vf == 256 {
+            let lanes_half = (128 / teb).to_u64()
+            let (rw2, rw3) = vec_ramp_words(teb, lanes_half)
+            let r1_vc = raw_emit(mut f, guard_blk, Op.VConst, Ty.V128, func_add_vconst(mut f, rw2, rw3, 0, 0, false), 2, INVALID_ID)
+            let vi1 = raw_emit(mut f, guard_blk, Op.Add, Ty.V128, vstart, r1_vc, teb)
+            guard_list.push(r1_vc)
+            guard_list.push(vi1)
+            iv_init1.push(vi1)
+        } else {
+            iv_init1.push(INVALID_ID)
+        }
+        let (sw0, sw1) = vec_splat_const_words(vf.to_u64(), teb)
+        let vstep = raw_emit(mut f, guard_blk, Op.VConst, Ty.V128, func_add_vconst(mut f, sw0, sw1, 0, 0, false), 2, INVALID_ID)
+        guard_list.push(vstep)
+        iv_step_vec.push(vstep)
+    }
+
+    // Pre-emit zero vector for reduction accumulators (if any)
+    let red_zero_vec: u32 = INVALID_ID
+    if has_reds {
+        if vzero_id == INVALID_ID {
+            let zidx = func_add_vconst(mut f, 0, 0, 0, 0, false)
+            vzero_id = raw_emit(mut f, guard_blk, Op.VConst, Ty.V128, zidx, 2, INVALID_ID)
+            guard_list.push(vzero_id)
+        }
+        red_zero_vec = vzero_id
+    }
+
+    // Pre-emit constant 16 (byte offset for 2nd V128 in 2xV128 loads/stores) and shift constants
+    let c16_guard = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 16), INVALID_ID, INVALID_ID)
+    guard_list.push(c16_guard)
+    let sh_consts: Vec<u32> = [INVALID_ID, INVALID_ID, INVALID_ID, INVALID_ID]
+    for si in 0..streams.len() {
+        let eb = streams[si].ebytes
+        let sh_i: u64 = if eb == 2 { 1 } else if eb == 4 { 2 } else if eb == 8 { 3 } else { 0 }
+        if sh_i > 0 && sh_consts[sh_i] == INVALID_ID {
+            let sc = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, sh_i), INVALID_ID, INVALID_ID)
+            guard_list.push(sc)
+            sh_consts[sh_i] = sc
+        }
+    }
+
+    // Collect & pre-splat all invariant/constant operands referenced by vectorized ops & stores
+    let inv_cands_id: Vec<u32> = []
+    let inv_cands_eb: Vec<u32> = []
+    let tmp_uses: Vec<u32> = []
+    for bi in 0..body_insts.len() {
+        let ii = body_insts[bi]
+        let iiu = ii.to_u64()
+        let op = f.ops[iiu]
+        if op == Op.Store {
+            let sv = f.arg1[iiu]
+            if sv != iv_phi && (body_pos[sv.to_u64()] == INVALID_ID || f.ops[sv.to_u64()] == Op.Const || f.ops[sv.to_u64()] == Op.FConst) {
+                inv_cands_id.push(sv)
+                inv_cands_eb.push(vec_scalar_ty_bits(f.tys[sv.to_u64()]))
+            }
+            continue
+        }
+        if need_vec[bi] == 0 || is_iv_val[bi] != 0 || op == Op.Load {
+            continue
+        }
+        if op == Op.Const || op == Op.FConst {
+            inv_cands_id.push(ii)
+            inv_cands_eb.push(vec_scalar_ty_bits(f.tys[iiu]))
+            continue
+        }
+        tmp_uses.clear()
+        opt_collect_inst_uses(f, iiu, mut tmp_uses)
+        for uk in 0..tmp_uses.len() {
+            let u = tmp_uses[uk]
+            if u == iv_phi { continue }
+            let uty = f.tys[u.to_u64()]
+            if uty == Ty.Bool { continue }
+            let ueb = vec_scalar_ty_bits(uty)
+            if ueb == 0 { continue }
+            if body_pos[u.to_u64()] == INVALID_ID || f.ops[u.to_u64()] == Op.Const || f.ops[u.to_u64()] == Op.FConst {
+                inv_cands_id.push(u)
+                inv_cands_eb.push(ueb)
+            }
+        }
+    }
+    for rk in 0..red_phis.len() {
+        let rv = red_phis[rk].val_id
+        if rv != iv_phi && (body_pos[rv.to_u64()] == INVALID_ID || f.ops[rv.to_u64()] == Op.Const) {
+            inv_cands_id.push(rv)
+            inv_cands_eb.push(vec_scalar_ty_bits(red_phis[rk].ty))
+        }
+    }
+    for ck in 0..inv_cands_id.len() {
+        let cid = inv_cands_id[ck]
+        let ceb = inv_cands_eb[ck]
+        let dup = for j in 0..splat_src.len() {
+            if splat_src[j] == cid && splat_eb[j] == ceb { break true }
+        } else {
+            false
+        }
+        if dup { continue }
+        let (sv_id, vz2, l02) = vec_emit_splat(mut f, guard_blk, mut guard_list, cid, ceb, vzero_id, lane0_c)
+        vzero_id = vz2
+        lane0_c = l02
+        splat_src.push(cid)
+        splat_eb.push(ceb)
+        splat_vec.push(sv_id)
+    }
+
+    let guard_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, safe_ok, uhdr_blk, hdr)
+    guard_list.push(guard_br)
+
+    // 3. Build `uhdr_blk`: scalar `iv_v` Phi + vector IV Phis + vector reduction accumulator Phis + CondBr
+    let uphi_ax = f.aux_pool.len().to_u32()
+    f.aux_pool.push(guard_blk)
+    f.aux_pool.push(iv_init)
+    f.aux_pool.push(ubody_blk)
+    f.aux_pool.push(0)
+    let iv_v = raw_emit(mut f, uhdr_blk, Op.Phi, iv_ty, 2, INVALID_ID, uphi_ax)
+    uhdr_list.push(iv_v)
+
+    let iv_vphi0_ax: Vec<u32> = []
+    let iv_vphi1_ax: Vec<u32> = []
+    for k in 0..iv_vals.len() {
+        let ax0 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(guard_blk)
+        f.aux_pool.push(iv_init0[k])
+        f.aux_pool.push(ubody_blk)
+        f.aux_pool.push(0)
+        let vp0 = raw_emit(mut f, uhdr_blk, Op.Phi, Ty.V128, 2, INVALID_ID, ax0)
+        uhdr_list.push(vp0)
+        iv_vphi0_ax.push(ax0)
+
+        let vp1: u32 = INVALID_ID
+        let ax1: u32 = INVALID_ID
+        if iv_init1[k] != INVALID_ID {
+            ax1 = f.aux_pool.len().to_u32()
+            f.aux_pool.push(guard_blk)
+            f.aux_pool.push(iv_init1[k])
+            f.aux_pool.push(ubody_blk)
+            f.aux_pool.push(0)
+            vp1 = raw_emit(mut f, uhdr_blk, Op.Phi, Ty.V128, 2, INVALID_ID, ax1)
+            uhdr_list.push(vp1)
+        }
+        iv_vphi1_ax.push(ax1)
+        let old_ivv = iv_vals[k]
+        iv_vals[k] = VecIvVal {
+            scalar_id: old_ivv.scalar_id,
+            base_inv: old_ivv.base_inv,
+            target_eb: old_ivv.target_eb,
+            vphi0: vp0,
+            vphi1: vp1,
+        }
+    }
+
+    let red_vphi0: Vec<u32> = []
+    let red_vphi1: Vec<u32> = []
+    let red_vphi0_ax: Vec<u32> = []
+    let red_vphi1_ax: Vec<u32> = []
+    for rk in 0..red_phis.len() {
+        let reb = vec_scalar_ty_bits(red_phis[rk].ty)
+        let ax0 = f.aux_pool.len().to_u32()
+        f.aux_pool.push(guard_blk)
+        f.aux_pool.push(red_zero_vec)
+        f.aux_pool.push(ubody_blk)
+        f.aux_pool.push(0)
+        let rp0 = raw_emit(mut f, uhdr_blk, Op.Phi, Ty.V128, 2, INVALID_ID, ax0)
+        uhdr_list.push(rp0)
+        red_vphi0.push(rp0)
+        red_vphi0_ax.push(ax0)
+
+        if reb * vf == 256 {
+            let ax1 = f.aux_pool.len().to_u32()
+            f.aux_pool.push(guard_blk)
+            f.aux_pool.push(red_zero_vec)
+            f.aux_pool.push(ubody_blk)
+            f.aux_pool.push(0)
+            let rp1 = raw_emit(mut f, uhdr_blk, Op.Phi, Ty.V128, 2, INVALID_ID, ax1)
+            uhdr_list.push(rp1)
+            red_vphi1.push(rp1)
+            red_vphi1_ax.push(ax1)
+        } else {
+            red_vphi1.push(INVALID_ID)
+            red_vphi1_ax.push(INVALID_ID)
+        }
+    }
+
+    let ucond = raw_emit(mut f, uhdr_blk, Op.ICmp, Ty.Bool, iv_v, limit_k, icmp_pred_to_u32(pred))
+    let uhdr_br = raw_emit(mut f, uhdr_blk, Op.CondBr, Ty.Void, ucond, ubody_blk, vexit_blk)
+    uhdr_list.push(ucond)
+    uhdr_list.push(uhdr_br)
+
+    // 4. Build `ubody_blk`: compute stream pointers and emit vectorized body!
+    let iv64_v = if iv_ty == Ty.I64 {
+        iv_v
+    } else {
+        let e = raw_emit(mut f, ubody_blk, ext_op, Ty.I64, iv_v, INVALID_ID, INVALID_ID)
+        ubody_list.push(e)
+        e
+    }
+    let boffs: Vec<u32> = [iv64_v, INVALID_ID, INVALID_ID, INVALID_ID]
+    for sh_i in 1u64..4 {
+        if sh_consts[sh_i] != INVALID_ID {
+            let bo = raw_emit(mut f, ubody_blk, Op.Shl, Ty.I64, iv64_v, sh_consts[sh_i], INVALID_ID)
+            ubody_list.push(bo)
+            boffs[sh_i] = bo
+        }
+    }
+    let ptr0_for_st: Vec<u32> = Vec.with_capacity<u32>(streams.len())
+    let ptr1_for_st: Vec<u32> = Vec.with_capacity<u32>(streams.len())
+    for si in 0..streams.len() {
+        let eb = streams[si].ebytes
+        let sh_i: u64 = if eb == 2 { 1 } else if eb == 4 { 2 } else if eb == 8 { 3 } else { 0 }
+        let p0 = raw_emit(mut f, ubody_blk, Op.PtrAdd, Ty.Ptr, eff_bases[si], boffs[sh_i], INVALID_ID)
+        ubody_list.push(p0)
+        ptr0_for_st.push(p0)
+        if eb * 8 * vf.to_u64() == 256 {
+            let p1 = raw_emit(mut f, ubody_blk, Op.PtrAdd, Ty.Ptr, p0, c16_guard, INVALID_ID)
+            ubody_list.push(p1)
+            ptr1_for_st.push(p1)
+        } else {
+            ptr1_for_st.push(INVALID_ID)
+        }
+    }
+
+    let vmap0 = Vec.filled<u32>(body_insts.len(), INVALID_ID)
+    let vmap1 = Vec.filled<u32>(body_insts.len(), INVALID_ID)
+
+    for bi in 0..body_insts.len() {
+        let ii = body_insts[bi]
+        let iiu = ii.to_u64()
+        let op = f.ops[iiu]
+        if op == Op.Store {
+            let sv = f.arg1[iiu]
+            let sty = f.tys[sv.to_u64()]
+            let eb = vec_scalar_ty_bits(sty)
+            let nbits = eb * vf
+            // Resolve stored vector bundle `(sv0, sv1)`
+            let sv0: u32 = INVALID_ID
+            let sv1: u32 = INVALID_ID
+            if sv == iv_phi {
+                let ivk = direct_iv_idx.to_u64()
+                sv0 = iv_vals[ivk].vphi0
+                sv1 = iv_vals[ivk].vphi1
+            } else {
+                let svp = body_pos[sv.to_u64()]
+                if svp != INVALID_ID && need_vec[svp.to_u64()] != 0 && f.ops[sv.to_u64()] != Op.Const && f.ops[sv.to_u64()] != Op.FConst {
+                    sv0 = vmap0[svp.to_u64()]
+                    sv1 = vmap1[svp.to_u64()]
+                } else {
+                    for j in 0..splat_src.len() {
+                        if splat_src[j] == sv && splat_eb[j] == eb {
+                            sv0 = splat_vec[j]
+                            sv1 = if nbits == 256 { splat_vec[j] } else { INVALID_ID }
+                            break
+                        }
+                    }
+                }
+            }
+            assert sv0 != INVALID_ID
+            if nbits == 256 { assert sv1 != INVALID_ID }
+            let si = inst_stream[bi].to_u64()
+            let st_align = streams[si].align
+            if nbits == 256 {
+                let s0 = raw_emit(mut f, ubody_blk, Op.Store, Ty.Void, ptr0_for_st[si], sv0, st_align)
+                let s1 = raw_emit(mut f, ubody_blk, Op.Store, Ty.Void, ptr1_for_st[si], sv1, st_align)
+                f.regions[s0.to_u64()] = f.regions[iiu]
+                f.regions[s1.to_u64()] = f.regions[iiu]
+                f.scopes[s0.to_u64()] = alias_scope_empty()
+                f.scopes[s1.to_u64()] = alias_scope_empty()
+                ubody_list.push(s0)
+                ubody_list.push(s1)
+            } else if nbits == 128 {
+                let s0 = raw_emit(mut f, ubody_blk, Op.Store, Ty.Void, ptr0_for_st[si], sv0, st_align)
+                f.regions[s0.to_u64()] = f.regions[iiu]
+                f.scopes[s0.to_u64()] = alias_scope_empty()
+                ubody_list.push(s0)
+            } else {
+                // Sub-128 store (32-bit or 64-bit): Bitcast V128 -> I32/I64 + scalar Store
+                let mem_ty = if nbits == 64 { Ty.I64 } else { Ty.I32 }
+                let bc = raw_emit(mut f, ubody_blk, Op.Bitcast, mem_ty, sv0, INVALID_ID, INVALID_ID)
+                let s0 = raw_emit(mut f, ubody_blk, Op.Store, Ty.Void, ptr0_for_st[si], bc, st_align)
+                f.regions[s0.to_u64()] = f.regions[iiu]
+                f.scopes[s0.to_u64()] = alias_scope_empty()
+                ubody_list.push(bc)
+                ubody_list.push(s0)
+            }
+            continue
+        }
+        if need_vec[bi] == 0 {
+            continue
+        }
+        if is_iv_val[bi] != 0 {
+            let ivk = inst_iv_idx[bi].to_u64()
+            vmap0[bi] = iv_vals[ivk].vphi0
+            vmap1[bi] = iv_vals[ivk].vphi1
+            continue
+        }
+        if op == Op.Const || op == Op.FConst {
+            let eb = vec_scalar_ty_bits(f.tys[iiu])
+            for j in 0..splat_src.len() {
+                if splat_src[j] == ii && splat_eb[j] == eb {
+                    vmap0[bi] = splat_vec[j]
+                    vmap1[bi] = if eb * vf == 256 { splat_vec[j] } else { INVALID_ID }
+                    break
+                }
+            }
+            continue
+        }
+        if op == Op.Load {
+            let eb = vec_scalar_ty_bits(f.tys[iiu])
+            let nbits = eb * vf
+            let si = inst_stream[bi].to_u64()
+            let ld_align = streams[si].align
+            if nbits == 256 {
+                let l0 = raw_emit(mut f, ubody_blk, Op.Load, Ty.V128, ptr0_for_st[si], ld_align, INVALID_ID)
+                let l1 = raw_emit(mut f, ubody_blk, Op.Load, Ty.V128, ptr1_for_st[si], ld_align, INVALID_ID)
+                f.regions[l0.to_u64()] = f.regions[iiu]
+                f.regions[l1.to_u64()] = f.regions[iiu]
+                f.scopes[l0.to_u64()] = alias_scope_empty()
+                f.scopes[l1.to_u64()] = alias_scope_empty()
+                ubody_list.push(l0)
+                ubody_list.push(l1)
+                vmap0[bi] = l0
+                vmap1[bi] = l1
+            } else if nbits == 128 {
+                let l0 = raw_emit(mut f, ubody_blk, Op.Load, Ty.V128, ptr0_for_st[si], ld_align, INVALID_ID)
+                f.regions[l0.to_u64()] = f.regions[iiu]
+                f.scopes[l0.to_u64()] = alias_scope_empty()
+                ubody_list.push(l0)
+                vmap0[bi] = l0
+            } else {
+                // Sub-128 load (32-bit or 64-bit): scalar Load I32/I64 + Bitcast -> V128
+                let mem_ty = if nbits == 64 { Ty.I64 } else { Ty.I32 }
+                let raw_ld = raw_emit(mut f, ubody_blk, Op.Load, mem_ty, ptr0_for_st[si], ld_align, INVALID_ID)
+                f.regions[raw_ld.to_u64()] = f.regions[iiu]
+                f.scopes[raw_ld.to_u64()] = alias_scope_empty()
+                let bc = raw_emit(mut f, ubody_blk, Op.Bitcast, Ty.V128, raw_ld, INVALID_ID, INVALID_ID)
+                ubody_list.push(raw_ld)
+                ubody_list.push(bc)
+                vmap0[bi] = bc
+            }
+            continue
+        }
+
+        let dty = f.tys[iiu]
+        let deb = if dty == Ty.Bool { mask_eb[bi] } else { vec_scalar_ty_bits(dty) }
+        let nvecs: u32 = if deb * vf == 256 { 2 } else { 1 }
+
+        if op == Op.ZExt || op == Op.SExt {
+            let a0 = f.arg0[iiu]
+            let sty = f.tys[a0.to_u64()]
+            let is_sext = op == Op.SExt
+            if sty == Ty.Bool {
+                let p0 = body_pos[a0.to_u64()].to_u64()
+                let seb = mask_eb[p0]
+                let m0 = vmap0[p0]
+                let m1 = vmap1[p0]
+                if seb < deb {
+                    let (w0, w1) = vec_emit_widen(mut f, ubody_blk, mut ubody_list, m0, m1, seb, deb, vf, true)
+                    m0 = w0
+                    m1 = w1
+                } else if seb > deb {
+                    let (n0, n1) = vec_emit_narrow(mut f, ubody_blk, mut ubody_list, m0, m1, seb, deb, vf)
+                    m0 = n0
+                    m1 = n1
+                }
+                if is_sext {
+                    vmap0[bi] = m0
+                    vmap1[bi] = m1
+                } else {
+                    let (ow0, ow1) = vec_splat_const_words(1, deb)
+                    let vc1 = raw_emit(mut f, ubody_blk, Op.VConst, Ty.V128, func_add_vconst(mut f, ow0, ow1, 0, 0, false), 2, INVALID_ID)
+                    let r0 = raw_emit(mut f, ubody_blk, Op.And, Ty.V128, m0, vc1, deb)
+                    ubody_list.push(vc1)
+                    ubody_list.push(r0)
+                    vmap0[bi] = r0
+                    if nvecs == 2 {
+                        let r1 = raw_emit(mut f, ubody_blk, Op.And, Ty.V128, m1, vc1, deb)
+                        ubody_list.push(r1)
+                        vmap1[bi] = r1
+                    }
+                }
+            } else {
+                let seb = vec_scalar_ty_bits(sty)
+                let (s0, s1) = vec_resolve_bundle(f, a0, seb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+                let (w0, w1) = vec_emit_widen(mut f, ubody_blk, mut ubody_list, s0, s1, seb, deb, vf, is_sext)
+                vmap0[bi] = w0
+                vmap1[bi] = w1
+            }
+            continue
+        }
+
+        if op == Op.Trunc {
+            let a0 = f.arg0[iiu]
+            let seb = vec_scalar_ty_bits(f.tys[a0.to_u64()])
+            let (s0, s1) = vec_resolve_bundle(f, a0, seb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let (n0, n1) = vec_emit_narrow(mut f, ubody_blk, mut ubody_list, s0, s1, seb, deb, vf)
+            vmap0[bi] = n0
+            vmap1[bi] = n1
+            continue
+        }
+
+        if op == Op.SIToFP || op == Op.UIToFP {
+            let a0 = f.arg0[iiu]
+            let seb = vec_scalar_ty_bits(f.tys[a0.to_u64()])
+            let (s0_raw, s1_raw) = vec_resolve_bundle(f, a0, seb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let s0 = s0_raw
+            let s1 = s1_raw
+            if seb < deb {
+                let (w0, w1) = vec_emit_widen(mut f, ubody_blk, mut ubody_list, s0, s1, seb, deb, vf, op == Op.SIToFP)
+                s0 = w0
+                s1 = w1
+            }
+            let c0 = raw_emit(mut f, ubody_blk, op, Ty.V128, s0, INVALID_ID, deb)
+            ubody_list.push(c0)
+            vmap0[bi] = c0
+            if nvecs == 2 {
+                let c1 = raw_emit(mut f, ubody_blk, op, Ty.V128, s1, INVALID_ID, deb)
+                ubody_list.push(c1)
+                vmap1[bi] = c1
+            }
+            continue
+        }
+
+        if op == Op.FPToSI || op == Op.FPToUI {
+            let a0 = f.arg0[iiu]
+            let (s0, s1) = vec_resolve_bundle(f, a0, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let c0 = raw_emit(mut f, ubody_blk, op, Ty.V128, s0, INVALID_ID, deb)
+            ubody_list.push(c0)
+            vmap0[bi] = c0
+            if nvecs == 2 {
+                let c1 = raw_emit(mut f, ubody_blk, op, Ty.V128, s1, INVALID_ID, deb)
+                ubody_list.push(c1)
+                vmap1[bi] = c1
+            }
+            continue
+        }
+
+        if op == Op.Bitcast {
+            // F32<->I32 or F64<->I64 on V128 is a zero-cost value pass-through!
+            let a0 = f.arg0[iiu]
+            let (s0, s1) = vec_resolve_bundle(f, a0, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            vmap0[bi] = s0
+            vmap1[bi] = s1
+            continue
+        }
+
+        if op == Op.FNeg {
+            let a0 = f.arg0[iiu]
+            let (s0, s1) = vec_resolve_bundle(f, a0, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let flg_f32: u16 = if dty == Ty.F32 { INST_V128_F32 } else { 0 }
+            let r0 = raw_emit(mut f, ubody_blk, Op.FNeg, Ty.V128, s0, INVALID_ID, deb)
+            f.flags[r0.to_u64()] = flg_f32
+            ubody_list.push(r0)
+            vmap0[bi] = r0
+            if nvecs == 2 {
+                let r1 = raw_emit(mut f, ubody_blk, Op.FNeg, Ty.V128, s1, INVALID_ID, deb)
+                f.flags[r1.to_u64()] = flg_f32
+                ubody_list.push(r1)
+                vmap1[bi] = r1
+            }
+            continue
+        }
+
+        if op == Op.Intr {
+            // ArchIntr.Fma on F32 or F64
+            let oax = f.aux[iiu].to_u64()
+            let (a0_0, a0_1) = vec_resolve_bundle(f, f.aux_pool[oax], deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let (a1_0, a1_1) = vec_resolve_bundle(f, f.aux_pool[oax + 1], deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let (a2_0, a2_1) = vec_resolve_bundle(f, f.aux_pool[oax + 2], deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let flg_f: u16 = (f.flags[iiu] & INST_FAST_MATH) | (if dty == Ty.F32 { INST_V128_F32 } else { 0 })
+            let nax0 = f.aux_pool.len().to_u32()
+            f.aux_pool.push(a0_0)
+            f.aux_pool.push(a1_0)
+            f.aux_pool.push(a2_0)
+            let r0 = raw_emit(mut f, ubody_blk, Op.Intr, Ty.V128, arch_intr_to_u32(ArchIntr.Fma), 3, nax0)
+            f.flags[r0.to_u64()] = flg_f
+            ubody_list.push(r0)
+            vmap0[bi] = r0
+            if nvecs == 2 {
+                let nax1 = f.aux_pool.len().to_u32()
+                f.aux_pool.push(a0_1)
+                f.aux_pool.push(a1_1)
+                f.aux_pool.push(a2_1)
+                let r1 = raw_emit(mut f, ubody_blk, Op.Intr, Ty.V128, arch_intr_to_u32(ArchIntr.Fma), 3, nax1)
+                f.flags[r1.to_u64()] = flg_f
+                ubody_list.push(r1)
+                vmap1[bi] = r1
+            }
+            continue
+        }
+
+        if op == Op.Select {
+            let c_id = f.arg0[iiu]
+            let t_id = f.arg1[iiu]
+            let f_id = f.aux[iiu]
+            let cp = body_pos[c_id.to_u64()].to_u64()
+            let ceb = mask_eb[cp]
+            let m0 = vmap0[cp]
+            let m1 = vmap1[cp]
+            if ceb < deb {
+                let (w0, w1) = vec_emit_widen(mut f, ubody_blk, mut ubody_list, m0, m1, ceb, deb, vf, true)
+                m0 = w0
+                m1 = w1
+            } else if ceb > deb {
+                let (n0, n1) = vec_emit_narrow(mut f, ubody_blk, mut ubody_list, m0, m1, ceb, deb, vf)
+                m0 = n0
+                m1 = n1
+            }
+            let (t0, t1) = vec_resolve_bundle(f, t_id, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let is_minmax_cmp = f.ops[c_id.to_u64()] == Op.ICmp && ceb == deb && deb <= 32
+                && ((f.arg0[c_id.to_u64()] == t_id && f.arg1[c_id.to_u64()] == f_id)
+                    || (f.arg0[c_id.to_u64()] == f_id && f.arg1[c_id.to_u64()] == t_id))
+            let f_is_zero_int = !is_minmax_cmp && !ty_is_scalar_fp(dty) && f.ops[f_id.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[f_id.to_u64()].to_u64()], dty) == 0
+            if f_is_zero_int {
+                // `Select(mask, x, 0)` -> single-instruction `AND.16B(mask, x)`!
+                let r0 = raw_emit(mut f, ubody_blk, Op.And, Ty.V128, m0, t0, deb)
+                ubody_list.push(r0)
+                vmap0[bi] = r0
+                if nvecs == 2 {
+                    let r1 = raw_emit(mut f, ubody_blk, Op.And, Ty.V128, m1, t1, deb)
+                    ubody_list.push(r1)
+                    vmap1[bi] = r1
+                }
+            } else {
+                let (f0, f1) = vec_resolve_bundle(f, f_id, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+                let r0 = raw_emit(mut f, ubody_blk, Op.Select, Ty.V128, m0, t0, f0)
+                ubody_list.push(r0)
+                vmap0[bi] = r0
+                if nvecs == 2 {
+                    let r1 = raw_emit(mut f, ubody_blk, Op.Select, Ty.V128, m1, t1, f1)
+                    ubody_list.push(r1)
+                    vmap1[bi] = r1
+                }
+            }
+            continue
+        }
+
+        if op == Op.ICmp {
+            let a0 = f.arg0[iiu]
+            let a1 = f.arg1[iiu]
+            let ceb = mask_eb[bi]
+            let (s0_0, s0_1) = vec_resolve_bundle(f, a0, ceb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let (s1_0, s1_1) = vec_resolve_bundle(f, a1, ceb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let vax = (f.aux[iiu] & 255) | (ceb << 8)
+            let r0 = raw_emit(mut f, ubody_blk, Op.ICmp, Ty.V128, s0_0, s1_0, vax)
+            ubody_list.push(r0)
+            vmap0[bi] = r0
+            if nvecs == 2 {
+                let r1 = raw_emit(mut f, ubody_blk, Op.ICmp, Ty.V128, s0_1, s1_1, vax)
+                ubody_list.push(r1)
+                vmap1[bi] = r1
+            }
+            continue
+        }
+
+        if op == Op.FCmp {
+            let a0 = f.arg0[iiu]
+            let a1 = f.arg1[iiu]
+            let ceb = mask_eb[bi]
+            let flg_f32: u16 = if f.tys[a0.to_u64()] == Ty.F32 { INST_V128_F32 } else { 0 }
+            let (s0_0, s0_1) = vec_resolve_bundle(f, a0, ceb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let (s1_0, s1_1) = vec_resolve_bundle(f, a1, ceb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+            let r0 = raw_emit(mut f, ubody_blk, Op.FCmp, Ty.V128, s0_0, s1_0, f.aux[iiu])
+            f.flags[r0.to_u64()] = flg_f32
+            ubody_list.push(r0)
+            vmap0[bi] = r0
+            if nvecs == 2 {
+                let r1 = raw_emit(mut f, ubody_blk, Op.FCmp, Ty.V128, s0_1, s1_1, f.aux[iiu])
+                f.flags[r1.to_u64()] = flg_f32
+                ubody_list.push(r1)
+                vmap1[bi] = r1
+            }
+            continue
+        }
+
+        // Binary ALU: Add, Sub, Mul, And, Or, Xor, Shl, LShr, AShr, FAdd, FSub, FMul, FDiv
+        let a0 = f.arg0[iiu]
+        let a1 = f.arg1[iiu]
+        let (s0_0, s0_1) = if dty == Ty.Bool {
+            let p0 = body_pos[a0.to_u64()].to_u64()
+            (vmap0[p0], vmap1[p0])
+        } else {
+            vec_resolve_bundle(f, a0, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+        }
+        let (s1_0, s1_1) = if dty == Ty.Bool {
+            let p1 = body_pos[a1.to_u64()].to_u64()
+            (vmap0[p1], vmap1[p1])
+        } else {
+            vec_resolve_bundle(f, a1, deb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+        }
+        let is_fp = dty == Ty.F32 || dty == Ty.F64
+        let vflg: u16 = if is_fp {
+            (f.flags[iiu] & INST_FAST_MATH) | (if dty == Ty.F32 { INST_V128_F32 } else { 0 })
+        } else {
+            0
+        }
+        let r0 = raw_emit(mut f, ubody_blk, op, Ty.V128, s0_0, s1_0, deb)
+        f.flags[r0.to_u64()] = vflg
+        ubody_list.push(r0)
+        vmap0[bi] = r0
+        if nvecs == 2 {
+            let r1 = raw_emit(mut f, ubody_blk, op, Ty.V128, s0_1, s1_1, deb)
+            f.flags[r1.to_u64()] = vflg
+            ubody_list.push(r1)
+            vmap1[bi] = r1
+        }
+    }
+
+    // Update vector reduction accumulators in `ubody_blk`
+    for rk in 0..red_phis.len() {
+        let rp = red_phis[rk]
+        let reb = vec_scalar_ty_bits(rp.ty)
+        let (rv0, rv1) = vec_resolve_bundle(f, rp.val_id, reb, vf, iv_phi, direct_iv_idx, iv_vals.view_of(), body_pos.view_of(), need_vec.view_of(), vmap0.view_of(), vmap1.view_of(), splat_src.view_of(), splat_eb.view_of(), splat_vec.view_of())
+        let nxt0 = raw_emit(mut f, ubody_blk, rp.op, Ty.V128, red_vphi0[rk], rv0, reb)
+        ubody_list.push(nxt0)
+        f.aux_pool[red_vphi0_ax[rk].to_u64() + 3] = nxt0
+        if red_vphi1[rk] != INVALID_ID {
+            let nxt1 = raw_emit(mut f, ubody_blk, rp.op, Ty.V128, red_vphi1[rk], rv1, reb)
+            ubody_list.push(nxt1)
+            f.aux_pool[red_vphi1_ax[rk].to_u64() + 3] = nxt1
+        }
+    }
+
+    // Step linear vector IV Phis in `ubody_blk`
+    for k in 0..iv_vals.len() {
+        let teb = iv_vals[k].target_eb
+        let nxt0 = raw_emit(mut f, ubody_blk, Op.Add, Ty.V128, iv_vals[k].vphi0, iv_step_vec[k], teb)
+        ubody_list.push(nxt0)
+        f.aux_pool[iv_vphi0_ax[k].to_u64() + 3] = nxt0
+        if iv_vals[k].vphi1 != INVALID_ID {
+            let nxt1 = raw_emit(mut f, ubody_blk, Op.Add, Ty.V128, iv_vals[k].vphi1, iv_step_vec[k], teb)
+            ubody_list.push(nxt1)
+            f.aux_pool[iv_vphi1_ax[k].to_u64() + 3] = nxt1
+        }
+    }
+
+    // Step scalar IV by `VF` and loop back to `uhdr_blk`
+    let iv_next_vf = raw_emit(mut f, ubody_blk, Op.Add, iv_ty, iv_v, cvf, INVALID_ID)
+    let ubody_br = raw_emit(mut f, ubody_blk, Op.Br, Ty.Void, uhdr_blk, INVALID_ID, INVALID_ID)
+    ubody_list.push(iv_next_vf)
+    ubody_list.push(ubody_br)
+    f.aux_pool[uphi_ax.to_u64() + 3] = iv_next_vf
+
+    // 5. Build optional `vexit_blk` (horizontal reduction of vector accumulators into scalar Phis -> `hdr`)
+    let red_after_vals: Vec<u32> = []
+    if has_reds {
+        for rk in 0..red_phis.len() {
+            let rp = red_phis[rk]
+            let reb = vec_scalar_ty_bits(rp.ty)
+            let comb = if red_vphi1[rk] != INVALID_ID {
+                let c = raw_emit(mut f, vexit_blk, rp.op, Ty.V128, red_vphi0[rk], red_vphi1[rk], reb)
+                vexit_list.push(c)
+                c
+            } else {
+                red_vphi0[rk]
+            }
+            let r_scalar: u32 = if rp.op == Op.Add {
+                let ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(comb)
+                let rv = raw_emit(mut f, vexit_blk, Op.Intr, rp.ty, arch_intr_to_u32(ArchIntr.VReduceAdd), 1, ax)
+                vexit_list.push(rv)
+                rv
+            } else if rp.op == Op.Or {
+                let ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(comb)
+                let rv = raw_emit(mut f, vexit_blk, Op.Intr, rp.ty, arch_intr_to_u32(ArchIntr.VReduceOr), 1, ax)
+                vexit_list.push(rv)
+                rv
+            } else {
+                // Bitwise XOR horizontal reduction across lanes via VExtract + Xor
+                let lanes = 128 / reb
+                let acc_x: u32 = INVALID_ID
+                for lk in 0..lanes {
+                    let lc = raw_emit(mut f, vexit_blk, Op.Const, Ty.I32, func_add_const(mut f, lk.to_u64()), INVALID_ID, INVALID_ID)
+                    let ex = raw_emit(mut f, vexit_blk, Op.VExtract, rp.ty, comb, lc, reb)
+                    vexit_list.push(lc)
+                    vexit_list.push(ex)
+                    if acc_x == INVALID_ID {
+                        acc_x = ex
+                    } else {
+                        let nx = raw_emit(mut f, vexit_blk, Op.Xor, rp.ty, acc_x, ex, INVALID_ID)
+                        vexit_list.push(nx)
+                        acc_x = nx
+                    }
+                }
+                acc_x
+            }
+            let after_v = raw_emit(mut f, vexit_blk, rp.op, rp.ty, rp.init_id, r_scalar, INVALID_ID)
+            vexit_list.push(after_v)
+            red_after_vals.push(after_v)
+        }
+        let vex_br = raw_emit(mut f, vexit_blk, Op.Br, Ty.Void, hdr, INVALID_ID, INVALID_ID)
+        vexit_list.push(vex_br)
+    }
+
+    // 6. Update original scalar `hdr` Phis: preds are now {guard_blk, vexit_blk (or uhdr_blk), latch}
+    let vec_pred = if has_reds { vexit_blk } else { uhdr_blk }
+    let nax_iv = f.aux_pool.len().to_u32()
+    f.aux_pool.push(guard_blk)
+    f.aux_pool.push(iv_init)
+    f.aux_pool.push(vec_pred)
+    f.aux_pool.push(iv_v)
+    f.aux_pool.push(latch)
+    f.aux_pool.push(iv_back)
+    f.arg0[iv_phi.to_u64()] = 3
+    f.aux[iv_phi.to_u64()] = nax_iv
+
+    for rk in 0..red_phis.len() {
+        let rp = red_phis[rk]
+        let nax_r = f.aux_pool.len().to_u32()
+        f.aux_pool.push(guard_blk)
+        f.aux_pool.push(rp.init_id)
+        f.aux_pool.push(vec_pred)
+        f.aux_pool.push(red_after_vals[rk])
+        f.aux_pool.push(latch)
+        f.aux_pool.push(rp.back_id)
+        f.arg0[rp.phi_id.to_u64()] = 3
+        f.aux[rp.phi_id.to_u64()] = nax_r
+    }
+
+    // 7. Append new blocks and compact
+    let hdr_ld = f.blocks[hdr.to_u64()].loop_depth
+    let outer_ld = if hdr_ld > 0 { hdr_ld - 1 } else { 0 }
+    f.blocks.push(Block { inst_start: 0, inst_len: 0, succ0: INVALID_ID, succ1: INVALID_ID, loop_depth: outer_ld, is_loop_hdr: false, is_cold: false })
+    f.blocks.push(Block { inst_start: 0, inst_len: 0, succ0: INVALID_ID, succ1: INVALID_ID, loop_depth: hdr_ld, is_loop_hdr: true, is_cold: false })
+    f.blocks.push(Block { inst_start: 0, inst_len: 0, succ0: INVALID_ID, succ1: INVALID_ID, loop_depth: hdr_ld, is_loop_hdr: false, is_cold: false })
+    blk_insts.push(guard_list)
+    blk_insts.push(uhdr_list)
+    blk_insts.push(ubody_list)
+    if has_reds {
+        f.blocks.push(Block { inst_start: 0, inst_len: 0, succ0: INVALID_ID, succ1: INVALID_ID, loop_depth: outer_ld, is_loop_hdr: false, is_cold: false })
+        blk_insts.push(vexit_list)
+    }
+
+    let blk_keep = Vec.filled<u8>(blk_insts.len(), 1)
+    let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
+    compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+    uhdr_blk
+}
+
+priv fn vec_resolve_bundle(
+    f: Func,
+    val_id: u32,
+    eb: u32,
+    vf: u32,
+    iv_phi: u32,
+    direct_iv_idx: u32,
+    iv_vals: [VecIvVal],
+    body_pos: [u32],
+    need_vec: [u8],
+    vmap0: [u32],
+    vmap1: [u32],
+    splat_src: [u32],
+    splat_eb: [u32],
+    splat_vec: [u32],
+) -> (u32, u32) {
+    if val_id == iv_phi {
+        let ivk = direct_iv_idx.to_u64()
+        return (iv_vals[ivk].vphi0, iv_vals[ivk].vphi1)
+    }
+    let vp = body_pos[val_id.to_u64()]
+    if vp != INVALID_ID && need_vec[vp.to_u64()] != 0 && f.ops[val_id.to_u64()] != Op.Const && f.ops[val_id.to_u64()] != Op.FConst {
+        return (vmap0[vp.to_u64()], vmap1[vp.to_u64()])
+    }
+    let is_2x = eb * vf == 256
+    for j in 0..splat_src.len() {
+        if splat_src[j] == val_id && splat_eb[j] == eb {
+            let sv = splat_vec[j]
+            return (sv, if is_2x { sv } else { INVALID_ID })
+        }
+    }
+    assert false
+    (INVALID_ID, INVALID_ID)
 }
 
 /// 4x runtime-count unrolling with overflow-safe preheader guard and scalar epilogue for tight
@@ -27512,7 +30181,7 @@ priv fn unroll_runtime_4x_loop(mut f: Func, hdr: u32, body: u32, pre: u32, is_tw
 
     let lim_ok: u32 = INVALID_ID
     if is_signed {
-        let smin_cidx = func_add_const(mut f, mask_val(ty_smin(iv_ty).to_u64(), iv_ty))
+        let smin_cidx = func_add_const(mut f, mask_val(std.i64.cast_unsigned(ty_smin(iv_ty)), iv_ty))
         let smin_c = raw_emit(mut f, guard_blk, Op.Const, iv_ty, smin_cidx, INVALID_ID, INVALID_ID)
         let min_lim = raw_emit(mut f, guard_blk, Op.Add, iv_ty, smin_c, step_guard, INVALID_ID)
         lim_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, limit_id, min_lim, icmp_pred_to_u32(ICmpPred.Sge))

@@ -17573,6 +17573,384 @@ exit:
     }
 }
 
+test "Rung 10 Bet 5: counted mixed-width NEON vectorizer (plan_lay_out shape, reductions, bounds-check guard, and negative overlap/recurrence)" {
+    // 1. Mixed-width u16 -> u32 -> f32 -> bitcast i32 -> dual i32 output (exact plan_lay_out arithmetic shape!)
+    let ll_plan = """
+define void @plan_shape(i64 %base_pos, i64 %n, ptr %src, ptr %dst, i64 %off) {
+entry:
+  %b16 = trunc i64 %base_pos to i16
+  %bm1 = add i16 %b16, -1
+  %off2 = add i64 %off, 64
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %sp = getelementptr inbounds i16, ptr %src, i64 %i
+  %sv = load i16, ptr %sp, align 2
+  %i16 = trunc i64 %i to i16
+  %a16 = add i16 %bm1, %i16
+  %d16 = sub i16 %a16, %sv
+  %lt = icmp ult i16 %d16, 32768
+  %cl = select i1 %lt, i16 %d16, i16 0
+  %u32 = zext i16 %cl to i32
+  %sh1 = shl i32 %u32, 1
+  %or1 = or i32 %sh1, 1
+  %fl = sitofp i32 %or1 to float
+  %bc = bitcast float %fl to i32
+  %rs = lshr i32 %bc, 22
+  %sb = sub i32 %rs, 255
+  %c2 = icmp slt i32 %sb, 1
+  %mx = select i1 %c2, i32 1, i32 %sb
+  %idx1 = add i64 %off, %i
+  %t32 = add i64 32775, %i
+  %tr32 = trunc i64 %t32 to i32
+  %out1 = sub i32 %tr32, %u32
+  %dp1 = getelementptr inbounds i32, ptr %dst, i64 %idx1
+  store i32 %out1, ptr %dp1, align 4
+  %idx2 = add i64 %off2, %i
+  %s9 = shl i32 %u32, 9
+  %s24 = shl i32 %mx, 24
+  %out2 = or i32 %s9, %s24
+  %dp2 = getelementptr inbounds i32, ptr %dst, i64 %idx2
+  store i32 %out2, ptr %dp2, align 4
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"""
+    let mp = parse_llvm_ir(ll_plan) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut mp, 3, true) is .Ok(_)
+    let fp = mp.funcs[0]
+    // Must emit vector Load/Store, vector ZExt (UXTL/UXTL2), and vector SIToFP (SCVTF.4S)!
+    let v_sitofp: u64 = 0
+    let v_zext: u64 = 0
+    let v_store: u64 = 0
+    for idx in 0..fp.ops.len() {
+        if fp.ops[idx] == Op.SIToFP && fp.tys[idx] == Ty.V128 { v_sitofp += 1 }
+        if fp.ops[idx] == Op.ZExt && fp.tys[idx] == Ty.V128 { v_zext += 1 }
+        if fp.ops[idx] == Op.Store && fp.tys[fp.arg1[idx].to_u64()] == Ty.V128 { v_store += 1 }
+    }
+    assert v_sitofp == 2
+    assert v_zext == 2
+    assert v_store == 4
+
+    // 2. Blood bounds-checked loop: MUST vectorize with pre-loop guard and preserve exact trap when buf_len < n!
+    let ll_bchk = """
+declare void @__blood_trap_bounds(i64, i64)
+
+define void @bchk_copy_add(ptr noalias %src, ptr noalias %dst, i64 %n, i64 %buf_len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %ok ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %oob = icmp uge i64 %i, %buf_len
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %i, i64 %buf_len)
+  unreachable
+ok:
+  %sp = getelementptr inbounds i32, ptr %src, i64 %i
+  %v = load i32, ptr %sp, align 4
+  %v2 = add i32 %v, 7
+  %dp = getelementptr inbounds i32, ptr %dst, i64 %i
+  store i32 %v2, ptr %dp, align 4
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"""
+    let mb = parse_llvm_ir(ll_bchk) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut mb, 3, true) is .Ok(_)
+    let fb = mb.funcs[0]
+    let fb_vstore: u64 = 0
+    for idx in 0..fb.ops.len() {
+        if fb.ops[idx] == Op.Store && fb.tys[fb.arg1[idx].to_u64()] == Ty.V128 { fb_vstore += 1 }
+    }
+    assert fb_vstore >= 1
+
+    // 3. Reduction loop: u16 -> u32 sum-of-squares MUST vectorize with VReduceAdd!
+    let ll_red = """
+define i32 @sum_sq_u16(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i32 [ 0, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i16, ptr %a, i64 %i
+  %v = load i16, ptr %p, align 2
+  %z = zext i16 %v to i32
+  %sq = mul i32 %z, %z
+  %acc2 = add i32 %acc, %sq
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i32 %acc
+}
+"""
+    let mr = parse_llvm_ir(ll_red) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut mr, 3, true) is .Ok(_)
+    assert count_intr(mr.funcs[0], ArchIntr.VReduceAdd) == 1
+
+    // 4. Negative test: cross-iteration recurrence `a[i] = a[i - 1] + 1` MUST NOT vectorize!
+    let ll_rec = """
+define void @neg_recurrence(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 1, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %im1 = sub i64 %i, 1
+  %pm = getelementptr inbounds i32, ptr %a, i64 %im1
+  %v = load i32, ptr %pm, align 4
+  %v2 = add i32 %v, 1
+  %p = getelementptr inbounds i32, ptr %a, i64 %i
+  store i32 %v2, ptr %p, align 4
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"""
+    let mrec = parse_llvm_ir(ll_rec) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut mrec, 3, true) is .Ok(_)
+    let rec_vops: u64 = 0
+    for idx in 0..mrec.funcs[0].ops.len() {
+        if mrec.funcs[0].tys[idx] == Ty.V128 { rec_vops += 1 }
+    }
+    assert rec_vops == 0
+
+    // 5. Opus Finding 1 regression: `add i1` / `sub i1` on Bool masks MUST NOT vectorize as lane Add/Sub!
+    let ll_i1_arith = """
+define void @neg_bool_add_sub(ptr noalias %src, ptr noalias %dst, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %sp = getelementptr inbounds i32, ptr %src, i64 %i
+  %v = load i32, ptr %sp, align 4
+  %a = icmp ult i32 %v, 10
+  %b = icmp ult i32 %v, 20
+  %x = add i1 %a, %b
+  %y = sub i1 %a, %b
+  %z = or i1 %x, %y
+  %r = select i1 %z, i32 %v, i32 7
+  %dp = getelementptr inbounds i32, ptr %dst, i64 %i
+  store i32 %r, ptr %dp, align 4
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"""
+    let mi1 = parse_llvm_ir(ll_i1_arith) catch { ParseError { .. } => { assert false; module_new() } }
+    let f_i1 = mi1.funcs[0]
+    let st_i1 = opt_stats_new()
+    let vh_i1: Vec<u32> = []
+    let c_i1 = opt_cache_new()
+    assert run_vectorize_counted_neon(mut f_i1, mut st_i1, mut vh_i1, mut c_i1, true) is .Ok(false)
+    assert func_verify_detail(f_i1) == ""
+    assert func_verify_ssa(f_i1) == ""
+
+    // 6. Opus Finding 2 regression: two coupled header Phis sharing one back-edge `%s = add %a, %b` MUST NOT vectorize!
+    let ll_coupled = """
+define i32 @neg_coupled_red_phis(ptr noalias %src, ptr noalias %dst, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %a = phi i32 [ 1, %entry ], [ %s, %body ]
+  %b = phi i32 [ 2, %entry ], [ %s, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %sp = getelementptr inbounds i32, ptr %src, i64 %i
+  %v = load i32, ptr %sp, align 4
+  %v2 = add i32 %v, 1
+  %dp = getelementptr inbounds i32, ptr %dst, i64 %i
+  store i32 %v2, ptr %dp, align 4
+  %s = add i32 %a, %b
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %out = add i32 %a, %b
+  ret i32 %out
+}
+"""
+    let m_cpl_b = parse_llvm_ir(ll_coupled) catch { ParseError { .. } => { assert false; module_new() } }
+    let m_cpl_a = parse_llvm_ir(ll_coupled) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m_cpl_a, 3, true) is .Ok(_)
+    let cpl_vops: u64 = 0
+    for idx in 0..m_cpl_a.funcs[0].ops.len() {
+        if m_cpl_a.funcs[0].tys[idx] == Ty.V128 { cpl_vops += 1 }
+    }
+    assert cpl_vops == 0
+    let mem_cpl = Vec.filled<u8>(128, 3)
+    assert_equiv(m_cpl_b, m_cpl_a, 0, [0, 64, 10], mem_cpl)
+
+    // 7. Opus Finding 3 regression: in-loop `Op.Const` in `Add(iv, const_in_body)` MUST materialize fresh Const in guard_blk!
+    let f_ic = func_new("bet5_inloop_const_iv")
+    let b0_ic = func_add_block(mut f_ic)
+    let bh_ic = func_add_block(mut f_ic)
+    let bb_ic = func_add_block(mut f_ic)
+    let be_ic = func_add_block(mut f_ic)
+    f_ic.blocks[b0_ic.to_u64()].inst_start = f_ic.ops.len().to_u32()
+    let p_dst_ic = func_emit(mut f_ic, b0_ic, Op.Param, Ty.Ptr, 0, INVALID_ID)
+    let p_n_ic = func_emit(mut f_ic, b0_ic, Op.Param, Ty.I64, 1, INVALID_ID)
+    let c0_ic = func_emit(mut f_ic, b0_ic, Op.Const, Ty.I64, func_add_const(mut f_ic, 0), INVALID_ID)
+    let _ = func_emit(mut f_ic, b0_ic, Op.Br, Ty.Void, bh_ic, INVALID_ID)
+    f_ic.blocks[bh_ic.to_u64()].inst_start = f_ic.ops.len().to_u32()
+    let ph_ic_ax = f_ic.aux_pool.len().to_u32()
+    let iv_ic = func_emit_aux(mut f_ic, bh_ic, Op.Phi, Ty.I64, 2, INVALID_ID, ph_ic_ax)
+    let cmp_ic = func_emit_aux(mut f_ic, bh_ic, Op.ICmp, Ty.Bool, iv_ic, p_n_ic, icmp_pred_to_u32(ICmpPred.Ult))
+    let _ = func_emit_aux(mut f_ic, bh_ic, Op.CondBr, Ty.Void, cmp_ic, bb_ic, be_ic)
+    f_ic.blocks[bb_ic.to_u64()].inst_start = f_ic.ops.len().to_u32()
+    let c42_in_body = func_emit(mut f_ic, bb_ic, Op.Const, Ty.I64, func_add_const(mut f_ic, 42), INVALID_ID)
+    let iv_plus_42 = func_emit_aux(mut f_ic, bb_ic, Op.Add, Ty.I64, iv_ic, c42_in_body, 0)
+    let tr32_ic = func_emit(mut f_ic, bb_ic, Op.Trunc, Ty.I32, iv_plus_42, INVALID_ID)
+    let c2_sh = func_emit(mut f_ic, bb_ic, Op.Const, Ty.I64, func_add_const(mut f_ic, 2), INVALID_ID)
+    let boff_ic = func_emit_aux(mut f_ic, bb_ic, Op.Shl, Ty.I64, iv_ic, c2_sh, 0)
+    let ptr_ic = func_emit(mut f_ic, bb_ic, Op.PtrAdd, Ty.Ptr, p_dst_ic, boff_ic)
+    let _ = func_emit_aux(mut f_ic, bb_ic, Op.Store, Ty.Void, ptr_ic, tr32_ic, 4)
+    let c1_in_body = func_emit(mut f_ic, bb_ic, Op.Const, Ty.I64, func_add_const(mut f_ic, 1), INVALID_ID)
+    let iv_nx_ic = func_emit_aux(mut f_ic, bb_ic, Op.Add, Ty.I64, iv_ic, c1_in_body, 0)
+    let _ = func_emit(mut f_ic, bb_ic, Op.Br, Ty.Void, bh_ic, INVALID_ID)
+    f_ic.aux_pool.push(b0_ic)
+    f_ic.aux_pool.push(c0_ic)
+    f_ic.aux_pool.push(bb_ic)
+    f_ic.aux_pool.push(iv_nx_ic)
+    f_ic.blocks[be_ic.to_u64()].inst_start = f_ic.ops.len().to_u32()
+    let _ = func_emit(mut f_ic, be_ic, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID)
+    func_recompute_has_loops(mut f_ic)
+    assert func_verify_detail(f_ic) == ""
+    assert func_verify_ssa(f_ic) == ""
+    let st_ic = opt_stats_new()
+    let vh_ic: Vec<u32> = []
+    let c_ic = opt_cache_new()
+    assert run_vectorize_counted_neon(mut f_ic, mut st_ic, mut vh_ic, mut c_ic, true) is .Ok(true)
+    assert func_verify_detail(f_ic) == ""
+    assert func_verify_ssa(f_ic) == ""
+
+    // 8. Additional coverage: i8 Or reduction, i16 Xor reduction, signed i32 inclusive nonzero-start, offset bounds-check, FP + FCmp
+    let ll_more = """
+declare void @__blood_trap_bounds(i64, i64)
+
+define i8 @or_red_u8(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i8 [ 5, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i8, ptr %a, i64 %i
+  %v = load i8, ptr %p, align 1
+  %acc2 = or i8 %acc, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i8 %acc
+}
+
+define i16 @xor_red_u16(ptr %a, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %acc = phi i16 [ 123, %entry ], [ %acc2, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %p = getelementptr inbounds i16, ptr %a, i64 %i
+  %v = load i16, ptr %p, align 2
+  %acc2 = xor i16 %acc, %v
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i16 %acc
+}
+
+define void @signed_i32_inc_start(ptr noalias %src, ptr noalias %dst, i32 %start, i32 %end) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i32 [ %start, %entry ], [ %inext, %body ]
+  %c = icmp sle i32 %i, %end
+  br i1 %c, label %body, label %exit
+body:
+  %i64 = sext i32 %i to i64
+  %sp = getelementptr inbounds float, ptr %src, i64 %i64
+  %v = load float, ptr %sp, align 4
+  %cmp = fcmp ogt float %v, 1.5
+  %sel = select i1 %cmp, float %v, float 0.5
+  %dp = getelementptr inbounds float, ptr %dst, i64 %i64
+  store float %sel, ptr %dp, align 4
+  %inext = add i32 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+
+define void @offset_bchk_copy(ptr noalias %src, ptr noalias %dst, i64 %n, i64 %off, i64 %buf_len) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %ok ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %idx = add i64 %i, %off
+  %oob = icmp uge i64 %idx, %buf_len
+  br i1 %oob, label %trap, label %ok
+trap:
+  call void @__blood_trap_bounds(i64 %i, i64 %buf_len)
+  unreachable
+ok:
+  %sp = getelementptr inbounds i32, ptr %src, i64 %idx
+  %v = load i32, ptr %sp, align 4
+  %dp = getelementptr inbounds i32, ptr %dst, i64 %i
+  store i32 %v, ptr %dp, align 4
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  ret void
+}
+"""
+    let m_more = parse_llvm_ir(ll_more) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut m_more, 3, true) is .Ok(_)
+    assert count_intr(m_more.funcs[0], ArchIntr.VReduceOr) == 1
+    let xor_vops: u64 = 0
+    for idx in 0..m_more.funcs[1].ops.len() {
+        if m_more.funcs[1].ops[idx] == Op.Xor && m_more.funcs[1].tys[idx] == Ty.V128 { xor_vops += 1 }
+    }
+    assert xor_vops >= 1
+    let fp_fcmp: u64 = 0
+    for idx in 0..m_more.funcs[2].ops.len() {
+        if m_more.funcs[2].ops[idx] == Op.FCmp && m_more.funcs[2].tys[idx] == Ty.V128 { fp_fcmp += 1 }
+    }
+    assert fp_fcmp >= 1
+    let ob_vstore: u64 = 0
+    for idx in 0..m_more.funcs[3].ops.len() {
+        if m_more.funcs[3].ops[idx] == Op.Store && m_more.funcs[3].tys[m_more.funcs[3].arg1[idx].to_u64()] == Ty.V128 { ob_vstore += 1 }
+    }
+    assert ob_vstore >= 1
+}
+
 
 
 

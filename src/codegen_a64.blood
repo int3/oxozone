@@ -1887,14 +1887,89 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
     (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt, ml_pref_succ)
 }
 
+/// Match a `VConst` of `Ty.V128` whose lanes of width `eb` (`8`, `16`, `32`, `64`) all equal the
+/// same shift count `sh < eb`, enabling single-instruction immediate NEON `SHL`/`USHR`/`SSHR`.
+priv fn match_vconst_uniform_shift(f: Func, vconst_id: u64, eb: u32) -> Option<u8> {
+    if vconst_id >= f.ops.len() || f.ops[vconst_id] != Op.VConst || f.tys[vconst_id] != Ty.V128 {
+        return .None
+    }
+    if eb != 8 && eb != 16 && eb != 32 && eb != 64 {
+        return .None
+    }
+    let vi = f.arg0[vconst_id].to_u64()
+    let w0 = f.vconsts[vi]
+    let w1 = f.vconsts[vi + 1]
+    if w0 != w1 {
+        return .None
+    }
+    if eb == 8 {
+        let b = w0 & 0xFF
+        if b < 8 && w0 == b.wrapping_mul(0x0101_0101_0101_0101) {
+            return .Some(b.to_u8())
+        }
+    } else if eb == 16 {
+        let h = w0 & 0xFFFF
+        if h < 16 && w0 == h.wrapping_mul(0x0001_0001_0001_0001) {
+            return .Some(h.to_u8())
+        }
+    } else if eb == 32 {
+        let s = w0 & 0xFFFF_FFFF
+        if s < 32 && w0 == (s | (s << 32)) {
+            return .Some(s.to_u8())
+        }
+    } else {
+        if w0 < 64 {
+            return .Some(w0.to_u8())
+        }
+    }
+    .None
+}
+
+/// Match `Select(ICmp(pred, a, b), t, f)` on `Ty.V128` (`eb` in {8, 16, 32}) as integer
+/// `SMAX` (0), `SMIN` (1), `UMAX` (2), or `UMIN` (3). Returns `(kind, size_code, lhs, rhs)`.
+priv fn match_v128_minmax_select(f: Func, icmp_id: u64, t_id: u32, f_id: u32) -> Option<(u8, u8, u32, u32)> {
+    if icmp_id >= f.ops.len() || f.ops[icmp_id] != Op.ICmp || f.tys[icmp_id] != Ty.V128 {
+        return .None
+    }
+    let ax = f.aux[icmp_id]
+    let eb = ax >> 8
+    if eb != 8 && eb != 16 && eb != 32 {
+        return .None
+    }
+    let lhs = f.arg0[icmp_id]
+    let rhs = f.arg1[icmp_id]
+    let same_order = lhs == t_id && rhs == f_id
+    let swap_order = lhs == f_id && rhs == t_id
+    if !same_order && !swap_order {
+        return .None
+    }
+    let pred = icmp_pred_from_u32(ax & 255)
+    let sc = elem_bits_to_size_code(eb).to_u8()
+    let kind: u8 = match pred {
+        ICmpPred.Slt | ICmpPred.Sle => if same_order { 1 } else { 0 }
+        ICmpPred.Sgt | ICmpPred.Sge => if same_order { 0 } else { 1 }
+        ICmpPred.Ult | ICmpPred.Ule => if same_order { 3 } else { 2 }
+        ICmpPred.Ugt | ICmpPred.Uge => if same_order { 2 } else { 3 }
+        _ => return .None
+    }
+    .Some((kind, sc, lhs, rhs))
+}
+
 /// Collect effective non-Phi SSA operand InstIds read by `idx` (matching codegen emission).
 /// For fused `VInsert(any, scalar, 0) + all-zero VShuffle` splats (`emit_vshuffle` -> single `DUP`),
 /// BOTH `VShuffle.arg1` and `VInsert.arg0`/lane are ignored — ONLY `VInsert.arg1` (the scalar) is read!
 priv fn collect_root_eff_uses(f: Func, idx: u64, fused_skip: [bool], mut out: Vec<u32>) {
-    if f.ops[idx] == Op.VShuffle && f.tys[idx] == Ty.V128 {
+    let op = f.ops[idx]
+    if op == Op.VShuffle && f.tys[idx] == Ty.V128 {
         let a0 = f.arg0[idx].to_u64()
         if fused_skip[a0] && f.ops[a0] == Op.VInsert {
             out.push(f.arg1[a0])
+            return
+        }
+    } else if (op == Op.Shl || op == Op.LShr || op == Op.AShr) && f.tys[idx] == Ty.V128 {
+        let eb = if f.aux[idx] == INVALID_ID { 0 } else { f.aux[idx] }
+        if match_vconst_uniform_shift(f, f.arg1[idx].to_u64(), eb) is .Some(_) {
+            out.push(f.arg0[idx])
             return
         }
     }
@@ -4452,6 +4527,13 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             has_fused_child[idx] = true
                         } else if f.inst_block[ax] == bi && use_count[ax] == 1 && !fused_skip[ax] && !has_fused_child[ax] && match_add_const_one(f, ax, ty) is .Some(_) {
                             fused_skip[ax] = true
+                            has_fused_child[idx] = true
+                        }
+                    }
+                } else if ty == Ty.V128 && f.tys[a0] == Ty.V128 && a1 != ax {
+                    if f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] {
+                        if match_v128_minmax_select(f, a0, a1.to_u32(), ax.to_u32()) is .Some(_) {
+                            fused_skip[a0] = true
                             has_fused_child[idx] = true
                         }
                     }
@@ -15999,6 +16081,21 @@ priv fn emit_block(
                 if ty == Ty.V128 || ty == Ty.V256 {
                     let sc = elem_bits_to_size_code(eb)
                     if ty == Ty.V128 {
+                        if match_vconst_uniform_shift(f, a1.to_u64(), eb) is .Some(sh) {
+                            let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                            let vd = dst_fpr(alloc, id, VSCRATCH2)
+                            if sh == 0 {
+                                if vd != va { emit_mov_v128(mut ec.cb, vd, va) }
+                            } else if op == Op.Shl {
+                                emit_shl_imm_vec(mut ec.cb, eb, vd, va, sh)
+                            } else if op == Op.LShr {
+                                emit_ushr_imm_vec(mut ec.cb, eb, vd, va, sh)
+                            } else {
+                                emit_sshr_imm_vec(mut ec.cb, eb, vd, va, sh)
+                            }
+                            commit_fpr(mut ec.cb, f, alloc, id, vd)
+                            continue
+                        }
                         let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
                         let vb = get_fpr(mut ec.cb, f, alloc, a1, VSCRATCH1)
                         let vd = dst_fpr(alloc, id, VSCRATCH2)
@@ -16403,6 +16500,20 @@ priv fn emit_block(
             Op.FPToSI | Op.FPToUI => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sty = f.tys[a0.to_u64()]
+                if ty == Ty.V128 && sty == Ty.V128 {
+                    let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                    let vd = dst_fpr(alloc, id, VSCRATCH0)
+                    let is_64 = ax == 64
+                    if op == Op.FPToSI {
+                        if is_64 { emit_fcvtzs_v2d(mut ec.cb, vd, va) }
+                        else { emit_fcvtzs_v4s(mut ec.cb, vd, va) }
+                    } else {
+                        if is_64 { emit_fcvtzu_v2d(mut ec.cb, vd, va) }
+                        else { emit_fcvtzu_v4s(mut ec.cb, vd, va) }
+                    }
+                    commit_fpr(mut ec.cb, f, alloc, id, vd)
+                    continue
+                }
                 assert ty_is_scalar_fp(sty) && ty_is_scalar_int(ty)
                 let is_f64 = sty == Ty.F64
                 let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
@@ -16417,6 +16528,20 @@ priv fn emit_block(
             Op.SIToFP | Op.UIToFP => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
                 let sty = f.tys[a0.to_u64()]
+                if ty == Ty.V128 && sty == Ty.V128 {
+                    let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
+                    let vd = dst_fpr(alloc, id, VSCRATCH0)
+                    let is_64 = ax == 64
+                    if op == Op.SIToFP {
+                        if is_64 { emit_scvtf_v2d(mut ec.cb, vd, va) }
+                        else { emit_scvtf_v4s(mut ec.cb, vd, va) }
+                    } else {
+                        if is_64 { emit_ucvtf_v2d(mut ec.cb, vd, va) }
+                        else { emit_ucvtf_v4s(mut ec.cb, vd, va) }
+                    }
+                    commit_fpr(mut ec.cb, f, alloc, id, vd)
+                    continue
+                }
                 assert ty_is_scalar_int(sty) && ty_is_scalar_fp(ty)
                 let is_f64 = ty == Ty.F64
                 let sf_in = ty_is_64_gpr(sty)
@@ -16596,6 +16721,19 @@ priv fn emit_block(
                 if cty == Ty.V128 || cty == Ty.V256 {
                     tested_bool_cond = INVALID_ID
                     if ty == Ty.V128 && cty == Ty.V128 {
+                        if alloc.fused_skip[a0.to_u64()] {
+                            if match_v128_minmax_select(f, a0.to_u64(), a1, ax) is .Some((kind, sc, lhs, rhs)) {
+                                let va = get_fpr(mut ec.cb, f, alloc, lhs, VSCRATCH0)
+                                let vb = get_fpr(mut ec.cb, f, alloc, rhs, VSCRATCH1)
+                                let vd = dst_fpr(alloc, id, VSCRATCH2)
+                                if kind == 0 { emit_smax_vec(mut ec.cb, sc, vd, va, vb) }
+                                else if kind == 1 { emit_smin_vec(mut ec.cb, sc, vd, va, vb) }
+                                else if kind == 2 { emit_umax_vec(mut ec.cb, sc, vd, va, vb) }
+                                else { emit_umin_vec(mut ec.cb, sc, vd, va, vb) }
+                                commit_fpr(mut ec.cb, f, alloc, id, vd)
+                                continue
+                            }
+                        }
                         // Per-lane 128-bit NEON BSL: Vd = (Vmask & Vt) | (~Vmask & Vf).
                         // Always copy Vmask into VSCRATCH0 first so a live allocated mask reg is never clobbered.
                         let vm = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
