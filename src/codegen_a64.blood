@@ -2928,6 +2928,36 @@ priv fn match_ubfx_and(f: Func, sh_id: u64, c_id: u64, ty: Ty) -> Option<(u32, u
     .Some((f.arg0[sh_id], s.to_u8(), (s + w - 1).to_u8()))
 }
 
+/// If `tr_id` is scalar `Trunc(LShr(x, Const(s)))` with `src_ty` in `{I32, I64}`,
+/// `trunc_ty` in `{Bool, I8, I16, I32}`, `trunc_bw < src_bw`, `1 <= s < src_bw`, and
+/// `s + trunc_bw <= src_bw`, returns `.Some((x, src_is_64, immr, imms))` for single-instruction `UBFM` (`UBFX`).
+priv fn match_ubfx_trunc(f: Func, tr_id: u64) -> Option<(u32, bool, u8, u8)> {
+    if f.ops[tr_id] != Op.Trunc { return .None }
+    let tax = f.aux[tr_id]
+    if tax != 0 && tax != INVALID_ID { return .None }
+    let trunc_ty = f.tys[tr_id]
+    let trunc_bw: u64 = match trunc_ty {
+        Ty.Bool => 1
+        Ty.I8 => 8
+        Ty.I16 => 16
+        Ty.I32 => 32
+        _ => return .None
+    }
+    let sh_id = f.arg0[tr_id].to_u64()
+    if f.ops[sh_id] != Op.LShr { return .None }
+    let sax = f.aux[sh_id]
+    if sax != 0 && sax != INVALID_ID { return .None }
+    let src_ty = f.tys[sh_id]
+    if src_ty != Ty.I32 && src_ty != Ty.I64 { return .None }
+    let src_bw: u64 = if src_ty == Ty.I64 { 64 } else { 32 }
+    if trunc_bw >= src_bw { return .None }
+    let sc_id = f.arg1[sh_id].to_u64()
+    if f.ops[sc_id] != Op.Const { return .None }
+    let s = f.consts[f.arg0[sc_id].to_u64()]
+    if s < 1 || s >= src_bw || s + trunc_bw > src_bw { return .None }
+    .Some((f.arg0[sh_id], src_ty == Ty.I64, s.to_u8(), (s + trunc_bw - 1).to_u8()))
+}
+
 /// If `zext_id` is scalar `ZExt(Trunc(LShr(x, Const(s))))` with `src_ty` in `{I32, I64}`,
 /// `dst_ty` in `{I32, I64}`, `1 <= s < src_bw`, and `s + trunc_bw <= src_bw`,
 /// returns `.Some((x, src_is_64, immr, imms))` for single-instruction `UBFM` (`UBFX`).
@@ -4685,13 +4715,23 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                 }
+            } else if op == Op.Trunc {
+                // Fuse single-use same-block `Trunc(LShr(x, Const(s)))` -> single `UBFM` (`UBFX`)!
+                if match_ubfx_trunc(f, idx) is .Some(_) {
+                    let sh_id = f.arg0[idx].to_u64()
+                    if f.inst_block[sh_id] == bi && use_count[sh_id] == 1 && !fused_skip[sh_id] && !has_fused_child[sh_id] {
+                        fused_skip[sh_id] = true
+                        has_fused_child[idx] = true
+                    }
+                }
             } else if op == Op.ZExt {
                 // Fuse single-use same-block `ZExt(Trunc(LShr(x, Const(s))))` -> single `UBFM` (`UBFX`)!
                 if match_ubfx_zext_trunc(f, idx) is .Some(_) {
                     let tr_id = f.arg0[idx].to_u64()
                     let sh_id = f.arg0[tr_id].to_u64()
-                    if f.inst_block[tr_id] == bi && use_count[tr_id] == 1 && !fused_skip[tr_id] && !has_fused_child[tr_id]
-                        && f.inst_block[sh_id] == bi && use_count[sh_id] == 1 && !fused_skip[sh_id] && !has_fused_child[sh_id] {
+                    let tr_fused_sh = has_fused_child[tr_id] && fused_skip[sh_id] && use_count[sh_id] == 1
+                    if f.inst_block[tr_id] == bi && use_count[tr_id] == 1 && !fused_skip[tr_id] && (!has_fused_child[tr_id] || tr_fused_sh)
+                        && f.inst_block[sh_id] == bi && use_count[sh_id] == 1 && (!fused_skip[sh_id] || tr_fused_sh) && !has_fused_child[sh_id] {
                         fused_skip[tr_id] = true
                         fused_skip[sh_id] = true
                         has_fused_child[idx] = true
@@ -15569,21 +15609,42 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 }
                 return
             }
+            let is_bzero = intr == ArchIntr.Memset
+                && f.name != "bzero"
+                && !ec.local_syms.contains("bzero")
+                && f.ops[a1.to_u64()] == Op.Const
+                && (f.consts[f.arg0[a1.to_u64()].to_u64()] & 0xFF) == 0
             emit_call_save_before(mut ec.cb, alloc, idx)
             let mv: Vec<CopyMove> = []
-            mv.push(CopyMove { dst: loc_reg(X0), src: alloc.locs[a0.to_u64()], ty: Ty.Ptr })
-            mv.push(CopyMove { dst: loc_reg(X1), src: alloc.locs[a1.to_u64()], ty: f.tys[a1.to_u64()] })
-            mv.push(CopyMove { dst: loc_reg(X2), src: alloc.locs[a2.to_u64()], ty: Ty.I64 })
-            emit_parallel_moves(mut ec, f, alloc, mv.view_of())
-            if intr == ArchIntr.Memset {
-                emit_uxtb(mut ec.cb, X1, X1)
+            if is_bzero {
+                mv.push(CopyMove { dst: loc_reg(X0), src: alloc.locs[a0.to_u64()], ty: Ty.Ptr })
+                mv.push(CopyMove { dst: loc_reg(X1), src: alloc.locs[a2.to_u64()], ty: Ty.I64 })
+                emit_parallel_moves(mut ec, f, alloc, mv.view_of())
+                if f.tys[a2.to_u64()] == Ty.I32 {
+                    emit_mov_reg(mut ec.cb, false, X1, X1)
+                }
+            } else {
+                mv.push(CopyMove { dst: loc_reg(X0), src: alloc.locs[a0.to_u64()], ty: Ty.Ptr })
+                mv.push(CopyMove { dst: loc_reg(X1), src: alloc.locs[a1.to_u64()], ty: f.tys[a1.to_u64()] })
+                mv.push(CopyMove { dst: loc_reg(X2), src: alloc.locs[a2.to_u64()], ty: Ty.I64 })
+                emit_parallel_moves(mut ec, f, alloc, mv.view_of())
+                if intr == ArchIntr.Memset {
+                    emit_uxtb(mut ec.cb, X1, X1)
+                }
+                if f.tys[a2.to_u64()] == Ty.I32 {
+                    emit_mov_reg(mut ec.cb, false, X2, X2)
+                }
             }
             let bl_off = codebuf_len(ec.cb).to_u32()
             emit_bl(mut ec.cb, 0)
-            let cname = match intr {
-                ArchIntr.Memcpy => "memcpy"
-                ArchIntr.Memmove => "memmove"
-                _ => "memset"
+            let cname = if is_bzero {
+                "bzero"
+            } else {
+                match intr {
+                    ArchIntr.Memcpy => "memcpy"
+                    ArchIntr.Memmove => "memmove"
+                    _ => "memset"
+                }
             }
             ec.relocs.push(PendingReloc { offset: bl_off, sym_name: cname, kind: .Branch26, addend: 0 })
             emit_call_restore_after(mut ec.cb, alloc, idx)
@@ -19002,6 +19063,15 @@ priv fn emit_block(
                         assert false
                     }
                 } else {
+                    if alloc.fused_skip[a0.to_u64()] {
+                        if match_ubfx_trunc(f, idx) is .Some((ux, u_sf, immr, imms)) {
+                            let rx = get_gpr_or_xzr(mut ec, f, alloc, ux, SCRATCH0)
+                            let rd = dst_gpr(alloc, id, SCRATCH0)
+                            emit_ubfm(mut ec.cb, u_sf, rd, rx, immr, imms)
+                            commit_gpr(mut ec, f, alloc, id, rd)
+                            continue
+                        }
+                    }
                     let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                     let rd = dst_gpr(alloc, id, SCRATCH0)
                     match ty {

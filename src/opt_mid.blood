@@ -5271,12 +5271,69 @@ priv fn sroa_sim_add_field(mut flist: Vec<SroaField>, off: u32, ty: Ty, slot_siz
     true
 }
 
+priv fn memcpy_word_ty_for_size(sz: u32) -> Ty {
+    if sz == 1 {
+        Ty.I8
+    } else if sz == 2 {
+        Ty.I16
+    } else if sz == 4 {
+        Ty.I32
+    } else if sz == 8 {
+        Ty.I64
+    } else {
+        Ty.Void
+    }
+}
+
+priv fn memcpy_should_pack_words(
+    cl: u32,
+    d_base_off: u32,
+    flist: Vec<SroaField>,
+    has_narrow_store: u8,
+    has_non_int_field: u8,
+    has_conflict: u8,
+) -> bool {
+    if has_conflict != 0 || has_narrow_store != 0 || has_non_int_field != 0 || flist.len() < 2 {
+        return false
+    }
+    if cl != 2 && cl != 4 && cl != 8 && cl != 16 {
+        return false
+    }
+    let w_sz: u32 = if cl == 16 { 8 } else { cl }
+    let n_words = cl / w_sz
+    let any_multi = false
+    for w in 0..n_words {
+        let w0 = d_base_off + w * w_sz
+        let w1 = w0 + w_sz
+        let cnt: u32 = 0
+        for fi in 0..flist.len() {
+            let f0 = flist[fi].off
+            let fsz = ty_size(flist[fi].ty)
+            let f1 = f0 + fsz
+            if f0 < w1 && w0 < f1 {
+                if f0 < w0 || f1 > w1 || fsz >= w_sz || !ty_is_narrow_int(flist[fi].ty) {
+                    return false
+                }
+                cnt += 1
+            }
+        }
+        if cnt >= 2 {
+            any_multi = true
+        }
+    }
+    any_multi
+}
+
 /// Pre-SROA pass: expand small (`<= 64` bytes, or `65..128` bytes when promotability-gated to
 /// `<= 16` scalar SROA fields) non-volatile `Intr.Memcpy` and `Intr.Memmove` calls involving a
 /// local `StackSlot` into aligned scalar `PtrAdd` + `Load` + `Store` chunks (emitting ALL source
 /// loads strictly BEFORE ANY destination store, preserving exact overlapping `Memmove` semantics
 /// in both directions) matching fixpoint-propagated slot field types so `run_scalar_sroa` +
 /// `run_mem2reg` promote copied structs straight into SSA registers.
+/// Also scalarizes single-word (`1/2/4/8`-byte) local `Memcpy`/`Memmove` (even on escaped slots)
+/// into integer `Load`/`Store` to avoid FP-domain cross-domain STLF stalls and enable Dom-GVN
+/// sub-word forwarding, and packs external-memory `2/4/8/16`-byte copies into read-only narrow-int
+/// local allocas into wide integer words for single-load SROA + `ubfx`/`lsr` extraction.
 priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     let ns = f.slots.len()
     let n = f.ops.len()
@@ -5338,6 +5395,8 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
         fields.push([])
     }
     let field_conflict = Vec.filled<u8>(ns, 0)
+    let slot_has_narrow_store = Vec.filled<u8>(ns, 0)
+    let slot_has_non_int_field = Vec.filled<u8>(ns, 0)
     let cand_mc: Vec<u32> = []
     let cand_len: Vec<u32> = []
     let uses_buf: Vec<u32> = []
@@ -5354,6 +5413,9 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let ty = f.tys[i]
                     let off = ptr_off[p]
                     let sz = ty_size(ty)
+                    if !ty_is_int_scalar(ty) {
+                        slot_has_non_int_field[s] = 1
+                    }
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
                         memcpy_record_field(mut fields[s], mut field_conflict, s, off, ty, f.slots[s].size)
                     } else {
@@ -5373,6 +5435,12 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                     let ty = f.tys[v]
                     let off = ptr_off[p]
                     let sz = ty_size(ty)
+                    if ty_is_narrow_int(ty) {
+                        slot_has_narrow_store[s] = 1
+                    }
+                    if !ty_is_int_scalar(ty) {
+                        slot_has_non_int_field[s] = 1
+                    }
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(ty) && off + sz <= f.slots[s].size {
                         memcpy_record_field(mut fields[s], mut field_conflict, s, off, ty, f.slots[s].size)
                     } else {
@@ -5475,6 +5543,7 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
     // 3. Filter candidates by strict non-overlapping / non-escaping soundness
     let expand_flag = Vec.filled<u8>(n, 0)
     let expand_len = Vec.filled<u32>(n, 0)
+    let force_single_word = Vec.filled<u8>(n, 0)
     let expand_cnt: u64 = 0
     let has_large_cand = false
     for ci in 0..cand_mc.len() {
@@ -5486,15 +5555,20 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
         let d_sid = ptr_slot[dst]
         let s_sid = ptr_slot[src]
         let is_memmove = f.arg0[mi] == mm_intr_id
+        let is_single_word = cl == 1 || cl == 2 || cl == 4 || cl == 8
         let sound = false
+        let force_sw = false
         if cl == 0 {
             sound = true
         } else if d_sid != INVALID_ID && s_sid != INVALID_ID {
             // Case A: Both dst and src resolve to constant-offset in-bounds local StackSlots.
             // For Memmove (including same-slot overlap), Step 5 emits ALL loads strictly before
             // ALL stores under the same slot region, preserving exact overlap semantics in both directions.
-            if is_memmove || d_sid != s_sid {
+            if is_memmove || d_sid != s_sid || is_single_word {
                 sound = true
+                if is_single_word && slot_escaped[d_sid.to_u64()] != 0 && slot_escaped[s_sid.to_u64()] != 0 {
+                    force_sw = true
+                }
             } else {
                 let d0 = ptr_off[dst]
                 let s0 = ptr_off[src]
@@ -5503,19 +5577,30 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
                 }
             }
         } else if d_sid != INVALID_ID {
-            // Case B: Non-escaped local dst slot is guaranteed disjoint from any REGION_GLOBAL src pointer!
+            // Case B: Non-escaped local dst slot is guaranteed disjoint from any REGION_GLOBAL src pointer;
+            // single-word (1/2/4/8B) copies are ALSO 100% sound on escaped local slots (1 Load strictly before 1 Store)!
             if slot_escaped[d_sid.to_u64()] == 0 {
                 sound = true
+            } else if is_single_word {
+                sound = true
+                force_sw = true
             }
         } else if s_sid != INVALID_ID {
-            // Case B: Non-escaped local src slot is guaranteed disjoint from any REGION_GLOBAL dst pointer!
+            // Case B: Non-escaped local src slot is guaranteed disjoint from any REGION_GLOBAL dst pointer;
+            // single-word (1/2/4/8B) copies are ALSO 100% sound on escaped local slots!
             if slot_escaped[s_sid.to_u64()] == 0 {
                 sound = true
+            } else if is_single_word {
+                sound = true
+                force_sw = true
             }
         }
         if sound {
             expand_flag[mi] = 1
             expand_len[mi] = cl
+            if force_sw {
+                force_single_word[mi] = 1
+            }
             expand_cnt += 1
             if cl > 64 {
                 has_large_cand = true
@@ -5758,10 +5843,45 @@ priv fn expand_small_local_memcpy(mut f: Func, mut stats: OptStats) -> bool {
             let s_has_f = s_sid != INVALID_ID && field_conflict[s_sid.to_u64()] == 0
 
             // Plan chunks [rel_off, load_ty, store_ty]
-            memcpy_plan_chunks(
-                cl, d_sid, s_sid, d_base_off, s_base_off, d_al_base, s_al_base,
-                d_has_f, s_has_f, fields.view_of(), mut c_offs, mut c_ltys, mut c_stys,
-            )
+            if force_single_word[idx] != 0 {
+                let wty = memcpy_word_ty_for_size(cl)
+                c_offs.clear()
+                c_ltys.clear()
+                c_stys.clear()
+                c_offs.push(0)
+                c_ltys.push(wty)
+                c_stys.push(wty)
+            } else if d_sid != INVALID_ID
+                && s_sid == INVALID_ID
+                && slot_escaped[d_sid.to_u64()] == 0
+                && memcpy_should_pack_words(
+                    cl, d_base_off, fields[d_sid.to_u64()],
+                    slot_has_narrow_store[d_sid.to_u64()],
+                    slot_has_non_int_field[d_sid.to_u64()],
+                    field_conflict[d_sid.to_u64()],
+                )
+            {
+                // Pack external-memory read of a read-only narrow-int local alloca into 1 (or 2)
+                // wide integer Load+Store so normalize_enum_slot_accesses + mem2reg promote the
+                // entire slot to SSA registers with 1 wide `ldr` + `ubfx`/`lsr` extractions!
+                let w_sz: u32 = if cl == 16 { 8 } else { cl }
+                let wty = memcpy_word_ty_for_size(w_sz)
+                c_offs.clear()
+                c_ltys.clear()
+                c_stys.clear()
+                let w_off: u32 = 0
+                while w_off < cl {
+                    c_offs.push(w_off)
+                    c_ltys.push(wty)
+                    c_stys.push(wty)
+                    w_off += w_sz
+                }
+            } else {
+                memcpy_plan_chunks(
+                    cl, d_sid, s_sid, d_base_off, s_base_off, d_al_base, s_al_base,
+                    d_has_f, s_has_f, fields.view_of(), mut c_offs, mut c_ltys, mut c_stys,
+                )
+            }
             // Fail closed if any planned chunk lacks an exact scalar conversion.
             let plan_ok = for ci in 0..c_offs.len() {
                 if !scalar_pun_convertible(c_ltys[ci], c_stys[ci]) {
@@ -16531,34 +16651,120 @@ priv fn run_dom_gvn_with_cfg(
                     f.flags[idx] = f.flags[idx] | INST_DEAD
                     stats.loads_forwarded += 1
                     changed = true
-                } else if mem_entries.len() < 128 {
-                    let eff_reg = if (flg & INST_INVARIANT) != 0 { REGION_RODATA } else { reg }
-                    let is_imm_p = false
-                    if imm_param_mask != 0 && eff_reg != REGION_RODATA {
-                        let uobj = ptr_underlying_obj(f, p_root)
-                        if uobj != INVALID_ID
-                            && uobj.to_u64() < f.ops.len()
-                            && f.ops[uobj.to_u64()] == Op.Param
-                            && f.tys[uobj.to_u64()] == Ty.Ptr
-                        {
-                            let p_ord = f.arg0[uobj.to_u64()].to_u64()
-                            if p_ord < 64 && (imm_param_mask & (1u64 << p_ord)) != 0 {
-                                is_imm_p = true
+                } else {
+                    // Sub-word little-endian store-to-load / load-to-load forwarding:
+                    // Forward narrow integer Load (`I8`/`I16`/`I32`) covered by a dominating wide
+                    // integer `MemEntry` (`I16`/`I32`/`I64`) on the same root -> `LShr + Trunc`!
+                    let did_subword = false
+                    if ty == Ty.I8 || ty == Ty.I16 || ty == Ty.I32 {
+                        let lsz = ty_size(ty).to_i64()
+                        let sub_val: u32 = INVALID_ID
+                        let sub_ty = Ty.Void
+                        let sub_shift: u64 = 0
+                        let smi = mem_entries.len()
+                        while smi > 0 {
+                            smi -= 1
+                            let e = mem_entries[smi]
+                            if e.active && e.root == p_root && (e.ty == Ty.I64 || e.ty == Ty.I32 || e.ty == Ty.I16) {
+                                let esz = ty_size(e.ty).to_i64()
+                                if lsz < esz && e.off >= -0x4000_0000 && e.off <= 0x4000_0000 && p_off >= e.off && p_off <= e.off + esz - lsz {
+                                    let eu = e.val.to_u64()
+                                    if eu < f.ops.len() && f.tys[eu] == e.ty {
+                                        sub_val = e.val
+                                        sub_ty = e.ty
+                                        sub_shift = (p_off - e.off).to_u64() * 8
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if sub_val != INVALID_ID {
+                            did_subword = true
+                            let svu = sub_val.to_u64()
+                            if f.ops[svu] == Op.Const {
+                                let cv = mask_val(f.consts[f.arg0[svu].to_u64()] >> sub_shift, ty)
+                                let ci = func_add_const(mut f, cv)
+                                f.ops[idx] = Op.Const
+                                f.arg0[idx] = ci
+                                f.arg1[idx] = INVALID_ID
+                                f.aux[idx] = INVALID_ID
+                                f.regions[idx] = 0
+                                f.scopes[idx] = alias_scope_empty()
+                                f.flags[idx] = 0
+                                stats.loads_forwarded += 1
+                                changed = true
+                            } else {
+                                let src_for_trunc: u32 = if sub_shift == 0 {
+                                    sub_val
+                                } else {
+                                    let c_sh = emit_b0_const(mut f, sub_ty, sub_shift, mut val_fwd, mut extra_b0_insts)
+                                    let sh_otag = op_tag_u8(Op.LShr)
+                                    let sh_ttag = ty_code(sub_ty).to_u8()
+                                    let sh_hit = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, sh_otag, sh_ttag, sub_val, c_sh, 0, 0)
+                                    if sh_hit != INVALID_ID && sh_hit != GVN_KNOWN_FALSE && sh_hit != GVN_KNOWN_TRUE {
+                                        sh_hit
+                                    } else {
+                                        let sh_id = raw_emit(mut f, b, Op.LShr, sub_ty, sub_val, c_sh, 0)
+                                        while val_fwd.len() <= sh_id.to_u64() {
+                                            val_fwd.push(INVALID_ID)
+                                        }
+                                        extra_before_target.push(idx.to_u32())
+                                        extra_before_inst.push(sh_id)
+                                        gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, sh_otag, sh_ttag, sub_val, c_sh, 0, 0, sh_id)
+                                        sh_id
+                                    }
+                                }
+                                f.ops[idx] = Op.Trunc
+                                f.arg0[idx] = src_for_trunc
+                                f.arg1[idx] = INVALID_ID
+                                f.aux[idx] = 0
+                                f.regions[idx] = 0
+                                f.scopes[idx] = alias_scope_empty()
+                                f.flags[idx] = 0
+                                stats.loads_forwarded += 1
+                                changed = true
+                                let tr_otag = op_tag_u8(Op.Trunc)
+                                let tr_ttag = ty_code(ty).to_u8()
+                                let tr_hit = gvn_lookup_entry(f, gvn_entries, gvn_next, gvn_buckets, tr_otag, tr_ttag, src_for_trunc, INVALID_ID, 0, 0)
+                                if tr_hit != INVALID_ID && tr_hit != GVN_KNOWN_FALSE && tr_hit != GVN_KNOWN_TRUE {
+                                    val_fwd[idx] = tr_hit
+                                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                                    stats.insts_gvn += 1
+                                } else {
+                                    gvn_push_entry(mut gvn_entries, mut gvn_next, mut gvn_buckets, tr_otag, tr_ttag, src_for_trunc, INVALID_ID, 0, 0, idx.to_u32())
+                                }
                             }
                         }
                     }
-                    mem_entries.push(MemEntry {
-                        ptr: ptr
-                        root: p_root
-                        off: p_off
-                        ty: ty
-                        reg: eff_reg
-                        scope: scp
-                        val: idx.to_u32()
-                        active: true
-                        sole_slot_store: false
-                        is_imm_param: is_imm_p
-                    })
+                    if !did_subword && mem_entries.len() < 128 {
+                        let eff_reg = if (flg & INST_INVARIANT) != 0 { REGION_RODATA } else { reg }
+                        let is_imm_p = false
+                        if imm_param_mask != 0 && eff_reg != REGION_RODATA {
+                            let uobj = ptr_underlying_obj(f, p_root)
+                            if uobj != INVALID_ID
+                                && uobj.to_u64() < f.ops.len()
+                                && f.ops[uobj.to_u64()] == Op.Param
+                                && f.tys[uobj.to_u64()] == Ty.Ptr
+                            {
+                                let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                                if p_ord < 64 && (imm_param_mask & (1u64 << p_ord)) != 0 {
+                                    is_imm_p = true
+                                }
+                            }
+                        }
+                        mem_entries.push(MemEntry {
+                            ptr: ptr
+                            root: p_root
+                            off: p_off
+                            ty: ty
+                            reg: eff_reg
+                            scope: scp
+                            val: idx.to_u32()
+                            active: true
+                            sole_slot_store: false
+                            is_imm_param: is_imm_p
+                        })
+                    }
                 }
                 continue
             }
@@ -22314,11 +22520,19 @@ priv fn run_optimize_loops_cached(
         }
     }
 
-    // 4B. Repeated-byte memset loop-idiom recognition (BEFORE loop rotation & unrolling!)
+    // 4B. Repeated-byte memset + counted memcpy loop-idiom recognition (BEFORE loop rotation & unrolling!)
+    let did_idiom = false
     if run_memset_idiom_snap(mut f, mut stats, mut cache, verify_each)? {
+        did_idiom = true
+        maybe_verify_pass(f, verify_each, "loops:memset_idiom")?
+    }
+    if run_memcpy_idiom_snap(m, mut f, mut stats, mut cache, verify_each)? {
+        did_idiom = true
+        maybe_verify_pass(f, verify_each, "loops:memcpy_idiom")?
+    }
+    if did_idiom {
         any_changed = true
         opt_cache_invalidate(mut cache)
-        maybe_verify_pass(f, verify_each, "loops:memset_idiom")?
         let _ = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
         maybe_verify_pass(f, verify_each, "loops:post_memset_cfg_cleanup")?
         let _ = run_local_copy_forward_cached(m, mut f, mut stats, mut cache, verify_each)?
@@ -23632,7 +23846,11 @@ priv fn run_memset_idiom_snap(mut f: Func, mut stats: OptStats, mut cache: OptAn
         if cache.loops.is_empty() {
             break
         }
-        if !run_memset_idiom_step(mut f, cache.cfg, cache.loops, mut skipped_hdrs, mut stats) {
+        let step_ch = run_memset_idiom_step(mut f, cache.cfg, cache.loops, mut skipped_hdrs, mut stats)
+        if !step_ch {
+            step_ch = run_backward_memset_idiom_step(mut f, cache.cfg, cache.loops, mut skipped_hdrs, mut stats)
+        }
+        if !step_ch {
             break
         }
         any_changed = true
@@ -23804,7 +24022,9 @@ priv fn run_memset_idiom_step(
                 continue
             }
             if pred == ICmpPred.Ne {
-                if f.ops[init_id.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[init_id.to_u64()].to_u64()], iv_ty) == 0 {
+                if !is_2blk {
+                    pred = ICmpPred.Ult
+                } else if f.ops[init_id.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[init_id.to_u64()].to_u64()], iv_ty) == 0 {
                     pred = ICmpPred.Ult
                 } else {
                     continue
@@ -23847,7 +24067,9 @@ priv fn run_memset_idiom_step(
                     }
                     let id32 = idx.to_u32()
                     let op = f.ops[idx]
-                    if id32 == iv_phi || id32 == iv_next || id32 == cond_id || op_is_terminator(op) || op == Op.Const || op == Op.FConst {
+                    if id32 == iv_phi || id32 == iv_next || id32 == cond_id || op_is_terminator(op) || op == Op.Const || op == Op.FConst
+                        || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume)
+                    {
                         continue
                     }
                     if op == Op.SExt && iv_ty == Ty.I32 && f.tys[idx] == Ty.I64 && f.arg0[idx] == iv_phi && ext_id == INVALID_ID {
@@ -24049,11 +24271,6 @@ priv fn run_memset_idiom_step(
                 continue
             }
 
-            // 1-block do-while: only handle constant non-empty bounds cleanly
-            if !is_2blk && !(init_is_const && lim_is_const) {
-                continue
-            }
-
             let blk_insts = extract_blk_insts(f)
             let blk_keep = Vec.filled<u8>(nb, 0)
             for rki in 0..cfg.rpo.len() {
@@ -24215,7 +24432,7 @@ priv fn run_memset_idiom_step(
                 break true
             }
 
-            // Case B: Dynamic `init` or `limit` (2-block while-loop)
+            // Case B: Dynamic `init` or `limit` (2-block while-loop OR 1-block do-while loop)
             // Never synthesize dynamic `_memset` libcall inside a `CC_LEAF_NARROW` function!
             if f.cc_contract == CC_LEAF_NARROW {
                 continue
@@ -24232,14 +24449,17 @@ priv fn run_memset_idiom_step(
                 }
             }
             let need_ovf_guard = elem_sz > 1 && iv_ty == Ty.I64
-            let need_fallback = need_inc_guard || need_ovf_guard
+            let need_wrap_blk = is_2blk && (need_inc_guard || need_ovf_guard)
+            let need_fallback = !is_2blk || need_wrap_blk
 
             let guard_blk = blk_insts.len().to_u32()
-            let wrap_blk: u32 = if need_fallback { guard_blk + 1 } else { INVALID_ID }
-            let ms_blk: u32 = if need_fallback { guard_blk + 2 } else { guard_blk + 1 }
+            let wrap_blk: u32 = if need_wrap_blk { guard_blk + 1 } else { INVALID_ID }
+            let ms_blk: u32 = if need_wrap_blk { guard_blk + 2 } else { guard_blk + 1 }
             let exit_join: u32 = ms_blk + 1
 
-            // Build `guard_blk`: if (init pred limit) goto (wrap_blk or ms_blk) else exit_join
+            // Build `guard_blk`:
+            // - For 2-block while-loop: if (init pred limit) goto (wrap_blk or ms_blk) else exit_join
+            // - For 1-block do-while: combine (init pred limit) & wrap guards -> if ok goto ms_blk else hdr
             let guard_list: Vec<u32> = []
             let eff_lim: u32 = if lim_is_const && in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 {
                 let lc_g = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, lim_c), INVALID_ID, INVALID_ID)
@@ -24249,15 +24469,44 @@ priv fn run_memset_idiom_step(
                 limit_id
             }
             let g_cmp = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(pred))
-            let g_true_tgt = if need_fallback { wrap_blk } else { ms_blk }
-            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cmp, g_true_tgt, exit_join)
             guard_list.push(g_cmp)
-            guard_list.push(g_br)
+            if !is_2blk {
+                let g_cond = g_cmp
+                if need_inc_guard {
+                    let max_v: u64 = if is_signed { ty_smax(iv_ty).to_u64() } else { ty_mask(iv_ty) }
+                    let cmax = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, max_v), INVALID_ID, INVALID_ID)
+                    let not_max = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, eff_lim, cmax, icmp_pred_to_u32(ICmpPred.Ne))
+                    let both = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, not_max, 0)
+                    guard_list.push(cmax)
+                    guard_list.push(not_max)
+                    guard_list.push(both)
+                    g_cond = both
+                }
+                if need_ovf_guard {
+                    let max_trip = std.u64.MAX >> elem_sh.to_u64()
+                    let max_diff = if is_inclusive { max_trip - 1 } else { max_trip }
+                    let w_diff = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, eff_lim, init_id, 0)
+                    let c_md = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, max_diff), INVALID_ID, INVALID_ID)
+                    let ok_trip = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                    let both = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, ok_trip, 0)
+                    guard_list.push(w_diff)
+                    guard_list.push(c_md)
+                    guard_list.push(ok_trip)
+                    guard_list.push(both)
+                    g_cond = both
+                }
+                let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cond, ms_blk, hdr)
+                guard_list.push(g_br)
+            } else {
+                let g_true_tgt = if need_wrap_blk { wrap_blk } else { ms_blk }
+                let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cmp, g_true_tgt, exit_join)
+                guard_list.push(g_br)
+            }
             blk_insts.push(guard_list)
             blk_keep.push(1)
 
-            // Build `wrap_blk` if needed: guard inclusive `limit != MAX` and/or 64-bit `trip <= (u64::MAX >> elem_sh)`
-            if need_fallback {
+            // Build `wrap_blk` if needed (2-block only): guard inclusive `limit != MAX` and/or 64-bit `trip <= (u64::MAX >> elem_sh)`
+            if need_wrap_blk {
                 let wrap_list: Vec<u32> = []
                 let not_max_id: u32 = INVALID_ID
                 if need_inc_guard {
@@ -24408,19 +24657,23 @@ priv fn run_memset_idiom_step(
             let ej_list: Vec<u32> = []
             if exit_iv_used {
                 let ej_ax = f.aux_pool.len().to_u32()
-                f.aux_pool.push(guard_blk)
-                f.aux_pool.push(init_id)
+                let np_ej: u32 = 0
+                if is_2blk {
+                    f.aux_pool.push(guard_blk)
+                    f.aux_pool.push(init_id)
+                    np_ej += 1
+                }
                 f.aux_pool.push(ms_blk)
                 f.aux_pool.push(iv_after_ms)
-                let np_ej: u32 = 2
+                np_ej += 1
                 if need_fallback {
                     f.aux_pool.push(hdr)
-                    f.aux_pool.push(iv_phi)
-                    np_ej = 3
+                    f.aux_pool.push(expected_var)
+                    np_ej += 1
                 }
                 let iv_merged = raw_emit(mut f, exit_join, Op.Phi, iv_ty, np_ej, INVALID_ID, ej_ax)
                 ej_list.push(iv_merged)
-                out_map[iv_phi.to_u64()] = iv_merged
+                out_map[expected_var.to_u64()] = iv_merged
             }
             let ej_br = raw_emit(mut f, exit_join, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
             ej_list.push(ej_br)
@@ -24432,10 +24685,11 @@ priv fn run_memset_idiom_step(
             redirect_term_target(mut f, pre_term, hdr, guard_blk)
 
             if need_fallback {
-                // Update hdr's IV Phi incoming pred: pre -> wrap_blk
+                let hdr_new_pre = if need_wrap_blk { wrap_blk } else { guard_blk }
+                // Update hdr's IV Phi incoming pred: pre -> hdr_new_pre
                 for k in 0..2 {
                     if f.aux_pool[pax + k * 2] == pre {
-                        f.aux_pool[pax + k * 2] = wrap_blk
+                        f.aux_pool[pax + k * 2] = hdr_new_pre
                     }
                 }
                 // Update hdr's CondBr exit edge: exit_blk -> exit_join
@@ -24488,6 +24742,2185 @@ priv fn run_memset_idiom_step(
         } else {
             false
         }
+}
+
+/// Helper: match `iv_next == Sub(iv_phi, 1)` or `Add(iv_phi, -1)` for backward countdown loops.
+priv fn opt_is_step_minus_one(f: Func, in_loop: [u8], iv_phi: u32, iv_ty: Ty, iv_next: u32) -> bool {
+    let nx_u = iv_next.to_u64()
+    if nx_u >= f.ops.len() || f.tys[nx_u] != iv_ty || (f.aux[nx_u] != INVALID_ID && f.aux[nx_u] != 0) {
+        return false
+    }
+    if in_loop[f.inst_block[nx_u].to_u64()] == 0 {
+        return false
+    }
+    let op = f.ops[nx_u]
+    let a0 = f.arg0[nx_u]
+    let a1 = f.arg1[nx_u]
+    if op == Op.Sub {
+        return a0 == iv_phi && f.ops[a1.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[a1.to_u64()].to_u64()], iv_ty) == 1
+    }
+    if op == Op.Add {
+        let neg1 = ty_mask(iv_ty)
+        if a0 == iv_phi && f.ops[a1.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[a1.to_u64()].to_u64()], iv_ty) == neg1 {
+            return true
+        }
+        if a1 == iv_phi && f.ops[a0.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[a0.to_u64()].to_u64()], iv_ty) == neg1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Helper: recognize backward address chain `PtrAdd(base, scale(add_off(ext(idx_src))))`
+/// matching exact element size `elem_sz` (`1, 2, 4, 8`) and shift `elem_sh` (`0..=3`).
+/// Appends all in-loop address instructions belonging to this chain into `used_out`.
+/// Returns `(ok, base_ptr, inv_idx, ext_kind)` where `ext_kind`: 0=I64, 1=SExt(I32->I64), 2=ZExt(I32->I64).
+priv fn opt_match_loop_addr_chain(
+    f: Func,
+    in_loop: [u8],
+    ptr_inst: u32,
+    idx_src: u32,
+    iv_ty: Ty,
+    elem_sz: u64,
+    elem_sh: u8,
+    mut used_out: Vec<u32>,
+) -> (bool, u32, u32, u8) {
+    let pu = ptr_inst.to_u64()
+    if pu >= f.ops.len() || f.ops[pu] != Op.PtrAdd || in_loop[f.inst_block[pu].to_u64()] == 0 {
+        return (false, INVALID_ID, INVALID_ID, 0)
+    }
+    let base_ptr = f.arg0[pu]
+    if in_loop[f.inst_block[base_ptr.to_u64()].to_u64()] != 0 {
+        return (false, INVALID_ID, INVALID_ID, 0)
+    }
+    used_out.push(ptr_inst)
+    let cur = f.arg1[pu]
+    let cu = cur.to_u64()
+    if elem_sz > 1 {
+        if cu >= f.ops.len() || in_loop[f.inst_block[cu].to_u64()] == 0 || f.tys[cu] != Ty.I64 || (f.aux[cu] != INVALID_ID && f.aux[cu] != 0) {
+            return (false, INVALID_ID, INVALID_ID, 0)
+        }
+        let sop = f.ops[cu]
+        let next_cur: u32 = INVALID_ID
+        if sop == Op.Shl {
+            let s1 = f.arg1[cu].to_u64()
+            if f.ops[s1] == Op.Const && f.consts[f.arg0[s1].to_u64()] == elem_sh.to_u64() {
+                next_cur = f.arg0[cu]
+            }
+        } else if sop == Op.Mul {
+            let ma0 = f.arg0[cu]
+            let ma1 = f.arg1[cu]
+            if f.ops[ma1.to_u64()] == Op.Const && f.consts[f.arg0[ma1.to_u64()].to_u64()] == elem_sz {
+                next_cur = ma0
+            } else if f.ops[ma0.to_u64()] == Op.Const && f.consts[f.arg0[ma0.to_u64()].to_u64()] == elem_sz {
+                next_cur = ma1
+            }
+        }
+        if next_cur == INVALID_ID {
+            return (false, INVALID_ID, INVALID_ID, 0)
+        }
+        used_out.push(cur)
+        cur = next_cur
+        cu = cur.to_u64()
+    }
+    let inv_idx: u32 = INVALID_ID
+    if iv_ty == Ty.I64 && cur != idx_src && cu < f.ops.len() && in_loop[f.inst_block[cu].to_u64()] != 0
+        && f.ops[cu] == Op.Add && f.tys[cu] == Ty.I64 && (f.aux[cu] == INVALID_ID || f.aux[cu] == 0)
+    {
+        let aa0 = f.arg0[cu]
+        let aa1 = f.arg1[cu]
+        if aa0 == idx_src && (in_loop[f.inst_block[aa1.to_u64()].to_u64()] == 0 || f.ops[aa1.to_u64()] == Op.Const) {
+            used_out.push(cur)
+            inv_idx = aa1
+            cur = aa0
+            cu = cur.to_u64()
+        } else if aa1 == idx_src && (in_loop[f.inst_block[aa0.to_u64()].to_u64()] == 0 || f.ops[aa0.to_u64()] == Op.Const) {
+            used_out.push(cur)
+            inv_idx = aa0
+            cur = aa1
+            cu = cur.to_u64()
+        }
+    }
+    let ext_kind: u8 = 0
+    if iv_ty == Ty.I32 {
+        if cu >= f.ops.len() || in_loop[f.inst_block[cu].to_u64()] == 0 || f.tys[cu] != Ty.I64 || f.arg0[cu] != idx_src {
+            return (false, INVALID_ID, INVALID_ID, 0)
+        }
+        if f.ops[cu] == Op.SExt {
+            ext_kind = 1
+        } else if f.ops[cu] == Op.ZExt {
+            ext_kind = 2
+        } else {
+            return (false, INVALID_ID, INVALID_ID, 0)
+        }
+        used_out.push(cur)
+        cur = idx_src
+    }
+    if cur != idx_src {
+        return (false, INVALID_ID, INVALID_ID, 0)
+    }
+    (true, base_ptr, inv_idx, ext_kind)
+}
+
+/// Emit `base + (inv_idx + start_i64) * elem_sz` into `out_list` in block `blk`.
+priv fn opt_emit_idiom_ptr(
+    mut f: Func,
+    blk: u32,
+    base_ptr: u32,
+    inv_idx: u32,
+    start_i64: u32,
+    start_is_zero: bool,
+    elem_sz: u64,
+    elem_sh: u8,
+    mut out_list: Vec<u32>,
+) -> u32 {
+    let eff_base: u32 = if inv_idx == INVALID_ID {
+        base_ptr
+    } else if f.ops[inv_idx.to_u64()] == Op.Const {
+        let ic = wrap_mul_u64(f.consts[f.arg0[inv_idx.to_u64()].to_u64()], elem_sz)
+        if ic == 0 {
+            base_ptr
+        } else {
+            let oc = raw_emit(mut f, blk, Op.Const, Ty.I64, func_add_const(mut f, ic), INVALID_ID, INVALID_ID)
+            let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, base_ptr, oc, INVALID_ID)
+            out_list.push(oc)
+            out_list.push(pa)
+            pa
+        }
+    } else if elem_sh == 0 {
+        let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, base_ptr, inv_idx, INVALID_ID)
+        out_list.push(pa)
+        pa
+    } else {
+        let csh = raw_emit(mut f, blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+        let sinv = raw_emit(mut f, blk, Op.Shl, Ty.I64, inv_idx, csh, 0)
+        let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, base_ptr, sinv, INVALID_ID)
+        out_list.push(csh)
+        out_list.push(sinv)
+        out_list.push(pa)
+        pa
+    }
+    if start_is_zero {
+        return eff_base
+    }
+    if f.ops[start_i64.to_u64()] == Op.Const {
+        let sc = wrap_mul_u64(f.consts[f.arg0[start_i64.to_u64()].to_u64()], elem_sz)
+        if sc == 0 {
+            return eff_base
+        }
+        let oc = raw_emit(mut f, blk, Op.Const, Ty.I64, func_add_const(mut f, sc), INVALID_ID, INVALID_ID)
+        let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, eff_base, oc, INVALID_ID)
+        out_list.push(oc)
+        out_list.push(pa)
+        return pa
+    }
+    if elem_sh == 0 {
+        let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, eff_base, start_i64, INVALID_ID)
+        out_list.push(pa)
+        pa
+    } else {
+        let csh = raw_emit(mut f, blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+        let sstart = raw_emit(mut f, blk, Op.Shl, Ty.I64, start_i64, csh, 0)
+        let pa = raw_emit(mut f, blk, Op.PtrAdd, Ty.Ptr, eff_base, sstart, INVALID_ID)
+        out_list.push(csh)
+        out_list.push(sstart)
+        out_list.push(pa)
+        pa
+    }
+}
+
+/// Recognize backward countdown repeated-byte fill loops and lower to `ArchIntr.Memset`:
+/// - Mode B-Post (bottom-tested, e.g. `std.fill_bytes_upto` / `brotli.append_zeroed`):
+///   `do { ptr[iv] = val; } while (iv != limit / iv >u limit / iv >s limit);` with `iv = iv - 1` (1-block or 2-block)
+/// - Mode B-Pre (top-tested pre-decrement):
+///   `while (iv != limit / iv >u limit / iv >s limit) { iv -= 1; ptr[iv] = val; }` (2-block)
+priv fn run_backward_memset_idiom_step(
+    mut f: Func,
+    cfg: CfgInfo,
+    loops: Vec<NaturalLoop>,
+    mut skipped_hdrs: Vec<u32>,
+    mut stats: OptStats,
+) -> bool {
+    let nb = f.blocks.len()
+    let n = f.ops.len()
+
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        let hdr = lp.header
+        if hdr == 0 || lp.tails.len() != 1 || lp.outside_preds.len() != 1 {
+            continue
+        }
+        let already_skipped = for sk in 0..skipped_hdrs.len() {
+            if skipped_hdrs[sk] == hdr {
+                break true
+            }
+        } else {
+            false
+        }
+        if already_skipped {
+            continue
+        }
+        if lp.blocks.len() != 1 && lp.blocks.len() != 2 {
+            continue
+        }
+        let pre = lp.outside_preds[0]
+        let tail = lp.tails[0]
+        let is_2blk = lp.blocks.len() == 2
+        let body: u32 = if is_2blk { tail } else { hdr }
+        if is_2blk && body == hdr {
+            continue
+        }
+        if is_2blk {
+            let pcnt_b = cfg.pred_off[body.to_u64() + 1] - cfg.pred_off[body.to_u64()]
+            if pcnt_b != 1 {
+                continue
+            }
+            let bb = f.blocks[body.to_u64()]
+            let bterm = (bb.inst_start + bb.inst_len - 1).to_u64()
+            if f.ops[bterm] != Op.Br || f.arg0[bterm] != hdr {
+                continue
+            }
+        }
+
+        let hb = f.blocks[hdr.to_u64()]
+        let hstart = hb.inst_start.to_u64()
+        let hend = hstart + hb.inst_len.to_u64()
+        let hterm = hend - 1
+        if f.ops[hterm] != Op.CondBr {
+            continue
+        }
+        let cond_id = f.arg0[hterm]
+        let t_blk = f.arg1[hterm]
+        let f_blk = f.aux[hterm]
+        let loop_on_true = false
+        let exit_blk: u32 = INVALID_ID
+        let loop_tgt = if is_2blk { body } else { hdr }
+        if t_blk == loop_tgt && f_blk != hdr && f_blk != body {
+            loop_on_true = true
+            exit_blk = f_blk
+        } else if f_blk == loop_tgt && t_blk != hdr && t_blk != body {
+            loop_on_true = false
+            exit_blk = t_blk
+        } else {
+            continue
+        }
+
+        let in_loop = Vec.filled<u8>(nb, 0)
+        for k in 0..lp.blocks.len() {
+            in_loop[lp.blocks[k].to_u64()] = 1
+        }
+
+        // Single IV Phi in header, 0 Phis in body
+        let iv_phi: u32 = INVALID_ID
+        let phi_cnt: u32 = 0
+        for idx in hstart..hend {
+            if f.ops[idx] == Op.Phi {
+                iv_phi = idx.to_u32()
+                phi_cnt += 1
+            }
+        }
+        if phi_cnt != 1 || iv_phi == INVALID_ID {
+            continue
+        }
+        if is_2blk && block_has_phi(f, body.to_u64()) {
+            continue
+        }
+        let iv_u = iv_phi.to_u64()
+        let iv_ty = f.tys[iv_u]
+        if iv_ty != Ty.I64 && iv_ty != Ty.I32 {
+            continue
+        }
+        if f.arg0[iv_u] != 2 {
+            continue
+        }
+        let pax = f.aux[iv_u].to_u64()
+        let init_id: u32 = INVALID_ID
+        let iv_next: u32 = INVALID_ID
+        for k in 0..2 {
+            let pb = f.aux_pool[pax + k * 2]
+            let pv = f.aux_pool[pax + k * 2 + 1]
+            if pb == pre { init_id = pv }
+            if pb == tail { iv_next = pv }
+        }
+        if init_id == INVALID_ID || iv_next == INVALID_ID {
+            continue
+        }
+        if in_loop[f.inst_block[init_id.to_u64()].to_u64()] != 0 {
+            continue
+        }
+        if !opt_is_step_minus_one(f, in_loop.view_of(), iv_phi, iv_ty, iv_next) {
+            continue
+        }
+
+        // Verify cond_id == ICmp(cont_pred, iv_phi, limit_id)
+        let ci = cond_id.to_u64()
+        if f.ops[ci] != Op.ICmp || f.tys[ci] != Ty.Bool || ((f.aux[ci] >> 8) & 0xff) != 0 {
+            continue
+        }
+        if in_loop[f.inst_block[ci].to_u64()] == 0 {
+            continue
+        }
+        let cont_pred = icmp_pred_from_u32(f.aux[ci] & 255)
+        if !loop_on_true {
+            cont_pred = invert_icmp_pred(cont_pred)
+        }
+        let limit_id: u32 = INVALID_ID
+        if f.arg0[ci] == iv_phi {
+            limit_id = f.arg1[ci]
+        } else if f.arg1[ci] == iv_phi {
+            limit_id = f.arg0[ci]
+            cont_pred = flip_icmp_pred(cont_pred)
+        } else {
+            continue
+        }
+        if (in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 && f.ops[limit_id.to_u64()] != Op.Const) || f.tys[limit_id.to_u64()] != iv_ty {
+            continue
+        }
+        if cont_pred != ICmpPred.Ne && cont_pred != ICmpPred.Ugt && cont_pred != ICmpPred.Sgt {
+            continue
+        }
+
+        // Find the single Store in the loop and validate exact address chain + zero stray instructions
+        let store_id: u32 = INVALID_ID
+        let store_cnt: u32 = 0
+        let scan_blks: Vec<u32> = [hdr]
+        if is_2blk {
+            scan_blks.push(body)
+        }
+        for bk in 0..scan_blks.len() {
+            let b_ref = f.blocks[scan_blks[bk].to_u64()]
+            let bs = b_ref.inst_start.to_u64()
+            let be = bs + b_ref.inst_len.to_u64()
+            for idx in bs..be {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                if f.ops[idx] == Op.Store {
+                    store_id = idx.to_u32()
+                    store_cnt += 1
+                }
+            }
+        }
+        if store_cnt != 1 || store_id == INVALID_ID {
+            continue
+        }
+        let stu = store_id.to_u64()
+        if (f.flags[stu] & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+            continue
+        }
+        let fill_byte = f.arg1[stu]
+        if in_loop[f.inst_block[fill_byte.to_u64()].to_u64()] != 0 && f.ops[fill_byte.to_u64()] != Op.Const && f.ops[fill_byte.to_u64()] != Op.FConst {
+            continue
+        }
+        let (rok, elem_sz, elem_sh, is_const_byte, const_byte_val) = opt_extract_repeat_byte(f, fill_byte)
+        if !rok {
+            continue
+        }
+
+        // Classify mode:
+        // - is_post == true: Store is in `hdr` (executes before exit check), indexes `iv_phi` (1-blk or 2-blk)
+        // - is_post == false: Store is in `body` (2-blk top-tested pre-decrement), indexes `iv_next`
+        let store_in_hdr = f.inst_block[stu] == hdr
+        let is_post = store_in_hdr
+        if !is_post && !is_2blk {
+            continue
+        }
+        let idx_src = if is_post { iv_phi } else { iv_next }
+        let chain_used: Vec<u32> = []
+        let (addr_ok, base_ptr, inv_idx, ext_kind) = opt_match_loop_addr_chain(
+            f, in_loop.view_of(), f.arg0[stu], idx_src, iv_ty, elem_sz, elem_sh, mut chain_used,
+        )
+        if !addr_ok {
+            continue
+        }
+
+        // Reject ANY stray instruction in `hdr` / `body` not in {iv_phi, iv_next, cond_id, store_id, chain_used, Const/FConst, terminators}
+        let body_ok = true
+        for bk in 0..scan_blks.len() {
+            let b_ref = f.blocks[scan_blks[bk].to_u64()]
+            let bs = b_ref.inst_start.to_u64()
+            let be = bs + b_ref.inst_len.to_u64()
+            for idx in bs..be {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let id32 = idx.to_u32()
+                let op = f.ops[idx]
+                if id32 == iv_phi || id32 == iv_next || id32 == cond_id || id32 == store_id || op_is_terminator(op) || op == Op.Const || op == Op.FConst
+                    || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume)
+                {
+                    continue
+                }
+                let in_chain = for ck in 0..chain_used.len() {
+                    if chain_used[ck] == id32 { break true }
+                } else {
+                    false
+                }
+                if !in_chain {
+                    body_ok = false
+                    break
+                }
+            }
+            if !body_ok { break }
+        }
+        if !body_ok {
+            continue
+        }
+
+        // I32 sign/zero extension monotonicity soundness
+        let is_signed = cont_pred == ICmpPred.Sgt
+        let init_is_const = f.ops[init_id.to_u64()] == Op.Const
+        let lim_is_const = f.ops[limit_id.to_u64()] == Op.Const
+        let init_c: u64 = if init_is_const { mask_val(f.consts[f.arg0[init_id.to_u64()].to_u64()], iv_ty) } else { 0 }
+        let lim_c: u64 = if lim_is_const { mask_val(f.consts[f.arg0[limit_id.to_u64()].to_u64()], iv_ty) } else { 0 }
+        if iv_ty == Ty.I32 {
+            if ext_kind == 1 && !is_signed {
+                if !(init_is_const && lim_is_const && init_c <= 0x7fff_ffff && lim_c <= 0x7fff_ffff) {
+                    continue
+                }
+            } else if ext_kind == 2 && is_signed {
+                if !(lim_is_const && sext_val(lim_c, Ty.I32) >= 0) {
+                    continue
+                }
+            }
+        }
+
+        // Only `iv_phi` may escape the loop
+        let exit_iv_used = false
+        let bad_escape = false
+        let uses_buf: Vec<u32> = []
+        for idx in 0..n {
+            if (f.flags[idx] & INST_DEAD) != 0 || in_loop[f.inst_block[idx].to_u64()] != 0 {
+                continue
+            }
+            uses_buf.clear()
+            opt_collect_inst_uses(f, idx, mut uses_buf)
+            for u in 0..uses_buf.len() {
+                let uid = uses_buf[u]
+                let uu = uid.to_u64()
+                if uu < n && in_loop[f.inst_block[uu].to_u64()] != 0 {
+                    if uid == iv_phi {
+                        exit_iv_used = true
+                    } else {
+                        bad_escape = true
+                        break
+                    }
+                }
+            }
+            if bad_escape { break }
+        }
+        if bad_escape {
+            continue
+        }
+
+        let blk_insts = extract_blk_insts(f)
+        let blk_keep = Vec.filled<u8>(nb, 0)
+        for rki in 0..cfg.rpo.len() {
+            blk_keep[cfg.rpo[rki].to_u64()] = 1
+        }
+        let val_fwd = Vec.filled<u32>(n + 32, INVALID_ID)
+        let out_map = Vec.filled<u32>(n + 32, INVALID_ID)
+
+        // Case A: Both `init` and `limit` are constants -> exact static trip count (NO loop, NO runtime branch!)
+        if init_is_const && lim_is_const {
+            let s_init = sext_val(init_c, iv_ty)
+            let s_lim = sext_val(lim_c, iv_ty)
+            let trip: u64 = 0
+            let final_iv: u64 = lim_c
+            if is_post {
+                let in_bounds = if is_signed { s_init >= s_lim } else { init_c >= lim_c }
+                if !in_bounds {
+                    continue
+                }
+                let diff = mask_val(wrap_sub_u64(init_c, lim_c), iv_ty)
+                if diff == ty_mask(iv_ty) {
+                    continue
+                }
+                trip = diff + 1
+            } else {
+                // Mode B-Pre: while (iv cont_pred limit) { iv -= 1; ptr[iv] = val; }
+                let enters = if is_signed {
+                    s_init > s_lim
+                } else if cont_pred == ICmpPred.Ne {
+                    if init_c < lim_c {
+                        continue
+                    }
+                    init_c != lim_c
+                } else {
+                    init_c > lim_c
+                }
+                if !enters {
+                    trip = 0
+                    final_iv = init_c
+                } else {
+                    trip = mask_val(wrap_sub_u64(init_c, lim_c), iv_ty)
+                    final_iv = lim_c
+                }
+            }
+            if elem_sz > 1 && trip > std.u64.MAX / elem_sz {
+                continue
+            }
+            let byte_count = trip * elem_sz
+            if f.cc_contract == CC_LEAF_NARROW && byte_count > 0 && (byte_count > CC_LEAF_INLINE_MEM_MAX_BYTES || !is_const_byte) {
+                continue
+            }
+
+            let ms_blk = blk_insts.len().to_u32()
+            let ms_list: Vec<u32> = []
+            if byte_count > 0 {
+                let raw_start_off: u64 = if iv_ty == Ty.I64 {
+                    lim_c
+                } else if ext_kind == 1 {
+                    sext_val(lim_c, Ty.I32).to_u64()
+                } else {
+                    lim_c
+                }
+                let start_c_id = if raw_start_off == 0 {
+                    INVALID_ID
+                } else {
+                    let sc = raw_emit(mut f, ms_blk, Op.Const, Ty.I64, func_add_const(mut f, raw_start_off), INVALID_ID, INVALID_ID)
+                    ms_list.push(sc)
+                    sc
+                }
+                let dst_p = opt_emit_idiom_ptr(mut f, ms_blk, base_ptr, inv_idx, start_c_id, raw_start_off == 0, elem_sz, elem_sh, mut ms_list)
+                let fv = if is_const_byte {
+                    let fc = raw_emit(mut f, ms_blk, Op.Const, Ty.I8, func_add_const(mut f, const_byte_val.to_u64()), INVALID_ID, INVALID_ID)
+                    ms_list.push(fc)
+                    fc
+                } else {
+                    fill_byte
+                }
+                let lc = raw_emit(mut f, ms_blk, Op.Const, Ty.I64, func_add_const(mut f, byte_count), INVALID_ID, INVALID_ID)
+                let vc = raw_emit(mut f, ms_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+                let ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(dst_p)
+                f.aux_pool.push(fv)
+                f.aux_pool.push(lc)
+                f.aux_pool.push(vc)
+                let ms = raw_emit(mut f, ms_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
+                ms_list.push(lc)
+                ms_list.push(vc)
+                ms_list.push(ms)
+            }
+            if exit_iv_used {
+                let fc = raw_emit(mut f, ms_blk, Op.Const, iv_ty, func_add_const(mut f, final_iv), INVALID_ID, INVALID_ID)
+                ms_list.push(fc)
+                out_map[iv_phi.to_u64()] = fc
+            }
+            let br_ex = raw_emit(mut f, ms_blk, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+            ms_list.push(br_ex)
+            blk_insts.push(ms_list)
+            blk_keep.push(1)
+
+            let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+            redirect_term_target(mut f, pre_term, hdr, ms_blk)
+            let ex_u = exit_blk.to_u64()
+            for j in 0..blk_insts[ex_u].len() {
+                let pid = blk_insts[ex_u][j].to_u64()
+                if f.ops[pid] != Op.Phi { break }
+                let np = f.arg0[pid].to_u64()
+                let eax = f.aux[pid].to_u64()
+                for k in 0..np {
+                    if f.aux_pool[eax + k * 2] == hdr {
+                        f.aux_pool[eax + k * 2] = ms_blk
+                    }
+                }
+            }
+            if exit_iv_used {
+                for idx in 0..n {
+                    if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                        opt_rewrite_inst_operands(mut f, idx, out_map)
+                    }
+                }
+            }
+            blk_keep[hdr.to_u64()] = 0
+            if is_2blk { blk_keep[body.to_u64()] = 0 }
+            for sk in 0..skipped_hdrs.len() {
+                let old_h = skipped_hdrs[sk].to_u64()
+                let new_h: u32 = 0
+                for bi in 0..old_h {
+                    if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                        new_h += 1
+                    }
+                }
+                skipped_hdrs[sk] = new_h
+            }
+            while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+            stats.insts_folded += 1
+            break true
+        }
+
+        // Case B: Dynamic `init` or `limit`
+        if f.cc_contract == CC_LEAF_NARROW {
+            continue
+        }
+
+        if is_post {
+            // Mode B-Post (bottom-tested, writes [limit .. init] inclusive; trip = (init - limit) + 1):
+            // Detect `init_id == Sub(orig_n, 1)` with `lim == 0 && !is_signed && iv_ty == Ty.I64`
+            // (exact shape of `std.fill_bytes_upto` & `brotli.append_zeroed`!).
+            let orig_n: u32 = INVALID_ID
+            let lim_is_zero = lim_is_const && lim_c == 0
+            if lim_is_zero && !is_signed && iv_ty == Ty.I64 {
+                let iu = init_id.to_u64()
+                if f.ops[iu] == Op.Sub && f.tys[iu] == Ty.I64 && (f.aux[iu] == INVALID_ID || f.aux[iu] == 0) {
+                    let s1 = f.arg1[iu].to_u64()
+                    let s0 = f.arg0[iu]
+                    if f.ops[s1] == Op.Const && f.consts[f.arg0[s1].to_u64()] == 1 && in_loop[f.inst_block[s0.to_u64()].to_u64()] == 0 {
+                        orig_n = s0
+                    }
+                }
+            }
+
+            let guard_blk = blk_insts.len().to_u32()
+            let ms_blk = guard_blk + 1
+            let exit_join = guard_blk + 2
+
+            let guard_list: Vec<u32> = []
+            let eff_lim: u32 = if lim_is_const && in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 {
+                let lc_g = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, lim_c), INVALID_ID, INVALID_ID)
+                guard_list.push(lc_g)
+                lc_g
+            } else {
+                limit_id
+            }
+
+            let g_cond: u32 = INVALID_ID
+            if orig_n != INVALID_ID && elem_sz == 1 {
+                let c0 = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+                let nz = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, orig_n, c0, icmp_pred_to_u32(ICmpPred.Ne))
+                guard_list.push(c0)
+                guard_list.push(nz)
+                g_cond = nz
+            } else {
+                let ord_ok: u32 = INVALID_ID
+                if !(lim_is_zero && !is_signed) {
+                    let opred = if is_signed { ICmpPred.Sge } else { ICmpPred.Uge }
+                    let oc = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(opred))
+                    guard_list.push(oc)
+                    ord_ok = oc
+                }
+                let max_diff: u64 = if iv_ty == Ty.I64 {
+                    (std.u64.MAX >> elem_sh.to_u64()) - 1
+                } else {
+                    0xffff_fffe
+                }
+                let w_diff: u32 = if lim_is_zero {
+                    init_id
+                } else {
+                    let sd = raw_emit(mut f, guard_blk, Op.Sub, iv_ty, init_id, eff_lim, 0)
+                    guard_list.push(sd)
+                    sd
+                }
+                let c_md = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, max_diff), INVALID_ID, INVALID_ID)
+                let ok_trip = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                guard_list.push(c_md)
+                guard_list.push(ok_trip)
+                if ord_ok != INVALID_ID {
+                    let both = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, ord_ok, ok_trip, 0)
+                    guard_list.push(both)
+                    g_cond = both
+                } else {
+                    g_cond = ok_trip
+                }
+            }
+            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cond, ms_blk, hdr)
+            guard_list.push(g_br)
+            blk_insts.push(guard_list)
+            blk_keep.push(1)
+
+            // Build `ms_blk`: start = eff_lim, trip = (init - eff_lim) + 1 (or orig_n)
+            let ms_list: Vec<u32> = []
+            let lim_i64: u32 = if lim_is_zero {
+                INVALID_ID
+            } else if iv_ty == Ty.I64 {
+                eff_lim
+            } else {
+                let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                let li64 = raw_emit(mut f, ms_blk, ext_op, Ty.I64, eff_lim, INVALID_ID, 32 | (64 << 8))
+                ms_list.push(li64)
+                li64
+            }
+            let dst_p = opt_emit_idiom_ptr(mut f, ms_blk, base_ptr, inv_idx, lim_i64, lim_is_zero, elem_sz, elem_sh, mut ms_list)
+            let elem_len: u32 = if orig_n != INVALID_ID {
+                orig_n
+            } else {
+                let init_i64: u32 = if iv_ty == Ty.I64 {
+                    init_id
+                } else {
+                    let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                    let ii64 = raw_emit(mut f, ms_blk, ext_op, Ty.I64, init_id, INVALID_ID, 32 | (64 << 8))
+                    ms_list.push(ii64)
+                    ii64
+                }
+                let diff_len: u32 = if lim_is_zero {
+                    init_i64
+                } else {
+                    let dl = raw_emit(mut f, ms_blk, Op.Sub, Ty.I64, init_i64, lim_i64, 0)
+                    ms_list.push(dl)
+                    dl
+                }
+                let c1_64 = raw_emit(mut f, ms_blk, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+                let lp1 = raw_emit(mut f, ms_blk, Op.Add, Ty.I64, diff_len, c1_64, 0)
+                ms_list.push(c1_64)
+                ms_list.push(lp1)
+                lp1
+            }
+            let byte_len: u32 = if elem_sh == 0 {
+                elem_len
+            } else {
+                let csh = raw_emit(mut f, ms_blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+                let blen = raw_emit(mut f, ms_blk, Op.Shl, Ty.I64, elem_len, csh, 0)
+                ms_list.push(csh)
+                ms_list.push(blen)
+                blen
+            }
+            let fv = if is_const_byte {
+                let fc = raw_emit(mut f, ms_blk, Op.Const, Ty.I8, func_add_const(mut f, const_byte_val.to_u64()), INVALID_ID, INVALID_ID)
+                ms_list.push(fc)
+                fc
+            } else {
+                fill_byte
+            }
+            let vc = raw_emit(mut f, ms_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+            ms_list.push(vc)
+            let ax = f.aux_pool.len().to_u32()
+            f.aux_pool.push(dst_p)
+            f.aux_pool.push(fv)
+            f.aux_pool.push(byte_len)
+            f.aux_pool.push(vc)
+            let ms = raw_emit(mut f, ms_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
+            ms_list.push(ms)
+            let ms_br = raw_emit(mut f, ms_blk, Op.Br, Ty.Void, exit_join, INVALID_ID, INVALID_ID)
+            ms_list.push(ms_br)
+            blk_insts.push(ms_list)
+            blk_keep.push(1)
+
+            let ej_list: Vec<u32> = []
+            if exit_iv_used {
+                let ej_ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(ms_blk)
+                f.aux_pool.push(eff_lim)
+                f.aux_pool.push(hdr)
+                f.aux_pool.push(iv_phi)
+                let iv_merged = raw_emit(mut f, exit_join, Op.Phi, iv_ty, 2, INVALID_ID, ej_ax)
+                ej_list.push(iv_merged)
+                out_map[iv_phi.to_u64()] = iv_merged
+            }
+            let ej_br = raw_emit(mut f, exit_join, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+            ej_list.push(ej_br)
+            blk_insts.push(ej_list)
+            blk_keep.push(1)
+
+            let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+            redirect_term_target(mut f, pre_term, hdr, guard_blk)
+            for k in 0..2 {
+                if f.aux_pool[pax + k * 2] == pre {
+                    f.aux_pool[pax + k * 2] = guard_blk
+                }
+            }
+            redirect_term_target(mut f, hterm, exit_blk, exit_join)
+            let ex_u = exit_blk.to_u64()
+            for j in 0..blk_insts[ex_u].len() {
+                let pid = blk_insts[ex_u][j].to_u64()
+                if f.ops[pid] != Op.Phi { break }
+                let np = f.arg0[pid].to_u64()
+                let eax = f.aux[pid].to_u64()
+                for k in 0..np {
+                    if f.aux_pool[eax + k * 2] == hdr {
+                        f.aux_pool[eax + k * 2] = exit_join
+                    }
+                }
+            }
+            if exit_iv_used {
+                for idx in 0..n {
+                    if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                        opt_rewrite_inst_operands(mut f, idx, out_map)
+                    }
+                }
+            }
+            skipped_hdrs.push(hdr)
+            for sk in 0..skipped_hdrs.len() {
+                let old_h = skipped_hdrs[sk].to_u64()
+                let new_h: u32 = 0
+                for bi in 0..old_h {
+                    if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                        new_h += 1
+                    }
+                }
+                skipped_hdrs[sk] = new_h
+            }
+            while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+            stats.insts_folded += 1
+            break true
+        } else {
+            // Mode B-Pre (2-block top-tested pre-decrement: while (iv cont_pred limit) { iv -= 1; ptr[iv] = val; })
+            let lim_is_zero = lim_is_const && lim_c == 0
+            let need_ord_guard = cont_pred == ICmpPred.Ne && !lim_is_zero
+            let need_ovf_guard = elem_sz > 1 && iv_ty == Ty.I64
+            let need_fallback = need_ord_guard || need_ovf_guard
+
+            let guard_blk = blk_insts.len().to_u32()
+            let wrap_blk: u32 = if need_fallback { guard_blk + 1 } else { INVALID_ID }
+            let ms_blk: u32 = if need_fallback { guard_blk + 2 } else { guard_blk + 1 }
+            let exit_join: u32 = ms_blk + 1
+
+            let guard_list: Vec<u32> = []
+            let eff_lim: u32 = if lim_is_const && in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 {
+                let lc_g = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, lim_c), INVALID_ID, INVALID_ID)
+                guard_list.push(lc_g)
+                lc_g
+            } else {
+                limit_id
+            }
+            let g_cmp = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(cont_pred))
+            let g_true_tgt = if need_fallback { wrap_blk } else { ms_blk }
+            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cmp, g_true_tgt, exit_join)
+            guard_list.push(g_cmp)
+            guard_list.push(g_br)
+            blk_insts.push(guard_list)
+            blk_keep.push(1)
+
+            if need_fallback {
+                let wrap_list: Vec<u32> = []
+                let w_cond: u32 = INVALID_ID
+                if need_ord_guard {
+                    let ord = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(ICmpPred.Ugt))
+                    wrap_list.push(ord)
+                    w_cond = ord
+                }
+                if need_ovf_guard {
+                    let max_trip = std.u64.MAX >> elem_sh.to_u64()
+                    let w_diff = raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, init_id, eff_lim, 0)
+                    let c_md = raw_emit(mut f, wrap_blk, Op.Const, Ty.I64, func_add_const(mut f, max_trip), INVALID_ID, INVALID_ID)
+                    let ok_trip = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                    wrap_list.push(w_diff)
+                    wrap_list.push(c_md)
+                    wrap_list.push(ok_trip)
+                    if w_cond != INVALID_ID {
+                        let both = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, w_cond, ok_trip, 0)
+                        wrap_list.push(both)
+                        w_cond = both
+                    } else {
+                        w_cond = ok_trip
+                    }
+                }
+                let w_br = raw_emit(mut f, wrap_blk, Op.CondBr, Ty.Void, w_cond, ms_blk, hdr)
+                wrap_list.push(w_br)
+                blk_insts.push(wrap_list)
+                blk_keep.push(1)
+            }
+
+            let ms_list: Vec<u32> = []
+            let lim_i64: u32 = if lim_is_zero {
+                INVALID_ID
+            } else if iv_ty == Ty.I64 {
+                eff_lim
+            } else {
+                let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                let li64 = raw_emit(mut f, ms_blk, ext_op, Ty.I64, eff_lim, INVALID_ID, 32 | (64 << 8))
+                ms_list.push(li64)
+                li64
+            }
+            let init_i64: u32 = if iv_ty == Ty.I64 {
+                init_id
+            } else {
+                let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                let ii64 = raw_emit(mut f, ms_blk, ext_op, Ty.I64, init_id, INVALID_ID, 32 | (64 << 8))
+                ms_list.push(ii64)
+                ii64
+            }
+            let dst_p = opt_emit_idiom_ptr(mut f, ms_blk, base_ptr, inv_idx, lim_i64, lim_is_zero, elem_sz, elem_sh, mut ms_list)
+            let elem_len: u32 = if lim_is_zero {
+                init_i64
+            } else {
+                let dl = raw_emit(mut f, ms_blk, Op.Sub, Ty.I64, init_i64, lim_i64, 0)
+                ms_list.push(dl)
+                dl
+            }
+            let byte_len: u32 = if elem_sh == 0 {
+                elem_len
+            } else {
+                let csh = raw_emit(mut f, ms_blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+                let blen = raw_emit(mut f, ms_blk, Op.Shl, Ty.I64, elem_len, csh, 0)
+                ms_list.push(csh)
+                ms_list.push(blen)
+                blen
+            }
+            let fv = if is_const_byte {
+                let fc = raw_emit(mut f, ms_blk, Op.Const, Ty.I8, func_add_const(mut f, const_byte_val.to_u64()), INVALID_ID, INVALID_ID)
+                ms_list.push(fc)
+                fc
+            } else {
+                fill_byte
+            }
+            let vc = raw_emit(mut f, ms_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+            ms_list.push(vc)
+            let ax = f.aux_pool.len().to_u32()
+            f.aux_pool.push(dst_p)
+            f.aux_pool.push(fv)
+            f.aux_pool.push(byte_len)
+            f.aux_pool.push(vc)
+            let ms = raw_emit(mut f, ms_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memset), 4, ax)
+            ms_list.push(ms)
+            let ms_br = raw_emit(mut f, ms_blk, Op.Br, Ty.Void, exit_join, INVALID_ID, INVALID_ID)
+            ms_list.push(ms_br)
+            blk_insts.push(ms_list)
+            blk_keep.push(1)
+
+            let ej_list: Vec<u32> = []
+            if exit_iv_used {
+                let ej_ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(guard_blk)
+                f.aux_pool.push(init_id)
+                f.aux_pool.push(ms_blk)
+                f.aux_pool.push(eff_lim)
+                let np_ej: u32 = 2
+                if need_fallback {
+                    f.aux_pool.push(hdr)
+                    f.aux_pool.push(iv_phi)
+                    np_ej = 3
+                }
+                let iv_merged = raw_emit(mut f, exit_join, Op.Phi, iv_ty, np_ej, INVALID_ID, ej_ax)
+                ej_list.push(iv_merged)
+                out_map[iv_phi.to_u64()] = iv_merged
+            }
+            let ej_br = raw_emit(mut f, exit_join, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+            ej_list.push(ej_br)
+            blk_insts.push(ej_list)
+            blk_keep.push(1)
+
+            let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+            redirect_term_target(mut f, pre_term, hdr, guard_blk)
+            if need_fallback {
+                for k in 0..2 {
+                    if f.aux_pool[pax + k * 2] == pre {
+                        f.aux_pool[pax + k * 2] = wrap_blk
+                    }
+                }
+                redirect_term_target(mut f, hterm, exit_blk, exit_join)
+            } else {
+                blk_keep[hdr.to_u64()] = 0
+                blk_keep[body.to_u64()] = 0
+            }
+            let ex_u = exit_blk.to_u64()
+            for j in 0..blk_insts[ex_u].len() {
+                let pid = blk_insts[ex_u][j].to_u64()
+                if f.ops[pid] != Op.Phi { break }
+                let np = f.arg0[pid].to_u64()
+                let eax = f.aux[pid].to_u64()
+                for k in 0..np {
+                    if f.aux_pool[eax + k * 2] == hdr {
+                        f.aux_pool[eax + k * 2] = exit_join
+                    }
+                }
+            }
+            if exit_iv_used {
+                for idx in 0..n {
+                    if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                        opt_rewrite_inst_operands(mut f, idx, out_map)
+                    }
+                }
+            }
+            if need_fallback {
+                skipped_hdrs.push(hdr)
+            }
+            for sk in 0..skipped_hdrs.len() {
+                let old_h = skipped_hdrs[sk].to_u64()
+                let new_h: u32 = 0
+                for bi in 0..old_h {
+                    if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                        new_h += 1
+                    }
+                }
+                skipped_hdrs[sk] = new_h
+            }
+            while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+            stats.insts_folded += 1
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+priv fn func_name_is_memcpy_like(name: str) -> bool {
+    name.contains("memcpy") || name.contains("memmove") || name.contains("MEMCPY") || name.contains("MEMMOVE") || name.contains("Memcpy") || name.contains("Memmove")
+}
+
+priv fn opt_bases_statically_disjoint(m: Module, f: Func, dst_base: u32, src_base: u32) -> bool {
+    let du = ptr_underlying_obj(f, dst_base)
+    let su = ptr_underlying_obj(f, src_base)
+    if du == INVALID_ID || su == INVALID_ID || du == su {
+        return false
+    }
+    let d_u = du.to_u64()
+    let s_u = su.to_u64()
+    if d_u >= f.ops.len() || s_u >= f.ops.len() {
+        return false
+    }
+    let dop = f.ops[d_u]
+    let sop = f.ops[s_u]
+    if dop == Op.SlotAddr && sop == Op.SlotAddr {
+        return f.arg0[d_u] != f.arg0[s_u]
+    }
+    if dop == Op.SlotAddr && sop == Op.Param {
+        let sid = f.arg0[d_u].to_u64()
+        if sid < f.slots.len() && !f.slots[sid].escaped {
+            return true
+        }
+    }
+    if sop == Op.SlotAddr && dop == Op.Param {
+        let sid = f.arg0[s_u].to_u64()
+        if sid < f.slots.len() && !f.slots[sid].escaped {
+            return true
+        }
+    }
+    if dop == Op.Param && sop == Op.Param && f.arg0[d_u] != f.arg0[s_u] {
+        let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+            m.sigs[f.sig_id.to_u64()].arg_noalias_mask
+        } else {
+            0
+        }
+        let d_ord = f.arg0[d_u].to_u64()
+        let s_ord = f.arg0[s_u].to_u64()
+        if (d_ord < 64 && (noalias_mask & (1u64 << d_ord)) != 0)
+            || (s_ord < 64 && (noalias_mask & (1u64 << s_ord)) != 0)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Phase 4B2: Forward & Backward Counted `memcpy` Loop-Idiom Recognition.
+/// Recognizes `dst[i] = src[i]` counted loops (`I8/I16/I32/I64/Ptr/F32/F64/V128`), proving
+/// disjointness statically (`SlotAddr`/`noalias`) or emitting an exact runtime non-overlap
+/// guard `(dst - src >=u byte_len) & (src - dst >=u byte_len)` with scalar-loop fallback.
+priv fn run_memcpy_idiom_snap(
+    m: Module,
+    mut f: Func,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    if func_name_is_memcpy_like(f.name) {
+        return .Ok(false)
+    }
+    let any_changed = false
+    let skipped_hdrs: Vec<u32> = []
+    for _round in 0..8 {
+        opt_cache_ensure_loops(f, mut cache, verify_each, "memcpy_idiom")?
+        if cache.loops.is_empty() {
+            break
+        }
+        if !run_memcpy_idiom_step(m, mut f, cache.cfg, cache.loops, mut skipped_hdrs, mut stats) {
+            break
+        }
+        any_changed = true
+        opt_cache_invalidate(mut cache)
+    }
+    .Ok(any_changed)
+}
+
+priv fn run_memcpy_idiom_step(
+    m: Module,
+    mut f: Func,
+    cfg: CfgInfo,
+    loops: Vec<NaturalLoop>,
+    mut skipped_hdrs: Vec<u32>,
+    mut stats: OptStats,
+) -> bool {
+    let nb = f.blocks.len()
+    let n = f.ops.len()
+
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        let hdr = lp.header
+        if hdr == 0 || lp.tails.len() != 1 || lp.outside_preds.len() != 1 {
+            continue
+        }
+        let already_skipped = for sk in 0..skipped_hdrs.len() {
+            if skipped_hdrs[sk] == hdr {
+                break true
+            }
+        } else {
+            false
+        }
+        if already_skipped {
+            continue
+        }
+        if lp.blocks.len() != 1 && lp.blocks.len() != 2 {
+            continue
+        }
+        let pre = lp.outside_preds[0]
+        let tail = lp.tails[0]
+        let is_2blk = lp.blocks.len() == 2
+        let body: u32 = if is_2blk { tail } else { hdr }
+        if is_2blk && body == hdr {
+            continue
+        }
+        if is_2blk {
+            let pcnt_b = cfg.pred_off[body.to_u64() + 1] - cfg.pred_off[body.to_u64()]
+            if pcnt_b != 1 {
+                continue
+            }
+            let bb = f.blocks[body.to_u64()]
+            let bterm = (bb.inst_start + bb.inst_len - 1).to_u64()
+            if f.ops[bterm] != Op.Br || f.arg0[bterm] != hdr {
+                continue
+            }
+        }
+
+        let hb = f.blocks[hdr.to_u64()]
+        let hstart = hb.inst_start.to_u64()
+        let hend = hstart + hb.inst_len.to_u64()
+        let hterm = hend - 1
+        if f.ops[hterm] != Op.CondBr {
+            continue
+        }
+        let cond_id = f.arg0[hterm]
+        let t_blk = f.arg1[hterm]
+        let f_blk = f.aux[hterm]
+        let loop_on_true = false
+        let exit_blk: u32 = INVALID_ID
+        let loop_tgt = if is_2blk { body } else { hdr }
+        if t_blk == loop_tgt && f_blk != hdr && f_blk != body {
+            loop_on_true = true
+            exit_blk = f_blk
+        } else if f_blk == loop_tgt && t_blk != hdr && t_blk != body {
+            loop_on_true = false
+            exit_blk = t_blk
+        } else {
+            continue
+        }
+
+        let in_loop = Vec.filled<u8>(nb, 0)
+        for k in 0..lp.blocks.len() {
+            in_loop[lp.blocks[k].to_u64()] = 1
+        }
+
+        let iv_phi: u32 = INVALID_ID
+        let phi_cnt: u32 = 0
+        for idx in hstart..hend {
+            if f.ops[idx] == Op.Phi {
+                iv_phi = idx.to_u32()
+                phi_cnt += 1
+            }
+        }
+        if phi_cnt != 1 || iv_phi == INVALID_ID {
+            continue
+        }
+        if is_2blk && block_has_phi(f, body.to_u64()) {
+            continue
+        }
+        let iv_u = iv_phi.to_u64()
+        let iv_ty = f.tys[iv_u]
+        if iv_ty != Ty.I64 && iv_ty != Ty.I32 {
+            continue
+        }
+        if f.arg0[iv_u] != 2 {
+            continue
+        }
+        let pax = f.aux[iv_u].to_u64()
+        let init_id: u32 = INVALID_ID
+        let iv_next: u32 = INVALID_ID
+        for k in 0..2 {
+            let pb = f.aux_pool[pax + k * 2]
+            let pv = f.aux_pool[pax + k * 2 + 1]
+            if pb == pre { init_id = pv }
+            if pb == tail { iv_next = pv }
+        }
+        if init_id == INVALID_ID || iv_next == INVALID_ID {
+            continue
+        }
+        if in_loop[f.inst_block[init_id.to_u64()].to_u64()] != 0 {
+            continue
+        }
+
+        // Check step == +1 (forward) or -1 (backward)
+        let nx_u = iv_next.to_u64()
+        let is_fwd = false
+        if f.ops[nx_u] == Op.Add && f.tys[nx_u] == iv_ty && (f.aux[nx_u] == INVALID_ID || f.aux[nx_u] == 0) && in_loop[f.inst_block[nx_u].to_u64()] != 0 {
+            let nx_a0 = f.arg0[nx_u]
+            let nx_a1 = f.arg1[nx_u]
+            if (nx_a0 == iv_phi && f.ops[nx_a1.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[nx_a1.to_u64()].to_u64()], iv_ty) == 1)
+                || (nx_a1 == iv_phi && f.ops[nx_a0.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[nx_a0.to_u64()].to_u64()], iv_ty) == 1)
+            {
+                is_fwd = true
+            }
+        }
+        let is_bwd = if is_fwd { false } else { opt_is_step_minus_one(f, in_loop.view_of(), iv_phi, iv_ty, iv_next) }
+        if !is_fwd && !is_bwd {
+            continue
+        }
+
+        // Verify cond_id == ICmp(pred, cmp_var, limit_id)
+        let ci = cond_id.to_u64()
+        if f.ops[ci] != Op.ICmp || f.tys[ci] != Ty.Bool || ((f.aux[ci] >> 8) & 0xff) != 0 {
+            continue
+        }
+        if in_loop[f.inst_block[ci].to_u64()] == 0 {
+            continue
+        }
+        let pred = icmp_pred_from_u32(f.aux[ci] & 255)
+        if !loop_on_true {
+            pred = invert_icmp_pred(pred)
+        }
+        let expected_var = if is_fwd {
+            if is_2blk { iv_phi } else { iv_next }
+        } else {
+            iv_phi
+        }
+        let limit_id: u32 = INVALID_ID
+        if f.arg0[ci] == expected_var {
+            limit_id = f.arg1[ci]
+        } else if f.arg1[ci] == expected_var {
+            limit_id = f.arg0[ci]
+            pred = flip_icmp_pred(pred)
+        } else {
+            continue
+        }
+        if (in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 && f.ops[limit_id.to_u64()] != Op.Const) || f.tys[limit_id.to_u64()] != iv_ty {
+            continue
+        }
+
+        if is_fwd {
+            if pred == ICmpPred.Ne {
+                if !is_2blk {
+                    pred = ICmpPred.Ult
+                } else if f.ops[init_id.to_u64()] == Op.Const && mask_val(f.consts[f.arg0[init_id.to_u64()].to_u64()], iv_ty) == 0 {
+                    pred = ICmpPred.Ult
+                } else {
+                    continue
+                }
+            }
+            if pred != ICmpPred.Ult && pred != ICmpPred.Ule && pred != ICmpPred.Slt && pred != ICmpPred.Sle {
+                continue
+            }
+        } else {
+            if pred != ICmpPred.Ne && pred != ICmpPred.Ugt && pred != ICmpPred.Sgt {
+                continue
+            }
+        }
+
+        // Locate exactly 1 Load and 1 Store in the loop, where Store stores the Load's value
+        let load_id: u32 = INVALID_ID
+        let load_cnt: u32 = 0
+        let store_id: u32 = INVALID_ID
+        let store_cnt: u32 = 0
+        let scan_blks: Vec<u32> = [hdr]
+        if is_2blk {
+            scan_blks.push(body)
+        }
+        for bk in 0..scan_blks.len() {
+            let b_ref = f.blocks[scan_blks[bk].to_u64()]
+            let bs = b_ref.inst_start.to_u64()
+            let be = bs + b_ref.inst_len.to_u64()
+            for idx in bs..be {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                if op == Op.Load {
+                    load_id = idx.to_u32()
+                    load_cnt += 1
+                } else if op == Op.Store {
+                    store_id = idx.to_u32()
+                    store_cnt += 1
+                }
+            }
+        }
+        if load_cnt != 1 || store_cnt != 1 || load_id == INVALID_ID || store_id == INVALID_ID {
+            continue
+        }
+        let ldu = load_id.to_u64()
+        let stu = store_id.to_u64()
+        if (f.flags[ldu] & (INST_VOLATILE | INST_ATOMIC)) != 0 || (f.flags[stu] & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+            continue
+        }
+        if f.arg1[stu] != load_id {
+            continue
+        }
+        let elem_ty = f.tys[ldu]
+        if !ty_is_promotable_mem(elem_ty) || elem_ty == Ty.Bool {
+            continue
+        }
+        let elem_sz = ty_size(elem_ty).to_u64()
+        let elem_sh: u8 = if elem_sz == 1 {
+            0
+        } else if elem_sz == 2 {
+            1
+        } else if elem_sz == 4 {
+            2
+        } else if elem_sz == 8 {
+            3
+        } else if elem_sz == 16 {
+            4
+        } else {
+            continue
+        }
+
+        // Load and Store must be in the same block, with Load strictly before Store
+        if f.inst_block[ldu] != f.inst_block[stu] || ldu >= stu {
+            continue
+        }
+        let mem_in_hdr = f.inst_block[stu] == hdr
+        if is_fwd && is_2blk && mem_in_hdr {
+            continue
+        }
+        let bwd_is_post = is_bwd && mem_in_hdr
+        if is_bwd && !bwd_is_post && !is_2blk {
+            continue
+        }
+        let idx_src = if is_fwd || bwd_is_post { iv_phi } else { iv_next }
+
+        let chain_used: Vec<u32> = []
+        let (src_ok, src_base, src_inv, src_ext) = opt_match_loop_addr_chain(
+            f, in_loop.view_of(), f.arg0[ldu], idx_src, iv_ty, elem_sz, elem_sh, mut chain_used,
+        )
+        let (dst_ok, dst_base, dst_inv, dst_ext) = opt_match_loop_addr_chain(
+            f, in_loop.view_of(), f.arg0[stu], idx_src, iv_ty, elem_sz, elem_sh, mut chain_used,
+        )
+        if !src_ok || !dst_ok || src_ext != dst_ext {
+            continue
+        }
+        let ext_kind = src_ext
+
+        // Reject ANY stray instruction in loop
+        let body_ok = true
+        for bk in 0..scan_blks.len() {
+            let b_ref = f.blocks[scan_blks[bk].to_u64()]
+            let bs = b_ref.inst_start.to_u64()
+            let be = bs + b_ref.inst_len.to_u64()
+            for idx in bs..be {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let id32 = idx.to_u32()
+                let op = f.ops[idx]
+                if id32 == iv_phi || id32 == iv_next || id32 == cond_id || id32 == load_id || id32 == store_id || op_is_terminator(op) || op == Op.Const || op == Op.FConst
+                    || (op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume)
+                {
+                    continue
+                }
+                let in_chain = for ck in 0..chain_used.len() {
+                    if chain_used[ck] == id32 { break true }
+                } else {
+                    false
+                }
+                if !in_chain {
+                    body_ok = false
+                    break
+                }
+            }
+            if !body_ok { break }
+        }
+        if !body_ok {
+            continue
+        }
+
+        // Check I32 extension soundness
+        let is_signed = pred == ICmpPred.Slt || pred == ICmpPred.Sle || pred == ICmpPred.Sgt
+        let is_inclusive = pred == ICmpPred.Sle || pred == ICmpPred.Ule
+        let init_is_const = f.ops[init_id.to_u64()] == Op.Const
+        let lim_is_const = f.ops[limit_id.to_u64()] == Op.Const
+        let init_c: u64 = if init_is_const { mask_val(f.consts[f.arg0[init_id.to_u64()].to_u64()], iv_ty) } else { 0 }
+        let lim_c: u64 = if lim_is_const { mask_val(f.consts[f.arg0[limit_id.to_u64()].to_u64()], iv_ty) } else { 0 }
+        if iv_ty == Ty.I32 {
+            if ext_kind == 1 && !is_signed {
+                if !(init_is_const && lim_is_const && init_c <= 0x7fff_ffff && lim_c <= 0x7fff_ffff) {
+                    continue
+                }
+            } else if ext_kind == 2 && is_signed {
+                if is_fwd {
+                    if !(init_is_const && sext_val(init_c, Ty.I32) >= 0) { continue }
+                } else {
+                    if !(lim_is_const && sext_val(lim_c, Ty.I32) >= 0) { continue }
+                }
+            }
+        }
+
+        // Only `expected_var` may escape the loop
+        let exit_iv_used = false
+        let bad_escape = false
+        let uses_buf: Vec<u32> = []
+        for idx in 0..n {
+            if (f.flags[idx] & INST_DEAD) != 0 || in_loop[f.inst_block[idx].to_u64()] != 0 {
+                continue
+            }
+            uses_buf.clear()
+            opt_collect_inst_uses(f, idx, mut uses_buf)
+            for u in 0..uses_buf.len() {
+                let uid = uses_buf[u]
+                let uu = uid.to_u64()
+                if uu < n && in_loop[f.inst_block[uu].to_u64()] != 0 {
+                    if uid == expected_var {
+                        exit_iv_used = true
+                    } else {
+                        bad_escape = true
+                        break
+                    }
+                }
+            }
+            if bad_escape { break }
+        }
+        if bad_escape {
+            continue
+        }
+
+        let static_disj = opt_bases_statically_disjoint(m, f, dst_base, src_base)
+        let blk_insts = extract_blk_insts(f)
+        let blk_keep = Vec.filled<u8>(nb, 0)
+        for rki in 0..cfg.rpo.len() {
+            blk_keep[cfg.rpo[rki].to_u64()] = 1
+        }
+        let val_fwd = Vec.filled<u32>(n + 32, INVALID_ID)
+        let out_map = Vec.filled<u32>(n + 32, INVALID_ID)
+
+        // Case A: Both `init` and `limit` are constants
+        if init_is_const && lim_is_const {
+            let s_init = sext_val(init_c, iv_ty)
+            let s_lim = sext_val(lim_c, iv_ty)
+            let trip: u64 = 0
+            let start_c: u64 = 0
+            let final_iv: u64 = 0
+            if is_fwd {
+                let in_bounds = if is_signed {
+                    if is_inclusive { s_init <= s_lim } else { s_init < s_lim }
+                } else {
+                    if is_inclusive { init_c <= lim_c } else { init_c < lim_c }
+                }
+                if !is_2blk && !in_bounds { continue }
+                if in_bounds && is_inclusive {
+                    let at_max = if is_signed { s_lim == ty_smax(iv_ty) } else { lim_c == ty_mask(iv_ty) }
+                    if at_max { continue }
+                }
+                trip = if !in_bounds {
+                    0
+                } else {
+                    let diff = mask_val(wrap_sub_u64(lim_c, init_c), iv_ty)
+                    if is_inclusive { diff + 1 } else { diff }
+                }
+                start_c = init_c
+                final_iv = mask_val(wrap_add_u64(init_c, trip), iv_ty)
+            } else if bwd_is_post {
+                let in_bounds = if is_signed { s_init >= s_lim } else { init_c >= lim_c }
+                if !in_bounds { continue }
+                let diff = mask_val(wrap_sub_u64(init_c, lim_c), iv_ty)
+                if diff == ty_mask(iv_ty) { continue }
+                trip = diff + 1
+                start_c = lim_c
+                final_iv = lim_c
+            } else {
+                let enters = if is_signed {
+                    s_init > s_lim
+                } else if pred == ICmpPred.Ne {
+                    if init_c < lim_c { continue }
+                    init_c != lim_c
+                } else {
+                    init_c > lim_c
+                }
+                if !enters {
+                    trip = 0
+                    start_c = lim_c
+                    final_iv = init_c
+                } else {
+                    trip = mask_val(wrap_sub_u64(init_c, lim_c), iv_ty)
+                    start_c = lim_c
+                    final_iv = lim_c
+                }
+            }
+            if elem_sz > 1 && trip > std.u64.MAX / elem_sz {
+                continue
+            }
+            let byte_count = trip * elem_sz
+            if byte_count > (1u64 << 62) {
+                continue
+            }
+            if f.cc_contract == CC_LEAF_NARROW && byte_count > CC_LEAF_INLINE_MEM_MAX_BYTES {
+                continue
+            }
+
+            let raw_start_off: u64 = if iv_ty == Ty.I64 {
+                start_c
+            } else if ext_kind == 1 {
+                sext_val(start_c, Ty.I32).to_u64()
+            } else {
+                start_c
+            }
+
+            if byte_count == 0 || static_disj {
+                let mc_blk = blk_insts.len().to_u32()
+                let mc_list: Vec<u32> = []
+                if byte_count > 0 {
+                    let sc_id = if raw_start_off == 0 {
+                        INVALID_ID
+                    } else {
+                        let sc = raw_emit(mut f, mc_blk, Op.Const, Ty.I64, func_add_const(mut f, raw_start_off), INVALID_ID, INVALID_ID)
+                        mc_list.push(sc)
+                        sc
+                    }
+                    let dst_p = opt_emit_idiom_ptr(mut f, mc_blk, dst_base, dst_inv, sc_id, raw_start_off == 0, elem_sz, elem_sh, mut mc_list)
+                    let src_p = opt_emit_idiom_ptr(mut f, mc_blk, src_base, src_inv, sc_id, raw_start_off == 0, elem_sz, elem_sh, mut mc_list)
+                    let lc = raw_emit(mut f, mc_blk, Op.Const, Ty.I64, func_add_const(mut f, byte_count), INVALID_ID, INVALID_ID)
+                    let vc = raw_emit(mut f, mc_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+                    let ax = f.aux_pool.len().to_u32()
+                    f.aux_pool.push(dst_p)
+                    f.aux_pool.push(src_p)
+                    f.aux_pool.push(lc)
+                    f.aux_pool.push(vc)
+                    let mc = raw_emit(mut f, mc_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+                    mc_list.push(lc)
+                    mc_list.push(vc)
+                    mc_list.push(mc)
+                }
+                if exit_iv_used {
+                    let fc = raw_emit(mut f, mc_blk, Op.Const, iv_ty, func_add_const(mut f, final_iv), INVALID_ID, INVALID_ID)
+                    mc_list.push(fc)
+                    out_map[expected_var.to_u64()] = fc
+                }
+                let br_ex = raw_emit(mut f, mc_blk, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+                mc_list.push(br_ex)
+                blk_insts.push(mc_list)
+                blk_keep.push(1)
+
+                let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+                redirect_term_target(mut f, pre_term, hdr, mc_blk)
+                let ex_u = exit_blk.to_u64()
+                for j in 0..blk_insts[ex_u].len() {
+                    let pid = blk_insts[ex_u][j].to_u64()
+                    if f.ops[pid] != Op.Phi { break }
+                    let np = f.arg0[pid].to_u64()
+                    let eax = f.aux[pid].to_u64()
+                    for k in 0..np {
+                        if f.aux_pool[eax + k * 2] == hdr {
+                            f.aux_pool[eax + k * 2] = mc_blk
+                        }
+                    }
+                }
+                if exit_iv_used {
+                    for idx in 0..n {
+                        if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                            opt_rewrite_inst_operands(mut f, idx, out_map)
+                        }
+                    }
+                }
+                blk_keep[hdr.to_u64()] = 0
+                if is_2blk { blk_keep[body.to_u64()] = 0 }
+                for sk in 0..skipped_hdrs.len() {
+                    let old_h = skipped_hdrs[sk].to_u64()
+                    let new_h: u32 = 0
+                    for bi in 0..old_h {
+                        if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                            new_h += 1
+                        }
+                    }
+                    skipped_hdrs[sk] = new_h
+                }
+                while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+                compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+                stats.insts_folded += 1
+                break true
+            }
+
+            // Static constant length, runtime overlap guard -> fallback to `hdr`
+            if byte_count < 16 {
+                continue
+            }
+            let guard_blk = blk_insts.len().to_u32()
+            let mc_blk = guard_blk + 1
+            let exit_join = guard_blk + 2
+            let guard_list: Vec<u32> = []
+            let sc_id = if raw_start_off == 0 {
+                INVALID_ID
+            } else {
+                let sc = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, raw_start_off), INVALID_ID, INVALID_ID)
+                guard_list.push(sc)
+                sc
+            }
+            let dst_p = opt_emit_idiom_ptr(mut f, guard_blk, dst_base, dst_inv, sc_id, raw_start_off == 0, elem_sz, elem_sh, mut guard_list)
+            let src_p = opt_emit_idiom_ptr(mut f, guard_blk, src_base, src_inv, sc_id, raw_start_off == 0, elem_sz, elem_sh, mut guard_list)
+            let di = raw_emit(mut f, guard_blk, Op.PtrToInt, Ty.I64, dst_p, INVALID_ID, INVALID_ID)
+            let si = raw_emit(mut f, guard_blk, Op.PtrToInt, Ty.I64, src_p, INVALID_ID, INVALID_ID)
+            let ds = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, di, si, 0)
+            let sd = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, si, di, 0)
+            let lc = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, byte_count), INVALID_ID, INVALID_ID)
+            let c1 = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, ds, lc, icmp_pred_to_u32(ICmpPred.Uge))
+            let c2 = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, sd, lc, icmp_pred_to_u32(ICmpPred.Uge))
+            let disj = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, c1, c2, 0)
+            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, disj, mc_blk, hdr)
+            guard_list.push(di)
+            guard_list.push(si)
+            guard_list.push(ds)
+            guard_list.push(sd)
+            guard_list.push(lc)
+            guard_list.push(c1)
+            guard_list.push(c2)
+            guard_list.push(disj)
+            guard_list.push(g_br)
+            blk_insts.push(guard_list)
+            blk_keep.push(1)
+
+            let mc_list: Vec<u32> = []
+            let vc = raw_emit(mut f, mc_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+            mc_list.push(vc)
+            let ax = f.aux_pool.len().to_u32()
+            f.aux_pool.push(dst_p)
+            f.aux_pool.push(src_p)
+            f.aux_pool.push(lc)
+            f.aux_pool.push(vc)
+            let mc = raw_emit(mut f, mc_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+            mc_list.push(mc)
+            let fc_exit: u32 = INVALID_ID
+            if exit_iv_used {
+                let fc = raw_emit(mut f, mc_blk, Op.Const, iv_ty, func_add_const(mut f, final_iv), INVALID_ID, INVALID_ID)
+                mc_list.push(fc)
+                fc_exit = fc
+            }
+            let mc_br = raw_emit(mut f, mc_blk, Op.Br, Ty.Void, exit_join, INVALID_ID, INVALID_ID)
+            mc_list.push(mc_br)
+            blk_insts.push(mc_list)
+            blk_keep.push(1)
+
+            let ej_list: Vec<u32> = []
+            if exit_iv_used {
+                let ej_ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(mc_blk)
+                f.aux_pool.push(fc_exit)
+                f.aux_pool.push(hdr)
+                f.aux_pool.push(expected_var)
+                let iv_merged = raw_emit(mut f, exit_join, Op.Phi, iv_ty, 2, INVALID_ID, ej_ax)
+                ej_list.push(iv_merged)
+                out_map[expected_var.to_u64()] = iv_merged
+            }
+            let ej_br = raw_emit(mut f, exit_join, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+            ej_list.push(ej_br)
+            blk_insts.push(ej_list)
+            blk_keep.push(1)
+
+            let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+            redirect_term_target(mut f, pre_term, hdr, guard_blk)
+            for k in 0..2 {
+                if f.aux_pool[pax + k * 2] == pre {
+                    f.aux_pool[pax + k * 2] = guard_blk
+                }
+            }
+            redirect_term_target(mut f, hterm, exit_blk, exit_join)
+            let ex_u = exit_blk.to_u64()
+            for j in 0..blk_insts[ex_u].len() {
+                let pid = blk_insts[ex_u][j].to_u64()
+                if f.ops[pid] != Op.Phi { break }
+                let np = f.arg0[pid].to_u64()
+                let eax = f.aux[pid].to_u64()
+                for k in 0..np {
+                    if f.aux_pool[eax + k * 2] == hdr {
+                        f.aux_pool[eax + k * 2] = exit_join
+                    }
+                }
+            }
+            if exit_iv_used {
+                for idx in 0..n {
+                    if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                        opt_rewrite_inst_operands(mut f, idx, out_map)
+                    }
+                }
+            }
+            skipped_hdrs.push(hdr)
+            for sk in 0..skipped_hdrs.len() {
+                let old_h = skipped_hdrs[sk].to_u64()
+                let new_h: u32 = 0
+                for bi in 0..old_h {
+                    if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                        new_h += 1
+                    }
+                }
+                skipped_hdrs[sk] = new_h
+            }
+            while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+            compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+            stats.insts_folded += 1
+            break true
+        }
+
+        // Case B: Dynamic `init` or `limit` -> never synthesize dynamic `_memcpy` libcall in `CC_LEAF_NARROW`!
+        if f.cc_contract == CC_LEAF_NARROW {
+            continue
+        }
+        let need_inc_guard = false
+        if is_fwd && is_inclusive {
+            if lim_is_const {
+                let at_max = if is_signed { sext_val(lim_c, iv_ty) == ty_smax(iv_ty) } else { lim_c == ty_mask(iv_ty) }
+                if at_max { continue }
+            } else {
+                need_inc_guard = true
+            }
+        }
+        let is_top_tested = is_2blk && !bwd_is_post
+        let lim_is_zero = lim_is_const && lim_c == 0
+        let init_is_zero = init_is_const && init_c == 0
+        let need_bwd_ord_guard = is_bwd && !bwd_is_post && pred == ICmpPred.Ne && !lim_is_zero
+        let need_ovf_guard = iv_ty == Ty.I64 && (elem_sz > 1 || !static_disj)
+        let need_wrap_blk = is_top_tested && (need_inc_guard || need_bwd_ord_guard || need_ovf_guard || !static_disj)
+        let need_fallback = !is_top_tested || need_wrap_blk
+
+        let guard_blk = blk_insts.len().to_u32()
+        let wrap_blk: u32 = if need_wrap_blk { guard_blk + 1 } else { INVALID_ID }
+        let mc_blk: u32 = if need_wrap_blk { guard_blk + 2 } else { guard_blk + 1 }
+        let exit_join: u32 = mc_blk + 1
+
+        // 1. Build `guard_blk` (and compute eff_lim)
+        let guard_list: Vec<u32> = []
+        let eff_lim: u32 = if lim_is_const && in_loop[f.inst_block[limit_id.to_u64()].to_u64()] != 0 {
+            let lc_g = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, lim_c), INVALID_ID, INVALID_ID)
+            guard_list.push(lc_g)
+            lc_g
+        } else {
+            limit_id
+        }
+
+        // Helper target block for computing dst_p/src_p/byte_len (in wrap_blk/guard_blk if runtime overlap check, else mc_blk)
+        let pre_dst_p: u32 = INVALID_ID
+        let pre_src_p: u32 = INVALID_ID
+        let pre_blen: u32 = INVALID_ID
+
+        if is_top_tested {
+            let g_cmp = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(pred))
+            let g_true = if need_wrap_blk { wrap_blk } else { mc_blk }
+            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cmp, g_true, exit_join)
+            guard_list.push(g_cmp)
+            guard_list.push(g_br)
+            blk_insts.push(guard_list)
+            blk_keep.push(1)
+
+            if need_wrap_blk {
+                let wrap_list: Vec<u32> = []
+                let w_cond: u32 = INVALID_ID
+                if need_inc_guard {
+                    let max_v: u64 = if is_signed { ty_smax(iv_ty).to_u64() } else { ty_mask(iv_ty) }
+                    let cmax = raw_emit(mut f, wrap_blk, Op.Const, iv_ty, func_add_const(mut f, max_v), INVALID_ID, INVALID_ID)
+                    let nm = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, eff_lim, cmax, icmp_pred_to_u32(ICmpPred.Ne))
+                    wrap_list.push(cmax)
+                    wrap_list.push(nm)
+                    w_cond = nm
+                }
+                if need_bwd_ord_guard {
+                    let ord = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(ICmpPred.Ugt))
+                    wrap_list.push(ord)
+                    if w_cond != INVALID_ID {
+                        let b = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, w_cond, ord, 0)
+                        wrap_list.push(b)
+                        w_cond = b
+                    } else {
+                        w_cond = ord
+                    }
+                }
+                if need_ovf_guard {
+                    let max_trip = if !static_disj { (1u64 << 62) >> elem_sh.to_u64() } else { std.u64.MAX >> elem_sh.to_u64() }
+                    let max_diff = if is_fwd && is_inclusive { max_trip - 1 } else { max_trip }
+                    let w_diff = if is_fwd {
+                        raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, eff_lim, init_id, 0)
+                    } else {
+                        raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, init_id, eff_lim, 0)
+                    }
+                    let c_md = raw_emit(mut f, wrap_blk, Op.Const, Ty.I64, func_add_const(mut f, max_diff), INVALID_ID, INVALID_ID)
+                    let ok_trip = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                    wrap_list.push(w_diff)
+                    wrap_list.push(c_md)
+                    wrap_list.push(ok_trip)
+                    if w_cond != INVALID_ID {
+                        let b = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, w_cond, ok_trip, 0)
+                        wrap_list.push(b)
+                        w_cond = b
+                    } else {
+                        w_cond = ok_trip
+                    }
+                }
+                if !static_disj {
+                    let start_id = if is_fwd { init_id } else { eff_lim }
+                    let start_z = if is_fwd { init_is_zero } else { lim_is_zero }
+                    let start_i64: u32 = if start_z {
+                        INVALID_ID
+                    } else if iv_ty == Ty.I64 {
+                        start_id
+                    } else {
+                        let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                        let si = raw_emit(mut f, wrap_blk, ext_op, Ty.I64, start_id, INVALID_ID, 32 | (64 << 8))
+                        wrap_list.push(si)
+                        si
+                    }
+                    let end_id = if is_fwd { eff_lim } else { init_id }
+                    let end_i64: u32 = if iv_ty == Ty.I64 {
+                        end_id
+                    } else {
+                        let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                        let ei = raw_emit(mut f, wrap_blk, ext_op, Ty.I64, end_id, INVALID_ID, 32 | (64 << 8))
+                        wrap_list.push(ei)
+                        ei
+                    }
+                    let diff_len: u32 = if start_z {
+                        end_i64
+                    } else {
+                        let dl = raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, end_i64, start_i64, 0)
+                        wrap_list.push(dl)
+                        dl
+                    }
+                    let elem_len: u32 = if is_fwd && is_inclusive {
+                        let c1 = raw_emit(mut f, wrap_blk, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+                        let lp1 = raw_emit(mut f, wrap_blk, Op.Add, Ty.I64, diff_len, c1, 0)
+                        wrap_list.push(c1)
+                        wrap_list.push(lp1)
+                        lp1
+                    } else {
+                        diff_len
+                    }
+                    let blen: u32 = if elem_sh == 0 {
+                        elem_len
+                    } else {
+                        let csh = raw_emit(mut f, wrap_blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+                        let bl = raw_emit(mut f, wrap_blk, Op.Shl, Ty.I64, elem_len, csh, 0)
+                        wrap_list.push(csh)
+                        wrap_list.push(bl)
+                        bl
+                    }
+                    let dp = opt_emit_idiom_ptr(mut f, wrap_blk, dst_base, dst_inv, start_i64, start_z, elem_sz, elem_sh, mut wrap_list)
+                    let sp = opt_emit_idiom_ptr(mut f, wrap_blk, src_base, src_inv, start_i64, start_z, elem_sz, elem_sh, mut wrap_list)
+                    pre_dst_p = dp
+                    pre_src_p = sp
+                    pre_blen = blen
+
+                    let c32 = raw_emit(mut f, wrap_blk, Op.Const, Ty.I64, func_add_const(mut f, 32), INVALID_ID, INVALID_ID)
+                    let big_ok = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, blen, c32, icmp_pred_to_u32(ICmpPred.Uge))
+                    let di = raw_emit(mut f, wrap_blk, Op.PtrToInt, Ty.I64, dp, INVALID_ID, INVALID_ID)
+                    let si_p = raw_emit(mut f, wrap_blk, Op.PtrToInt, Ty.I64, sp, INVALID_ID, INVALID_ID)
+                    let ds = raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, di, si_p, 0)
+                    let sd = raw_emit(mut f, wrap_blk, Op.Sub, Ty.I64, si_p, di, 0)
+                    let c1 = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, ds, blen, icmp_pred_to_u32(ICmpPred.Uge))
+                    let c2 = raw_emit(mut f, wrap_blk, Op.ICmp, Ty.Bool, sd, blen, icmp_pred_to_u32(ICmpPred.Uge))
+                    let d12 = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, c1, c2, 0)
+                    let d_all = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, big_ok, d12, 0)
+                    wrap_list.push(c32)
+                    wrap_list.push(big_ok)
+                    wrap_list.push(di)
+                    wrap_list.push(si_p)
+                    wrap_list.push(ds)
+                    wrap_list.push(sd)
+                    wrap_list.push(c1)
+                    wrap_list.push(c2)
+                    wrap_list.push(d12)
+                    wrap_list.push(d_all)
+                    if w_cond != INVALID_ID {
+                        let b = raw_emit(mut f, wrap_blk, Op.And, Ty.Bool, w_cond, d_all, 0)
+                        wrap_list.push(b)
+                        w_cond = b
+                    } else {
+                        w_cond = d_all
+                    }
+                }
+                let w_br = raw_emit(mut f, wrap_blk, Op.CondBr, Ty.Void, w_cond, mc_blk, hdr)
+                wrap_list.push(w_br)
+                blk_insts.push(wrap_list)
+                blk_keep.push(1)
+            }
+        } else {
+            // Bottom-tested 1-block forward OR backward post-decrement: combined check in `guard_blk` -> mc_blk else hdr
+            let g_cond: u32 = INVALID_ID
+            if is_fwd {
+                let g0 = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(pred))
+                guard_list.push(g0)
+                g_cond = g0
+                if need_inc_guard {
+                    let max_v: u64 = if is_signed { ty_smax(iv_ty).to_u64() } else { ty_mask(iv_ty) }
+                    let cmax = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, max_v), INVALID_ID, INVALID_ID)
+                    let nm = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, eff_lim, cmax, icmp_pred_to_u32(ICmpPred.Ne))
+                    let b = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, nm, 0)
+                    guard_list.push(cmax)
+                    guard_list.push(nm)
+                    guard_list.push(b)
+                    g_cond = b
+                }
+                if need_ovf_guard {
+                    let max_trip = if !static_disj { (1u64 << 62) >> elem_sh.to_u64() } else { std.u64.MAX >> elem_sh.to_u64() }
+                    let max_diff = if is_inclusive { max_trip - 1 } else { max_trip }
+                    let w_diff = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, eff_lim, init_id, 0)
+                    let c_md = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, max_diff), INVALID_ID, INVALID_ID)
+                    let ok_t = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                    let b = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, ok_t, 0)
+                    guard_list.push(w_diff)
+                    guard_list.push(c_md)
+                    guard_list.push(ok_t)
+                    guard_list.push(b)
+                    g_cond = b
+                }
+            } else {
+                // Backward post-decrement: init >= limit AND (init - limit) <= max_diff
+                if !(lim_is_zero && !is_signed) {
+                    let opred = if is_signed { ICmpPred.Sge } else { ICmpPred.Uge }
+                    let oc = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, init_id, eff_lim, icmp_pred_to_u32(opred))
+                    guard_list.push(oc)
+                    g_cond = oc
+                }
+                let max_diff: u64 = if iv_ty == Ty.I64 {
+                    (if !static_disj { (1u64 << 62) >> elem_sh.to_u64() } else { std.u64.MAX >> elem_sh.to_u64() }) - 1
+                } else {
+                    0xffff_fffe
+                }
+                let w_diff = if lim_is_zero {
+                    init_id
+                } else {
+                    let sd = raw_emit(mut f, guard_blk, Op.Sub, iv_ty, init_id, eff_lim, 0)
+                    guard_list.push(sd)
+                    sd
+                }
+                let c_md = raw_emit(mut f, guard_blk, Op.Const, iv_ty, func_add_const(mut f, max_diff), INVALID_ID, INVALID_ID)
+                let ok_t = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, w_diff, c_md, icmp_pred_to_u32(ICmpPred.Ule))
+                guard_list.push(c_md)
+                guard_list.push(ok_t)
+                if g_cond != INVALID_ID {
+                    let b = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, ok_t, 0)
+                    guard_list.push(b)
+                    g_cond = b
+                } else {
+                    g_cond = ok_t
+                }
+            }
+            if !static_disj {
+                let start_id = if is_fwd { init_id } else { eff_lim }
+                let start_z = if is_fwd { init_is_zero } else { lim_is_zero }
+                let start_i64: u32 = if start_z {
+                    INVALID_ID
+                } else if iv_ty == Ty.I64 {
+                    start_id
+                } else {
+                    let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                    let si = raw_emit(mut f, guard_blk, ext_op, Ty.I64, start_id, INVALID_ID, 32 | (64 << 8))
+                    guard_list.push(si)
+                    si
+                }
+                let end_id = if is_fwd { eff_lim } else { init_id }
+                let end_i64: u32 = if iv_ty == Ty.I64 {
+                    end_id
+                } else {
+                    let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                    let ei = raw_emit(mut f, guard_blk, ext_op, Ty.I64, end_id, INVALID_ID, 32 | (64 << 8))
+                    guard_list.push(ei)
+                    ei
+                }
+                let diff_len: u32 = if start_z {
+                    end_i64
+                } else {
+                    let dl = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, end_i64, start_i64, 0)
+                    guard_list.push(dl)
+                    dl
+                }
+                let elem_len: u32 = if !is_fwd || is_inclusive {
+                    let c1 = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+                    let lp1 = raw_emit(mut f, guard_blk, Op.Add, Ty.I64, diff_len, c1, 0)
+                    guard_list.push(c1)
+                    guard_list.push(lp1)
+                    lp1
+                } else {
+                    diff_len
+                }
+                let blen: u32 = if elem_sh == 0 {
+                    elem_len
+                } else {
+                    let csh = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+                    let bl = raw_emit(mut f, guard_blk, Op.Shl, Ty.I64, elem_len, csh, 0)
+                    guard_list.push(csh)
+                    guard_list.push(bl)
+                    bl
+                }
+                let dp = opt_emit_idiom_ptr(mut f, guard_blk, dst_base, dst_inv, start_i64, start_z, elem_sz, elem_sh, mut guard_list)
+                let sp = opt_emit_idiom_ptr(mut f, guard_blk, src_base, src_inv, start_i64, start_z, elem_sz, elem_sh, mut guard_list)
+                pre_dst_p = dp
+                pre_src_p = sp
+                pre_blen = blen
+
+                let c32 = raw_emit(mut f, guard_blk, Op.Const, Ty.I64, func_add_const(mut f, 32), INVALID_ID, INVALID_ID)
+                let big_ok = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, blen, c32, icmp_pred_to_u32(ICmpPred.Uge))
+                let di = raw_emit(mut f, guard_blk, Op.PtrToInt, Ty.I64, dp, INVALID_ID, INVALID_ID)
+                let si_p = raw_emit(mut f, guard_blk, Op.PtrToInt, Ty.I64, sp, INVALID_ID, INVALID_ID)
+                let ds = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, di, si_p, 0)
+                let sd = raw_emit(mut f, guard_blk, Op.Sub, Ty.I64, si_p, di, 0)
+                let c1 = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, ds, blen, icmp_pred_to_u32(ICmpPred.Uge))
+                let c2 = raw_emit(mut f, guard_blk, Op.ICmp, Ty.Bool, sd, blen, icmp_pred_to_u32(ICmpPred.Uge))
+                let d12 = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, c1, c2, 0)
+                let d_all = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, big_ok, d12, 0)
+                let both = raw_emit(mut f, guard_blk, Op.And, Ty.Bool, g_cond, d_all, 0)
+                guard_list.push(c32)
+                guard_list.push(big_ok)
+                guard_list.push(di)
+                guard_list.push(si_p)
+                guard_list.push(ds)
+                guard_list.push(sd)
+                guard_list.push(c1)
+                guard_list.push(c2)
+                guard_list.push(d12)
+                guard_list.push(d_all)
+                guard_list.push(both)
+                g_cond = both
+            }
+            let g_br = raw_emit(mut f, guard_blk, Op.CondBr, Ty.Void, g_cond, mc_blk, hdr)
+            guard_list.push(g_br)
+            blk_insts.push(guard_list)
+            blk_keep.push(1)
+        }
+
+        // 2. Build `mc_blk`: invoke ArchIntr.Memcpy, compute iv_after_mc, jump to exit_join
+        let mc_list: Vec<u32> = []
+        let dst_p: u32 = pre_dst_p
+        let src_p: u32 = pre_src_p
+        let byte_len: u32 = pre_blen
+        if dst_p == INVALID_ID {
+            let start_id = if is_fwd { init_id } else { eff_lim }
+            let start_z = if is_fwd { init_is_zero } else { lim_is_zero }
+            let start_i64: u32 = if start_z {
+                INVALID_ID
+            } else if iv_ty == Ty.I64 {
+                start_id
+            } else {
+                let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                let si = raw_emit(mut f, mc_blk, ext_op, Ty.I64, start_id, INVALID_ID, 32 | (64 << 8))
+                mc_list.push(si)
+                si
+            }
+            let end_id = if is_fwd { eff_lim } else { init_id }
+            let end_i64: u32 = if iv_ty == Ty.I64 {
+                end_id
+            } else {
+                let ext_op = if is_signed { Op.SExt } else { Op.ZExt }
+                let ei = raw_emit(mut f, mc_blk, ext_op, Ty.I64, end_id, INVALID_ID, 32 | (64 << 8))
+                mc_list.push(ei)
+                ei
+            }
+            dst_p = opt_emit_idiom_ptr(mut f, mc_blk, dst_base, dst_inv, start_i64, start_z, elem_sz, elem_sh, mut mc_list)
+            src_p = opt_emit_idiom_ptr(mut f, mc_blk, src_base, src_inv, start_i64, start_z, elem_sz, elem_sh, mut mc_list)
+            let diff_len: u32 = if start_z {
+                end_i64
+            } else {
+                let dl = raw_emit(mut f, mc_blk, Op.Sub, Ty.I64, end_i64, start_i64, 0)
+                mc_list.push(dl)
+                dl
+            }
+            let elem_len: u32 = if (is_fwd && is_inclusive) || bwd_is_post {
+                let c1 = raw_emit(mut f, mc_blk, Op.Const, Ty.I64, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+                let lp1 = raw_emit(mut f, mc_blk, Op.Add, Ty.I64, diff_len, c1, 0)
+                mc_list.push(c1)
+                mc_list.push(lp1)
+                lp1
+            } else {
+                diff_len
+            }
+            byte_len = if elem_sh == 0 {
+                elem_len
+            } else {
+                let csh = raw_emit(mut f, mc_blk, Op.Const, Ty.I64, func_add_const(mut f, elem_sh.to_u64()), INVALID_ID, INVALID_ID)
+                let bl = raw_emit(mut f, mc_blk, Op.Shl, Ty.I64, elem_len, csh, 0)
+                mc_list.push(csh)
+                mc_list.push(bl)
+                bl
+            }
+        }
+        let vc = raw_emit(mut f, mc_blk, Op.Const, Ty.Bool, func_add_const(mut f, 0), INVALID_ID, INVALID_ID)
+        mc_list.push(vc)
+        let ax = f.aux_pool.len().to_u32()
+        f.aux_pool.push(dst_p)
+        f.aux_pool.push(src_p)
+        f.aux_pool.push(byte_len)
+        f.aux_pool.push(vc)
+        let mc = raw_emit(mut f, mc_blk, Op.Intr, Ty.Void, arch_intr_to_u32(ArchIntr.Memcpy), 4, ax)
+        mc_list.push(mc)
+
+        let iv_after_mc: u32 = eff_lim
+        if exit_iv_used && is_fwd && is_inclusive {
+            let c1_iv = raw_emit(mut f, mc_blk, Op.Const, iv_ty, func_add_const(mut f, 1), INVALID_ID, INVALID_ID)
+            let lp1 = raw_emit(mut f, mc_blk, Op.Add, iv_ty, eff_lim, c1_iv, 0)
+            mc_list.push(c1_iv)
+            mc_list.push(lp1)
+            iv_after_mc = lp1
+        }
+        let mc_br = raw_emit(mut f, mc_blk, Op.Br, Ty.Void, exit_join, INVALID_ID, INVALID_ID)
+        mc_list.push(mc_br)
+        blk_insts.push(mc_list)
+        blk_keep.push(1)
+
+        // 3. Build `exit_join`
+        let ej_list: Vec<u32> = []
+        if exit_iv_used {
+            let ej_ax = f.aux_pool.len().to_u32()
+            let np_ej: u32 = 0
+            if is_top_tested {
+                f.aux_pool.push(guard_blk)
+                f.aux_pool.push(init_id)
+                np_ej += 1
+            }
+            f.aux_pool.push(mc_blk)
+            f.aux_pool.push(iv_after_mc)
+            np_ej += 1
+            if need_fallback {
+                f.aux_pool.push(hdr)
+                f.aux_pool.push(expected_var)
+                np_ej += 1
+            }
+            let iv_merged = raw_emit(mut f, exit_join, Op.Phi, iv_ty, np_ej, INVALID_ID, ej_ax)
+            ej_list.push(iv_merged)
+            out_map[expected_var.to_u64()] = iv_merged
+        }
+        let ej_br = raw_emit(mut f, exit_join, Op.Br, Ty.Void, exit_blk, INVALID_ID, INVALID_ID)
+        ej_list.push(ej_br)
+        blk_insts.push(ej_list)
+        blk_keep.push(1)
+
+        // 4. Wire CFG edges
+        let pre_term = blk_insts[pre.to_u64()][blk_insts[pre.to_u64()].len() - 1].to_u64()
+        redirect_term_target(mut f, pre_term, hdr, guard_blk)
+        if need_fallback {
+            let hdr_new_pre = if need_wrap_blk { wrap_blk } else { guard_blk }
+            for k in 0..2 {
+                if f.aux_pool[pax + k * 2] == pre {
+                    f.aux_pool[pax + k * 2] = hdr_new_pre
+                }
+            }
+            redirect_term_target(mut f, hterm, exit_blk, exit_join)
+        } else {
+            blk_keep[hdr.to_u64()] = 0
+            blk_keep[body.to_u64()] = 0
+        }
+        let ex_u = exit_blk.to_u64()
+        for j in 0..blk_insts[ex_u].len() {
+            let pid = blk_insts[ex_u][j].to_u64()
+            if f.ops[pid] != Op.Phi { break }
+            let np = f.arg0[pid].to_u64()
+            let eax = f.aux[pid].to_u64()
+            for k in 0..np {
+                if f.aux_pool[eax + k * 2] == hdr {
+                    f.aux_pool[eax + k * 2] = exit_join
+                }
+            }
+        }
+        if exit_iv_used {
+            for idx in 0..n {
+                if in_loop[f.inst_block[idx].to_u64()] == 0 {
+                    opt_rewrite_inst_operands(mut f, idx, out_map)
+                }
+            }
+        }
+        if need_fallback {
+            skipped_hdrs.push(hdr)
+        }
+        for sk in 0..skipped_hdrs.len() {
+            let old_h = skipped_hdrs[sk].to_u64()
+            let new_h: u32 = 0
+            for bi in 0..old_h {
+                if bi < blk_keep.len() && blk_keep[bi] != 0 {
+                    new_h += 1
+                }
+            }
+            skipped_hdrs[sk] = new_h
+        }
+        while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+        compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        stats.insts_folded += 1
+        break true
+    } else {
+        false
+    }
 }
 
 // ============================================================================
@@ -29890,7 +32323,7 @@ priv fn run_vectorize_counted_neon_step(
         }
         // Skip pure uniform-byte constant-fill loops without bounds checks (already handled by `run_memset_idiom`;
         // prevents vectorizing `run_memset_idiom`'s unreachable overflow-fallback loop!).
-        if store_pos.len() == 1 && load_pos.is_empty() && red_phis.is_empty() && bounds_chks.is_empty() {
+        if f.cc_contract != CC_LEAF_NARROW && store_pos.len() == 1 && load_pos.is_empty() && red_phis.is_empty() && bounds_chks.is_empty() {
             let sv = f.arg1[body_insts[store_pos[0].to_u64()].to_u64()]
             if f.ops[sv.to_u64()] == Op.Const {
                 let sv_ty = f.tys[sv.to_u64()]
@@ -29906,6 +32339,15 @@ priv fn run_vectorize_counted_neon_step(
                 if is_ub {
                     continue
                 }
+            }
+        }
+        // Skip pure counted copy loops without bounds checks (already handled by `run_memcpy_idiom`;
+        // prevents vectorizing `run_memcpy_idiom`'s `< 32B`/overlap fallback loop!).
+        if f.cc_contract != CC_LEAF_NARROW && store_pos.len() == 1 && load_pos.len() == 1 && red_phis.is_empty() && bounds_chks.is_empty() {
+            let st_id = body_insts[store_pos[0].to_u64()].to_u64()
+            let ld_id = body_insts[load_pos[0].to_u64()]
+            if f.arg1[st_id] == ld_id {
+                continue
             }
         }
 
