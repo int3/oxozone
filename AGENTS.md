@@ -2,7 +2,7 @@
 
 Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), targeting AArch64 macOS first and Blood's emitted LLVM IR subset as North Star #1.
 
-**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the latest rung report ([notes/rung8-report.md](notes/rung8-report.md)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
+**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the latest rung report ([notes/rung9-report.md](notes/rung9-report.md)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
 
 ## North Star & Scope
 
@@ -17,7 +17,7 @@ Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), 
 - **Blood co-design backlog:** When Oxozone has to reconstruct a fact or undo work that Blood could handle more directly, add or update an entry in [notes/future-work.md](notes/future-work.md). Review at rung checkpoints. Record evidence, the proposed upstream change and a way to test it. Keep this work deferred while targeting LLVM parity on identical inputs.
 - **`notes/` discipline:** Keep `notes/` strictly as a chronological record of decisions, tradeoffs, and measured state (`notes/README.md`, `notes/rung<N>-report.md`, plus durable registries like `notes/heuristic-registry.md`). Never put standing agent instructions in `notes/`; if a temporary `notes/handoff-*.md` is ever created, delete it once absorbed.
 - **README & auto-chart discipline:** Keep [README.md](README.md) crisp and human-focused with **only** the logo + the two ThinLTO-only real-world charts (`docs/assets/macro_bench.png`, `docs/assets/holdout_bench.png`) and **only** `docs/spec.md` & `docs/linking-lto-spec.md` under Documentation — never re-introduce synthetic microbenchmarks or non-ThinLTO `clang -O3` bars. `bench/macro_bench.py --record` and `bench/holdout_bench.py --record` automatically refresh both PNGs and `README.md` via `bench/render_charts.py --update-readme` (check freshness anytime with `bench/render_charts.py --check`); commit the refreshed charts + `README.md` alongside checkpoint ledgers.
-- **Periodic pushes:** Run `git push origin master` after every completed, Opus-audited commit so progress stays synced on GitHub.
+- **Git history & periodic pushes:** Keep history linear — **always rebase (`git pull --rebase origin master`), never create merge commits.** Run `git push origin master` after every completed, Opus-audited commit so progress stays synced on GitHub.
 
 ## Measurement & Heuristic Discipline
 
@@ -37,7 +37,7 @@ oxozone/
 ├── bench/                    # macro_bench.py (6 apps, 824 shards), holdout_bench.py (4 apps, 234 shards),
 │                             # ab_layout.py (5-seed --layout-seed A/B), render_charts.py (--update-readme / --check)
 ├── fuzz/                     # diff_fuzz.py (6-mode), op_type_matrix.py, z3_tv.py, metamorphic_test.py, cc_decode_crosscheck.py
-├── notes/                    # Chronological index (README.md), rung3..rung8-report.md, heuristic-registry.md
+├── notes/                    # Chronological index (README.md), rung3..rung9-report.md, heuristic-registry.md, llvm-delta-map.md, future-work.md
 ├── runs/                     # Append-only index.jsonl, macro_index.jsonl, holdout_index.jsonl, audit_index.jsonl
 └── docs/                     # spec.md, linking-lto-spec.md, assets/ (logo.png & ThinLTO benchmark PNGs)
 ```
