@@ -109,6 +109,23 @@ priv fn func_has_copy_intr(f: Func) -> bool {
     false
 }
 
+/// Clear `EFF_MAY_FREE` on unresolved non-`nobuiltin` ISO-C/Blood-runtime declarations in
+/// single-module (`--lto off`) mode; NEVER touches locally defined functions!
+priv fn opt_apply_extern_nofree_sigs(mut m: Module) {
+    let defined: Set<str> = Set.new()
+    for fi in 0..m.funcs.len() {
+        defined.insert(m.funcs[fi].name.clone())
+    }
+    for si in 0..m.sigs.len() {
+        if !m.sigs[si].is_nobuiltin
+            && !defined.contains(m.sigs[si].name)
+            && sym_is_known_nofree_extern(m.sigs[si].name, false)
+        {
+            m.sigs[si].effects = m.sigs[si].effects & (EFF_MAY_FREE ^ 0xffff_ffff)
+        }
+    }
+}
+
 /// Optimize all functions in `m` at `level` (0..=3), optionally running full IR/SSA/CFG/use verification
 /// after every transforming pass when `verify_each == true` (zero overhead when `verify_each == false`).
 pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> Result<OptStats, str> {
@@ -120,6 +137,7 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
     if level == 0 {
         return .Ok(stats)
     }
+    opt_apply_extern_nofree_sigs(mut m)
 
     // Phase 1: Call-slot forwarding + Entry-alloca SROA + mem2reg (+ lightweight CFG/DCE pre-cleanup)
     let mod_tls_syms = collect_module_tls_syms(m)
@@ -7425,6 +7443,8 @@ pub struct OptFuncCost {
     pub frem_ops: u32
     pub alloca_bytes: u64
     pub const_param_branch_mask: u64
+    pub sroa_param_mask: u64
+    pub sroa_param_accesses: u64
     pub has_sret: bool
     pub is_pure_leaf: bool
     pub is_tiny_tls_accessor: bool
@@ -7443,6 +7463,8 @@ priv fn opt_func_cost_empty() -> OptFuncCost {
         frem_ops: 0
         alloca_bytes: 0
         const_param_branch_mask: 0
+        sroa_param_mask: 0
+        sroa_param_accesses: 0
         has_sret: false
         is_pure_leaf: false
         is_tiny_tls_accessor: false
@@ -7700,6 +7722,11 @@ priv fn opt_compute_func_cost_with_cold(m: Module, f: Func, cold_blks: [bool]) -
     let is_tiny_tls_accessor = eff_ops <= 16 && direct_calls_total == 0 && tls_lookups >= 1
         && non_inline_mem == 0 && frem_ops == 0
     let is_tiny_wrapper = !f.is_cold && !f.has_loops && eff_ops <= 60 && direct_calls_total <= 2
+    let (sroa_mask, sroa_acc) = if !f.is_cold && eff_ops <= 600 && nops <= 2000 {
+        opt_compute_sroa_param_info(f)
+    } else {
+        (0u64, 0u64)
+    }
 
     OptFuncCost {
         eff_ops: eff_ops
@@ -7712,11 +7739,308 @@ priv fn opt_compute_func_cost_with_cold(m: Module, f: Func, cold_blks: [bool]) -
         frem_ops: frem_ops
         alloca_bytes: alloca_bytes
         const_param_branch_mask: const_branch_mask
+        sroa_param_mask: sroa_mask
+        sroa_param_accesses: sroa_acc
         has_sret: has_sret
         is_pure_leaf: is_pure_leaf
         is_tiny_tls_accessor: is_tiny_tls_accessor
         is_tiny_wrapper: is_tiny_wrapper
     }
+}
+
+/// Identify pointer parameters (`p < 64`) of `f` that are locally non-capturing and accessed
+/// exclusively through constant-offset `Load`/`Store` or small (`<= 32B`) constant-length
+/// non-volatile `Memcpy`/`Memmove`/`Memset` (so inlining a caller's local `SlotAddr` unlocks
+/// SROA + mem2reg). Returns `(sroa_param_mask, packed_4bit_access_counts_p0_to_p15)`.
+priv fn opt_compute_sroa_param_info(f: Func) -> (u64, u64) {
+    let nops = f.ops.len()
+    if nops == 0 || f.blocks.is_empty() {
+        return (0, 0)
+    }
+    let cand_mask: u64 = 0
+    let b0 = f.blocks[0]
+    let b0_end = b0.inst_start.to_u64() + b0.inst_len.to_u64()
+    for i in b0.inst_start.to_u64()..b0_end {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Param && f.tys[i] == Ty.Ptr {
+            let p = f.arg0[i].to_u64()
+            if p < 64 {
+                cand_mask = cand_mask | (1u64 << p)
+            }
+        }
+    }
+    if cand_mask == 0 {
+        return (0, 0)
+    }
+
+    let p_of = Vec.filled<u8>(nops, 255)
+    for i in b0.inst_start.to_u64()..b0_end {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.Param && f.tys[i] == Ty.Ptr {
+            let p = f.arg0[i].to_u64()
+            if p < 64 {
+                p_of[i] = p.to_u8()
+            }
+        }
+    }
+
+    // Propagate param provenance across constant-offset PtrAdd and ptr->ptr Bitcast.
+    let prop_ids: Vec<u32> = []
+    let saw_fwd = false
+    for i in 0..nops {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[i]
+        if op == Op.PtrAdd {
+            let a0 = f.arg0[i].to_u64()
+            let a1 = f.arg1[i].to_u64()
+            if a1 < nops && f.ops[a1] == Op.Const && a0 < nops {
+                if a0 > i {
+                    saw_fwd = true
+                    prop_ids.push(i.to_u32())
+                } else if p_of[a0] < 64 {
+                    p_of[i] = p_of[a0]
+                }
+            }
+        } else if op == Op.Bitcast && f.tys[i] == Ty.Ptr {
+            let a0 = f.arg0[i].to_u64()
+            if a0 < nops && f.tys[a0] == Ty.Ptr {
+                if a0 > i {
+                    saw_fwd = true
+                    prop_ids.push(i.to_u32())
+                } else if p_of[a0] < 64 {
+                    p_of[i] = p_of[a0]
+                }
+            }
+        }
+    }
+    if saw_fwd {
+        for _ in 0..4 {
+            let ch = false
+            for k in 0..prop_ids.len() {
+                let i = prop_ids[k].to_u64()
+                if p_of[i] != 255 {
+                    continue
+                }
+                let a0 = f.arg0[i].to_u64()
+                if a0 < nops && p_of[a0] < 64 {
+                    p_of[i] = p_of[a0]
+                    ch = true
+                }
+            }
+            if !ch {
+                break
+            }
+        }
+    }
+
+    let acc_cnt = Vec.filled<u8>(64, 0)
+    let uses_buf: Vec<u32> = []
+    for i in 0..nops {
+        if cand_mask == 0 {
+            return (0, 0)
+        }
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[i]
+        let flg = f.flags[i]
+        match op {
+            Op.Param | Op.Const | Op.FConst | Op.VConst | Op.SlotAddr | Op.GlobalAddr | Op.TlsAddr | Op.Br | Op.Unreachable => {}
+            Op.PtrAdd => {
+                let a0 = f.arg0[i].to_u64()
+                let a1 = f.arg1[i].to_u64()
+                if a1 < nops && p_of[a1] < 64 {
+                    cand_mask = cand_mask & ((1u64 << p_of[a1].to_u64()) ^ std.u64.MAX)
+                }
+                if a0 < nops && p_of[a0] < 64 && p_of[i] == 255 {
+                    cand_mask = cand_mask & ((1u64 << p_of[a0].to_u64()) ^ std.u64.MAX)
+                }
+            }
+            Op.Bitcast => {
+                let a0 = f.arg0[i].to_u64()
+                if a0 < nops && p_of[a0] < 64 && p_of[i] == 255 {
+                    cand_mask = cand_mask & ((1u64 << p_of[a0].to_u64()) ^ std.u64.MAX)
+                }
+            }
+            Op.Load => {
+                let a0 = f.arg0[i].to_u64()
+                if a0 < nops && p_of[a0] < 64 {
+                    let p = p_of[a0].to_u64()
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                        cand_mask = cand_mask & ((1u64 << p) ^ std.u64.MAX)
+                    } else if acc_cnt[p] < 15 {
+                        acc_cnt[p] += 1
+                    }
+                }
+            }
+            Op.Store => {
+                let a0 = f.arg0[i].to_u64()
+                let a1 = f.arg1[i].to_u64()
+                if a1 < nops && p_of[a1] < 64 {
+                    cand_mask = cand_mask & ((1u64 << p_of[a1].to_u64()) ^ std.u64.MAX)
+                }
+                if a0 < nops && p_of[a0] < 64 {
+                    let p = p_of[a0].to_u64()
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                        cand_mask = cand_mask & ((1u64 << p) ^ std.u64.MAX)
+                    } else if acc_cnt[p] < 15 {
+                        acc_cnt[p] += 1
+                    }
+                }
+            }
+            Op.Intr => {
+                let intr_id = f.arg0[i]
+                let argc = f.arg1[i].to_u64()
+                let ax = f.aux[i].to_u64()
+                let aux_ok = f.aux[i] != INVALID_ID && ax + argc <= f.aux_pool.len()
+                if aux_ok {
+                    let is_life_or_assume = intr_id <= ARCH_INTR_MAX && {
+                        let intr = arch_intr_from_u32(intr_id)
+                        intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume
+                    }
+                    if !is_life_or_assume {
+                        let is_mem_cp = intr_id <= ARCH_INTR_MAX && {
+                            let intr = arch_intr_from_u32(intr_id)
+                            intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove
+                        }
+                        let is_mem_set = intr_id <= ARCH_INTR_MAX && arch_intr_from_u32(intr_id) == ArchIntr.Memset
+                        let small_ok = (is_mem_cp || is_mem_set) && argc >= 3
+                            && !opt_mem_intr_is_volatile(f, i)
+                            && (flg & INST_ATOMIC) == 0
+                            && match opt_mem_intr_const_len(f, i) {
+                                .Some(cl) => cl <= 32
+                                .None => false
+                            }
+                        for k in 0..argc {
+                            let u = f.aux_pool[ax + k].to_u64()
+                            if u < nops && p_of[u] < 64 {
+                                let p = p_of[u].to_u64()
+                                let ok_pos = small_ok && (k == 0 || (k == 1 && is_mem_cp))
+                                if ok_pos {
+                                    let nc: u8 = acc_cnt[p] + 2
+                                    acc_cnt[p] = if nc > 15 { 15 } else { nc }
+                                } else {
+                                    cand_mask = cand_mask & ((1u64 << p) ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                uses_buf.clear()
+                opt_collect_inst_uses(f, i, mut uses_buf)
+                for k in 0..uses_buf.len() {
+                    let u = uses_buf[k].to_u64()
+                    if u < nops && p_of[u] < 64 {
+                        cand_mask = cand_mask & ((1u64 << p_of[u].to_u64()) ^ std.u64.MAX)
+                    }
+                }
+            }
+        }
+    }
+
+    let final_mask: u64 = 0
+    let packed_acc: u64 = 0
+    for p in 0..64u64 {
+        if (cand_mask & (1u64 << p)) != 0 && acc_cnt[p] > 0 {
+            final_mask = final_mask | (1u64 << p)
+            if p < 16 {
+                packed_acc = packed_acc | ((acc_cnt[p].to_u64() & 15) << (p * 4))
+            }
+        }
+    }
+    (final_mask, packed_acc)
+}
+
+/// True iff `val_id` in `caller_f` resolves through constant-offset `PtrAdd` / ptr->ptr `Bitcast`
+/// (up to 4 hops) to a local `Op.SlotAddr`.
+priv fn opt_val_is_local_slot_ptr(caller_f: Func, val_id: u64) -> bool {
+    let nops = caller_f.ops.len()
+    let cur = val_id
+    for _ in 0..4 {
+        if cur >= nops {
+            return false
+        }
+        let op = caller_f.ops[cur]
+        if op == Op.SlotAddr {
+            return true
+        } else if op == Op.PtrAdd {
+            let a1 = caller_f.arg1[cur].to_u64()
+            if a1 < nops && caller_f.ops[a1] == Op.Const {
+                cur = caller_f.arg0[cur].to_u64()
+            } else {
+                return false
+            }
+        } else if op == Op.Bitcast && caller_f.tys[cur] == Ty.Ptr {
+            let a0 = caller_f.arg0[cur].to_u64()
+            if a0 < nops && caller_f.tys[a0] == Ty.Ptr {
+                cur = a0
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Estimate SROA op savings at `call_idx` when `caller_f` passes local `SlotAddr`s into
+/// callee parameters marked SROA-eligible in `c_cost.sroa_param_mask`. Bounded cleanly at `24`.
+priv fn opt_callsite_sroa_savings(caller_f: Func, call_idx: u64, c_cost: OptFuncCost) -> u64 {
+    let smask = c_cost.sroa_param_mask
+    if smask == 0 || call_idx >= caller_f.ops.len() {
+        return 0
+    }
+    let argc = caller_f.arg1[call_idx].to_u64()
+    let ax = caller_f.aux[call_idx].to_u64()
+    if caller_f.aux[call_idx] == INVALID_ID || ax + argc > caller_f.aux_pool.len() {
+        return 0
+    }
+    let raw_sav: u64 = 0
+    for k in 0..argc {
+        if k >= 64 {
+            break
+        }
+        if (smask & (1u64 << k)) == 0 {
+            continue
+        }
+        let aid = caller_f.aux_pool[ax + k].to_u64()
+        if opt_val_is_local_slot_ptr(caller_f, aid) {
+            let acc: u64 = if k < 16 {
+                (c_cost.sroa_param_accesses >> (k * 4)) & 15
+            } else {
+                2
+            }
+            raw_sav += acc * 2 + 2
+        }
+    }
+    if raw_sav > 24 { 24 } else { raw_sav }
+}
+
+/// Discount `c_eff` by `min(sroa_savings, c_eff / 3)` so SROA never eliminates >33% of cost.
+priv fn opt_apply_sroa_discount(c_eff: u64, sroa_savings: u64) -> u64 {
+    if sroa_savings == 0 {
+        return c_eff
+    }
+    let third = c_eff / 3
+    let disc = if sroa_savings < third { sroa_savings } else { third }
+    c_eff - disc
+}
+
+/// Discount caller growth cost modestly for SROA savings (`min(sroa_savings / 2, g_cost / 3)`).
+priv fn opt_apply_sroa_growth_discount(g_cost: u64, sroa_savings: u64) -> u64 {
+    if sroa_savings == 0 || g_cost <= 2 {
+        return g_cost
+    }
+    let d1 = sroa_savings / 2
+    let d2 = g_cost / 3
+    let disc = if d1 < d2 { d1 } else { d2 }
+    g_cost - disc
 }
 
 /// Compute machine-level cost summary of `f` in `m` (shared by `lto_thin` and `opt_mid`).
@@ -7816,6 +8140,7 @@ priv fn opt_inline_score(
     has_const_arg: bool,
     has_const_branch_arg: bool,
     has_local_slot_arg: bool,
+    sroa_savings: u64,
     in_loop: bool,
     is_always: bool,
     is_hint: bool,
@@ -7824,6 +8149,10 @@ priv fn opt_inline_score(
     if has_const_branch_arg { sc += 40 }
     if has_const_arg { sc += 15 }
     if c_cost.has_sret || has_local_slot_arg { sc += 30 }
+    if sroa_savings > 0 {
+        let sb = sroa_savings / 2
+        sc += (if sb > 12 { 12 } else { sb }).to_i64()
+    }
     if c_cost.hot_returning_calls == 0 { sc += 35 }
     if in_loop { sc += 25 }
     if is_always { sc += 20 }
@@ -8273,6 +8602,8 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
                 let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
                 let has_const_arg = const_arg_cnt >= 1
+                let sroa_sav = opt_callsite_sroa_savings(m.funcs[fi], idx, c_cost)
+                let eff_c = opt_apply_sroa_discount(c_eff, sroa_sav)
 
                 let is_const2_spec = is_wrap && init_eff <= 48 && const_arg_cnt >= 2
                     && (is_always || is_hint || call_sites[cidx] == 1 || c_eff <= 512)
@@ -8284,19 +8615,19 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     continue
                 }
 
-                let g_cost = opt_inline_growth_cost(c_cost, is_always)
+                let g_cost = opt_apply_sroa_growth_discount(opt_inline_growth_cost(c_cost, is_always), sroa_sav)
                 let is_tier0_always = is_always && opt_is_tier0_uncond_always(c_cost, c_eff, call_sites[cidx], caller_is_huge)
                 let is_cold_tiny_always = caller_cold_tiny && is_always && c_eff <= 512
                 // For AvailableExternally in single-shard `--lto off`, local `call_sites <= 4` does not imply
                 // globally low fanout (e.g. `skip_scalar_fast` / `Bytes.push_bytes`), so restrict low-fanout
                 // medium/large alwaysinline to non-AE bodies while keeping medium loop alwaysinline gated.
-                let is_low_fanout_always = is_always && clink != Linkage.AvailableExternally && c_eff <= 540 && call_sites[cidx] <= 4 && !caller_is_huge
-                let is_med_loop_always = is_always && c_eff > 100 && c_eff <= 260 && in_loop && call_sites[cidx] <= 8
+                let is_low_fanout_always = is_always && clink != Linkage.AvailableExternally && eff_c <= 540 && call_sites[cidx] <= 4 && !caller_is_huge
+                let is_med_loop_always = is_always && eff_c > 100 && eff_c <= 260 && in_loop && call_sites[cidx] <= 8
                     && (!caller_is_huge || c_cost.has_sret)
-                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_eff <= 160)
+                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c <= 160)
                 let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_eff <= 24 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                     || (c_cost.is_tiny_tls_accessor && c_cost.alloca_bytes == 0)
-                let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
+                let is_tiny_always_fast = is_always && eff_c <= 16 && c_cost.hot_returning_calls <= 1
                 let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
                 let leaf_or_always = is_zero_or_tls || is_always || is_hint || (in_loop && c_cost.non_tail_hot_calls == 0)
                 let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
@@ -8346,12 +8677,12 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     } else if caller_is_large {
                         cand_cap = large_loop_cap
                     }
-                } else if is_always && c_eff > 100 {
+                } else if is_always && eff_c > 100 {
                     // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
                     elig = false
                 } else if caller_is_huge {
-                    let ok_huge_loop_always = in_loop && is_always && clink != Linkage.AvailableExternally && c_eff <= 100 && call_sites[cidx] <= 4 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                    let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && c_eff <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                    let ok_huge_loop_always = in_loop && is_always && clink != Linkage.AvailableExternally && eff_c <= 100 && call_sites[cidx] <= 4 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                    let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                     if ok_huge_loop_always || ok_huge_loop_tiny_hint {
                         elig = true
                         prio = 3
@@ -8360,11 +8691,11 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         cand_cap = if hc > growth_cap { hc } else { growth_cap }
                     }
                 } else if caller_is_large {
-                    let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && c_eff <= 72
-                    let ok_tiny_hint = (is_hint || is_always) && c_eff <= 24 && c_cost.hot_returning_calls <= 1
-                    let ok_small_hint_leaf = is_hint && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && c_eff <= 72
-                    let ok_loop_hint = in_loop && (is_hint || is_always) && c_eff <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
-                    let ok_zero_small = c_cost.hot_returning_calls == 0 && c_eff <= (if in_loop { 80 } else { 55 })
+                    let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && eff_c <= 72
+                    let ok_tiny_hint = (is_hint || is_always) && eff_c <= 24 && c_cost.hot_returning_calls <= 1
+                    let ok_small_hint_leaf = is_hint && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 72
+                    let ok_loop_hint = in_loop && (is_hint || is_always) && eff_c <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                    let ok_zero_small = c_cost.hot_returning_calls == 0 && eff_c <= (if in_loop { 80 } else { 55 })
                     if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small || ok_small_hint_leaf {
                         elig = true
                         prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
@@ -8380,8 +8711,8 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     elig = true
                     prio = 4
                     chosen_single = true
-                } else if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && c_eff <= 160 && !caller_is_rec[cidx]
-                    && !(c_eff > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || (call_sites[fi] >= 2 && init_eff <= 32)))
+                } else if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && !caller_is_rec[cidx]
+                    && !(eff_c > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || (call_sites[fi] >= 2 && init_eff <= 32)))
                 {
                     elig = true
                     prio = 2
@@ -8389,21 +8720,21 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         cand_cap = 200
                     }
                 } else if (is_hint || is_always) && (
-                    ((in_loop || call_sites[cidx] == 1) && c_eff <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
-                    || (c_eff <= 120 && c_cost.hot_returning_calls <= 2)
-                    || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && c_eff <= 160 && call_sites[cidx] <= 12)
+                    ((in_loop || call_sites[cidx] == 1) && eff_c <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
+                    || (eff_c <= 120 && c_cost.hot_returning_calls <= 2)
+                    || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && eff_c <= 160 && call_sites[cidx] <= 12)
                 ) {
                     elig = true
                     prio = 2
                 } else {
                     let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
-                        && c_eff <= (if in_loop { 110 } else { 65 })
+                        && eff_c <= (if in_loop { 110 } else { 65 })
                     if ok_tail_fast {
                         elig = true
                         prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
-                    } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || c_eff > 35) && init_eff > 80 && m.funcs[fi].has_loops {
+                    } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || eff_c > 35) && init_eff > 80 && m.funcs[fi].has_loops {
                         elig = false
-                    } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && c_eff <= 35) {
+                    } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && eff_c <= 35) {
                         let lim: u64 = if in_loop {
                             if c_cost.hot_returning_calls == 0 { 115 } else if c_cost.hot_returning_calls == 1 { 65 } else { 35 }
                         } else if is_non_interp && c_cost.hot_returning_calls == 0 {
@@ -8415,7 +8746,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         } else {
                             35
                         }
-                        if c_eff <= lim {
+                        if eff_c <= lim {
                             elig = true
                             prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                         }
@@ -8424,7 +8755,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 if !elig {
                     continue
                 }
-                if !is_spec && !exempt_g && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, c_eff, m.funcs[cidx].has_loops, is_always) {
+                if !is_spec && !exempt_g && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) {
                     if !pair_counts_ready {
                         pair_counts_ready = true
                         for pidx in 0..cur_n {
@@ -8453,14 +8784,14 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         }
                     }
                     let pair_sites = pair_counts.lookup(cfi) ?? 0
-                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, c_eff, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
+                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
                         continue
                     }
                 }
                 if !exempt_g && caller_growth[fi] + g_cost > cand_cap {
                     continue
                 }
-                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always, is_hint)
+                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, sroa_sav, in_loop, is_always, is_hint)
                 cands.push(OptInlineCand {
                     call_id: idx.to_u32(),
                     callee_fi: cfi,
@@ -8974,6 +9305,8 @@ priv fn inline_module_with_hints_checked(
                 let in_loop = blk_i < m.funcs[fi].blocks.len() && m.funcs[fi].blocks[blk_i].loop_depth > 0
                 let (const_arg_cnt, has_const_br_arg, has_slot_arg) = opt_callsite_signals(m.funcs[fi], idx, c_cost.const_param_branch_mask)
                 let has_const_arg = const_arg_cnt >= 1
+                let sroa_sav = opt_callsite_sroa_savings(m.funcs[fi], idx, c_cost)
+                let eff_c = opt_apply_sroa_discount(c_eff, sroa_sav)
 
                 let is_spec_edge = edge_kind == LTO_EDGE_SPECIALIZE && imp_abi_ok
                 let is_const2_spec = !is_imported && is_wrap && init_eff <= 48 && const_arg_cnt >= 2
@@ -8988,22 +9321,22 @@ priv fn inline_module_with_hints_checked(
                     continue
                 }
 
-                let g_cost = opt_inline_growth_cost(c_cost, is_always)
+                let g_cost = opt_apply_sroa_growth_discount(opt_inline_growth_cost(c_cost, is_always), sroa_sav)
                 let is_tier0_always = is_always && opt_is_tier0_uncond_always(c_cost, c_eff, call_sites[cidx], caller_is_huge)
                 let is_cold_tiny_always = caller_cold_tiny && is_always && c_eff <= 512
-                let is_low_fanout_always = is_always && !is_no_clone && c_eff <= 540 && !caller_is_huge
+                let is_low_fanout_always = is_always && !is_no_clone && eff_c <= 540 && !caller_is_huge
                     && (call_sites[cidx] <= 4
                         || (!caller_is_large && call_sites[cidx] <= 12 && (in_loop || wrapper_specialized[fi]) && (has_const_br_arg || has_slot_arg || wrapper_specialized[fi])))
-                    && !(caller_is_large && m.funcs[fi].has_loops && m.funcs[cidx].has_loops && c_eff > 120 && !c_cost.has_sret)
+                    && !(caller_is_large && m.funcs[fi].has_loops && m.funcs[cidx].has_loops && eff_c > 120 && !c_cost.has_sret)
                 let is_med_loop_always = is_always && !is_no_clone && (
-                    (c_eff <= 220 && (in_loop || (init_eff < 2000 && (c_eff <= 140 || c_cost.has_sret))))
-                    || (c_eff > 100 && c_eff <= 260 && in_loop && call_sites[cidx] <= 16)
+                    (eff_c <= 220 && (in_loop || (init_eff < 2000 && (eff_c <= 140 || c_cost.has_sret))))
+                    || (eff_c > 100 && eff_c <= 260 && in_loop && call_sites[cidx] <= 16)
                 ) && (!caller_is_huge || c_cost.has_sret)
-                    && !(caller_is_large && m.funcs[fi].has_loops && m.funcs[cidx].has_loops && c_eff > 100 && !c_cost.has_sret)
-                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_eff <= 160)
+                    && !(caller_is_large && m.funcs[fi].has_loops && m.funcs[cidx].has_loops && eff_c > 100 && !c_cost.has_sret)
+                    && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c <= 160)
                 let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_eff <= 24 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                     || (c_cost.is_tiny_tls_accessor && c_cost.alloca_bytes == 0)
-                let is_tiny_always_fast = is_always && c_eff <= 16 && c_cost.hot_returning_calls <= 1
+                let is_tiny_always_fast = is_always && eff_c <= 16 && c_cost.hot_returning_calls <= 1
                 let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
                 let leaf_or_always = is_zero_or_tls || is_always || is_hint || (in_loop && c_cost.non_tail_hot_calls == 0)
                 let growth_cap = opt_caller_growth_cap(init_eff, is_wrap, is_spec || wrapper_specialized[fi], leaf_or_always)
@@ -9060,11 +9393,11 @@ priv fn inline_module_with_hints_checked(
                             elig = true
                             exempt_g = true
                         } else if !caller_cold_tiny {
-                            let is_tiny_exempt_imp = (c_eff <= 16 && callee_raw <= 32 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
+                            let is_tiny_exempt_imp = (eff_c <= 16 && callee_raw <= 32 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                                 || (c_cost.is_tiny_tls_accessor && callee_raw <= 32 && c_cost.alloca_bytes == 0)
                             let is_hint_leaf_imp = !caller_is_huge && (
-                                ((is_hint || is_always) && c_eff <= 40 && callee_raw <= 80 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
-                                || (is_always && c_eff <= 48 && callee_raw <= 96 && c_cost.hot_returning_calls <= 1 && c_cost.alloca_bytes == 0)
+                                ((is_hint || is_always) && eff_c <= 40 && callee_raw <= 80 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
+                                || (is_always && eff_c <= 48 && callee_raw <= 96 && c_cost.hot_returning_calls <= 1 && c_cost.alloca_bytes == 0)
                             )
                             if is_tiny_exempt_imp {
                                 elig = true
@@ -9124,12 +9457,12 @@ priv fn inline_module_with_hints_checked(
                         } else if caller_is_large {
                             cand_cap = large_loop_cap
                         }
-                    } else if is_always && c_eff > 100 {
+                    } else if is_always && eff_c > 100 {
                         // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
                         elig = false
                     } else if caller_is_huge {
-                        let ok_huge_loop_always = in_loop && is_always && !is_no_clone && c_eff <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls <= 1) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                        let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && !is_no_clone && c_eff <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                        let ok_huge_loop_always = in_loop && is_always && !is_no_clone && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls <= 1) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                        let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                         if ok_huge_loop_always || ok_huge_loop_tiny_hint {
                             elig = true
                             prio = 3
@@ -9138,11 +9471,11 @@ priv fn inline_module_with_hints_checked(
                             cand_cap = if hc > growth_cap { hc } else { growth_cap }
                         }
                     } else if caller_is_large {
-                        let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && c_eff <= 72
-                        let ok_tiny_hint = (is_hint || is_always) && !is_no_clone && c_eff <= 24 && c_cost.hot_returning_calls <= 1
-                        let ok_small_hint_leaf = is_hint && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && c_eff <= 72
-                        let ok_loop_hint = in_loop && (is_hint || is_always) && !is_no_clone && c_eff <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
-                        let ok_zero_small = !is_no_clone && c_cost.hot_returning_calls == 0 && c_eff <= (if in_loop { 80 } else { 55 })
+                        let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && eff_c <= 72
+                        let ok_tiny_hint = (is_hint || is_always) && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1
+                        let ok_small_hint_leaf = is_hint && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 72
+                        let ok_loop_hint = in_loop && (is_hint || is_always) && !is_no_clone && eff_c <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                        let ok_zero_small = !is_no_clone && c_cost.hot_returning_calls == 0 && eff_c <= (if in_loop { 80 } else { 55 })
                         if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small || ok_small_hint_leaf {
                             elig = true
                             prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
@@ -9159,8 +9492,8 @@ priv fn inline_module_with_hints_checked(
                         prio = 4
                         chosen_single = true
                     } else if !is_no_clone {
-                        if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && c_eff <= 160 && !(cidx < caller_is_recursive.len() && caller_is_recursive[cidx] != 0)
-                            && !(c_eff > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || caller_protect_multi))
+                        if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && !(cidx < caller_is_recursive.len() && caller_is_recursive[cidx] != 0)
+                            && !(eff_c > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || caller_protect_multi))
                         {
                             elig = true
                             prio = 2
@@ -9168,22 +9501,22 @@ priv fn inline_module_with_hints_checked(
                                 cand_cap = 200
                             }
                         } else if (is_hint || is_always) && (
-                            ((in_loop || call_sites[cidx] == 1) && c_eff <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
-                            || (c_eff <= 120 && c_cost.hot_returning_calls <= 2)
-                            || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && c_eff <= 160 && call_sites[cidx] <= 12)
-                            || (c_cost.has_sret && c_eff <= 80 && !m.funcs[cidx].has_loops && c_cost.hot_returning_calls <= 4)
+                            ((in_loop || call_sites[cidx] == 1) && eff_c <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
+                            || (eff_c <= 120 && c_cost.hot_returning_calls <= 2)
+                            || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && eff_c <= 160 && call_sites[cidx] <= 12)
+                            || (c_cost.has_sret && eff_c <= 80 && !m.funcs[cidx].has_loops && c_cost.hot_returning_calls <= 4)
                         ) {
                             elig = true
                             prio = 2
                         } else {
                             let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
-                                && c_eff <= (if in_loop { 110 } else { 65 })
+                                && eff_c <= (if in_loop { 110 } else { 65 })
                             if ok_tail_fast {
                                 elig = true
                                 prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
-                            } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || c_eff > 35) && init_eff > 80 && m.funcs[fi].has_loops {
+                            } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || eff_c > 35) && init_eff > 80 && m.funcs[fi].has_loops {
                                 elig = false
-                            } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && c_eff <= 35) {
+                            } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && eff_c <= 35) {
                                 let lim: u64 = if in_loop {
                                     if c_cost.hot_returning_calls == 0 { 115 } else if c_cost.hot_returning_calls == 1 { 65 } else { 35 }
                                 } else if is_non_interp && c_cost.hot_returning_calls == 0 {
@@ -9195,7 +9528,7 @@ priv fn inline_module_with_hints_checked(
                                 } else {
                                     35
                                 }
-                                if c_eff <= lim {
+                                if eff_c <= lim {
                                     elig = true
                                     prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                                 }
@@ -9207,7 +9540,7 @@ priv fn inline_module_with_hints_checked(
                     continue
                 }
                 let guard_exempt = exempt_g && trans_ek == 0
-                if !is_spec && !guard_exempt && site_ek == 0 && !chosen_move && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, c_eff, m.funcs[cidx].has_loops, is_always) {
+                if !is_spec && !guard_exempt && site_ek == 0 && !chosen_move && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) {
                     if !pair_counts_ready {
                         pair_counts_ready = true
                         for pidx in 0..cur_n {
@@ -9236,14 +9569,14 @@ priv fn inline_module_with_hints_checked(
                         }
                     }
                     let pair_sites = pair_counts.lookup(cfi) ?? 0
-                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, c_eff, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
+                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
                         continue
                     }
                 }
                 if !exempt_g && caller_growth[fi] + g_cost > cand_cap {
                     continue
                 }
-                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, is_always, is_hint)
+                let score = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, sroa_sav, in_loop, is_always, is_hint)
                 cands.push(OptInlineCand {
                     call_id: idx.to_u32(),
                     callee_fi: cfi,
@@ -12874,10 +13207,10 @@ pub fn opt_sig_ptr_param_mask(s: Sig) -> u64 {
 
 /// True iff `f` itself is a `returns_twice` function or contains a direct call to one.
 pub fn opt_func_has_returns_twice(m: Module, f: Func) -> bool {
-    if opt_is_returns_twice_name(f.name) {
+    let nsigs = m.sigs.len()
+    if opt_is_returns_twice_name(f.name) || (f.sig_id != INVALID_ID && f.sig_id.to_u64() < nsigs && m.sigs[f.sig_id.to_u64()].is_returns_twice) {
         return true
     }
-    let nsigs = m.sigs.len()
     for i in 0..f.ops.len() {
         if (f.flags[i] & INST_DEAD) != 0 {
             continue
@@ -12885,7 +13218,7 @@ pub fn opt_func_has_returns_twice(m: Module, f: Func) -> bool {
         let op = f.ops[i]
         if op == Op.Call || op == Op.TailCall {
             let sid = f.arg0[i].to_u64()
-            if sid < nsigs && opt_is_returns_twice_name(m.sigs[sid].name) {
+            if sid < nsigs && (m.sigs[sid].is_returns_twice || opt_is_returns_twice_name(m.sigs[sid].name)) {
                 return true
             }
         }
@@ -14082,26 +14415,34 @@ priv struct SlotStoreRec {
 
 priv struct SlotCallRoInfo {
     call_ro_non_esc: Vec<u8>
+    slot_nocap: Vec<u8>
     store_is_sole: Vec<u8>
 }
 
-/// Identify local `StackSlot`s that never escape and whose ONLY call uses are direct `Op.Call`
-/// arguments at parameter indices with `desc_ro_nocap_mask` set, plus single-writer non-overlapping
-/// stores on such slots (valid for dominating-store forwarding across join blocks).
+/// Identify local `StackSlot`s that never escape:
+/// - `call_ro_non_esc[s]`: non-escaping, zero dynamic PtrAdd/Phi/Select, and every `Op.Call`
+///   receiving `&s` marks that arg `readonly & nocapture` (or `desc_ro_nocap_mask`).
+/// - `slot_nocap[s]`: same zero-escape structural invariants as `call_ro_non_esc[s]`, requiring
+///   only `arg_nocapture_mask` (or `desc_ro_nocap_mask`) at `Op.Call` sites — so non-escaping local
+///   `Vec` headers passed to `nocapture` mutators/drops outside a loop cannot alias heap stores!
+/// - `store_is_sole[i]`: single-writer non-overlapping stores on `call_ro_non_esc` slots.
 priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
     let ns = f.slots.len()
     let n = f.ops.len()
     let call_ro_non_esc = Vec.filled<u8>(ns, 1)
+    let slot_nocap = Vec.filled<u8>(ns, 1)
     let store_is_sole = Vec.filled<u8>(n, 0)
     if ns == 0 || n == 0 {
         return SlotCallRoInfo {
             call_ro_non_esc: call_ro_non_esc
+            slot_nocap: slot_nocap
             store_is_sole: store_is_sole
         }
     }
     for s in 0..ns {
         if f.slots[s].size == 0 {
             call_ro_non_esc[s] = 0
+            slot_nocap[s] = 0
         }
     }
 
@@ -14123,6 +14464,7 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                     ptr_off[i] = off
                 } else {
                     call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
             }
         }
@@ -14147,29 +14489,39 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                 let b = f.arg0[i].to_u64()
                 let o = f.arg1[i].to_u64()
                 if o < n && ptr_slot[o] != INVALID_ID {
-                    call_ro_non_esc[ptr_slot[o].to_u64()] = 0
+                    let s = ptr_slot[o].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
                 if b < n && ptr_slot[b] != INVALID_ID && ptr_slot[i] == INVALID_ID {
-                    call_ro_non_esc[ptr_slot[b].to_u64()] = 0
+                    let s = ptr_slot[b].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
             }
             Op.Bitcast => {
                 let a0 = f.arg0[i].to_u64()
                 if a0 < n && ptr_slot[a0] != INVALID_ID && ptr_slot[i] == INVALID_ID {
-                    call_ro_non_esc[ptr_slot[a0].to_u64()] = 0
+                    let s = ptr_slot[a0].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
             }
             Op.Load => {
                 let p = f.arg0[i].to_u64()
                 if p < n && ptr_slot[p] != INVALID_ID && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                    call_ro_non_esc[ptr_slot[p].to_u64()] = 0
+                    let s = ptr_slot[p].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
             }
             Op.Store => {
                 let p = f.arg0[i].to_u64()
                 let v = f.arg1[i].to_u64()
                 if v < n && ptr_slot[v] != INVALID_ID {
-                    call_ro_non_esc[ptr_slot[v].to_u64()] = 0
+                    let s = ptr_slot[v].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
                 }
                 if p < n && ptr_slot[p] != INVALID_ID {
                     let sid = ptr_slot[p]
@@ -14177,6 +14529,7 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                     let vsz = ty_size(f.tys[v]).to_i64()
                     if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || vsz <= 0 || ptr_off[p] + vsz > f.slots[s].size.to_i64() {
                         call_ro_non_esc[s] = 0
+                        slot_nocap[s] = 0
                     } else {
                         slot_store_cnt[s] += 1
                         slot_stores.push(SlotStoreRec {
@@ -14195,7 +14548,9 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                 for k in 0..np {
                     let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
                     if pv < n && ptr_slot[pv] != INVALID_ID {
-                        call_ro_non_esc[ptr_slot[pv].to_u64()] = 0
+                        let s = ptr_slot[pv].to_u64()
+                        call_ro_non_esc[s] = 0
+                        slot_nocap[s] = 0
                     }
                 }
             }
@@ -14203,9 +14558,21 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                 let c = f.arg0[i].to_u64()
                 let tv = f.arg1[i].to_u64()
                 let fv = f.aux[i].to_u64()
-                if c < n && ptr_slot[c] != INVALID_ID { call_ro_non_esc[ptr_slot[c].to_u64()] = 0 }
-                if tv < n && ptr_slot[tv] != INVALID_ID { call_ro_non_esc[ptr_slot[tv].to_u64()] = 0 }
-                if fv < n && ptr_slot[fv] != INVALID_ID { call_ro_non_esc[ptr_slot[fv].to_u64()] = 0 }
+                if c < n && ptr_slot[c] != INVALID_ID {
+                    let s = ptr_slot[c].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
+                }
+                if tv < n && ptr_slot[tv] != INVALID_ID {
+                    let s = ptr_slot[tv].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
+                }
+                if fv < n && ptr_slot[fv] != INVALID_ID {
+                    let s = ptr_slot[fv].to_u64()
+                    call_ro_non_esc[s] = 0
+                    slot_nocap[s] = 0
+                }
             }
             Op.Call => {
                 let csid = f.arg0[i].to_u64()
@@ -14216,11 +14583,20 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                 } else {
                     0
                 }
+                let ncmask: u64 = if csid < nsigs {
+                    m.sigs[csid].desc_ro_nocap_mask | m.sigs[csid].arg_nocapture_mask
+                } else {
+                    0
+                }
                 for k in 0..argc {
                     let u = f.aux_pool[ax + k].to_u64()
                     if u < n && ptr_slot[u] != INVALID_ID {
+                        let s = ptr_slot[u].to_u64()
                         if k >= 64 || (cmask & (1u64 << k)) == 0 {
-                            call_ro_non_esc[ptr_slot[u].to_u64()] = 0
+                            call_ro_non_esc[s] = 0
+                        }
+                        if k >= 64 || (ncmask & (1u64 << k)) == 0 {
+                            slot_nocap[s] = 0
                         }
                     }
                 }
@@ -14242,35 +14618,53 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                     let dst = f.aux_pool[ax].to_u64()
                     let src = f.aux_pool[ax + 1].to_u64()
                     if opt_mem_intr_is_volatile(f, i) {
-                        if dst < n && ptr_slot[dst] != INVALID_ID { call_ro_non_esc[ptr_slot[dst].to_u64()] = 0 }
-                        if src < n && ptr_slot[src] != INVALID_ID { call_ro_non_esc[ptr_slot[src].to_u64()] = 0 }
+                        if dst < n && ptr_slot[dst] != INVALID_ID {
+                            let s = ptr_slot[dst].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
+                        }
+                        if src < n && ptr_slot[src] != INVALID_ID {
+                            let s = ptr_slot[src].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
+                        }
                     } else if dst < n && ptr_slot[dst] != INVALID_ID {
                         has_bulk_write[ptr_slot[dst].to_u64()] = 1
                     }
                     for k in 2..argc {
                         let u = f.aux_pool[ax + k].to_u64()
                         if u < n && ptr_slot[u] != INVALID_ID {
-                            call_ro_non_esc[ptr_slot[u].to_u64()] = 0
+                            let s = ptr_slot[u].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
                         }
                     }
                 } else if intr == ArchIntr.Memset && argc >= 3 {
                     let dst = f.aux_pool[ax].to_u64()
                     if opt_mem_intr_is_volatile(f, i) {
-                        if dst < n && ptr_slot[dst] != INVALID_ID { call_ro_non_esc[ptr_slot[dst].to_u64()] = 0 }
+                        if dst < n && ptr_slot[dst] != INVALID_ID {
+                            let s = ptr_slot[dst].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
+                        }
                     } else if dst < n && ptr_slot[dst] != INVALID_ID {
                         has_bulk_write[ptr_slot[dst].to_u64()] = 1
                     }
                     for k in 1..argc {
                         let u = f.aux_pool[ax + k].to_u64()
                         if u < n && ptr_slot[u] != INVALID_ID {
-                            call_ro_non_esc[ptr_slot[u].to_u64()] = 0
+                            let s = ptr_slot[u].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
                         }
                     }
                 } else {
                     for k in 0..argc {
                         let u = f.aux_pool[ax + k].to_u64()
                         if u < n && ptr_slot[u] != INVALID_ID {
-                            call_ro_non_esc[ptr_slot[u].to_u64()] = 0
+                            let s = ptr_slot[u].to_u64()
+                            call_ro_non_esc[s] = 0
+                            slot_nocap[s] = 0
                         }
                     }
                 }
@@ -14281,7 +14675,9 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
                 for k in 0..uses_buf.len() {
                     let u = uses_buf[k].to_u64()
                     if u < n && ptr_slot[u] != INVALID_ID {
-                        call_ro_non_esc[ptr_slot[u].to_u64()] = 0
+                        let s = ptr_slot[u].to_u64()
+                        call_ro_non_esc[s] = 0
+                        slot_nocap[s] = 0
                     }
                 }
             }
@@ -14315,8 +14711,91 @@ priv fn compute_slot_call_ro_info(m: Module, f: Func) -> SlotCallRoInfo {
 
     SlotCallRoInfo {
         call_ro_non_esc: call_ro_non_esc
+        slot_nocap: slot_nocap
         store_is_sole: store_is_sole
     }
+}
+
+/// Returns `true` if `call_idx` may clobber non-capturing stack slot `sid` (PRECONDITION:
+/// `slot_nocap[sid] != 0`, so `sid` never escaped and has zero dynamic PtrAdd/Phi/Select).
+/// Fail-closed (`true`) on TailCall, IndirectCall, volatile/atomic calls, or any arg derived
+/// from `sid` whose callee parameter is not marked `readonly` / `desc_ro_nocap_mask`.
+priv fn opt_slot_call_clobbers(m: Module, f: Func, call_idx: u64, pd_root: [u32], val_fwd: [u32], sid: u64) -> bool {
+    if (inst_effects(m, f, call_idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 {
+        return false
+    }
+    if f.ops[call_idx] != Op.Call || (f.flags[call_idx] & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+        return true
+    }
+    let csid = f.arg0[call_idx].to_u64()
+    let argc = f.arg1[call_idx].to_u64()
+    let ax = f.aux[call_idx].to_u64()
+    if f.aux[call_idx] == INVALID_ID || ax + argc > f.aux_pool.len() {
+        return true
+    }
+    let ro_mask: u64 = if csid < m.sigs.len() {
+        m.sigs[csid].arg_readonly_mask | m.sigs[csid].desc_ro_nocap_mask
+    } else {
+        0
+    }
+    let n = f.ops.len()
+    for k in 0..argc {
+        let u_id = f.aux_pool[ax + k]
+        let u = u_id.to_u64()
+        let r_id = if u < pd_root.len() {
+            pd_root[u]
+        } else {
+            let (dr, _) = gvn_decomp_ptr_on_demand(f, val_fwd, u_id)
+            dr
+        }
+        let r_u = r_id.to_u64()
+        if r_u >= n || f.ops[r_u] == Op.PtrAdd || (f.ops[r_u] == Op.Bitcast && f.tys[r_u] == Ty.Ptr) {
+            let uobj = if r_u < n { ptr_underlying_obj(f, r_id) } else { ptr_underlying_obj(f, u_id) }
+            if uobj == INVALID_ID || uobj.to_u64() >= n {
+                return true
+            }
+            r_u = uobj.to_u64()
+        }
+        if f.ops[r_u] == Op.SlotAddr && f.arg0[r_u].to_u64() == sid {
+            if k >= 64 || (ro_mask & (1u64 << k)) == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if non-volatile, non-atomic `Memcpy`/`Memmove`/`Memset` at `intr_idx` may
+/// clobber byte range `[loff, loff + lsz)` of non-capturing stack slot `sid` (`slot_nocap[sid] != 0`).
+priv fn opt_slot_mem_intr_clobbers(f: Func, intr_idx: u64, pd_root: [u32], pd_off: [i64], sid: u64, loff: i64, lsz: u64) -> bool {
+    let n = f.ops.len()
+    let argc = f.arg1[intr_idx].to_u64()
+    let ax = f.aux[intr_idx].to_u64()
+    if argc < 3 || f.aux[intr_idx] == INVALID_ID || ax + argc > f.aux_pool.len() {
+        return true
+    }
+    let dst_id = f.aux_pool[ax]
+    let dst_u = dst_id.to_u64()
+    if dst_u >= n {
+        return true
+    }
+    let dr = if dst_u < pd_root.len() { pd_root[dst_u] } else { dst_id }
+    let dr_u = dr.to_u64()
+    let dst_is_same_slot = dr_u < n && f.ops[dr_u] == Op.SlotAddr && f.arg0[dr_u].to_u64() == sid
+    if !dst_is_same_slot {
+        // Double-check underlying object in case `dst_id` had a non-const PtrAdd; since
+        // `slot_nocap[sid] != 0` forbids dynamic PtrAdd/Phi/Select on `sid`, no other root can alias `sid`!
+        return false
+    }
+    if lsz == 0 || dst_u >= pd_off.len() {
+        return true
+    }
+    if opt_mem_intr_const_len(f, intr_idx) is .Some(clen) {
+        if clen == 0 || const_ranges_disjoint(pd_off[dst_u], clen, loff, lsz) {
+            return false
+        }
+    }
+    true
 }
 
 @overflow(wrap)
@@ -14984,8 +15463,10 @@ priv fn gvn_join_clobber_mem_entries(
     p1: u64,
     val_fwd: [u32],
     slot_ro_non_esc: [u8],
+    slot_nocap: [u8],
     noalias_mask: u64,
     local_nocap_mask: u64,
+    param_taint: [u64],
     mut mem_entries: Vec<MemEntry>,
     mut mem_undo_idx: Vec<u32>,
     mut mem_undo_prev_active: Vec<u8>,
@@ -15146,7 +15627,7 @@ priv fn gvn_join_clobber_mem_entries(
                         let er_u = e.root.to_u64()
                         if er_u < n && f.ops[er_u] == Op.SlotAddr {
                             let esid = f.arg0[er_u].to_u64()
-                            if esid < ns && esid < slot_ro_non_esc.len() && slot_ro_non_esc[esid] != 0 {
+                            if esid < ns && esid < slot_nocap.len() && slot_nocap[esid] != 0 {
                                 if s_obj_non_slot || (s_obj_is_slot && s_obj_sid != esid) {
                                     disj = true
                                 }
@@ -15174,6 +15655,14 @@ priv fn gvn_join_clobber_mem_entries(
                     any_live_cand = false
                     break
                 }
+                let safe_p_mask = noalias_mask & local_nocap_mask
+                let call_pmask: u64 = if op == Op.Call && safe_p_mask != 0 && !param_taint.is_empty() {
+                    let (_, pm) = inst_call_clobbers_param_mask(m, f, idx, param_taint)
+                    pm
+                } else {
+                    std.u64.MAX
+                }
+                let empty_pd: Vec<u32> = []
                 let still_any = false
                 for mi in 0..nme {
                     if keep[mi] == 0 { continue }
@@ -15185,8 +15674,19 @@ priv fn gvn_join_clobber_mem_entries(
                     let keep_local = false
                     if r_u < n && f.ops[r_u] == Op.SlotAddr {
                         let sid = f.arg0[r_u].to_u64()
-                        if sid < ns && (!f.slots[sid].escaped || (sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0)) {
+                        if sid < ns && (!f.slots[sid].escaped
+                            || (sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0)
+                            || (sid < slot_nocap.len() && slot_nocap[sid] != 0 && !opt_slot_call_clobbers(m, f, idx, empty_pd.view_of(), val_fwd, sid)))
+                        {
                             keep_local = true
+                        }
+                    } else if safe_p_mask != 0 && call_pmask != std.u64.MAX {
+                        let uobj = ptr_underlying_obj(f, e.root)
+                        if uobj != INVALID_ID && uobj.to_u64() < n && f.ops[uobj.to_u64()] == Op.Param {
+                            let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                            if p_ord < 64 && (safe_p_mask & (1u64 << p_ord)) != 0 && (call_pmask & (1u64 << p_ord)) == 0 {
+                                keep_local = true
+                            }
                         }
                     }
                     if !keep_local {
@@ -16186,39 +16686,56 @@ priv fn run_dom_gvn_with_cfg(
     let n = f.ops.len()
     let nb = f.blocks.len()
     let cfg_mutated = false
-    let slot_ro = compute_slot_call_ro_info(m, f)
-    let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+    let has_rt = opt_func_has_returns_twice(m, f)
+    let slot_ro = if has_rt {
+        SlotCallRoInfo { call_ro_non_esc: [], slot_nocap: [], store_is_sole: [] }
+    } else {
+        compute_slot_call_ro_info(m, f)
+    }
+    let noalias_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         m.sigs[f.sig_id.to_u64()].arg_noalias_mask
     } else {
         0
     }
-    let readonly_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+    let readonly_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         m.sigs[f.sig_id.to_u64()].arg_readonly_mask
     } else {
         0
     }
     let imm_param_mask: u64 = noalias_mask & readonly_mask
-    let local_nocap_mask: u64 = if noalias_mask != 0 {
+    let mut_noalias_mask: u64 = noalias_mask & (imm_param_mask ^ std.u64.MAX)
+    let local_nocap_mask: u64 = 0
+    let param_taint: Vec<u64> = []
+    if noalias_mask != 0 {
         let has_ptr_load = false
         let has_store = false
+        let has_writing_call = false
+        let load_cnt: u32 = 0
         for i in 0..n {
             if (f.flags[i] & INST_DEAD) != 0 { continue }
             let op = f.ops[i]
-            if op == Op.Store {
+            if op == Op.Call && mut_noalias_mask != 0 && !has_writing_call {
+                if (inst_effects(m, f, i) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                    has_writing_call = true
+                    if load_cnt >= 2 { break }
+                }
+            } else if op == Op.Store {
                 has_store = true
                 if has_ptr_load { break }
-            } else if op == Op.Load && f.tys[i] == Ty.Ptr {
-                has_ptr_load = true
-                if has_store { break }
+            } else if op == Op.Load {
+                load_cnt += 1
+                if f.tys[i] == Ty.Ptr {
+                    has_ptr_load = true
+                    if has_store { break }
+                }
+                if has_writing_call && load_cnt >= 2 { break }
             }
         }
-        if has_ptr_load && has_store {
-            opt_compute_local_nocap_mask(m, f)
-        } else {
-            0
+        if (has_writing_call && load_cnt >= 2) || (has_ptr_load && has_store) {
+            let (nc_m, pt) = opt_compute_local_nocap_and_taint(m, f)
+            local_nocap_mask = nc_m
+            param_taint = pt
         }
-    } else {
-        0
     }
     let val_fwd = Vec.filled<u32>(n + 64, INVALID_ID)
     let changed = false
@@ -16373,8 +16890,10 @@ priv fn run_dom_gvn_with_cfg(
                 p1,
                 val_fwd.view_of(),
                 slot_ro.call_ro_non_esc.view_of(),
+                slot_ro.slot_nocap.view_of(),
                 noalias_mask,
                 local_nocap_mask,
+                param_taint.view_of(),
                 mut mem_entries,
                 mut mem_undo_idx,
                 mut mem_undo_prev_active,
@@ -16816,9 +17335,9 @@ priv fn run_dom_gvn_with_cfg(
                             let er_u = e.root.to_u64()
                             if er_u < f.ops.len() && f.ops[er_u] == Op.SlotAddr {
                                 let esid = f.arg0[er_u].to_u64()
-                                // Strictly require `call_ro_non_esc[esid] != 0` (proven zero dynamic PtrAdd,
+                                // Strictly require `slot_nocap[esid] != 0` (proven zero dynamic PtrAdd,
                                 // zero Phi/Select merges, zero address escape — NOT merely `!escaped`)!
-                                if esid < f.slots.len() && esid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[esid] != 0 {
+                                if esid < f.slots.len() && esid < slot_ro.slot_nocap.len() && slot_ro.slot_nocap[esid] != 0 {
                                     if !pr_is_slot || pr_sid != esid {
                                         disj = true
                                     }
@@ -16854,12 +17373,20 @@ priv fn run_dom_gvn_with_cfg(
             let eff = inst_effects(m, f, idx)
             if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 && !op_is_terminator(op) && op != Op.Param {
                 if op == Op.Intr {
-                    gvn_intr_clobber_mem_entries(f, idx, pd_root, pd_off, slot_ro.call_ro_non_esc, mut mem_entries, mut mem_undo_idx, mut mem_undo_prev_active)
+                    gvn_intr_clobber_mem_entries(f, idx, pd_root, pd_off, slot_ro.slot_nocap, mut mem_entries, mut mem_undo_idx, mut mem_undo_prev_active)
                     continue
+                }
+                let safe_p_mask = noalias_mask & local_nocap_mask
+                let call_pmask: u64 = if op == Op.Call && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 && safe_p_mask != 0 && !param_taint.is_empty() {
+                    let (_, pm) = inst_call_clobbers_param_mask(m, f, idx, param_taint.view_of())
+                    pm
+                } else {
+                    std.u64.MAX
                 }
                 for mi in 0..mem_entries.len() {
                     if mem_entries[mi].active && mem_entries[mi].reg != REGION_RODATA {
-                        // A non-escaping or call-RO-only local StackSlot cannot be clobbered by a Call!
+                        // A non-escaping/nocap local StackSlot or non-clobbered `noalias + local_nocap` Param
+                        // cannot be modified by a non-clobbering Call!
                         let keep_local = false
                         if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
                             if mem_entries[mi].is_imm_param && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
@@ -16868,8 +17395,19 @@ priv fn run_dom_gvn_with_cfg(
                                 let r_u = mem_entries[mi].root.to_u64()
                                 if f.ops[r_u] == Op.SlotAddr {
                                     let sid = f.arg0[r_u].to_u64()
-                                    if sid < f.slots.len() && (!f.slots[sid].escaped || (sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0)) {
+                                    if sid < f.slots.len() && (!f.slots[sid].escaped
+                                        || (sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0)
+                                        || (sid < slot_ro.slot_nocap.len() && slot_ro.slot_nocap[sid] != 0 && !opt_slot_call_clobbers(m, f, idx, pd_root.view_of(), val_fwd.view_of(), sid)))
+                                    {
                                         keep_local = true
+                                    }
+                                } else if safe_p_mask != 0 && call_pmask != std.u64.MAX {
+                                    let uobj = ptr_underlying_obj(f, mem_entries[mi].root)
+                                    if uobj != INVALID_ID && uobj.to_u64() < f.ops.len() && f.ops[uobj.to_u64()] == Op.Param {
+                                        let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                                        if p_ord < 64 && (safe_p_mask & (1u64 << p_ord)) != 0 && (call_pmask & (1u64 << p_ord)) == 0 {
+                                            keep_local = true
+                                        }
                                     }
                                 }
                             }
@@ -23175,9 +23713,10 @@ priv struct DomDeref {
     pub size: u64
 }
 
-/// Classify whether instruction `idx` can free arbitrary memory (`any_may_free`) and which
-/// `noalias + local_nocap` parameter bits (`pmask`) could be freed or written by `idx`.
-priv fn inst_may_free_info(m: Module, f: Func, idx: u64, taint: [u64]) -> (bool, u64) {
+/// Returns `(may_write_any, clobber_param_mask)` for a call/sync/intrinsic at `idx`:
+/// - `may_write_any`: true if `idx` may write arbitrary memory or perform IO/sync.
+/// - `clobber_param_mask`: bitmask of `noalias + local_nocap` `Param(p)` that `idx` may write.
+priv fn inst_call_clobbers_param_mask(m: Module, f: Func, idx: u64, taint: [u64]) -> (bool, u64) {
     if (f.flags[idx] & INST_DEAD) != 0 {
         return (false, 0)
     }
@@ -23212,6 +23751,72 @@ priv fn inst_may_free_info(m: Module, f: Func, idx: u64, taint: [u64]) -> (bool,
     } else if op == Op.TailCall || op == Op.IndirectCall {
         if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 {
             return (false, 0)
+        }
+        return (true, std.u64.MAX)
+    } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence || (flg & (INST_ATOMIC | INST_VOLATILE)) != 0 {
+        return (true, std.u64.MAX)
+    } else if op == Op.Intr {
+        let ieff = intr_effects(f.arg0[idx])
+        if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+            let intr = arch_intr_from_u32(f.arg0[idx])
+            if intr != ArchIntr.Memcpy && intr != ArchIntr.Memmove && intr != ArchIntr.Memset && intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
+                return (true, std.u64.MAX)
+            }
+        }
+    }
+    (false, 0)
+}
+
+/// Returns `(any_may_free_or_sync, safe_param_may_free_mask)` for pre-loop dereferenceability
+/// checking:
+/// - `any_may_free_or_sync`: true if `idx` may free arbitrary memory or synchronize with a freeing thread.
+/// - `safe_param_may_free_mask`: bitmask of `noalias + local_nocap` `Param(p)` that `idx` may free
+///   (zero for `EFF_MAY_FREE == 0` calls like pure allocators or `readonly` calls!).
+priv fn inst_may_free_info(m: Module, f: Func, idx: u64, taint: [u64]) -> (bool, u64) {
+    if (f.flags[idx] & INST_DEAD) != 0 {
+        return (false, 0)
+    }
+    let op = f.ops[idx]
+    let flg = f.flags[idx]
+    if op == Op.Call {
+        let ceff = inst_effects(m, f, idx)
+        if (ceff & (EFF_MAY_FREE | EFF_IO_SYNC)) == 0 {
+            return (false, 0)
+        }
+        if (ceff & EFF_MAY_FREE) == 0 {
+            // `nofree` call with IO/sync (e.g. atomic load): may sync for non-`noalias` ptrs,
+            // cannot free any `noalias + local_nocap` param.
+            return (true, 0)
+        }
+        let csid = f.arg0[idx].to_u64()
+        let argc = f.arg1[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        let ro_nc_mask: u64 = if csid < m.sigs.len() {
+            (m.sigs[csid].desc_ro_nocap_mask & m.sigs[csid].arg_nocapture_mask)
+                | (m.sigs[csid].arg_readonly_mask & m.sigs[csid].arg_nocapture_mask)
+        } else {
+            0
+        }
+        let pmask: u64 = 0
+        for k in 0..argc {
+            let u = f.aux_pool[ax + k].to_u64()
+            if u < taint.len() {
+                let tu = taint[u]
+                if tu != 0 && (k >= 64 || (ro_nc_mask & (1u64 << k)) == 0) {
+                    pmask = pmask | tu
+                }
+            } else if u < f.tys.len() && f.tys[u] == Ty.Ptr {
+                pmask = std.u64.MAX
+            }
+        }
+        return (true, pmask)
+    } else if op == Op.TailCall || op == Op.IndirectCall {
+        let ceff = inst_effects(m, f, idx)
+        if (ceff & (EFF_MAY_FREE | EFF_IO_SYNC)) == 0 {
+            return (false, 0)
+        }
+        if (ceff & EFF_MAY_FREE) == 0 {
+            return (true, 0)
         }
         return (true, std.u64.MAX)
     } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence || (flg & (INST_ATOMIC | INST_VOLATILE)) != 0 {
@@ -23407,11 +24012,10 @@ priv fn dom_derefs_cover(derefs: Vec<DomDeref>, root: u32, off: i64, size: u64) 
     false
 }
 
-/// Backward CFG BFS from `outside_preds` to `bb0` returning `false` if ANY visited block
-/// contains an instruction that could free memory (writing/IO-sync Call/TailCall/IndirectCall,
-/// AtomicRmw/CmpXchg/Fence, atomic/volatile op, or writing/IO-sync Intr other than
-/// Memcpy/Memmove/Memset/LifetimeStart/LifetimeEnd).
-priv fn pre_loop_has_no_may_free(m: Module, f: Func, cfg: CfgInfo, outside_preds: Vec<u32>) -> bool {
+/// Backward CFG BFS from `outside_preds` to `bb0` returning a bitmask:
+/// - bit 0 (`1`): `strict_no_free` — zero `EFF_MAY_FREE`, zero `EFF_IO_SYNC`, zero atomics/volatiles/unknown intrs
+/// - bit 1 (`2`): `no_eff_may_free` — zero `EFF_MAY_FREE` calls and zero unknown writing intrs (safe for `noalias + local_nocap` params!)
+priv fn pre_loop_has_no_may_free(m: Module, f: Func, cfg: CfgInfo, outside_preds: Vec<u32>) -> u8 {
     let nb = cfg.nb
     let visited = Vec.filled<u8>(nb, 0)
     let work: Vec<u32> = []
@@ -23423,6 +24027,7 @@ priv fn pre_loop_has_no_may_free(m: Module, f: Func, cfg: CfgInfo, outside_preds
             work.push(p)
         }
     }
+    let strict_ok = true
     while !work.is_empty() {
         let blk = work.pop() catch { NotFound { .. } => 0 }
         let bu = blk.to_u64()
@@ -23436,17 +24041,21 @@ priv fn pre_loop_has_no_may_free(m: Module, f: Func, cfg: CfgInfo, outside_preds
             let op = f.ops[idx]
             let flg = f.flags[idx]
             if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
-                if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
-                    return false
+                let ceff = inst_effects(m, f, idx)
+                if (ceff & EFF_MAY_FREE) != 0 {
+                    return 0
+                }
+                if (ceff & EFF_IO_SYNC) != 0 {
+                    strict_ok = false
                 }
             } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence || (flg & (INST_ATOMIC | INST_VOLATILE)) != 0 {
-                return false
+                strict_ok = false
             } else if op == Op.Intr {
                 let ieff = intr_effects(f.arg0[idx])
                 if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
                     let intr = arch_intr_from_u32(f.arg0[idx])
                     if intr != ArchIntr.Memcpy && intr != ArchIntr.Memmove && intr != ArchIntr.Memset && intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
-                        return false
+                        return 0
                     }
                 }
             }
@@ -23462,7 +24071,7 @@ priv fn pre_loop_has_no_may_free(m: Module, f: Func, cfg: CfgInfo, outside_preds
             }
         }
     }
-    true
+    if strict_ok { 3 } else { 2 }
 }
 
 /// Returns true iff `idx` is a cheap `PtrAdd(base, small_const)` whose constant byte offset
@@ -23503,22 +24112,29 @@ priv fn is_guarded_vector_setup_op(f: Func, idx: u64) -> bool {
 priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats, mut cache: OptAnalysisCache, verify_each: bool) -> Result<(bool, bool), str> {
     let any_hoisted = false
     let hoisted_load = false
-    let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+    let has_rt = opt_func_has_returns_twice(m, f)
+    let noalias_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         m.sigs[f.sig_id.to_u64()].arg_noalias_mask
     } else {
         0
     }
+    let readonly_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].arg_readonly_mask
+    } else {
+        0
+    }
+    let imm_param_mask: u64 = noalias_mask & readonly_mask
     let local_nocap_mask: u64 = if noalias_mask != 0 {
         opt_compute_local_nocap_mask(m, f)
     } else {
         0u64
     }
-    let has_arg_deref = f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() && !m.sigs[f.sig_id.to_u64()].arg_deref_bytes.is_empty()
+    let has_arg_deref = !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() && !m.sigs[f.sig_id.to_u64()].arg_deref_bytes.is_empty()
 
     // Per-header caches across passes (`compact_func` here keeps all existing blocks 0..nb,
     // only appending new preheader blocks at the end, so header block IDs stay invariant!):
     // - `done_hdrs[hdr] == 1`: loop produced 0 hoists and has no newly-hoisted inner-loop preheader
-    // - `pre_loop_no_free_cache[hdr]`: 0 = unknown, 1 = false, 2 = true
+    // - `pre_loop_no_free_cache[hdr]`: 0 = unknown, else `1 + mask` (bit0=strict_no_free, bit1=no_eff_may_free)
     let done_hdrs = Vec.filled<u8>(f.blocks.len(), 0)
     let pre_loop_no_free_cache = Vec.filled<u8>(f.blocks.len(), 0)
 
@@ -23548,8 +24164,10 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats, mut cache: OptAnal
             cache.cfg,
             cache.loops,
             noalias_mask,
+            imm_param_mask,
             local_nocap_mask,
             has_arg_deref,
+            has_rt,
             mut done_hdrs,
             mut pre_loop_no_free_cache,
             mut stats,
@@ -23575,8 +24193,10 @@ priv fn run_licm_step(
     cfg: CfgInfo,
     loops: Vec<NaturalLoop>,
     noalias_mask: u64,
+    imm_param_mask: u64,
     local_nocap_mask: u64,
     has_arg_deref: bool,
+    has_returns_twice: bool,
     mut done_hdrs: Vec<u8>,
     mut pre_loop_no_free_cache: Vec<u8>,
     mut stats: OptStats,
@@ -23584,11 +24204,12 @@ priv fn run_licm_step(
     let hoisted_load = false
     let pd = build_ptr_decomp(f)
     let slot_ro_ready = false
-    let slot_ro = SlotCallRoInfo { call_ro_non_esc: [], store_is_sole: [] }
+    let slot_ro = SlotCallRoInfo { call_ro_non_esc: [], slot_nocap: [], store_is_sole: [] }
     let eff_local_nocap_mask = local_nocap_mask
     let safe_param_mask = noalias_mask & eff_local_nocap_mask
     let param_taint_ready = false
     let param_taint: Vec<u64> = []
+    let empty_val_fwd: Vec<u32> = []
     let nb = f.blocks.len()
     let n_pass = f.ops.len()
         let er_total_cnt = Vec.filled<u32>(n_pass, 0)
@@ -23641,14 +24262,16 @@ priv fn run_licm_step(
                 in_loop[lp.blocks[k].to_u64()] = 1
             }
 
-            // 1. Compute loop write summary (normal Stores are tracked individually so same-base
-            //    constant-offset disjointness can prove non-aliasing even on REGION_GLOBAL!)
+            // 1. Compute loop write summary (normal Stores & non-volatile Memcpy/Memmove/Memset are
+            //    tracked individually so non-capturing stack slots and `noalias` params can prove
+            //    exact non-aliasing even on REGION_GLOBAL!)
             let has_opaque_write = false
-            let has_mem_intr = false
+            let has_opaque_mem_intr = false
             let has_any_call = false
             let has_safe_param_load = false
             let loop_param_clobber_mask: u64 = 0
             let write_insts: Vec<u32> = []
+            let mem_intr_insts: Vec<u32> = []
             let opaque_call_insts: Vec<u32> = []
 
             for k in 0..lp.blocks.len() {
@@ -23661,19 +24284,19 @@ priv fn run_licm_step(
                     if op == Op.Store {
                         if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
                             has_opaque_write = true
-                            has_mem_intr = true
+                            has_opaque_mem_intr = true
                             loop_param_clobber_mask = std.u64.MAX
                         } else {
                             write_insts.push(idx.to_u32())
                         }
                     } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
                         has_opaque_write = true
-                        has_mem_intr = true
+                        has_opaque_mem_intr = true
                         loop_param_clobber_mask = std.u64.MAX
                     } else if op == Op.Load {
                         if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
                             has_opaque_write = true
-                            has_mem_intr = true
+                            has_opaque_mem_intr = true
                             loop_param_clobber_mask = std.u64.MAX
                         } else if safe_param_mask != 0 && !has_safe_param_load {
                             let lr = pd.root[f.arg0[idx].to_u64()].to_u64()
@@ -23696,8 +24319,8 @@ priv fn run_licm_step(
                             let intr = arch_intr_from_u32(f.arg0[idx])
                             if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
                                 has_opaque_write = true
-                                has_mem_intr = true
                                 if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && f.arg1[idx] >= 3 && !opt_mem_intr_is_volatile(f, idx) && (flg & INST_ATOMIC) == 0 {
+                                    mem_intr_insts.push(idx.to_u32())
                                     let dst_id = f.aux_pool[f.aux[idx].to_u64()]
                                     let du = ptr_underlying_obj(f, dst_id)
                                     if du != INVALID_ID && du.to_u64() < f.ops.len() {
@@ -23718,6 +24341,7 @@ priv fn run_licm_step(
                                         loop_param_clobber_mask = std.u64.MAX
                                     }
                                 } else {
+                                    has_opaque_mem_intr = true
                                     loop_param_clobber_mask = std.u64.MAX
                                 }
                             }
@@ -23741,7 +24365,7 @@ priv fn run_licm_step(
                     param_taint_ready = true
                 }
                 for ci in 0..opaque_call_insts.len() {
-                    let (_, pm) = inst_may_free_info(m, f, opaque_call_insts[ci].to_u64(), param_taint.view_of())
+                    let (_, pm) = inst_call_clobbers_param_mask(m, f, opaque_call_insts[ci].to_u64(), param_taint.view_of())
                     loop_param_clobber_mask = loop_param_clobber_mask | pm
                     if loop_param_clobber_mask == std.u64.MAX { break }
                 }
@@ -23753,6 +24377,7 @@ priv fn run_licm_step(
             let all_pre_loop_param_may_free: u64 = std.u64.MAX
             let pre_loop_no_free_ready = false
             let pre_loop_no_free = false
+            let pre_loop_no_eff_free = false
 
             // 2. Find loop-invariant hoistable instructions (fixpoint within loop `lp`)
             let hoisted_flag = Vec.filled<u8>(n, 0)
@@ -23806,7 +24431,7 @@ priv fn run_licm_step(
                                 // (a) guaranteed execution in loop header before any barrier, OR
                                 // (b) in-bounds local stack slot, OR
                                 // (c) exact (root, off, >= size) already accessed in a dominating block (no calls since), OR
-                                // (d) `dereferenceable(N)` parameter with no may-free call along any path from entry!
+                                // (d) `dereferenceable(N)` parameter with `noalias+readonly` or no may-free call along any path from entry!
                                 let safe_deref = false
                                 if guaranteed_exec {
                                     safe_deref = true
@@ -23815,7 +24440,7 @@ priv fn run_licm_step(
                                     if sid < f.slots.len() && loff >= 0 && loff.to_u64() + lsz <= f.slots[sid].size.to_u64() {
                                         safe_deref = true
                                     }
-                                } else if lsz > 0 {
+                                } else if lsz > 0 && !has_returns_twice {
                                     if !dom_derefs_ready {
                                         if has_safe_param_load && !param_taint_ready {
                                             let (nc_now, nt) = opt_compute_local_nocap_and_taint(m, f)
@@ -23847,18 +24472,22 @@ priv fn run_licm_step(
                                         if !pre_loop_no_free_ready {
                                             let hu = hdr.to_u64()
                                             if pre_loop_no_free_cache[hu] == 0 {
-                                                let nf_ok = pre_loop_has_no_may_free(m, f, cfg, lp.outside_preds)
-                                                pre_loop_no_free_cache[hu] = if nf_ok { 2 } else { 1 }
+                                                let nf_mask = pre_loop_has_no_may_free(m, f, cfg, lp.outside_preds)
+                                                pre_loop_no_free_cache[hu] = 1 + nf_mask
                                             }
-                                            pre_loop_no_free = pre_loop_no_free_cache[hu] == 2
+                                            let cached_m = pre_loop_no_free_cache[hu] - 1
+                                            pre_loop_no_free = (cached_m & 1) != 0
+                                            pre_loop_no_eff_free = (cached_m & 2) != 0
                                             pre_loop_no_free_ready = true
                                         }
-                                        let deref_ok = pre_loop_no_free
+                                        let is_imm_p = pidx < 64 && (imm_param_mask & (1u64 << pidx)) != 0
+                                        let deref_ok = is_imm_p
+                                            || pre_loop_no_free
                                             || (pidx < 64
                                                 && (noalias_mask & (1u64 << pidx)) != 0
                                                 && (eff_local_nocap_mask & (1u64 << pidx)) != 0
-                                                && (dom_accessed_safe_params & (1u64 << pidx)) != 0
-                                                && (all_pre_loop_param_may_free & (1u64 << pidx)) == 0)
+                                                && (all_pre_loop_param_may_free & (1u64 << pidx)) == 0
+                                                && ((dom_accessed_safe_params & (1u64 << pidx)) != 0 || pre_loop_no_eff_free))
                                         if deref_ok {
                                             let deref_vec = m.sigs[f.sig_id.to_u64()].arg_deref_bytes.view_of()
                                             if pidx < deref_vec.len() {
@@ -23878,53 +24507,92 @@ priv fn run_licm_step(
                                     }
                                     if lreg == REGION_RODATA || (flg & INST_INVARIANT) != 0 {
                                         legal = true
-                                    } else if !has_opaque_write {
-                                        legal = for wi in 0..write_insts.len() {
-                                            if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask) {
-                                                break false
+                                    } else if !has_opaque_mem_intr && f.ops[lroot.to_u64()] == Op.Param && f.arg0[lroot.to_u64()].to_u64() < 64 && (imm_param_mask & (1u64 << f.arg0[lroot.to_u64()].to_u64())) != 0 {
+                                        // `noalias + readonly` Param cannot be modified by any non-volatile write or call in `f`!
+                                        legal = true
+                                    } else {
+                                        // Check non-capturing local `SlotAddr` FIRST (covers BOTH `!has_opaque_write`
+                                        // heap-store loops like `allocate_func` AND loops with `Memcpy`/calls!).
+                                        if !has_returns_twice && !has_opaque_mem_intr && f.ops[lroot.to_u64()] == Op.SlotAddr {
+                                            if !slot_ro_ready {
+                                                slot_ro = compute_slot_call_ro_info(m, f)
+                                                slot_ro_ready = true
                                             }
-                                        } else {
-                                            true
-                                        }
-                                    } else if !has_mem_intr && f.ops[lroot.to_u64()] == Op.SlotAddr {
-                                        if !slot_ro_ready {
-                                            slot_ro = compute_slot_call_ro_info(m, f)
-                                            slot_ro_ready = true
-                                        }
-                                        let sid = f.arg0[lroot.to_u64()].to_u64()
-                                        let is_call_ro = sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0
-                                        if sid < f.slots.len() && (!f.slots[sid].escaped || is_call_ro) {
-                                            legal = for wi in 0..write_insts.len() {
-                                                let w_id = write_insts[wi]
-                                                let w_u = w_id.to_u64()
-                                                // Only apply pointer-root disjointness shortcut for strictly `call_ro_non_esc`
-                                                // slots (zero dynamic PtrAdd / Phi / Select / escape) against `Op.Store` writes!
-                                                let w_diff_slot = if is_call_ro && w_u < f.ops.len() && f.ops[w_u] == Op.Store {
-                                                    let w_root = pd.root[f.arg0[w_u].to_u64()].to_u64()
-                                                    !(w_root < f.ops.len() && f.ops[w_root] == Op.SlotAddr && f.arg0[w_root].to_u64() == sid)
+                                            let sid = f.arg0[lroot.to_u64()].to_u64()
+                                            let is_call_ro = sid < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[sid] != 0
+                                            let is_nocap = sid < slot_ro.slot_nocap.len() && slot_ro.slot_nocap[sid] != 0
+                                            if sid < f.slots.len() && (!f.slots[sid].escaped || is_call_ro || is_nocap) {
+                                                let ok_calls = if opaque_call_insts.is_empty() || !f.slots[sid].escaped || is_call_ro {
+                                                    true
+                                                } else if is_nocap {
+                                                    for ci in 0..opaque_call_insts.len() {
+                                                        if opt_slot_call_clobbers(m, f, opaque_call_insts[ci].to_u64(), pd.root.view_of(), empty_val_fwd.view_of(), sid) {
+                                                            break false
+                                                        }
+                                                    } else {
+                                                        true
+                                                    }
                                                 } else {
                                                     false
                                                 }
-                                                if !w_diff_slot && !mem_access_disjoint_ex(f, pd, idx.to_u32(), w_id, false, in_loop, noalias_mask, eff_local_nocap_mask) {
-                                                    break false
+                                                let ok_mem = if !ok_calls {
+                                                    false
+                                                } else if mem_intr_insts.is_empty() {
+                                                    true
+                                                } else if is_nocap {
+                                                    for mi in 0..mem_intr_insts.len() {
+                                                        if opt_slot_mem_intr_clobbers(f, mem_intr_insts[mi].to_u64(), pd.root.view_of(), pd.off.view_of(), sid, loff, lsz) {
+                                                            break false
+                                                        }
+                                                    } else {
+                                                        true
+                                                    }
+                                                } else {
+                                                    false
                                                 }
-                                            } else {
-                                                true
+                                                if ok_mem {
+                                                    legal = for wi in 0..write_insts.len() {
+                                                        let w_id = write_insts[wi]
+                                                        let w_u = w_id.to_u64()
+                                                        // Strictly require `is_nocap` (zero dynamic PtrAdd / Phi / Select / escape)
+                                                        // for pointer-root disjointness against `Op.Store` writes!
+                                                        let w_diff_slot = if is_nocap && w_u < f.ops.len() && f.ops[w_u] == Op.Store {
+                                                            let w_root = pd.root[f.arg0[w_u].to_u64()].to_u64()
+                                                            !(w_root < f.ops.len() && f.ops[w_root] == Op.SlotAddr && f.arg0[w_root].to_u64() == sid)
+                                                        } else {
+                                                            false
+                                                        }
+                                                        if !w_diff_slot && !mem_access_disjoint_ex(f, pd, idx.to_u32(), w_id, false, in_loop, noalias_mask, eff_local_nocap_mask) {
+                                                            break false
+                                                        }
+                                                    } else {
+                                                        true
+                                                    }
+                                                }
                                             }
                                         }
-                                    } else if f.ops[lroot.to_u64()] == Op.Param {
-                                        let pidx = f.arg0[lroot.to_u64()].to_u64()
-                                        if pidx < 64
-                                            && (noalias_mask & (1u64 << pidx)) != 0
-                                            && (eff_local_nocap_mask & (1u64 << pidx)) != 0
-                                            && (loop_param_clobber_mask & (1u64 << pidx)) == 0
-                                        {
+                                        if !legal && !has_opaque_write {
                                             legal = for wi in 0..write_insts.len() {
                                                 if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask) {
                                                     break false
                                                 }
                                             } else {
                                                 true
+                                            }
+                                        } else if !legal && f.ops[lroot.to_u64()] == Op.Param {
+                                            let pidx = f.arg0[lroot.to_u64()].to_u64()
+                                            if pidx < 64
+                                                && (noalias_mask & (1u64 << pidx)) != 0
+                                                && (eff_local_nocap_mask & (1u64 << pidx)) != 0
+                                                && (loop_param_clobber_mask & (1u64 << pidx)) == 0
+                                            {
+                                                legal = for wi in 0..write_insts.len() {
+                                                    if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask) {
+                                                        break false
+                                                    }
+                                                } else {
+                                                    true
+                                                }
                                             }
                                         }
                                     }
@@ -41137,6 +41805,8 @@ pub fn opt_clone_sig(s: Sig) -> Sig {
         is_alwaysinline: s.is_alwaysinline
         is_inlinehint: s.is_inlinehint
         is_noinline: s.is_noinline
+        is_nobuiltin: s.is_nobuiltin
+        is_returns_twice: s.is_returns_twice
         arg_readonly_mask: s.arg_readonly_mask
         arg_nocapture_mask: s.arg_nocapture_mask
         desc_ro_nocap_mask: s.desc_ro_nocap_mask

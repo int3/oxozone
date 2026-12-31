@@ -200,6 +200,7 @@ priv struct LtoCallEdge {
     is_always: bool
     is_hint: bool
     tier: u8
+    sroa_savings: u16
     score: i64
 }
 
@@ -254,6 +255,8 @@ priv fn lto_clone_sig(s: Sig) -> Sig {
         is_alwaysinline: s.is_alwaysinline,
         is_inlinehint: s.is_inlinehint,
         is_noinline: s.is_noinline,
+        is_nobuiltin: s.is_nobuiltin,
+        is_returns_twice: s.is_returns_twice,
         arg_readonly_mask: s.arg_readonly_mask,
         arg_nocapture_mask: s.arg_nocapture_mask,
         desc_ro_nocap_mask: s.desc_ro_nocap_mask,
@@ -2021,6 +2024,20 @@ priv fn lto_thin_compile_to_units(
     let glob_wl: Vec<u32> = []
     let is_closed_world_plan = env is .ClosedExecutable
     let root_nonlocal = !is_closed_world_plan
+
+    // Apply known-nofree external whitelist ONLY to truly unresolved declarations (mod_sig_target == INVALID_ID)
+    // without `nobuiltin`, so local or cross-shard user definitions (e.g. `@bzero`) NEVER lose `EFF_MAY_FREE`!
+    for uid in 0..n_shards {
+        let nsigs = modules[uid].sigs.len()
+        for si in 0..nsigs {
+            if mod_sig_target[uid][si] == INVALID_ID
+                && !modules[uid].sigs[si].is_nobuiltin
+                && sym_is_known_nofree_extern(modules[uid].sigs[si].name, is_closed_world_plan)
+            {
+                modules[uid].sigs[si].effects = modules[uid].sigs[si].effects & (EFF_MAY_FREE ^ 0xffff_ffff)
+            }
+        }
+    }
 
     // Seed roots: main/_main and (when !ClosedExecutable) all prevailing non-local defs.
     for i in 0..num_gfns {
@@ -4148,6 +4165,8 @@ priv fn lto_thin_compile_to_units(
                 }
                 let c_cost = cinfo.cost
                 let c_sz = callee_eff_sz[ci]
+                let sroa_sav = opt_callsite_sroa_savings(pf, idx, c_cost)
+                let eff_c_sz = opt_apply_sroa_discount(c_sz, sroa_sav)
                 let site_always = (pf.flags[idx] & INST_CALL_ALWAYSINLINE) != 0
                 let eff_always = cinfo.is_alwaysinline || site_always
                 let blk_i = pf.inst_block[idx].to_u64()
@@ -4155,10 +4174,10 @@ priv fn lto_thin_compile_to_units(
                 let caller_is_huge = init_caller_eff >= 6000
                 let is_tier0_always = eff_always && opt_is_tier0_uncond_always(c_cost, c_sz, cinfo.direct_call_sites, caller_is_huge)
                 let is_cold_tiny_always = caller_cold_tiny && eff_always && c_sz <= 512
-                let is_low_fanout_always = eff_always && c_sz <= 540 && cinfo.direct_call_sites <= 4 && !caller_is_huge
+                let is_low_fanout_always = eff_always && eff_c_sz <= 540 && cinfo.direct_call_sites <= 4 && !caller_is_huge
                 let is_med_always = eff_always && (
-                    (c_sz <= 220 && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_sz <= 160))
-                    || (c_sz > 100 && c_sz <= 260 && cinfo.direct_call_sites <= 16 && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || c_sz <= 160))
+                    (eff_c_sz <= 220 && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c_sz <= 160))
+                    || (eff_c_sz > 100 && eff_c_sz <= 260 && cinfo.direct_call_sites <= 16 && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c_sz <= 160))
                 )
                 let is_sret_med_always = is_med_always && c_cost.has_sret
                 let blocked_cold = false
@@ -4177,10 +4196,10 @@ priv fn lto_thin_compile_to_units(
                 let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_sz <= 24 && !cf_has_loops && cinfo.alloca_bytes == 0)
                     || (c_cost.is_tiny_tls_accessor && cinfo.alloca_bytes == 0)
                 let is_tier1_tiny_wrap = c_sz <= 12 && c_cost.hot_returning_calls <= 1 && !cf_has_loops && cinfo.alloca_bytes == 0 && !cinfo.in_recursive_scc
-                let is_tiny_hint_leaf = (is_hint || eff_always) && c_cost.hot_returning_calls == 0 && c_sz <= 40 && !cf_has_loops && cinfo.alloca_bytes == 0
-                let is_huge_loop_always = eff_always && c_sz <= 100 && !cf_has_loops && cinfo.alloca_bytes == 0
+                let is_tiny_hint_leaf = (is_hint || eff_always) && c_cost.hot_returning_calls == 0 && eff_c_sz <= 40 && !cf_has_loops && cinfo.alloca_bytes == 0
+                let is_huge_loop_always = eff_always && eff_c_sz <= 100 && !cf_has_loops && cinfo.alloca_bytes == 0
                     && (cinfo.direct_call_sites <= 4 || c_cost.hot_returning_calls <= 1)
-                let is_huge_loop_tiny_hint = (is_hint || eff_always) && c_sz <= 24 && c_cost.hot_returning_calls <= 1 && !cf_has_loops && cinfo.alloca_bytes == 0
+                let is_huge_loop_tiny_hint = (is_hint || eff_always) && eff_c_sz <= 24 && c_cost.hot_returning_calls <= 1 && !cf_has_loops && cinfo.alloca_bytes == 0
                 let is_huge_loop_cand = is_sret_med_always || is_huge_loop_always || is_huge_loop_tiny_hint
 
                 // Wave I3 + J1-2 + Rung 9 Bet 2: Do not waste ThinLTO clone budget cloning medium/large heuristic callees into
@@ -4235,26 +4254,26 @@ priv fn lto_thin_compile_to_units(
                             255
                         }
                     } else if is_low_fanout_always {
-                        if init_caller_eff >= 2000 && pf.has_loops && cf_has_loops && c_sz > 120 && !c_cost.has_sret {
+                        if init_caller_eff >= 2000 && pf.has_loops && cf_has_loops && eff_c_sz > 120 && !c_cost.has_sret {
                             255
                         } else {
                             1
                         }
-                    } else if is_med_always && (in_loop || (init_caller_eff < 2000 && (c_sz <= 140 || c_cost.has_sret))) {
-                        if init_caller_eff >= 2000 && pf.has_loops && cf_has_loops && c_sz > 100 && !c_cost.has_sret {
+                    } else if is_med_always && (in_loop || (init_caller_eff < 2000 && (eff_c_sz <= 140 || c_cost.has_sret))) {
+                        if init_caller_eff >= 2000 && pf.has_loops && cf_has_loops && eff_c_sz > 100 && !c_cost.has_sret {
                             255
                         } else {
                             1
                         }
-                    } else if eff_always && c_sz > 100 {
+                    } else if eff_always && eff_c_sz > 100 {
                         // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
                         255
                     } else if init_caller_eff >= 2000 {
-                        let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && c_sz <= 72
-                        let ok_tiny_hint = (is_hint || eff_always) && c_sz <= 24 && c_cost.hot_returning_calls <= 1
-                        let ok_small_hint_leaf = is_hint && c_cost.hot_returning_calls == 0 && !cf_has_loops && cinfo.alloca_bytes == 0 && c_sz <= 72
-                        let ok_loop_hint = in_loop && (is_hint || eff_always) && c_sz <= 160 && c_cost.hot_returning_calls <= 2 && (!cf_has_loops || c_cost.hot_returning_calls == 0)
-                        let ok_zero_small = c_cost.hot_returning_calls == 0 && c_sz <= (if in_loop { 80 } else { 55 })
+                        let ok_loop_leaf = in_loop && c_cost.hot_returning_calls == 0 && eff_c_sz <= 72
+                        let ok_tiny_hint = (is_hint || eff_always) && eff_c_sz <= 24 && c_cost.hot_returning_calls <= 1
+                        let ok_small_hint_leaf = is_hint && c_cost.hot_returning_calls == 0 && !cf_has_loops && cinfo.alloca_bytes == 0 && eff_c_sz <= 72
+                        let ok_loop_hint = in_loop && (is_hint || eff_always) && eff_c_sz <= 160 && c_cost.hot_returning_calls <= 2 && (!cf_has_loops || c_cost.hot_returning_calls == 0)
+                        let ok_zero_small = c_cost.hot_returning_calls == 0 && eff_c_sz <= (if in_loop { 80 } else { 55 })
                         if ok_loop_leaf || ok_tiny_hint {
                             1
                         } else if ok_loop_hint || ok_zero_small || ok_small_hint_leaf {
@@ -4262,28 +4281,28 @@ priv fn lto_thin_compile_to_units(
                         } else {
                             255
                         }
-                    } else if p_cost.is_tiny_wrapper && init_caller_eff <= 40 && p_cost.hot_returning_calls == 1 && !pf.has_loops && cinfo.direct_call_sites <= 2 && c_sz <= 160 && !cinfo.in_recursive_scc
-                        && !(c_sz > 65 && pinfo.direct_call_sites >= 2 && (init_caller_eff <= 32 || pinfo.is_alwaysinline || pinfo.is_inlinehint))
+                    } else if p_cost.is_tiny_wrapper && init_caller_eff <= 40 && p_cost.hot_returning_calls == 1 && !pf.has_loops && cinfo.direct_call_sites <= 2 && eff_c_sz <= 160 && !cinfo.in_recursive_scc
+                        && !(eff_c_sz > 65 && pinfo.direct_call_sites >= 2 && (init_caller_eff <= 32 || pinfo.is_alwaysinline || pinfo.is_inlinehint))
                     {
                         // Rung 11 Bet 3: Fold low-fanout (<= 2 sites) callees into tiny 1-hot-call forwarding wrappers.
                         2
                     } else if (is_hint || eff_always) && (
-                        ((in_loop || cinfo.direct_call_sites == 1) && c_sz <= 240 && c_cost.hot_returning_calls <= 3 && (!cf_has_loops || c_cost.hot_returning_calls <= 1))
-                        || (c_sz <= 120 && c_cost.hot_returning_calls <= 2)
-                        || (c_cost.hot_returning_calls == 0 && cinfo.alloca_bytes == 0 && c_sz <= 160 && cinfo.direct_call_sites <= 12)
-                        || (c_cost.has_sret && c_sz <= 80 && !cf_has_loops && c_cost.hot_returning_calls <= 4)
+                        ((in_loop || cinfo.direct_call_sites == 1) && eff_c_sz <= 240 && c_cost.hot_returning_calls <= 3 && (!cf_has_loops || c_cost.hot_returning_calls <= 1))
+                        || (eff_c_sz <= 120 && c_cost.hot_returning_calls <= 2)
+                        || (c_cost.hot_returning_calls == 0 && cinfo.alloca_bytes == 0 && eff_c_sz <= 160 && cinfo.direct_call_sites <= 12)
+                        || (c_cost.has_sret && eff_c_sz <= 80 && !cf_has_loops && c_cost.hot_returning_calls <= 4)
                     ) {
                         2
                     } else if in_loop && cf_has_loops && c_cost.hot_returning_calls >= 1 {
                         // Never CloneInline a looped, call-bearing non-alwaysinline inner kernel into a loop!
                         255
-                    } else if (c_cost.hot_returning_calls == 0 && c_sz <= (if in_loop { 115 } else { 65 }))
-                        || (c_cost.hot_returning_calls <= 1 && c_sz <= 40)
-                        || (c_cost.hot_returning_calls == 2 && c_sz <= 35)
-                        || (c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3 && c_sz <= (if in_loop { 110 } else { 65 }))
+                    } else if (c_cost.hot_returning_calls == 0 && eff_c_sz <= (if in_loop { 115 } else { 65 }))
+                        || (c_cost.hot_returning_calls <= 1 && eff_c_sz <= 40)
+                        || (c_cost.hot_returning_calls == 2 && eff_c_sz <= 35)
+                        || (c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3 && eff_c_sz <= (if in_loop { 110 } else { 65 }))
                     {
                         2
-                    } else if in_loop && c_cost.hot_returning_calls <= 1 && c_sz <= 85 {
+                    } else if in_loop && c_cost.hot_returning_calls <= 1 && eff_c_sz <= 85 {
                         3
                     } else {
                         255
@@ -4294,7 +4313,7 @@ priv fn lto_thin_compile_to_units(
                 let has_const_arg = false
                 let has_const_br_arg = false
                 let has_slot_arg = false
-                if tier != 255 && !is_free_tier && opt_callee_could_multisite_bloat(c_cost, c_sz, cf_has_loops, eff_always) {
+                if tier != 255 && !is_free_tier && opt_callee_could_multisite_bloat(c_cost, eff_c_sz, cf_has_loops, eff_always) {
                     if !pair_counts_ready {
                         pair_counts_ready = true
                         for pidx in 0..pf.ops.len() {
@@ -4329,7 +4348,7 @@ priv fn lto_thin_compile_to_units(
                         has_const_br_arg = hcbr
                         has_slot_arg = hs
                         sig_ready = true
-                        if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, c_sz, cf_has_loops, eff_always, has_const_br_arg) {
+                        if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c_sz, cf_has_loops, eff_always, has_const_br_arg) {
                             tier = 255
                         }
                     }
@@ -4359,7 +4378,7 @@ priv fn lto_thin_compile_to_units(
                         has_const_br_arg = hcbr
                         has_slot_arg = hs
                     }
-                    sc = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, in_loop, eff_always, is_hint)
+                    sc = opt_inline_score(c_cost, has_const_arg, has_const_br_arg, has_slot_arg, sroa_sav, in_loop, eff_always, is_hint)
                 }
                 cand_edges.push(LtoCallEdge {
                     caller_gfn: caller_gid.to_u32(),
@@ -4371,6 +4390,7 @@ priv fn lto_thin_compile_to_units(
                     is_always: eff_always,
                     is_hint: is_hint,
                     tier: tier,
+                    sroa_savings: sroa_sav.to_u16(),
                     score: sc,
                 })
             }
@@ -4427,6 +4447,7 @@ priv fn lto_thin_compile_to_units(
                 continue
             }
 
+            let eff_c_sz = opt_apply_sroa_discount(c_sz, e.sroa_savings.to_u64())
             let is_tier0_always = (e.is_always && opt_is_tier0_uncond_always(cinfo.cost, c_sz, cinfo.direct_call_sites, init_caller_eff >= 6000))
                 || (pinfo.is_cold && init_caller_eff <= 48 && e.is_always && c_sz <= 512)
             let is_tier1_leaf = (cinfo.cost.hot_returning_calls == 0 && c_sz <= 24 && !cf_has_loops && cinfo.alloca_bytes == 0)
@@ -4434,16 +4455,16 @@ priv fn lto_thin_compile_to_units(
             let is_tier1_tiny_wrap = c_sz <= 12 && cinfo.cost.hot_returning_calls <= 1 && !cf_has_loops && cinfo.alloca_bytes == 0 && !cinfo.in_recursive_scc
             let base_c_eff = cinfo.cost.eff_ops.to_u64()
             let moved_delta: u64 = if c_sz > base_c_eff { c_sz - base_c_eff } else { 0 }
-            let g_cost = opt_inline_growth_cost(cinfo.cost, e.is_always) + moved_delta
+            let g_cost = opt_apply_sroa_growth_discount(opt_inline_growth_cost(cinfo.cost, e.is_always) + moved_delta, e.sroa_savings.to_u64())
             let exempt_global_budget = false
 
             if !is_tier0_always && !is_tier1_leaf && !is_tier1_tiny_wrap {
                 let is_leaf_or_always = cinfo.cost.hot_returning_calls == 0 || cinfo.cost.is_tiny_tls_accessor || e.is_always || e.is_hint
                 let base_cap = opt_caller_growth_cap(init_caller_eff, pinfo.cost.is_tiny_wrapper, e.is_spec || caller_specialized[pi], is_leaf_or_always)
-                let is_sret_loop_always = e.is_always && cinfo.cost.has_sret && c_sz <= 260 && e.loop_depth > 0
+                let is_sret_loop_always = e.is_always && cinfo.cost.has_sret && eff_c_sz <= 260 && e.loop_depth > 0
                 let is_huge_loop_safe = init_caller_eff >= 6000 && e.loop_depth > 0 && !cf_has_loops && cinfo.alloca_bytes == 0 && (
-                    (e.is_always && c_sz <= 100 && (cinfo.direct_call_sites <= 4 || cinfo.cost.hot_returning_calls <= 1))
-                    || ((e.is_hint || e.is_always) && c_sz <= 24 && cinfo.cost.hot_returning_calls <= 1)
+                    (e.is_always && eff_c_sz <= 100 && (cinfo.direct_call_sites <= 4 || cinfo.cost.hot_returning_calls <= 1))
+                    || ((e.is_hint || e.is_always) && eff_c_sz <= 24 && cinfo.cost.hot_returning_calls <= 1)
                 )
                 let growth_cap: u64 = if init_caller_eff >= 2000 && is_sret_loop_always {
                     let p25 = (init_caller_eff * 25) / 100
@@ -4454,11 +4475,11 @@ priv fn lto_thin_compile_to_units(
                     let hc: u64 = if p8 > 600 { p8 } else { 600 }
                     if hc > base_cap { hc } else { base_cap }
                 } else if init_caller_eff >= 2000 && init_caller_eff < 6000 && e.loop_depth > 0 {
-                    let p25 = if cinfo.cost.hot_returning_calls == 0 && c_sz <= 72 { (init_caller_eff * 25) / 100 } else { (init_caller_eff * 15) / 100 }
+                    let p25 = if cinfo.cost.hot_returning_calls == 0 && eff_c_sz <= 72 { (init_caller_eff * 25) / 100 } else { (init_caller_eff * 15) / 100 }
                     if p25 > base_cap { p25 } else { base_cap }
                 } else if pinfo.cost.is_tiny_wrapper && init_caller_eff <= 40 && pinfo.cost.hot_returning_calls == 1
-                    && !modules[dst_uid].funcs[pinfo.fi.to_u64()].has_loops && cinfo.direct_call_sites <= 2 && c_sz <= 160 && !cinfo.in_recursive_scc
-                    && !(c_sz > 65 && pinfo.direct_call_sites >= 2 && (init_caller_eff <= 32 || pinfo.is_alwaysinline || pinfo.is_inlinehint))
+                    && !modules[dst_uid].funcs[pinfo.fi.to_u64()].has_loops && cinfo.direct_call_sites <= 2 && eff_c_sz <= 160 && !cinfo.in_recursive_scc
+                    && !(eff_c_sz > 65 && pinfo.direct_call_sites >= 2 && (init_caller_eff <= 32 || pinfo.is_alwaysinline || pinfo.is_inlinehint))
                     && base_cap < 200 {
                     200
                 } else {
@@ -4472,13 +4493,13 @@ priv fn lto_thin_compile_to_units(
                 // against looped-into-large-looped bloat), and small/sret `inlinehint` helpers — preventing
                 // 8% `clone_budget` starvation while strictly bounding worst-case high-fanout binary growth!
                 let caller_has_loops_p = modules[dst_uid].funcs[pinfo.fi.to_u64()].has_loops
-                let hot_loop_exempt = e.loop_depth > 0 && e.tier <= 2 && c_sz <= 120
+                let hot_loop_exempt = e.loop_depth > 0 && e.tier <= 2 && eff_c_sz <= 120
                     && !(init_caller_eff >= 2000 && caller_has_loops_p && cf_has_loops && !cinfo.cost.has_sret)
                 let hint_small_exempt = e.is_hint && e.tier <= 2
                     && (e.loop_depth > 0 || init_caller_eff < 2000)
-                    && ((cinfo.cost.has_sret && c_sz <= 120) || (c_sz <= 80 && cinfo.cost.hot_returning_calls <= 2 && !cf_has_loops))
+                    && ((cinfo.cost.has_sret && eff_c_sz <= 120) || (eff_c_sz <= 80 && cinfo.cost.hot_returning_calls <= 2 && !cf_has_loops))
                 exempt_global_budget = (e.is_always && e.tier <= 1)
-                    || (c_sz <= 35 && cinfo.cost.hot_returning_calls == 0 && !cf_has_loops && cinfo.alloca_bytes == 0)
+                    || (eff_c_sz <= 35 && cinfo.cost.hot_returning_calls == 0 && !cf_has_loops && cinfo.alloca_bytes == 0)
                     || hot_loop_exempt
                     || hint_small_exempt
                 if exempt_global_budget {
@@ -4552,6 +4573,7 @@ priv fn lto_thin_compile_to_units(
         // 6c. Bound 1-hop / 2-hop transitive closure (populates `shard_trans_approved_list`!):
         // Cache `(C, L)` ABI verification & `(L, dst_uid)` importability so each pair is checked AT MOST ONCE!
         let abi_pair_cache: Map<u64, bool> = Map.new()
+        let sroa_sav_cache: Map<u64, u64> = Map.new()
         for dst_uid in 0..n_shards {
             let hop1_added: Vec<(u32, u32)> = []
             let base_edges = shard_approved_list[dst_uid].len()
@@ -4583,6 +4605,7 @@ priv fn lto_thin_compile_to_units(
                     let ok_tiny = (l_cost.hot_returning_calls == 0 && l_sz <= 24)
                         || (!caller_large_or_huge && l_cost.is_tiny_tls_accessor)
                         || (linfo.is_alwaysinline && l_sz <= 48 && l_cost.hot_returning_calls <= 1)
+                        || (!caller_large_or_huge && cinfo.direct_call_sites <= 16 && linfo.is_alwaysinline && l_cost.hot_returning_calls == 0 && l_sz <= 100 && linfo.direct_call_sites <= 16)
                         || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && cinfo.is_alwaysinline && cinfo.direct_call_sites <= 16 && l_sz <= 85 && l_cost.hot_returning_calls <= 3 && linfo.direct_call_sites <= 12)
                         || (!caller_large_or_huge && callee_eff_sz[c_gfn.to_u64()] <= 145 && cinfo.direct_call_sites <= 16 && linfo.is_inlinehint && !lf_has_loops && linfo.alloca_bytes == 0 && linfo.direct_call_sites <= 14 && (
                             (l_cost.hot_returning_calls == 0 && l_sz <= 70)
@@ -4595,7 +4618,35 @@ priv fn lto_thin_compile_to_units(
                         || (linfo.is_inlinehint && l_sz <= 160 && l_cost.hot_returning_calls <= 2)
                     )
                     let ok_sret_leaf = l_cost.has_sret && l_cost.hot_returning_calls == 0 && l_sz <= 45
-                    if !ok_tiny && !ok_spec_helper && !ok_sret_leaf {
+                    let ok_sroa_hop = false
+                    if !ok_tiny && !ok_spec_helper && !ok_sret_leaf && !caller_large_or_huge && cinfo.direct_call_sites <= 16 && l_cost.sroa_param_mask != 0 && l_cost.hot_returning_calls == 0 && linfo.direct_call_sites <= 16 && l_sz <= 84 {
+                        let pair_k_s = (c_gfn.to_u64() << 32) | li
+                        let max_sav: u64 = if sroa_sav_cache.lookup(pair_k_s) is .Some(sv_cached) {
+                            sv_cached
+                        } else {
+                            let ms: u64 = 0
+                            let c_nsigs_s = mod_sig_target[c_uid].len()
+                            for s_i in 0..cf_ref.ops.len() {
+                                if (cf_ref.flags[s_i] & (INST_DEAD | INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                                    continue
+                                }
+                                let sop = cf_ref.ops[s_i]
+                                if sop == Op.Call || sop == Op.TailCall {
+                                    let ssid = cf_ref.arg0[s_i].to_u64()
+                                    if ssid < c_nsigs_s && mod_sig_target[c_uid][ssid] == l_gfn {
+                                        let sv = opt_callsite_sroa_savings(cf_ref, s_i, l_cost)
+                                        if sv > ms { ms = sv }
+                                    }
+                                }
+                            }
+                            sroa_sav_cache.insert(pair_k_s, ms)
+                            ms
+                        }
+                        if max_sav > 0 && opt_apply_sroa_discount(l_sz, max_sav) <= 48 {
+                            ok_sroa_hop = true
+                        }
+                    }
+                    if !ok_tiny && !ok_spec_helper && !ok_sret_leaf && !ok_sroa_hop {
                         continue
                     }
                     let lkey = (caller_gfn.to_u64() << 32) | l_gfn.to_u64()
