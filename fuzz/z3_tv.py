@@ -3714,6 +3714,44 @@ define i64 @r9_scalar_sub_cmp_negatives(i8 %a, i32 %c, i64 %d) {
   ret i64 %r6
 }
 """,
+    # Rung 9 Commit 3: Same-block identical Op.Phi GVN deduplication (reordered preds + negative swapped-preds control)
+    "r9_phi_gvn_reordered_and_neg": """
+define i64 @r9_phi_gvn_reordered_and_neg(i1 %c, i64 %a, i64 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  %ta = add i64 %a, 3
+  br label %m
+f:
+  %fb = add i64 %b, 5
+  br label %m
+m:
+  %p1 = phi i64 [ %ta, %t ], [ %fb, %f ]
+  %p2 = phi i64 [ %fb, %f ], [ %ta, %t ]
+  %p_neg = phi i64 [ %fb, %t ], [ %ta, %f ]
+  %s1 = add i64 %p1, %p2
+  %s2 = xor i64 %s1, %p_neg
+  ret i64 %s2
+}
+""",
+    "r9_phi_gvn_sroa_dup_vec_hdr": """
+define i64 @r9_phi_gvn_sroa_dup_vec_hdr(i1 %c, i64 %a, i64 %b) {
+entry:
+  %slot = alloca i64, align 8
+  br i1 %c, label %t, label %f
+t:
+  store i64 %a, ptr %slot, align 8
+  br label %m
+f:
+  store i64 %b, ptr %slot, align 8
+  br label %m
+m:
+  %ir_phi = phi i64 [ %a, %t ], [ %b, %f ]
+  %sroa_v = load i64, ptr %slot, align 8
+  %res = add i64 %ir_phi, %sroa_v
+  ret i64 %res
+}
+""",
 }
 
 
@@ -5209,6 +5247,43 @@ exit:
   ret void
 }
 """,
+    # Rung 9 Commit 3: Identical self-referential loop Phis + mutual-swap cycle negative control
+    "loop_r9_self_cycle_phi_gvn": """
+define i64 @loop_r9_self_cycle_phi_gvn(i1 %c, i64 %a, i64 %b, i64 %n) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  br label %hdr
+f:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %t ], [ 0, %f ], [ %inext, %hdr ]
+  %p1 = phi i64 [ %a, %t ], [ %b, %f ], [ %p1, %hdr ]
+  %p2 = phi i64 [ %p2, %hdr ], [ %b, %f ], [ %a, %t ]
+  %inext = add i64 %i, 1
+  %cond = icmp slt i64 %inext, %n
+  br i1 %cond, label %hdr, label %exit
+exit:
+  %res = add i64 %p1, %p2
+  ret i64 %res
+}
+""",
+    "loop_r9_mutual_swap_phi_preserved": """
+define i64 @loop_r9_mutual_swap_phi_preserved(i64 %a, i64 %b, i64 %n) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %hdr ]
+  %p1 = phi i64 [ %a, %entry ], [ %p2, %hdr ]
+  %p2 = phi i64 [ %b, %entry ], [ %p1, %hdr ]
+  %inext = add i64 %i, 1
+  %cond = icmp slt i64 %inext, %n
+  br i1 %cond, label %hdr, label %exit
+exit:
+  %diff = sub i64 %p1, %p2
+  ret i64 %diff
+}
+""",
 }
 
 
@@ -6155,6 +6230,49 @@ bb0:
 }
 """,
         ),
+        # --- Rung 9 Commit 3 negative mutation test: unsound merging of mutual-swap loop Phis ---
+        (
+            "r9_unsound_mutual_swap_phi_merge_bug",
+            """func global @t(i64, i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = param #2
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  br bb1
+bb1:
+  %v5: i64 = phi [bb0: %v3], [bb1: %v8]
+  %v6: i64 = phi [bb0: %v0], [bb1: %v7]
+  %v7: i64 = phi [bb0: %v1], [bb1: %v6]
+  %v8: i64 = add %v5, %v4
+  %v9: bool = icmp.slt %v8, %v2
+  cond_br %v9, bb1, bb2
+bb2:
+  %v10: i64 = sub %v6, %v7
+  ret %v10
+}
+""",
+            """func global @t(i64, i64, i64) -> i64 {
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: i64 = param #2
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  br bb1
+bb1:
+  %v5: i64 = phi [bb0: %v3], [bb1: %v8]
+  %v6: i64 = phi [bb0: %v0], [bb1: %v6]
+  %v8: i64 = add %v5, %v4
+  %v9: bool = icmp.slt %v8, %v2
+  cond_br %v9, bb1, bb2
+bb2:
+  %v10: i64 = sub %v6, %v6
+  ret %v10
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
@@ -6179,10 +6297,10 @@ bb0:
 # Any drop below these floors or unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR fails the
 # inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
 CORPUS_PROOF_FLOORS: Dict[str, int] = {
-    "scalar_adversarial": 47,   # 47/48 (+2 Rung 9 signed-range sub-cmp cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
+    "scalar_adversarial": 49,   # 49/50 (+2 Rung 9 Commit 3 Phi GVN cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
     "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
     "vector_adversarial": 16,   # 16/18 (+4 Rung 9 V128 signed-range sub-cmp cases; 2 known 5s Z3 lane/sat timeouts)
-    "bounded_loops": 7,         # 7/8 (1 known Z3 unknown on dyn_ovf)
+    "bounded_loops": 9,         # 9/10 (+2 Rung 9 Commit 3 self-cycle & mutual-swap Phi cases; 1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
     "random_scalar_dags": 0.90,

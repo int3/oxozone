@@ -633,8 +633,8 @@ priv enum BranchPatchKind {
     BCond(Cond)
     Cbz(bool, u8)
     Cbnz(bool, u8)
-    Tbz(u8, u8)
-    Tbnz(u8, u8)
+    Tbz(u8, u8, u32)
+    Tbnz(u8, u8, u32)
 }
 
 @derive(Copy, Eq)
@@ -8743,6 +8743,8 @@ priv struct EmitCtx {
     reg_copy_active: bool
     relax_short_branches: bool
     relax_cond_branches: bool
+    relaxed_short_sites: Vec<u8>
+    short_br_count: u32
     use_shared_epilogue: bool
     epilogue_b_patches: Vec<u64>
     has_fallthrough_ret: bool
@@ -8882,9 +8884,13 @@ priv fn emit_cbnz_target(mut ec: EmitCtx, sf: bool, rt: u8, target_blk: u32) {
 }
 
 /// Emit `TBZ rt, #bit, target` (±32 KiB range), automatically expanding to
-/// `TBNZ rt, #bit, +8; B target` (±128 MiB range) when `ec.relax_short_branches` is enabled.
+/// `TBNZ rt, #bit, +8; B target` (±128 MiB range) when `ec.relax_short_branches` is enabled
+/// or this specific short-branch site was marked for per-branch relaxation.
 priv fn emit_tbz_target(mut ec: EmitCtx, rt: u8, bit: u8, target_blk: u32) {
-    if ec.relax_short_branches {
+    let sid = ec.short_br_count
+    ec.short_br_count += 1
+    let relax_this = ec.relax_short_branches || (sid.to_u64() < ec.relaxed_short_sites.len() && ec.relaxed_short_sites[sid.to_u64()] != 0)
+    if relax_this {
         emit_tbnz(mut ec.cb, rt, bit, 2)
         let off = codebuf_len(ec.cb)
         emit_b(mut ec.cb, 0)
@@ -8892,14 +8898,18 @@ priv fn emit_tbz_target(mut ec: EmitCtx, rt: u8, bit: u8, target_blk: u32) {
     } else {
         let off = codebuf_len(ec.cb)
         emit_tbz(mut ec.cb, rt, bit, 0)
-        ec.patches.push(BranchPatch { code_off: off, target_blk: target_blk, kind: .Tbz(rt, bit) })
+        ec.patches.push(BranchPatch { code_off: off, target_blk: target_blk, kind: .Tbz(rt, bit, sid) })
     }
 }
 
 /// Emit `TBNZ rt, #bit, target` (±32 KiB range), automatically expanding to
-/// `TBZ rt, #bit, +8; B target` (±128 MiB range) when `ec.relax_short_branches` is enabled.
+/// `TBZ rt, #bit, +8; B target` (±128 MiB range) when `ec.relax_short_branches` is enabled
+/// or this specific short-branch site was marked for per-branch relaxation.
 priv fn emit_tbnz_target(mut ec: EmitCtx, rt: u8, bit: u8, target_blk: u32) {
-    if ec.relax_short_branches {
+    let sid = ec.short_br_count
+    ec.short_br_count += 1
+    let relax_this = ec.relax_short_branches || (sid.to_u64() < ec.relaxed_short_sites.len() && ec.relaxed_short_sites[sid.to_u64()] != 0)
+    if relax_this {
         emit_tbz(mut ec.cb, rt, bit, 2)
         let off = codebuf_len(ec.cb)
         emit_b(mut ec.cb, 0)
@@ -8907,7 +8917,7 @@ priv fn emit_tbnz_target(mut ec: EmitCtx, rt: u8, bit: u8, target_blk: u32) {
     } else {
         let off = codebuf_len(ec.cb)
         emit_tbnz(mut ec.cb, rt, bit, 0)
-        ec.patches.push(BranchPatch { code_off: off, target_blk: target_blk, kind: .Tbnz(rt, bit) })
+        ec.patches.push(BranchPatch { code_off: off, target_blk: target_blk, kind: .Tbnz(rt, bit, sid) })
     }
 }
 
@@ -13547,6 +13557,31 @@ priv fn emit_madd_or_msub(
     }
 }
 
+/// If non-entry block `blk` has zero region overrides, emits zero non-terminator instructions,
+/// ends in unconditional `Op.Br(target)` (`target != blk`), and has zero edge moves on `blk -> target`,
+/// returns `target`; otherwise returns `INVALID_ID`.
+priv fn block_pure_jump_target(f: Func, alloc: FuncAlloc, blk: u32) -> u32 {
+    if blk == 0 { return INVALID_ID }
+    let bu = blk.to_u64()
+    if !alloc.blk_region.is_empty() && alloc.blk_region[bu] != 0 { return INVALID_ID }
+    let b = f.blocks[bu]
+    if b.inst_len == 0 { return INVALID_ID }
+    let start = b.inst_start.to_u64()
+    let term = start + b.inst_len.to_u64() - 1
+    if f.ops[term] != Op.Br { return INVALID_ID }
+    let tgt = f.arg0[term]
+    if tgt == blk { return INVALID_ID }
+    for idx in start..term {
+        if !alloc.fused_skip[idx] && !inst_emits_zero_code(f, alloc, idx) {
+            return INVALID_ID
+        }
+    }
+    if !collect_edge_moves(f, alloc, blk, tgt).is_empty() {
+        return INVALID_ID
+    }
+    tgt
+}
+
 /// Emit one basic block's instructions (Pass 4b).
 /// Returns `true` iff `ScratchCache` entries safely carry across a single-predecessor layout fallthrough
 /// into `next_blk`.
@@ -13557,6 +13592,9 @@ priv fn emit_block(
     alloc: FuncAlloc,
     blk: u32,
     next_blk: u32,
+    eff_next_blk: u32,
+    cond_redir_from: u32,
+    cond_redir_to: u32,
     blk_rpo_idx: u64,
     carry_in: bool,
     local_syms: Set<str>,
@@ -15527,12 +15565,12 @@ priv fn emit_block(
                 let target = a0
                 let moves = collect_edge_moves(f, alloc, blk, target)
                 emit_parallel_moves(mut ec, f, alloc, moves.view_of())
-                if target != next_blk {
+                if target != next_blk && target != eff_next_blk {
                     let off = codebuf_len(ec.cb)
                     emit_b(mut ec.cb, 0)
                     ec.patches.push(BranchPatch { code_off: off, target_blk: target, kind: .B })
                     sc_clear(mut ec)
-                } else {
+                } else if target == next_blk {
                     let same_region = next_blk != INVALID_ID
                         && (alloc.blk_region.is_empty() || alloc.blk_region[blk.to_u64()] == alloc.blk_region[next_blk.to_u64()])
                     if next_blk != INVALID_ID
@@ -15549,6 +15587,9 @@ priv fn emit_block(
                     } else {
                         sc_clear(mut ec)
                     }
+                } else {
+                    // Elided `b .+4` across a zero-byte fallthrough block; never carry ScratchCache across it.
+                    sc_clear(mut ec)
                 }
             }
             Op.CondBr => {
@@ -15557,10 +15598,22 @@ priv fn emit_block(
                 let f_blk = ax
                 let t_moves = collect_edge_moves(f, alloc, blk, t_blk)
                 let f_moves = collect_edge_moves(f, alloc, blk, f_blk)
+                let bypassed_mid = false
+                if cond_redir_from != INVALID_ID && t_blk != f_blk {
+                    if t_blk == cond_redir_from {
+                        t_blk = cond_redir_to
+                        t_moves = []
+                        bypassed_mid = true
+                    } else if f_blk == cond_redir_from {
+                        f_blk = cond_redir_to
+                        f_moves = []
+                        bypassed_mid = true
+                    }
+                }
 
                 if t_blk == f_blk {
                     emit_parallel_moves(mut ec, f, alloc, t_moves.view_of())
-                    if t_blk != next_blk {
+                    if t_blk != next_blk && t_blk != eff_next_blk {
                         let off = codebuf_len(ec.cb)
                         emit_b(mut ec.cb, 0)
                         ec.patches.push(BranchPatch { code_off: off, target_blk: t_blk, kind: .B })
@@ -15569,9 +15622,10 @@ priv fn emit_block(
                     continue
                 }
 
-                // Fallthrough branch inversion: if True target is next_blk in RPO, invert condition
+                // Fallthrough branch inversion: if True target is next_blk (or effective fallthrough
+                // across a zero-byte/bypassed block while False is not next_blk), invert condition
                 // and branch to False target so True falls straight through with ZERO unconditional B!
-                let invert = t_blk == next_blk
+                let invert = t_blk == next_blk || (t_blk == eff_next_blk && f_blk != next_blk)
                 let br_blk = if invert { f_blk } else { t_blk }
                 let br_empty = if invert { f_moves.is_empty() } else { t_moves.is_empty() }
                 let fall_blk = if invert { t_blk } else { f_blk }
@@ -15738,7 +15792,7 @@ priv fn emit_block(
                 } else {
                     emit_parallel_moves(mut ec, f, alloc, f_moves.view_of())
                 }
-                if fall_blk != next_blk {
+                if fall_blk != next_blk && fall_blk != eff_next_blk {
                     let off = codebuf_len(ec.cb)
                     emit_b(mut ec.cb, 0)
                     ec.patches.push(BranchPatch { code_off: off, target_blk: fall_blk, kind: .B })
@@ -15747,6 +15801,7 @@ priv fn emit_block(
                 let same_region = next_blk != INVALID_ID
                     && (alloc.blk_region.is_empty() || alloc.blk_region[blk.to_u64()] == alloc.blk_region[next_blk.to_u64()])
                 if cond_br_is_int
+                    && !bypassed_mid
                     && fall_blk == next_blk
                     && next_blk != INVALID_ID
                     && next_blk != 0
@@ -15952,7 +16007,8 @@ priv fn emit_block(
                 if use_bm {
                     let tmoves = collect_edge_moves(f, alloc, blk, bm_tgt)
                     let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
-                    let invert_bm = bm_tgt == next_blk && tmoves.is_empty()
+                    let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
+                    let invert_bm = (bm_tgt == next_blk || bm_tgt == eff_next_blk) && !def_is_ft && tmoves.is_empty()
                     let t_target = if tmoves.is_empty() {
                         bm_tgt
                     } else {
@@ -16065,6 +16121,7 @@ priv fn emit_block(
                             let d_out = (out_lbl_off - br_out_off) / 4
                             codebuf_patch32(mut ec.cb, br_out_off, enc_b_cond(Cond.Hi, d_out.to_i32()))
                         }
+                        let inverted_last_out = false
                         for oi in 0..bm_outliers.len() {
                             let oval = bm_outliers[oi]
                             if oval <= 4095 {
@@ -16077,13 +16134,20 @@ priv fn emit_block(
                                 }
                                 emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
                             }
-                            emit_cond_br_target(mut ec, Cond.Eq, t_target)
+                            if oi + 1 == bm_outliers.len() && invert_bm && dmoves.is_empty() {
+                                emit_cond_br_target(mut ec, Cond.Ne, def_blk)
+                                inverted_last_out = true
+                            } else {
+                                emit_cond_br_target(mut ec, Cond.Eq, t_target)
+                            }
                         }
-                        emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
-                        if def_blk != next_blk {
-                            let off = codebuf_len(ec.cb)
-                            emit_b(mut ec.cb, 0)
-                            ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
+                        if !inverted_last_out {
+                            emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
+                            if !def_is_ft {
+                                let off = codebuf_len(ec.cb)
+                                emit_b(mut ec.cb, 0)
+                                ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
+                            }
                         }
                         continue
                     }
@@ -16159,7 +16223,7 @@ priv fn emit_block(
                     } else {
                         emit_cond_br_target(mut ec, br_cond, t_target)
                         emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
-                        if def_blk != next_blk {
+                        if !def_is_ft {
                             let off = codebuf_len(ec.cb)
                             emit_b(mut ec.cb, 0)
                             ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
@@ -16285,6 +16349,9 @@ priv fn emit_block(
                     continue
                 }
 
+                let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
+                let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
+                let inverted_last = false
                 for k in 0..ncases {
                     let cidx = f.aux_pool[ax.to_u64() + 1 + k * 2]
                     let tgt = f.aux_pool[ax.to_u64() + 1 + k * 2 + 1]
@@ -16307,21 +16374,32 @@ priv fn emit_block(
                         emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
                     }
                     let cmoves = collect_edge_moves(f, alloc, blk, tgt)
-                    let c_target = if cmoves.is_empty() {
-                        tgt
+                    if k + 1 == ncases
+                        && (tgt == next_blk || tgt == eff_next_blk)
+                        && cmoves.is_empty()
+                        && !def_is_ft
+                        && dmoves.is_empty()
+                    {
+                        emit_cond_br_target(mut ec, Cond.Ne, def_blk)
+                        inverted_last = true
                     } else {
-                        let tid = nb + ec.trampolines.len().to_u32()
-                        ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
-                        tid
+                        let c_target = if cmoves.is_empty() {
+                            tgt
+                        } else {
+                            let tid = nb + ec.trampolines.len().to_u32()
+                            ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
+                            tid
+                        }
+                        emit_cond_br_target(mut ec, Cond.Eq, c_target)
                     }
-                    emit_cond_br_target(mut ec, Cond.Eq, c_target)
                 }
-                let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
-                emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
-                if def_blk != next_blk {
-                    let off = codebuf_len(ec.cb)
-                    emit_b(mut ec.cb, 0)
-                    ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
+                if !inverted_last {
+                    emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
+                    if !def_is_ft {
+                        let off = codebuf_len(ec.cb)
+                        emit_b(mut ec.cb, 0)
+                        ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
+                    }
                 }
             }
             Op.Ret => {
@@ -16393,18 +16471,19 @@ priv fn emit_block(
 
 priv enum EmitBodyResult {
     Ok(Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>, Vec<ScratchCacheHit>)
-    ShortBranchOverflow
+    ShortBranchOverflow(Vec<u32>)
     CondBranchOverflow
 }
 
 /// Emit function machine code with chosen branch relaxation modes:
-/// - `relax_short_branches`: expand `TBZ`/`TBNZ` (±32 KiB) into inverted `+2; B target` (±128 MiB).
+/// - `relax_short_branches`: expand all `TBZ`/`TBNZ` (±32 KiB) into inverted `+2; B target` (±128 MiB).
+/// - `relaxed_short_sites`: per-site relaxation bitmap for selective `TBZ`/`TBNZ` overflow relaxation.
 /// - `relax_cond_branches`: expand `B.cond`/`CBZ`/`CBNZ` (±1 MiB) into inverted `+2; B target` (±128 MiB)
 ///   and place `Op.Switch` jump tables inline at `ADR +16`.
 /// Checks exact AArch64 immediate bounds on every single branch & `ADR` patch; never silently truncates.
 /// Emit function machine code with chosen branch relaxation modes and optional `--verify-alloc`
 /// zero-trust `ScratchCache` emission replay verification.
-priv fn emit_func_body_relaxed_checked(
+priv fn emit_func_body_relaxed_sites_checked(
     m: Module,
     f: Func,
     mut alloc: FuncAlloc,
@@ -16412,6 +16491,7 @@ priv fn emit_func_body_relaxed_checked(
     tls_syms: Set<str>,
     relax_short_branches: bool,
     relax_cond_branches: bool,
+    relaxed_short_sites: [u8],
     verify_alloc: bool,
 ) -> Result<EmitBodyResult, str> {
     let nb = f.blocks.len()
@@ -16435,6 +16515,15 @@ priv fn emit_func_body_relaxed_checked(
     } else {
         false
     }
+    let rss_copy: Vec<u8> = if relaxed_short_sites.is_empty() {
+        []
+    } else {
+        let v: Vec<u8> = Vec.with_capacity(relaxed_short_sites.len())
+        for si in 0..relaxed_short_sites.len() {
+            v.push(relaxed_short_sites[si])
+        }
+        v
+    }
     let ec = EmitCtx {
         cb: codebuf_new()
         relocs: []
@@ -16454,19 +16543,87 @@ priv fn emit_func_body_relaxed_checked(
         reg_copy_active: false
         relax_short_branches: relax_short_branches
         relax_cond_branches: relax_cond_branches
+        relaxed_short_sites: rss_copy
+        short_br_count: 0
         use_shared_epilogue: use_shared_epilogue
         epilogue_b_patches: []
         has_fallthrough_ret: false
         fallthrough_ret_end: 0
     }
 
+    // Precompute single-pred jump-only bypasses and zero-byte fallthrough chains to eliminate
+    // redundant `cbz/b.cc .+8; b L` and `b .+4` jumps cleanly before emitting RPO blocks.
+    let rpo_len = alloc.rpo.len()
+    let pure_jump_tgt: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    for ri in 0..rpo_len {
+        pure_jump_tgt[ri] = block_pure_jump_target(f, alloc, alloc.rpo[ri])
+    }
+    let skip_jump_blk: Vec<bool> = Vec.filled(rpo_len, false)
+    let is_skipped_blk: Vec<bool> = Vec.filled(nb, false)
+    let cond_redir_from: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    let cond_redir_to: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    for ri in 0..rpo_len {
+        if ri + 2 >= rpo_len || skip_jump_blk[ri] { continue }
+        let blk = alloc.rpo[ri]
+        let mid = alloc.rpo[ri + 1]
+        let after = alloc.rpo[ri + 2]
+        let mid_tgt = pure_jump_tgt[ri + 1]
+        if mid_tgt == INVALID_ID || mid_tgt == mid || mid_tgt == after { continue }
+        if alloc.pred_cnt[mid.to_u64()] != 1 { continue }
+        if !alloc.blk_region.is_empty() && (alloc.blk_region[blk.to_u64()] != 0 || alloc.blk_region[mid.to_u64()] != 0) {
+            continue
+        }
+        let pb = f.blocks[blk.to_u64()]
+        if pb.inst_len == 0 { continue }
+        let pterm = (pb.inst_start + pb.inst_len - 1).to_u64()
+        if f.ops[pterm] != Op.CondBr { continue }
+        let pt = f.arg1[pterm]
+        let pf = f.aux[pterm]
+        if pt == pf { continue }
+        if (pt == mid && pf == after) || (pf == mid && pt == after) {
+            if collect_edge_moves(f, alloc, blk, mid).is_empty() {
+                skip_jump_blk[ri + 1] = true
+                is_skipped_blk[mid.to_u64()] = true
+                cond_redir_from[ri] = mid
+                cond_redir_to[ri] = mid_tgt
+            }
+        }
+    }
+    let is_empty_ft: Vec<bool> = Vec.filled(rpo_len, false)
+    let eff_next_arr: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    if rpo_len >= 2 {
+        let ri = rpo_len - 1
+        while ri > 0 {
+            ri -= 1
+            let nxt = alloc.rpo[ri + 1]
+            if skip_jump_blk[ri + 1] {
+                eff_next_arr[ri] = if ri + 2 < rpo_len { alloc.rpo[ri + 2] } else { INVALID_ID }
+            } else {
+                let j_tgt = pure_jump_tgt[ri + 1]
+                let nxt_after = if ri + 2 < rpo_len { alloc.rpo[ri + 2] } else { INVALID_ID }
+                if j_tgt != INVALID_ID && (j_tgt == nxt_after || (eff_next_arr[ri + 1] != INVALID_ID && j_tgt == eff_next_arr[ri + 1])) {
+                    is_empty_ft[ri + 1] = true
+                    eff_next_arr[ri] = j_tgt
+                } else {
+                    eff_next_arr[ri] = nxt
+                }
+            }
+        }
+    }
+
     emit_prologue(mut ec.cb, alloc)
 
     let carry_in = false
-    for ri in 0..alloc.rpo.len() {
+    for ri in 0..rpo_len {
         let blk = alloc.rpo[ri]
-        let next_blk = if ri + 1 < alloc.rpo.len() { alloc.rpo[ri + 1] } else { INVALID_ID }
-        ec.blk_offsets[blk.to_u64()] = codebuf_len(ec.cb)
+        let next_blk = if ri + 1 < rpo_len { alloc.rpo[ri + 1] } else { INVALID_ID }
+        let blk_start_off = codebuf_len(ec.cb)
+        ec.blk_offsets[blk.to_u64()] = blk_start_off
+        if skip_jump_blk[ri] {
+            sc_clear(mut ec)
+            carry_in = false
+            continue
+        }
         let rid = if !alloc.blk_region.is_empty() { alloc.blk_region[blk.to_u64()].to_u64() } else { 0 }
         if rid != 0 && rid < alloc.region_ovr_start.len() {
             let os = alloc.region_ovr_start[rid].to_u64()
@@ -16476,7 +16633,13 @@ priv fn emit_func_body_relaxed_checked(
                 alloc.locs[v] = alloc.region_ovr_loc[ok]
             }
         }
-        carry_in = emit_block(mut ec, m, f, alloc, blk, next_blk, ri, carry_in, local_syms, tls_syms)
+        carry_in = emit_block(
+            mut ec, m, f, alloc, blk, next_blk, eff_next_arr[ri],
+            cond_redir_from[ri], cond_redir_to[ri], ri, carry_in, local_syms, tls_syms,
+        )
+        if is_empty_ft[ri] {
+            assert codebuf_len(ec.cb) == blk_start_off
+        }
         if rid != 0 && rid < alloc.region_ovr_start.len() {
             let os = alloc.region_ovr_start[rid].to_u64()
             let oe = os + alloc.region_ovr_len[rid].to_u64()
@@ -16533,9 +16696,11 @@ priv fn emit_func_body_relaxed_checked(
     let nb_u32 = nb.to_u32()
     let need_relax_short = false
     let need_relax_cond = false
+    let overflow_short_sites: Vec<u32> = []
     for pi in 0..ec.patches.len() {
         let p = ec.patches[pi]
         let target_off = if p.target_blk < nb_u32 {
+            assert !is_skipped_blk[p.target_blk.to_u64()]
             ec.blk_offsets[p.target_blk.to_u64()]
         } else {
             tramp_offsets[(p.target_blk - nb_u32).to_u64()]
@@ -16571,16 +16736,18 @@ priv fn emit_func_body_relaxed_checked(
                     codebuf_patch32(mut ec.cb, p.code_off, enc_cbnz(sf, rt, delta_words.to_i32()))
                 }
             }
-            BranchPatchKind.Tbz(rt, bit) => {
+            BranchPatchKind.Tbz(rt, bit, sid) => {
                 if delta_words < -8_192 || delta_words > 8_191 {
                     need_relax_short = true
+                    overflow_short_sites.push(sid)
                 } else if !need_relax_short && !need_relax_cond {
                     codebuf_patch32(mut ec.cb, p.code_off, enc_tbz(rt, bit, delta_words.to_i32()))
                 }
             }
-            BranchPatchKind.Tbnz(rt, bit) => {
+            BranchPatchKind.Tbnz(rt, bit, sid) => {
                 if delta_words < -8_192 || delta_words > 8_191 {
                     need_relax_short = true
+                    overflow_short_sites.push(sid)
                 } else if !need_relax_short && !need_relax_cond {
                     codebuf_patch32(mut ec.cb, p.code_off, enc_tbnz(rt, bit, delta_words.to_i32()))
                 }
@@ -16591,7 +16758,47 @@ priv fn emit_func_body_relaxed_checked(
         return .Ok(EmitBodyResult.CondBranchOverflow)
     }
     if need_relax_short {
-        return .Ok(EmitBodyResult.ShortBranchOverflow)
+        // Proactively include borderline TBZ/TBNZ sites within a conservative code-growth margin
+        // (iterated to a fixpoint as borderline sites are added) so selective relaxation usually
+        // converges in a single retry; any residual overflow is still caught on the next attempt.
+        let marked: Vec<u8> = Vec.filled(ec.short_br_count.to_u64(), 0)
+        for si in 0..overflow_short_sites.len() {
+            let sid_u = overflow_short_sites[si].to_u64()
+            if sid_u < marked.len() {
+                marked[sid_u] = 1
+            }
+        }
+        let added = true
+        while added {
+            added = false
+            let margin: i64 = (overflow_short_sites.len().to_i64() * 2) + 32
+            let lo_lim = -8_192i64 + margin
+            let hi_lim = 8_191i64 - margin
+            for pi in 0..ec.patches.len() {
+                let p = ec.patches[pi]
+                match p.kind {
+                    BranchPatchKind.Tbz(_, _, sid) | BranchPatchKind.Tbnz(_, _, sid) => {
+                        let sid_u = sid.to_u64()
+                        if sid_u < marked.len() && marked[sid_u] != 0 { continue }
+                        let target_off = if p.target_blk < nb_u32 {
+                            ec.blk_offsets[p.target_blk.to_u64()]
+                        } else {
+                            tramp_offsets[(p.target_blk - nb_u32).to_u64()]
+                        }
+                        let delta_words = (target_off.to_i64() - p.code_off.to_i64()) / 4
+                        if delta_words < lo_lim || delta_words > hi_lim {
+                            if sid_u < marked.len() {
+                                marked[sid_u] = 1
+                            }
+                            overflow_short_sites.push(sid)
+                            added = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return .Ok(EmitBodyResult.ShortBranchOverflow(overflow_short_sites))
     }
 
     // Emit & patch all relative jump tables (out-of-line at end of function on 64B cache-line boundary
@@ -16623,6 +16830,7 @@ priv fn emit_func_body_relaxed_checked(
                 for ti in 0..jt.targets.len() {
                     let tgt_id = jt.targets[ti]
                     let target_off = if tgt_id < nb_u32 {
+                        assert !is_skipped_blk[tgt_id.to_u64()]
                         ec.blk_offsets[tgt_id.to_u64()]
                     } else {
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
@@ -16638,6 +16846,7 @@ priv fn emit_func_body_relaxed_checked(
                 for ti in 0..jt.targets.len() {
                     let tgt_id = jt.targets[ti]
                     let target_off = if tgt_id < nb_u32 {
+                        assert !is_skipped_blk[tgt_id.to_u64()]
                         ec.blk_offsets[tgt_id.to_u64()]
                     } else {
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
@@ -16667,6 +16876,20 @@ priv fn emit_func_body_relaxed_checked(
     .Ok(EmitBodyResult.Ok(code, ec.relocs, jt_data_ranges, ec.sc_hits))
 }
 
+priv fn emit_func_body_relaxed_checked(
+    m: Module,
+    f: Func,
+    mut alloc: FuncAlloc,
+    local_syms: Set<str>,
+    tls_syms: Set<str>,
+    relax_short_branches: bool,
+    relax_cond_branches: bool,
+    verify_alloc: bool,
+) -> Result<EmitBodyResult, str> {
+    let empty_rss: Vec<u8> = []
+    emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), verify_alloc)
+}
+
 priv fn emit_func_body_relaxed(
     m: Module,
     f: Func,
@@ -16676,7 +16899,8 @@ priv fn emit_func_body_relaxed(
     relax_short_branches: bool,
     relax_cond_branches: bool,
 ) -> EmitBodyResult {
-    match emit_func_body_relaxed_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, false) {
+    let empty_rss: Vec<u8> = []
+    match emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), false) {
         .Ok(res) => res
         .Err(msg) => {
             assert msg == ""
@@ -18215,13 +18439,11 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
             return .Err("verify_alloc failed in @${f.name}: ${msg}")
         }
     }
-    let relax_short = f.ops.len() > 4_000
     let relax_cond = f.ops.len() > 120_000
-    if relax_cond {
-        relax_short = true
-    }
-    for _attempt in 0..3 {
-        let emit_res = match emit_func_body_relaxed_checked(m, f, mut alloc, local_syms, tls_syms, relax_short, relax_cond, opts.verify_alloc) {
+    let relax_short = relax_cond
+    let relaxed_short_sites: Vec<u8> = []
+    for attempt in 0..5 {
+        let emit_res = match emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short, relax_cond, relaxed_short_sites.view_of(), opts.verify_alloc) {
             .Ok(r) => r
             .Err(msg) => return .Err(msg)
         }
@@ -18234,9 +18456,19 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
                 }
                 return .Ok((code, relocs))
             }
-            EmitBodyResult.ShortBranchOverflow => {
+            EmitBodyResult.ShortBranchOverflow(sites) => {
                 assert !relax_short
-                relax_short = true
+                if attempt >= 2 || sites.is_empty() {
+                    relax_short = true
+                } else {
+                    for si in 0..sites.len() {
+                        let sid = sites[si].to_u64()
+                        while relaxed_short_sites.len() <= sid {
+                            relaxed_short_sites.push(0)
+                        }
+                        relaxed_short_sites[sid] = 1
+                    }
+                }
             }
             EmitBodyResult.CondBranchOverflow => {
                 assert !relax_cond
@@ -18246,7 +18478,7 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
         }
     }
     assert false
-    .Ok(([], []))
+    .Err("branch relaxation did not converge in @${f.name}")
 }
 
 /// Convenience wrapper for unit tests: compiles a single function and always runs `verify_alloc`.

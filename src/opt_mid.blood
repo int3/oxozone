@@ -13316,6 +13316,128 @@ priv fn gvn_intr_clobber_mem_entries(
     }
 }
 
+/// Compute an order-independent 64-bit hash for a same-block `Op.Phi` instruction,
+/// mapping self-references (`v == phi_id`) to a canonical sentinel so identical self-referential
+/// loop Phis hash identically regardless of predecessor ordering.
+priv fn gvn_hash_phi(f: Func, idx: u64) -> u64 {
+    let np = f.arg0[idx].to_u64()
+    let ax = f.aux[idx].to_u64()
+    let sum_h: u64 = 0
+    for k in 0..np {
+        let pb = f.aux_pool[ax + k * 2]
+        let pv = f.aux_pool[ax + k * 2 + 1]
+        let kv: u64 = if pv.to_u64() == idx { 0xFFFF_FFFF } else { pv.to_u64() }
+        let x = (pb.to_u64() << 32) | kv
+        let m1 = wrap_mul_u64(x ^ (x >> 30), 0xbf58_476d_1ce4_e5b9)
+        let m2 = wrap_mul_u64(m1 ^ (m1 >> 27), 0x94d0_49bb_1331_11eb)
+        let eh = m2 ^ (m2 >> 31)
+        sum_h = wrap_add_u64(sum_h, eh)
+    }
+    let meta: u64 = ty_code(f.tys[idx])
+        | ((np & 0xFFFF) << 8)
+        | (((f.flags[idx] & INST_V128_F32).to_u64()) << 24)
+    wrap_add_u64(sum_h, wrap_mul_u64(meta, 0x9e37_79b9_7f4a_7c15))
+}
+
+/// True iff two live `Op.Phi` instructions `p1` (earlier) and `p2` (later) in the same block
+/// compute the exact same value on every incoming edge (supporting reordered predecessors and
+/// independent self-cycles `(v1 == p1 && v2 == p2)` while strictly rejecting mutual cycles
+/// where `p1` references `p2` or `p2` references `p1`).
+priv fn gvn_phis_identical(f: Func, val_fwd: [u32], p1: u64, p2: u64) -> bool {
+    if p1 == p2 || f.ops[p1] != Op.Phi || f.ops[p2] != Op.Phi {
+        return false
+    }
+    if f.tys[p1] != f.tys[p2] {
+        return false
+    }
+    if (f.flags[p1] & INST_V128_F32) != (f.flags[p2] & INST_V128_F32) {
+        return false
+    }
+    let np1 = f.arg0[p1].to_u64()
+    let np2 = f.arg0[p2].to_u64()
+    if np1 != np2 || np1 == 0 {
+        return false
+    }
+    let ax1 = f.aux[p1].to_u64()
+    let ax2 = f.aux[p2].to_u64()
+    let p1_id = p1.to_u32()
+    let p2_id = p2.to_u32()
+
+    // Reject mutual references (`p1` referencing `p2` or `p2` referencing `p1`, e.g. swap cycles).
+    for k in 0..np1 {
+        let v1 = peep_resolve_ro(val_fwd, f.aux_pool[ax1 + k * 2 + 1])
+        let v2 = peep_resolve_ro(val_fwd, f.aux_pool[ax2 + k * 2 + 1])
+        if v1 == p2_id || v2 == p1_id {
+            return false
+        }
+    }
+
+    // Fast path: identical predecessor ordering (most common case).
+    let same_order = true
+    for k in 0..np1 {
+        let pb1 = f.aux_pool[ax1 + k * 2]
+        let pb2 = f.aux_pool[ax2 + k * 2]
+        if pb1 != pb2 {
+            same_order = false
+            break
+        }
+        let v1 = peep_resolve_ro(val_fwd, f.aux_pool[ax1 + k * 2 + 1])
+        let v2 = peep_resolve_ro(val_fwd, f.aux_pool[ax2 + k * 2 + 1])
+        if !(v1 == v2 || (v1 == p1_id && v2 == p2_id)) {
+            same_order = false
+            break
+        }
+    }
+    if same_order {
+        return true
+    }
+
+    // General path: exact 1-to-1 bijection across reordered (or duplicate-pred) incoming pairs.
+    if np1 <= 64 {
+        let used1: u64 = 0
+        for k2 in 0..np2 {
+            let pb2 = f.aux_pool[ax2 + k2 * 2]
+            let v2 = peep_resolve_ro(val_fwd, f.aux_pool[ax2 + k2 * 2 + 1])
+            let matched = false
+            for k1 in 0..np1 {
+                let bit = 1u64 << k1
+                if (used1 & bit) != 0 { continue }
+                if f.aux_pool[ax1 + k1 * 2] != pb2 { continue }
+                let v1 = peep_resolve_ro(val_fwd, f.aux_pool[ax1 + k1 * 2 + 1])
+                if v1 == v2 || (v1 == p1_id && v2 == p2_id) {
+                    used1 = used1 | bit
+                    matched = true
+                    break
+                }
+            }
+            if !matched {
+                return false
+            }
+        }
+        return true
+    }
+    let used1_v = Vec.filled<u8>(np1, 0)
+    for k2 in 0..np2 {
+        let pb2 = f.aux_pool[ax2 + k2 * 2]
+        let v2 = peep_resolve_ro(val_fwd, f.aux_pool[ax2 + k2 * 2 + 1])
+        let matched = false
+        for k1 in 0..np1 {
+            if used1_v[k1] != 0 { continue }
+            if f.aux_pool[ax1 + k1 * 2] != pb2 { continue }
+            let v1 = peep_resolve_ro(val_fwd, f.aux_pool[ax1 + k1 * 2 + 1])
+            if v1 == v2 || (v1 == p1_id && v2 == p2_id) {
+                used1_v[k1] = 1
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
 priv fn run_dom_gvn_peephole_forward(m: Module, mut f: Func, mut stats: OptStats) -> bool {
     match run_dom_gvn_peephole_forward_checked(m, mut f, mut stats, false) {
         .Ok(ch) => ch
@@ -13528,6 +13650,9 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
         let blk = f.blocks[bi]
         let start = blk.inst_start.to_u64()
         let end = start + blk.inst_len.to_u64()
+        let blk_phis: Vec<u32> = []
+        let blk_phi_hashes: Vec<u64> = []
+        let any_phi_fwd_in_blk = false
         for idx in start..end {
             if (f.flags[idx] & INST_DEAD) != 0 {
                 continue
@@ -13638,7 +13763,7 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                 }
             }
 
-            // 1. Trivial Phi simplification
+            // 1. Trivial Phi simplification + Same-Block Identical Phi GVN Deduplication
             if op == Op.Phi {
                 let np = f.arg0[idx].to_u64()
                 let ax = f.aux[idx].to_u64()
@@ -13660,7 +13785,51 @@ priv fn run_dom_gvn_peephole_forward_checked(m: Module, mut f: Func, mut stats: 
                     val_fwd[idx] = unique_v
                     f.flags[idx] = f.flags[idx] | INST_DEAD
                     stats.insts_folded += 1
+                    any_phi_fwd_in_blk = true
                     changed = true
+                    continue
+                }
+                if np > 0 {
+                    let ph = gvn_hash_phi(f, idx)
+                    let use_hash_filter = !any_phi_fwd_in_blk || blk_phis.len() > 32
+                    let matched_phi: u32 = INVALID_ID
+                    for pi in 0..blk_phis.len() {
+                        if use_hash_filter && blk_phi_hashes[pi] != ph {
+                            continue
+                        }
+                        let cand = blk_phis[pi]
+                        if gvn_phis_identical(f, val_fwd.view_of(), cand.to_u64(), idx) {
+                            matched_phi = cand
+                            break
+                        }
+                    }
+                    if matched_phi != INVALID_ID {
+                        let p1_u = matched_phi.to_u64()
+                        if verify_each {
+                            if (f.flags[p1_u] & INST_DEAD) != 0 || f.inst_block[p1_u] != b {
+                                return .Err("verify-each Phi GVN invalid target in @${f.name}: %v${idx} -> %v${p1_u}")
+                            }
+                        }
+                        let f1 = f.facts[p1_u]
+                        let f2 = f.facts[idx]
+                        if f1 != f2 {
+                            let both_range = f1.has_range && f2.has_range
+                            f.facts[p1_u] = ValueFact {
+                                has_range: both_range
+                                min_s: if both_range { if f1.min_s < f2.min_s { f1.min_s } else { f2.min_s } } else { 0 }
+                                max_s: if both_range { if f1.max_s > f2.max_s { f1.max_s } else { f2.max_s } } else { 0 }
+                                nonnull: f1.nonnull && f2.nonnull
+                            }
+                        }
+                        val_fwd[idx] = matched_phi
+                        f.flags[idx] = f.flags[idx] | INST_DEAD
+                        stats.insts_gvn += 1
+                        any_phi_fwd_in_blk = true
+                        changed = true
+                    } else {
+                        blk_phis.push(idx.to_u32())
+                        blk_phi_hashes.push(ph)
+                    }
                 }
                 continue
             }
