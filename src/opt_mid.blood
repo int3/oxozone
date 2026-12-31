@@ -12788,10 +12788,22 @@ priv fn opt_compute_local_nocap_mask(m: Module, f: Func) -> u64 {
     opt_analyze_func_nocapture_core(f, empty_masks.view_of(), m.sigs.view_of(), true)
 }
 
+/// Same as `opt_compute_local_nocap_mask`, also returning the converged per-instruction `Param`
+/// taint bitmask (`taint[v]` has bit `p` set iff `v` may derive from `Op.Param(p)`).
+priv fn opt_compute_local_nocap_and_taint(m: Module, f: Func) -> (u64, Vec<u64>) {
+    let empty_masks: Vec<u64> = []
+    opt_analyze_func_nocapture_with_taint(f, empty_masks.view_of(), m.sigs.view_of(), true)
+}
+
 priv fn opt_analyze_func_nocapture_core(f: Func, sig_nocap_masks: [u64], m_sigs: [Sig], strict_no_local_store: bool) -> u64 {
+    let (mask, _) = opt_analyze_func_nocapture_with_taint(f, sig_nocap_masks, m_sigs, strict_no_local_store)
+    mask
+}
+
+priv fn opt_analyze_func_nocapture_with_taint(f: Func, sig_nocap_masks: [u64], m_sigs: [Sig], strict_no_local_store: bool) -> (u64, Vec<u64>) {
     let n = f.ops.len()
     if n == 0 {
-        return 0
+        return (0, [])
     }
     let cand_mask: u64 = 0
     let taint = Vec.filled<u64>(n, 0)
@@ -12809,7 +12821,7 @@ priv fn opt_analyze_func_nocapture_core(f: Func, sig_nocap_masks: [u64], m_sigs:
         }
     }
     if cand_mask == 0 {
-        return 0
+        return (0, taint)
     }
 
     let converged = false
@@ -12890,8 +12902,11 @@ priv fn opt_analyze_func_nocapture_core(f: Func, sig_nocap_masks: [u64], m_sigs:
             break
         }
     }
-    if !converged || cand_mask == 0 {
-        return 0
+    if !converged {
+        return (0, Vec.filled<u64>(n, std.u64.MAX))
+    }
+    if cand_mask == 0 {
+        return (0, taint)
     }
 
     let uses_buf: Vec<u32> = []
@@ -13021,10 +13036,10 @@ priv fn opt_analyze_func_nocapture_core(f: Func, sig_nocap_masks: [u64], m_sigs:
             }
         }
         if cand_mask == 0 {
-            return 0
+            return (0, taint)
         }
     }
-    cand_mask
+    (cand_mask, taint)
 }
 
 @derive(Copy)
@@ -13874,6 +13889,441 @@ priv fn gvn_intr_clobber_mem_entries(
     }
 }
 
+/// Pure on-demand constant-offset pointer decomposition for GVN hammock scanning (does not rely
+/// on DFS-order `pd_root`/`pd_off`, which may not yet be populated for unvisited side blocks).
+priv fn gvn_decomp_ptr_on_demand(f: Func, val_fwd: [u32], ptr: u32) -> (u32, i64) {
+    let n = f.ops.len()
+    let cur = ptr
+    let off: i64 = 0
+    for _ in 0..16 {
+        let cu = cur.to_u64()
+        let hop: u32 = 0
+        while cu < val_fwd.len() && val_fwd[cu] != INVALID_ID && hop < 16 {
+            cur = val_fwd[cu]
+            cu = cur.to_u64()
+            hop += 1
+        }
+        if cu >= n {
+            return (cur, off)
+        }
+        let op = f.ops[cu]
+        if op == Op.PtrAdd {
+            let pa1 = f.arg1[cu]
+            let a1u = pa1.to_u64()
+            let h1: u32 = 0
+            while a1u < val_fwd.len() && val_fwd[a1u] != INVALID_ID && h1 < 16 {
+                pa1 = val_fwd[a1u]
+                a1u = pa1.to_u64()
+                h1 += 1
+            }
+            if a1u < n && f.ops[a1u] == Op.Const {
+                let c = f.consts[f.arg0[a1u].to_u64()]
+                off = wrap_add_u64(off.to_u64(), c).to_i64()
+                cur = f.arg0[cu]
+                continue
+            }
+            return (cur, off)
+        } else if op == Op.Bitcast && f.tys[cu] == Ty.Ptr {
+            let a0 = f.arg0[cu]
+            let a0u = a0.to_u64()
+            if a0u < n && f.tys[a0u] == Ty.Ptr {
+                cur = a0
+                continue
+            }
+            return (cur, off)
+        }
+        return (cur, off)
+    }
+    (cur, off)
+}
+
+/// Deactivate memory entries at a join block `b` (`pcnt >= 2`). When `b` is a bounded acyclic
+/// hammock from `d = cfg.idom[b]` (`<= 4` preds, `<= 6` side blocks, `<= 64` insts, not a loop
+/// header), preserve active entries from `d` that are provably NOT clobbered by any instruction
+/// in the hammock side blocks!
+priv fn gvn_join_clobber_mem_entries(
+    m: Module,
+    f: Func,
+    cfg: CfgInfo,
+    b: u32,
+    p0: u64,
+    p1: u64,
+    val_fwd: [u32],
+    slot_ro_non_esc: [u8],
+    noalias_mask: u64,
+    local_nocap_mask: u64,
+    mut mem_entries: Vec<MemEntry>,
+    mut mem_undo_idx: Vec<u32>,
+    mut mem_undo_prev_active: Vec<u8>,
+    mut hammock_blks: Vec<u32>,
+    mut work: Vec<u32>,
+    mut keep: Vec<u8>,
+) {
+    let nme = mem_entries.len()
+    let has_cand = for mi in 0..nme {
+        let e = mem_entries[mi]
+        if e.active && e.reg != REGION_RODATA && !e.sole_slot_store && !e.is_imm_param {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cand {
+        return
+    }
+
+    let hammock_ok = false
+    hammock_blks.clear()
+    let pcnt = p1 - p0
+    let bi = b.to_u64()
+    if pcnt >= 2 && pcnt <= 4 && bi < cfg.idom.len() && !f.blocks[bi].is_loop_hdr {
+        let d = cfg.idom[bi]
+        if d != INVALID_ID && d != b {
+            let b_rpo = cfg.rpo_num[bi]
+            work.clear()
+            let ok = true
+            for pi in p0..p1 {
+                let pr = cfg.pred_flat[pi]
+                let pru = pr.to_u64()
+                if pr == b || cfg.rpo_num[pru] >= b_rpo {
+                    ok = false
+                    break
+                }
+                if pr != d {
+                    if !hammock_blks.contains(pr) {
+                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 6 {
+                            ok = false
+                            break
+                        }
+                        hammock_blks.push(pr)
+                        work.push(pr)
+                    }
+                }
+            }
+            while ok && !work.is_empty() {
+                let u = work.pop() catch { NotFound { .. } => 0 }
+                let uu = u.to_u64()
+                let up0 = cfg.pred_off[uu].to_u64()
+                let up1 = cfg.pred_off[uu + 1].to_u64()
+                for pi in up0..up1 {
+                    let pr = cfg.pred_flat[pi]
+                    let pru = pr.to_u64()
+                    if pr == b || cfg.rpo_num[pru] >= b_rpo {
+                        ok = false
+                        break
+                    }
+                    if pr != d && !hammock_blks.contains(pr) {
+                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 6 {
+                            ok = false
+                            break
+                        }
+                        hammock_blks.push(pr)
+                        work.push(pr)
+                    }
+                }
+            }
+            if ok && !hammock_blks.is_empty() {
+                let total_insts: u64 = 0
+                for hi in 0..hammock_blks.len() {
+                    total_insts += f.blocks[hammock_blks[hi].to_u64()].inst_len.to_u64()
+                }
+                if total_insts <= 64 {
+                    hammock_ok = true
+                }
+            }
+        }
+    }
+
+    if !hammock_ok {
+        for mi in 0..nme {
+            if mem_entries[mi].active
+                && mem_entries[mi].reg != REGION_RODATA
+                && !mem_entries[mi].sole_slot_store
+                && !mem_entries[mi].is_imm_param
+            {
+                mem_undo_idx.push(mi.to_u32())
+                mem_undo_prev_active.push(1)
+                mem_entries[mi].active = false
+            }
+        }
+        return
+    }
+
+    let n = f.ops.len()
+    let ns = f.slots.len()
+    keep.clear()
+    for _ in 0..nme {
+        keep.push(1)
+    }
+    let any_live_cand = true
+    let max_safe_len: u64 = 0x3FFF_FFFF_FFFF_FFFF
+
+    for hi in 0..hammock_blks.len() {
+        if !any_live_cand {
+            break
+        }
+        let hb = f.blocks[hammock_blks[hi].to_u64()]
+        let hs = hb.inst_start.to_u64()
+        let he = hs + hb.inst_len.to_u64()
+        for idx in hs..he {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            let flg = f.flags[idx]
+            if op == Op.Load {
+                if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    any_live_cand = false
+                    break
+                }
+                continue
+            }
+            if op == Op.Store {
+                if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    any_live_cand = false
+                    break
+                }
+                let sptr = f.arg0[idx]
+                let sval = f.arg1[idx].to_u64()
+                let svty = f.tys[sval]
+                let sreg = f.regions[idx]
+                let sscp = f.scopes[idx]
+                let (s_root, s_off) = gvn_decomp_ptr_on_demand(f, val_fwd, sptr)
+                let sr_u = s_root.to_u64()
+                let s_obj = if sr_u < n && f.ops[sr_u] == Op.SlotAddr { s_root } else { ptr_underlying_obj(f, s_root) }
+                let so_u = s_obj.to_u64()
+                let s_obj_is_slot = s_obj != INVALID_ID && so_u < n && f.ops[so_u] == Op.SlotAddr
+                let s_obj_sid: u64 = if s_obj_is_slot { f.arg0[so_u].to_u64() } else { std.u64.MAX }
+                let s_obj_non_slot = s_obj != INVALID_ID && so_u < n && (
+                    f.ops[so_u] == Op.Param
+                        || f.ops[so_u] == Op.GlobalAddr
+                        || f.ops[so_u] == Op.Load
+                        || f.ops[so_u] == Op.TlsAddr
+                )
+                let still_any = false
+                for mi in 0..nme {
+                    if keep[mi] == 0 { continue }
+                    let e = mem_entries[mi]
+                    if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                        continue
+                    }
+                    let disj = mem_roots_disjoint_ex(f, s_root, s_off, svty, sreg, sscp, e.root, e.off, e.ty, e.reg, e.scope, noalias_mask, local_nocap_mask)
+                    if !disj {
+                        let er_u = e.root.to_u64()
+                        if er_u < n && f.ops[er_u] == Op.SlotAddr {
+                            let esid = f.arg0[er_u].to_u64()
+                            if esid < ns && esid < slot_ro_non_esc.len() && slot_ro_non_esc[esid] != 0 {
+                                if s_obj_non_slot || (s_obj_is_slot && s_obj_sid != esid) {
+                                    disj = true
+                                }
+                            }
+                        }
+                    }
+                    if !disj {
+                        keep[mi] = 0
+                    } else {
+                        still_any = true
+                    }
+                }
+                if !still_any {
+                    any_live_cand = false
+                    break
+                }
+                continue
+            }
+            let eff = inst_effects(m, f, idx)
+            if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 || op_is_terminator(op) || op == Op.Param {
+                continue
+            }
+            if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
+                if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    any_live_cand = false
+                    break
+                }
+                let still_any = false
+                for mi in 0..nme {
+                    if keep[mi] == 0 { continue }
+                    let e = mem_entries[mi]
+                    if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                        continue
+                    }
+                    let r_u = e.root.to_u64()
+                    let keep_local = false
+                    if r_u < n && f.ops[r_u] == Op.SlotAddr {
+                        let sid = f.arg0[r_u].to_u64()
+                        if sid < ns && (!f.slots[sid].escaped || (sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0)) {
+                            keep_local = true
+                        }
+                    }
+                    if !keep_local {
+                        keep[mi] = 0
+                    } else {
+                        still_any = true
+                    }
+                }
+                if !still_any {
+                    any_live_cand = false
+                    break
+                }
+                continue
+            }
+            if op == Op.Intr {
+                let intr_id = f.arg0[idx]
+                let argc = f.arg1[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                let aux_ok = f.aux[idx] != INVALID_ID && ax + argc <= f.aux_pool.len()
+                if intr_id <= ARCH_INTR_MAX && aux_ok {
+                    let intr = arch_intr_from_u32(intr_id)
+                    if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                        let lt_ptr: u32 = INVALID_ID
+                        let ptr_cnt: u64 = 0
+                        for j in 0..argc {
+                            let u = f.aux_pool[ax + j]
+                            let uu = u.to_u64()
+                            if uu < f.tys.len() && f.tys[uu] == Ty.Ptr {
+                                lt_ptr = u
+                                ptr_cnt += 1
+                            }
+                        }
+                        let target_slot: u64 = std.u64.MAX
+                        let target_strict = false
+                        if ptr_cnt == 1 && lt_ptr != INVALID_ID {
+                            let (lt_r, _) = gvn_decomp_ptr_on_demand(f, val_fwd, lt_ptr)
+                            let lt_obj = ptr_underlying_obj(f, lt_r)
+                            if lt_obj != INVALID_ID && lt_obj.to_u64() < n && f.ops[lt_obj.to_u64()] == Op.SlotAddr {
+                                let sid = f.arg0[lt_obj.to_u64()].to_u64()
+                                if sid < ns {
+                                    target_slot = sid
+                                    target_strict = sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0
+                                }
+                            }
+                        }
+                        if target_slot == std.u64.MAX {
+                            any_live_cand = false
+                            break
+                        }
+                        let still_any = false
+                        for mi in 0..nme {
+                            if keep[mi] == 0 { continue }
+                            let e = mem_entries[mi]
+                            if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                                continue
+                            }
+                            let e_obj = if e.root.to_u64() < n && f.ops[e.root.to_u64()] == Op.SlotAddr { e.root } else { ptr_underlying_obj(f, e.root) }
+                            let keep_e = if e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr {
+                                f.arg0[e_obj.to_u64()].to_u64() != target_slot
+                            } else {
+                                target_strict
+                            }
+                            if !keep_e {
+                                keep[mi] = 0
+                            } else {
+                                still_any = true
+                            }
+                        }
+                        if !still_any {
+                            any_live_cand = false
+                            break
+                        }
+                        continue
+                    } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && argc >= 3 && !opt_mem_intr_is_volatile(f, idx) && (flg & INST_ATOMIC) == 0 {
+                        let dst_id = f.aux_pool[ax]
+                        let len_id = f.aux_pool[ax + 2]
+                        let len_u = len_id.to_u64()
+                        let has_clen = false
+                        let clen: u64 = 0
+                        if len_u < n && f.ops[len_u] == Op.Const && ty_is_int_scalar(f.tys[len_u]) {
+                            let cidx = f.arg0[len_u].to_u64()
+                            if cidx < f.consts.len() {
+                                let v = mask_val(f.consts[cidx], f.tys[len_u])
+                                if v <= max_safe_len {
+                                    has_clen = true
+                                    clen = v
+                                }
+                            }
+                        }
+                        if has_clen && clen == 0 {
+                            continue
+                        }
+                        let (dst_r, dst_off) = gvn_decomp_ptr_on_demand(f, val_fwd, dst_id)
+                        let dr_u = dst_r.to_u64()
+                        let dst_const_slot = dr_u < n && f.ops[dr_u] == Op.SlotAddr
+                        let dst_obj = if dst_const_slot { dst_r } else { ptr_underlying_obj(f, dst_r) }
+                        let dst_is_slot = false
+                        let dst_slot: u64 = std.u64.MAX
+                        let dst_strict = false
+                        if dst_obj != INVALID_ID && dst_obj.to_u64() < n && f.ops[dst_obj.to_u64()] == Op.SlotAddr {
+                            let sid = f.arg0[dst_obj.to_u64()].to_u64()
+                            if sid < ns {
+                                dst_is_slot = true
+                                dst_slot = sid
+                                dst_strict = sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0
+                            }
+                        }
+                        let still_any = false
+                        for mi in 0..nme {
+                            if keep[mi] == 0 { continue }
+                            let e = mem_entries[mi]
+                            if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                                continue
+                            }
+                            let er_u = e.root.to_u64()
+                            let e_const_slot = er_u < n && f.ops[er_u] == Op.SlotAddr
+                            let e_obj = if e_const_slot { e.root } else { ptr_underlying_obj(f, e.root) }
+                            let e_is_slot = e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr && f.arg0[e_obj.to_u64()].to_u64() < ns
+                            let e_slot: u64 = if e_is_slot { f.arg0[e_obj.to_u64()].to_u64() } else { std.u64.MAX }
+                            let keep_e = false
+                            if dst_is_slot {
+                                if e_is_slot {
+                                    if e_slot != dst_slot {
+                                        keep_e = true
+                                    } else if dst_const_slot && e_const_slot && has_clen {
+                                        let e_bytes = ty_size(e.ty).to_u64()
+                                        if e_bytes > 0 && const_ranges_disjoint(dst_off, clen, e.off, e_bytes) {
+                                            keep_e = true
+                                        }
+                                    }
+                                } else if dst_strict {
+                                    keep_e = true
+                                }
+                            } else if e_is_slot && e_slot < slot_ro_non_esc.len() && slot_ro_non_esc[e_slot] != 0 {
+                                keep_e = true
+                            }
+                            if !keep_e {
+                                keep[mi] = 0
+                            } else {
+                                still_any = true
+                            }
+                        }
+                        if !still_any {
+                            any_live_cand = false
+                            break
+                        }
+                        continue
+                    }
+                }
+            }
+            // Any other writing/sync op (AtomicRmw, CmpXchg, Fence, volatile/unknown Intr): kill all.
+            any_live_cand = false
+            break
+        }
+    }
+
+    for mi in 0..nme {
+        if mem_entries[mi].active
+            && mem_entries[mi].reg != REGION_RODATA
+            && !mem_entries[mi].sole_slot_store
+            && !mem_entries[mi].is_imm_param
+        {
+            if !any_live_cand || keep[mi] == 0 {
+                mem_undo_idx.push(mi.to_u32())
+                mem_undo_prev_active.push(1)
+                mem_entries[mi].active = false
+            }
+        }
+    }
+}
+
 /// Compute an order-independent 64-bit hash for a same-block `Op.Phi` instruction,
 /// mapping self-references (`v == phi_id`) to a canonical sentinel so identical self-referential
 /// loop Phis hash identically regardless of predecessor ordering.
@@ -14478,6 +14928,10 @@ priv fn run_dom_gvn_with_cfg(
     dfs_mem_undo_mark.push(0)
     dfs_kb_mark.push(0)
 
+    let hammock_blks_buf: Vec<u32> = []
+    let hammock_work_buf: Vec<u32> = []
+    let hammock_keep_buf: Vec<u8> = []
+
     while !dfs_blk.is_empty() {
         let b = dfs_blk.pop() catch { NotFound { .. } => 0 }
         let is_exit = dfs_exit.pop() catch { NotFound { .. } => 0 }
@@ -14566,22 +15020,28 @@ priv fn run_dom_gvn_with_cfg(
             }
         }
 
-        // If `b` is a join block (pred_count != 1 and b != 0), deactivate all non-RODATA mem entries
-        // EXCEPT sole-writer stores on call-RO non-escaping slots (whose dominating store is proven
-        // to be the ONLY write to that byte range in the entire function!) and `is_imm_param` loads
-        // rooted at a `noalias && readonly` parameter.
+        // If `b` is a join block (pred_count != 1 and b != 0), deactivate clobbered non-RODATA mem
+        // entries (preserving sole-writer stores, `is_imm_param` loads, and bounded-hammock entries
+        // proven non-clobbered across all side blocks between `idom(b)` and `b`).
         if bi != 0 && pcnt != 1 {
-            for mi in 0..mem_entries.len() {
-                if mem_entries[mi].active
-                    && mem_entries[mi].reg != REGION_RODATA
-                    && !mem_entries[mi].sole_slot_store
-                    && !mem_entries[mi].is_imm_param
-                {
-                    mem_undo_idx.push(mi.to_u32())
-                    mem_undo_prev_active.push(1)
-                    mem_entries[mi].active = false
-                }
-            }
+            gvn_join_clobber_mem_entries(
+                m,
+                f,
+                cfg,
+                b,
+                p0,
+                p1,
+                val_fwd.view_of(),
+                slot_ro.call_ro_non_esc.view_of(),
+                noalias_mask,
+                local_nocap_mask,
+                mut mem_entries,
+                mut mem_undo_idx,
+                mut mem_undo_prev_active,
+                mut hammock_blks_buf,
+                mut hammock_work_buf,
+                mut hammock_keep_buf,
+            )
         }
 
         // Scan instructions in block `b`
@@ -20638,6 +21098,15 @@ priv fn run_optimize_loops_cached(
         }
     }
 
+    // 4B-slot. Loop-Scoped Non-Escaping `SlotAddr` Scalar Promotion (promotes stack-allocated
+    // `Vec` descriptors / locals like `perm.{ptr,len,cap}` that escape only AFTER the loop!).
+    if !f.slots.is_empty() && f.blocks.len() <= 2000 {
+        if run_loop_slot_scalar_promote(m, mut f, mut stats, mut cache, verify_each)? {
+            any_changed = true
+            maybe_verify_pass(f, verify_each, "loops:slot_scalar_promote")?
+        }
+    }
+
     // 4C. Loop-Carried Store-to-Load Forwarding (promotes loop-carried struct field loads like s->pos to Phis!)
     if run_loop_store_load_forward(m, mut f, mut stats, mut cache, verify_each)? {
         any_changed = true
@@ -20681,66 +21150,226 @@ priv struct DomDeref {
     pub size: u64
 }
 
-/// Collect `(root, off, size)` of non-volatile loads/stores along the unique straight-line
-/// predecessor chain into `hdr` (only when `outside_preds.len() == 1` and stepping only while
-/// `pred_count(cur) == 1`, stopping at any writing call/atomic/volatile so no side branch or
-/// preceding loop can ever slip a `free(p)` between the deref and `hdr`!).
-priv fn collect_dom_derefs(m: Module, f: Func, cfg: CfgInfo, pd: PtrDecomp, outside_preds: Vec<u32>) -> Vec<DomDeref> {
-    let out: Vec<DomDeref> = []
-    if outside_preds.len() != 1 {
-        return out
+/// Classify whether instruction `idx` can free arbitrary memory (`any_may_free`) and which
+/// `noalias + local_nocap` parameter bits (`pmask`) could be freed or written by `idx`.
+priv fn inst_may_free_info(m: Module, f: Func, idx: u64, taint: [u64]) -> (bool, u64) {
+    if (f.flags[idx] & INST_DEAD) != 0 {
+        return (false, 0)
     }
-    let cur = outside_preds[0]
+    let op = f.ops[idx]
+    let flg = f.flags[idx]
+    if op == Op.Call {
+        if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 {
+            return (false, 0)
+        }
+        let csid = f.arg0[idx].to_u64()
+        let argc = f.arg1[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        let ro_nc_mask: u64 = if csid < m.sigs.len() {
+            (m.sigs[csid].desc_ro_nocap_mask & m.sigs[csid].arg_nocapture_mask)
+                | (m.sigs[csid].arg_readonly_mask & m.sigs[csid].arg_nocapture_mask)
+        } else {
+            0
+        }
+        let pmask: u64 = 0
+        for k in 0..argc {
+            let u = f.aux_pool[ax + k].to_u64()
+            if u < taint.len() {
+                let tu = taint[u]
+                if tu != 0 && (k >= 64 || (ro_nc_mask & (1u64 << k)) == 0) {
+                    pmask = pmask | tu
+                }
+            } else if u < f.tys.len() && f.tys[u] == Ty.Ptr {
+                pmask = std.u64.MAX
+            }
+        }
+        return (true, pmask)
+    } else if op == Op.TailCall || op == Op.IndirectCall {
+        if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 {
+            return (false, 0)
+        }
+        return (true, std.u64.MAX)
+    } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence || (flg & (INST_ATOMIC | INST_VOLATILE)) != 0 {
+        return (true, std.u64.MAX)
+    } else if op == Op.Intr {
+        let ieff = intr_effects(f.arg0[idx])
+        if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+            let intr = arch_intr_from_u32(f.arg0[idx])
+            if intr != ArchIntr.Memcpy && intr != ArchIntr.Memmove && intr != ArchIntr.Memset && intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
+                return (true, std.u64.MAX)
+            }
+        }
+    }
+    (false, 0)
+}
+
+/// Collect `(root, off, size)` of dominating non-volatile loads/stores along `cfg.idom` (guarded
+/// against intervening `free` via incremental backward BFS from `outside_preds`).
+/// Also returns:
+/// - `dom_accessed_safe_params`: bitmask of `noalias + local_nocap` `Param(p)` accessed in a
+///   dominating block with zero intervening calls that could free `Param(p)`.
+/// - `all_pre_loop_param_may_free_mask`: bitmask of `Param(p)` that could be passed to a
+///   non-`readonly`/capturing call anywhere along a path from `bb0` to `outside_preds`.
+priv fn collect_dom_derefs_ex(
+    m: Module,
+    f: Func,
+    cfg: CfgInfo,
+    pd: PtrDecomp,
+    hdr: u32,
+    outside_preds: Vec<u32>,
+    noalias_mask: u64,
+    local_nocap_mask: u64,
+    taint: [u64],
+) -> (Vec<DomDeref>, u64, u64) {
+    let out: Vec<DomDeref> = []
+    let nb = cfg.nb
+    let hu = hdr.to_u64()
+    if hu >= cfg.idom.len() {
+        return (out, 0, std.u64.MAX)
+    }
+    let cur = cfg.idom[hu]
+    if cur == INVALID_ID || cur == hdr {
+        return (out, 0, std.u64.MAX)
+    }
+    let eligible_params: u64 = if taint.is_empty() { 0u64 } else { noalias_mask & local_nocap_mask }
+    let dom_accessed_safe_params: u64 = 0
+    let intervening_any_may_free = false
+    let intervening_param_may_free: u64 = 0
+    let visited = Vec.filled<u8>(nb, 0)
+    let total_visited: u64 = 0
+    let hit_cap = false
+    let reached_entry = false
+    let work: Vec<u32> = []
+    let seeds: Vec<u32> = outside_preds.clone()
     let steps: u32 = 0
+
     while cur != INVALID_ID && steps < 64 {
         steps += 1
-        let b = f.blocks[cur.to_u64()]
-        let start = b.inst_start.to_u64()
-        let end = start + b.inst_len.to_u64()
-        let stop = false
-        let idx = end
-        while idx > start {
-            idx -= 1
-            let op = f.ops[idx]
-            let flg = f.flags[idx]
-            if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
-                if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
-                    stop = true
-                    break
-                }
-            } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence || (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                stop = true
+        // Incremental backward BFS from `seeds` stopping at `cur`: visits every block strictly
+        // between `cur` and the previous dominator without re-visiting any already-scanned block.
+        work.clear()
+        for k in 0..seeds.len() {
+            let s = seeds[k]
+            let su = s.to_u64()
+            if s != cur && su < nb && visited[su] == 0 {
+                visited[su] = 1
+                total_visited += 1
+                work.push(s)
+            }
+        }
+        while !work.is_empty() {
+            if total_visited > 2048 {
+                hit_cap = true
+                intervening_any_may_free = true
+                intervening_param_may_free = std.u64.MAX
                 break
-            } else if op == Op.Load {
-                let sz = ty_size(f.tys[idx]).to_u64()
-                if sz > 0 && out.len() < 64 {
-                    let p = f.arg0[idx].to_u64()
-                    out.push(DomDeref { root: pd.root[p], off: pd.off[p], size: sz })
+            }
+            let u = work.pop() catch { NotFound { .. } => 0 }
+            let uu = u.to_u64()
+            let ub = f.blocks[uu]
+            let us = ub.inst_start.to_u64()
+            let ue = us + ub.inst_len.to_u64()
+            for idx in us..ue {
+                let (mf, pm) = inst_may_free_info(m, f, idx, taint)
+                if mf {
+                    intervening_any_may_free = true
+                    intervening_param_may_free = intervening_param_may_free | pm
+                    if (eligible_params & (intervening_param_may_free ^ std.u64.MAX)) == 0 {
+                        break
+                    }
                 }
-            } else if op == Op.Store {
-                let sz = ty_size(f.tys[f.arg1[idx].to_u64()]).to_u64()
-                if sz > 0 && out.len() < 64 {
-                    let p = f.arg0[idx].to_u64()
-                    out.push(DomDeref { root: pd.root[p], off: pd.off[p], size: sz })
+            }
+            if intervening_any_may_free && (eligible_params & (intervening_param_may_free ^ std.u64.MAX)) == 0 {
+                break
+            }
+            let up0 = cfg.pred_off[uu].to_u64()
+            let up1 = cfg.pred_off[uu + 1].to_u64()
+            for pi in up0..up1 {
+                let pr = cfg.pred_flat[pi]
+                let pru = pr.to_u64()
+                if pr != cur && pru < nb && visited[pru] == 0 {
+                    visited[pru] = 1
+                    total_visited += 1
+                    work.push(pr)
                 }
             }
         }
-        if stop || cur == 0 {
+        if hit_cap || (intervening_any_may_free && (eligible_params & (intervening_param_may_free ^ std.u64.MAX)) == 0) {
             break
         }
+
+        // Scan dominating block `cur` backwards from terminator to start
         let cu = cur.to_u64()
-        let p0 = cfg.pred_off[cu]
-        let p1 = cfg.pred_off[cu + 1]
-        if p1 - p0 != 1 {
+        let b = f.blocks[cu]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        let idx = end
+        while idx > start {
+            idx -= 1
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            let flg = f.flags[idx]
+            let (mf, pm) = inst_may_free_info(m, f, idx, taint)
+            if mf {
+                intervening_any_may_free = true
+                intervening_param_may_free = intervening_param_may_free | pm
+                if (eligible_params & (intervening_param_may_free ^ std.u64.MAX)) == 0 {
+                    break
+                }
+            } else if (op == Op.Load || op == Op.Store) && (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                let sz = if op == Op.Load { ty_size(f.tys[idx]).to_u64() } else { ty_size(f.tys[f.arg1[idx].to_u64()]).to_u64() }
+                if sz > 0 {
+                    let p = f.arg0[idx].to_u64()
+                    let dr = pd.root[p]
+                    let doff = pd.off[p]
+                    let dr_u = dr.to_u64()
+                    let dr_op = f.ops[dr_u]
+                    let root_ok = !intervening_any_may_free || dr_op == Op.SlotAddr || dr_op == Op.GlobalAddr
+                    if dr_op == Op.Param {
+                        let pidx = f.arg0[dr_u].to_u64()
+                        if pidx < 64 && (eligible_params & (1u64 << pidx)) != 0 && (intervening_param_may_free & (1u64 << pidx)) == 0 {
+                            root_ok = true
+                            dom_accessed_safe_params = dom_accessed_safe_params | (1u64 << pidx)
+                        }
+                    }
+                    if root_ok && out.len() < 64 {
+                        out.push(DomDeref { root: dr, off: doff, size: sz })
+                    }
+                }
+            }
+        }
+        visited[cu] = 1
+        total_visited += 1
+
+        if cur == 0 {
+            reached_entry = true
             break
         }
-        let nxt = cfg.pred_flat[p0.to_u64()]
-        if nxt == cur {
+        // Stop early if nothing more can be proven (both any_may_free and all eligible_params blocked)
+        if intervening_any_may_free && (eligible_params & (intervening_param_may_free ^ std.u64.MAX)) == 0 {
             break
+        }
+        let nxt = cfg.idom[cu]
+        if nxt == INVALID_ID || nxt == cur {
+            break
+        }
+        seeds.clear()
+        let cp0 = cfg.pred_off[cu].to_u64()
+        let cp1 = cfg.pred_off[cu + 1].to_u64()
+        for pi in cp0..cp1 {
+            seeds.push(cfg.pred_flat[pi])
         }
         cur = nxt
     }
-    out
+
+    let all_pre_loop_param_may_free: u64 = if reached_entry && !hit_cap {
+        intervening_param_may_free
+    } else {
+        std.u64.MAX
+    }
+    (out, dom_accessed_safe_params, all_pre_loop_param_may_free)
 }
 
 priv fn dom_derefs_cover(derefs: Vec<DomDeref>, root: u32, off: i64, size: u64) -> bool {
@@ -20857,7 +21486,7 @@ priv fn run_licm(m: Module, mut f: Func, mut stats: OptStats, mut cache: OptAnal
     let local_nocap_mask: u64 = if noalias_mask != 0 {
         opt_compute_local_nocap_mask(m, f)
     } else {
-        0
+        0u64
     }
     let has_arg_deref = f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() && !m.sigs[f.sig_id.to_u64()].arg_deref_bytes.is_empty()
 
@@ -20931,6 +21560,10 @@ priv fn run_licm_step(
     let pd = build_ptr_decomp(f)
     let slot_ro_ready = false
     let slot_ro = SlotCallRoInfo { call_ro_non_esc: [], store_is_sole: [] }
+    let eff_local_nocap_mask = local_nocap_mask
+    let safe_param_mask = noalias_mask & eff_local_nocap_mask
+    let param_taint_ready = false
+    let param_taint: Vec<u64> = []
     let nb = f.blocks.len()
     let n_pass = f.ops.len()
         let er_total_cnt = Vec.filled<u32>(n_pass, 0)
@@ -20988,7 +21621,10 @@ priv fn run_licm_step(
             let has_opaque_write = false
             let has_mem_intr = false
             let has_any_call = false
+            let has_safe_param_load = false
+            let loop_param_clobber_mask: u64 = 0
             let write_insts: Vec<u32> = []
+            let opaque_call_insts: Vec<u32> = []
 
             for k in 0..lp.blocks.len() {
                 let b = f.blocks[lp.blocks[k].to_u64()]
@@ -21001,15 +21637,28 @@ priv fn run_licm_step(
                         if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
                             has_opaque_write = true
                             has_mem_intr = true
+                            loop_param_clobber_mask = std.u64.MAX
                         } else {
                             write_insts.push(idx.to_u32())
                         }
                     } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
                         has_opaque_write = true
                         has_mem_intr = true
-                    } else if op == Op.Load && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                        has_opaque_write = true
-                        has_mem_intr = true
+                        loop_param_clobber_mask = std.u64.MAX
+                    } else if op == Op.Load {
+                        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                            has_opaque_write = true
+                            has_mem_intr = true
+                            loop_param_clobber_mask = std.u64.MAX
+                        } else if safe_param_mask != 0 && !has_safe_param_load {
+                            let lr = pd.root[f.arg0[idx].to_u64()].to_u64()
+                            if lr < n && f.ops[lr] == Op.Param {
+                                let p = f.arg0[lr].to_u64()
+                                if p < 64 && (safe_param_mask & (1u64 << p)) != 0 {
+                                    has_safe_param_load = true
+                                }
+                            }
+                        }
                     } else if op == Op.Intr {
                         if !tls_cse_op_preserves_cache(f, idx) {
                             let intr_chk = arch_intr_from_u32(f.arg0[idx])
@@ -21023,6 +21672,29 @@ priv fn run_licm_step(
                             if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
                                 has_opaque_write = true
                                 has_mem_intr = true
+                                if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && f.arg1[idx] >= 3 && !opt_mem_intr_is_volatile(f, idx) && (flg & INST_ATOMIC) == 0 {
+                                    let dst_id = f.aux_pool[f.aux[idx].to_u64()]
+                                    let du = ptr_underlying_obj(f, dst_id)
+                                    if du != INVALID_ID && du.to_u64() < f.ops.len() {
+                                        let dop = f.ops[du.to_u64()]
+                                        if dop == Op.SlotAddr || dop == Op.GlobalAddr || dop == Op.Load {
+                                            // Disjoint from all `noalias + local_nocap` Params!
+                                        } else if dop == Op.Param {
+                                            let dp = f.arg0[du.to_u64()].to_u64()
+                                            if dp < 64 {
+                                                loop_param_clobber_mask = loop_param_clobber_mask | (1u64 << dp)
+                                            } else {
+                                                loop_param_clobber_mask = std.u64.MAX
+                                            }
+                                        } else {
+                                            loop_param_clobber_mask = std.u64.MAX
+                                        }
+                                    } else {
+                                        loop_param_clobber_mask = std.u64.MAX
+                                    }
+                                } else {
+                                    loop_param_clobber_mask = std.u64.MAX
+                                }
                             }
                         }
                     } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
@@ -21030,22 +21702,32 @@ priv fn run_licm_step(
                         let ceff = inst_effects(m, f, idx)
                         if (ceff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
                             has_opaque_write = true
+                            opaque_call_insts.push(idx.to_u32())
                         }
                     }
                 }
             }
-
-            let dom_derefs = collect_dom_derefs(m, f, cfg, pd, lp.outside_preds)
-            let pre_loop_no_free = if has_arg_deref {
-                let hu = hdr.to_u64()
-                if pre_loop_no_free_cache[hu] == 0 {
-                    let nf_ok = pre_loop_has_no_may_free(m, f, cfg, lp.outside_preds)
-                    pre_loop_no_free_cache[hu] = if nf_ok { 2 } else { 1 }
+            if has_safe_param_load && !opaque_call_insts.is_empty() && loop_param_clobber_mask != std.u64.MAX {
+                if !param_taint_ready {
+                    let (nc_now, nt) = opt_compute_local_nocap_and_taint(m, f)
+                    eff_local_nocap_mask = eff_local_nocap_mask & nc_now
+                    safe_param_mask = noalias_mask & eff_local_nocap_mask
+                    param_taint = nt
+                    param_taint_ready = true
                 }
-                pre_loop_no_free_cache[hu] == 2
-            } else {
-                false
+                for ci in 0..opaque_call_insts.len() {
+                    let (_, pm) = inst_may_free_info(m, f, opaque_call_insts[ci].to_u64(), param_taint.view_of())
+                    loop_param_clobber_mask = loop_param_clobber_mask | pm
+                    if loop_param_clobber_mask == std.u64.MAX { break }
+                }
             }
+
+            let dom_derefs_ready = false
+            let dom_derefs: Vec<DomDeref> = []
+            let dom_accessed_safe_params: u64 = 0
+            let all_pre_loop_param_may_free: u64 = std.u64.MAX
+            let pre_loop_no_free_ready = false
+            let pre_loop_no_free = false
 
             // 2. Find loop-invariant hoistable instructions (fixpoint within loop `lp`)
             let hoisted_flag = Vec.filled<u8>(n, 0)
@@ -21108,16 +21790,59 @@ priv fn run_licm_step(
                                     if sid < f.slots.len() && loff >= 0 && loff.to_u64() + lsz <= f.slots[sid].size.to_u64() {
                                         safe_deref = true
                                     }
-                                } else if lsz > 0 && dom_derefs_cover(dom_derefs, lroot, loff, lsz) {
-                                    safe_deref = true
-                                } else if pre_loop_no_free && lsz > 0 && loff >= 0 && f.ops[lroot.to_u64()] == Op.Param {
-                                    let pidx = f.arg0[lroot.to_u64()].to_u64()
-                                    let deref_vec = m.sigs[f.sig_id.to_u64()].arg_deref_bytes.view_of()
-                                    if pidx < deref_vec.len() {
-                                        let db = deref_vec[pidx]
-                                        let loff_u = loff.to_u64()
-                                        if loff_u <= db && lsz <= db - loff_u {
-                                            safe_deref = true
+                                } else if lsz > 0 {
+                                    if !dom_derefs_ready {
+                                        if has_safe_param_load && !param_taint_ready {
+                                            let (nc_now, nt) = opt_compute_local_nocap_and_taint(m, f)
+                                            eff_local_nocap_mask = eff_local_nocap_mask & nc_now
+                                            safe_param_mask = noalias_mask & eff_local_nocap_mask
+                                            param_taint = nt
+                                            param_taint_ready = true
+                                        }
+                                        let (dd, dasp, aplf) = collect_dom_derefs_ex(
+                                            m,
+                                            f,
+                                            cfg,
+                                            pd,
+                                            hdr,
+                                            lp.outside_preds,
+                                            noalias_mask,
+                                            eff_local_nocap_mask,
+                                            param_taint.view_of(),
+                                        )
+                                        dom_derefs = dd
+                                        dom_accessed_safe_params = dasp
+                                        all_pre_loop_param_may_free = aplf
+                                        dom_derefs_ready = true
+                                    }
+                                    if dom_derefs_cover(dom_derefs, lroot, loff, lsz) {
+                                        safe_deref = true
+                                    } else if has_arg_deref && loff >= 0 && f.ops[lroot.to_u64()] == Op.Param {
+                                        let pidx = f.arg0[lroot.to_u64()].to_u64()
+                                        if !pre_loop_no_free_ready {
+                                            let hu = hdr.to_u64()
+                                            if pre_loop_no_free_cache[hu] == 0 {
+                                                let nf_ok = pre_loop_has_no_may_free(m, f, cfg, lp.outside_preds)
+                                                pre_loop_no_free_cache[hu] = if nf_ok { 2 } else { 1 }
+                                            }
+                                            pre_loop_no_free = pre_loop_no_free_cache[hu] == 2
+                                            pre_loop_no_free_ready = true
+                                        }
+                                        let deref_ok = pre_loop_no_free
+                                            || (pidx < 64
+                                                && (noalias_mask & (1u64 << pidx)) != 0
+                                                && (eff_local_nocap_mask & (1u64 << pidx)) != 0
+                                                && (dom_accessed_safe_params & (1u64 << pidx)) != 0
+                                                && (all_pre_loop_param_may_free & (1u64 << pidx)) == 0)
+                                        if deref_ok {
+                                            let deref_vec = m.sigs[f.sig_id.to_u64()].arg_deref_bytes.view_of()
+                                            if pidx < deref_vec.len() {
+                                                let db = deref_vec[pidx]
+                                                let loff_u = loff.to_u64()
+                                                if loff_u <= db && lsz <= db - loff_u {
+                                                    safe_deref = true
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -21130,7 +21855,7 @@ priv fn run_licm_step(
                                         legal = true
                                     } else if !has_opaque_write {
                                         legal = for wi in 0..write_insts.len() {
-                                            if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
+                                            if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask) {
                                                 break false
                                             }
                                         } else {
@@ -21155,7 +21880,22 @@ priv fn run_licm_step(
                                                 } else {
                                                     false
                                                 }
-                                                if !w_diff_slot && !mem_access_disjoint_ex(f, pd, idx.to_u32(), w_id, false, in_loop, noalias_mask, local_nocap_mask) {
+                                                if !w_diff_slot && !mem_access_disjoint_ex(f, pd, idx.to_u32(), w_id, false, in_loop, noalias_mask, eff_local_nocap_mask) {
+                                                    break false
+                                                }
+                                            } else {
+                                                true
+                                            }
+                                        }
+                                    } else if f.ops[lroot.to_u64()] == Op.Param {
+                                        let pidx = f.arg0[lroot.to_u64()].to_u64()
+                                        if pidx < 64
+                                            && (noalias_mask & (1u64 << pidx)) != 0
+                                            && (eff_local_nocap_mask & (1u64 << pidx)) != 0
+                                            && (loop_param_clobber_mask & (1u64 << pidx)) == 0
+                                        {
+                                            legal = for wi in 0..write_insts.len() {
+                                                if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask) {
                                                     break false
                                                 }
                                             } else {
@@ -22982,6 +23722,1167 @@ priv fn run_lslf_step(
         } else {
             (false, false)
         }
+}
+
+// ============================================================================
+// Phase 4B-slot: Loop-Scoped Non-Escaping `SlotAddr` Scalar Promotion
+// ============================================================================
+
+@derive(Copy)
+priv struct LoopSlotFieldCand {
+    pub sid: u32
+    pub off: i64
+    pub ty: Ty
+    pub sz: u64
+    pub align: u32
+    pub reg: u16
+    pub has_load: bool
+    pub has_store: bool
+}
+
+/// Promote local `StackSlot` scalar fields to SSA registers across innermost natural loops even
+/// when the slot escapes AFTER the loop (e.g. `Vec` `{ptr, len, cap}` built via `push` in a loop
+/// and returned/passed/dropped afterward!). Soundly rejects any slot that escapes inside `L` OR
+/// in any block that can reach `L`'s entry (including outer-loop backedges!).
+priv fn run_loop_slot_scalar_promote(
+    m: Module,
+    mut f: Func,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    if f.slots.is_empty() {
+        return .Ok(false)
+    }
+    let any_changed = false
+    let done_hdrs = Vec.filled<u8>(f.blocks.len(), 0)
+    for _step in 0..16 {
+        opt_cache_ensure_loops(f, mut cache, verify_each, "loop_slot_promo")?
+        if cache.loops.is_empty() {
+            break
+        }
+        while done_hdrs.len() < f.blocks.len() {
+            done_hdrs.push(0)
+        }
+        let (did_one, added_blk) = run_loop_slot_scalar_promote_step(m, mut f, cache.cfg, cache.loops, mut done_hdrs, mut stats)
+        if added_blk {
+            opt_cache_invalidate(mut cache)
+        }
+        if !did_one {
+            break
+        }
+        any_changed = true
+    }
+    .Ok(any_changed)
+}
+
+priv fn run_loop_slot_scalar_promote_step(
+    m: Module,
+    mut f: Func,
+    cfg: CfgInfo,
+    loops: Vec<NaturalLoop>,
+    mut done_hdrs: Vec<u8>,
+    mut stats: OptStats,
+) -> (bool, bool) {
+    let nb = f.blocks.len()
+    let n = f.ops.len()
+    let ns = f.slots.len()
+    if nb == 0 || n == 0 || ns == 0 {
+        return (false, false)
+    }
+    let pd_ready = false
+    let pd = PtrDecomp { root: [], off: [] }
+    let all_pred_ready = false
+    let all_pred_cnt: Vec<u32> = []
+    let nsigs = m.sigs.len()
+    let succs_buf: Vec<u32> = []
+    let uses_buf: Vec<u32> = []
+    let empty_fwd: Vec<u32> = []
+
+    for li in 0..loops.len() {
+        let lp = loops[li]
+        let hdr = lp.header
+        if hdr == 0 || lp.outside_preds.is_empty() || lp.tails.is_empty() {
+            continue
+        }
+        if done_hdrs[hdr.to_u64()] != 0 {
+            continue
+        }
+        // Keep promotion focused on compact hot loops (`<= 16` blocks) to avoid blowing up
+        // register pressure and exit-store duplication in sprawling multi-exit loops.
+        if lp.blocks.len() > 16 {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+        // Zero-allocation fast pre-check: skip loops that have NO direct constant-offset scalar
+        // `SlotAddr` Load/Store before allocating `in_loop` or building `build_ptr_decomp(f)`!
+        let has_any_slot_mem = false
+        for k in 0..lp.blocks.len() {
+            let b = f.blocks[lp.blocks[k].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                if (op == Op.Load || op == Op.Store) && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                    let (r_id, off) = gvn_decomp_ptr_on_demand(f, empty_fwd.view_of(), f.arg0[idx])
+                    let r = r_id.to_u64()
+                    if r < n && f.ops[r] == Op.SlotAddr && off >= 0 {
+                        let su = f.arg0[r].to_u64()
+                        if su < ns && f.slots[su].size > 0 {
+                            let ty = if op == Op.Load { f.tys[idx] } else { f.tys[f.arg1[idx].to_u64()] }
+                            let sz = ty_size(ty).to_u64()
+                            if ty_is_scalar_mem(ty) && sz > 0 && off.to_u64() + sz <= f.slots[su].size.to_u64() {
+                                has_any_slot_mem = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if has_any_slot_mem { break }
+        }
+        if !has_any_slot_mem {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+        let in_loop = Vec.filled<u8>(nb, 0)
+        for k in 0..lp.blocks.len() {
+            in_loop[lp.blocks[k].to_u64()] = 1
+        }
+
+        // Reject loops containing any non-cold Call/IndirectCall/TailCall (promoting stack slots
+        // across hot calls forces callee-saved spills/reloads that bloat code and retired insns).
+        let blk_cold = Vec.filled<u8>(lp.blocks.len(), 0)
+        let has_hot_call = false
+        for k in 0..lp.blocks.len() {
+            let b_id = lp.blocks[k]
+            let is_c = false
+            let cur_d = b_id
+            for _ in 0..16 {
+                let cu = cur_d.to_u64()
+                if f.blocks[cu].is_cold {
+                    is_c = true
+                    break
+                }
+                if cur_d == hdr || cu >= cfg.idom.len() { break }
+                let nxt_d = cfg.idom[cu]
+                if nxt_d == INVALID_ID || nxt_d == cur_d || in_loop[nxt_d.to_u64()] == 0 { break }
+                cur_d = nxt_d
+            }
+            if is_c {
+                blk_cold[k] = 1
+            } else {
+                let b = f.blocks[b_id.to_u64()]
+                let bs = b.inst_start.to_u64()
+                let be = bs + b.inst_len.to_u64()
+                for idx in bs..be {
+                    if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                    let op = f.ops[idx]
+                    if op == Op.Call || op == Op.IndirectCall || op == Op.TailCall {
+                        // Allow cold/noinline slow-path calls (e.g. `buf_grow_val`) if marked noinline
+                        // only when in a non-header branch, otherwise reject hot loop-body calls.
+                        let is_slow_grow = op == Op.Call && b_id != hdr && f.arg0[idx].to_u64() < nsigs && (m.sigs[f.arg0[idx].to_u64()].is_cold || (f.flags[idx] & INST_CALL_NOINLINE) != 0)
+                        if !is_slow_grow {
+                            has_hot_call = true
+                            break
+                        }
+                    }
+                }
+            }
+            if has_hot_call { break }
+        }
+        if has_hot_call {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        // Innermost natural loops ONLY (non-header loop blocks form a DAG in RPO).
+        let has_inner_loop = for k in 0..lp.blocks.len() {
+            let b = lp.blocks[k]
+            if b == hdr { continue }
+            let bu = b.to_u64()
+            let b_rpo = cfg.rpo_num[bu]
+            let p0 = cfg.pred_off[bu].to_u64()
+            let p1 = cfg.pred_off[bu + 1].to_u64()
+            let bad = for pi in p0..p1 {
+                let pr = cfg.pred_flat[pi].to_u64()
+                if in_loop[pr] == 0 || cfg.rpo_num[pr] >= b_rpo {
+                    break true
+                }
+            } else {
+                false
+            }
+            if bad { break true }
+        } else {
+            false
+        }
+        if has_inner_loop {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        if !pd_ready {
+            pd = build_ptr_decomp(f)
+            pd_ready = true
+        }
+
+        // Quick scan of `lp.blocks` to find local `StackSlot`s with >= 1 direct constant-offset
+        // scalar Load/Store inside `L`. Fast-skip loops with none!
+        let cand_sids: Vec<u32> = []
+        let sid_to_bit = Vec.filled<u8>(ns, 255)
+        for k in 0..lp.blocks.len() {
+            let b = f.blocks[lp.blocks[k].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                if (op == Op.Load || op == Op.Store) && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                    let p = f.arg0[idx].to_u64()
+                    let r = pd.root[p].to_u64()
+                    if r < n && f.ops[r] == Op.SlotAddr {
+                        let sid = f.arg0[r]
+                        let su = sid.to_u64()
+                        if su < ns && f.slots[su].size > 0 && sid_to_bit[su] == 255 && cand_sids.len() < 64 {
+                            let ty = if op == Op.Load { f.tys[idx] } else { f.tys[f.arg1[idx].to_u64()] }
+                            let sz = ty_size(ty).to_u64()
+                            let off = pd.off[p]
+                            if ty_is_scalar_mem(ty) && sz > 0 && off >= 0 && off.to_u64() + sz <= f.slots[su].size.to_u64() {
+                                sid_to_bit[su] = cand_sids.len().to_u8()
+                                cand_sids.push(sid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cand_sids.is_empty() {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        // Fast in-loop pre-filter via `pd.root`: reject slots used by Call/Intr/non-Load/Store
+        // inside `L` BEFORE allocating `can_reach_entry` or running the full-function taint pass!
+        let alive_mask: u64 = if cand_sids.len() == 64 { std.u64.MAX } else { (1u64 << cand_sids.len()) - 1 }
+        for k in 0..lp.blocks.len() {
+            if alive_mask == 0 { break }
+            let b = f.blocks[lp.blocks[k].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                if op == Op.Load || op == Op.SlotAddr || op == Op.Const || op == Op.FConst || op == Op.VConst || op == Op.Param || op == Op.GlobalAddr || op == Op.TlsAddr || op == Op.Br || op == Op.Unreachable {
+                    continue
+                }
+                if op == Op.Store {
+                    let v = f.arg1[idx].to_u64()
+                    let vr = pd.root[v].to_u64()
+                    if vr < n && f.ops[vr] == Op.SlotAddr {
+                        let su = f.arg0[vr].to_u64()
+                        if su < ns && sid_to_bit[su] != 255 {
+                            alive_mask = alive_mask & ((1u64 << sid_to_bit[su].to_u64()) ^ std.u64.MAX)
+                        }
+                    }
+                    continue
+                }
+                if op == Op.PtrAdd {
+                    let a0 = f.arg0[idx].to_u64()
+                    let a1 = f.arg1[idx].to_u64()
+                    let r0 = pd.root[a0].to_u64()
+                    if r0 < n && f.ops[r0] == Op.SlotAddr && f.ops[a1] != Op.Const {
+                        let su = f.arg0[r0].to_u64()
+                        if su < ns && sid_to_bit[su] != 255 {
+                            alive_mask = alive_mask & ((1u64 << sid_to_bit[su].to_u64()) ^ std.u64.MAX)
+                        }
+                    }
+                    continue
+                }
+                if op == Op.Bitcast && f.tys[idx] == Ty.Ptr && f.tys[f.arg0[idx].to_u64()] == Ty.Ptr {
+                    continue
+                }
+                if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume {
+                    continue
+                }
+                uses_buf.clear()
+                opt_collect_inst_uses(f, idx, mut uses_buf)
+                for ui in 0..uses_buf.len() {
+                    let u = uses_buf[ui].to_u64()
+                    if u < n {
+                        let ur = pd.root[u].to_u64()
+                        if ur < n && f.ops[ur] == Op.SlotAddr {
+                            let su = f.arg0[ur].to_u64()
+                            if su < ns && sid_to_bit[su] != 255 {
+                                alive_mask = alive_mask & ((1u64 << sid_to_bit[su].to_u64()) ^ std.u64.MAX)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if alive_mask == 0 {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        // Compute `can_reach_entry[0..nb]` + compact `reach_blks` list via full backward BFS from
+        // `lp.outside_preds` (does NOT stop at `in_loop`, so outer-loop backedges are caught!).
+        let can_reach_entry = Vec.filled<u8>(nb, 0)
+        let reach_blks: Vec<u32> = []
+        let rwork: Vec<u32> = []
+        for k in 0..lp.outside_preds.len() {
+            let p = lp.outside_preds[k]
+            let pu = p.to_u64()
+            if pu < nb && can_reach_entry[pu] == 0 {
+                can_reach_entry[pu] = 1
+                if in_loop[pu] == 0 { reach_blks.push(p) }
+                rwork.push(p)
+            }
+        }
+        while !rwork.is_empty() {
+            let u = rwork.pop() catch { NotFound { .. } => 0 }
+            let uu = u.to_u64()
+            let p0 = cfg.pred_off[uu].to_u64()
+            let p1 = cfg.pred_off[uu + 1].to_u64()
+            for pi in p0..p1 {
+                let pr = cfg.pred_flat[pi]
+                let pru = pr.to_u64()
+                if pru < nb && can_reach_entry[pru] == 0 {
+                    can_reach_entry[pru] = 1
+                    if in_loop[pru] == 0 { reach_blks.push(pr) }
+                    rwork.push(pr)
+                }
+            }
+        }
+
+        // Compute transitive `slot_taint[0..n]` over `lp.blocks U reach_blks` ONLY!
+        // Soundness: `lp.blocks U reach_blks` is backward-closed under all CFG predecessors, so by
+        // SSA dominance every operand of every instruction in `lp.blocks U reach_blks` is defined
+        // inside `lp.blocks U reach_blks`!
+        let taint_blk_len = lp.blocks.len() + reach_blks.len()
+        let slot_taint = Vec.filled<u64>(n, 0)
+        for ai in 0..taint_blk_len {
+            let bi = if ai < lp.blocks.len() { lp.blocks[ai].to_u64() } else { reach_blks[ai - lp.blocks.len()].to_u64() }
+            let b = f.blocks[bi]
+            let bs = b.inst_start.to_u64()
+            let be = bs + b.inst_len.to_u64()
+            for i in bs..be {
+                if (f.flags[i] & INST_DEAD) != 0 { continue }
+                if f.ops[i] == Op.SlotAddr {
+                    let su = f.arg0[i].to_u64()
+                    if su < ns && sid_to_bit[su] != 255 {
+                        let bit = 1u64 << sid_to_bit[su].to_u64()
+                        if (alive_mask & bit) != 0 {
+                            slot_taint[i] = bit
+                        }
+                    }
+                }
+            }
+        }
+        let converged = false
+        for _round in 0..8 {
+            let ch = false
+            for ai in 0..taint_blk_len {
+                let bi = if ai < lp.blocks.len() { lp.blocks[ai].to_u64() } else { reach_blks[ai - lp.blocks.len()].to_u64() }
+                let b = f.blocks[bi]
+                let bs = b.inst_start.to_u64()
+                let be = bs + b.inst_len.to_u64()
+                for i in bs..be {
+                    if (f.flags[i] & INST_DEAD) != 0 { continue }
+                    match f.ops[i] {
+                        Op.PtrAdd => {
+                            let b0 = f.arg0[i].to_u64()
+                            let o = f.arg1[i].to_u64()
+                            if o < n && slot_taint[o] != 0 {
+                                alive_mask = alive_mask & (slot_taint[o] ^ std.u64.MAX)
+                            }
+                            if b0 < n {
+                                let nt = slot_taint[i] | slot_taint[b0]
+                                if nt != slot_taint[i] {
+                                    slot_taint[i] = nt
+                                    ch = true
+                                }
+                            }
+                        }
+                        Op.Bitcast => {
+                            let s = f.arg0[i].to_u64()
+                            if s < n && slot_taint[s] != 0 {
+                                if f.tys[i] == Ty.Ptr && f.tys[s] == Ty.Ptr {
+                                    let nt = slot_taint[i] | slot_taint[s]
+                                    if nt != slot_taint[i] {
+                                        slot_taint[i] = nt
+                                        ch = true
+                                    }
+                                } else {
+                                    alive_mask = alive_mask & (slot_taint[s] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Phi => {
+                            let np = f.arg0[i].to_u64()
+                            let ax = f.aux[i].to_u64()
+                            let nt = slot_taint[i]
+                            for k in 0..np {
+                                let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                                if pv < n { nt = nt | slot_taint[pv] }
+                            }
+                            if nt != 0 && f.tys[i] != Ty.Ptr {
+                                alive_mask = alive_mask & (nt ^ std.u64.MAX)
+                            } else if nt != slot_taint[i] {
+                                slot_taint[i] = nt
+                                ch = true
+                            }
+                        }
+                        Op.Select => {
+                            let c = f.arg0[i].to_u64()
+                            let tv = f.arg1[i].to_u64()
+                            let fv = f.aux[i].to_u64()
+                            if c < n && slot_taint[c] != 0 {
+                                alive_mask = alive_mask & (slot_taint[c] ^ std.u64.MAX)
+                            }
+                            let nt = slot_taint[i]
+                            if tv < n { nt = nt | slot_taint[tv] }
+                            if fv < n { nt = nt | slot_taint[fv] }
+                            if nt != 0 && f.tys[i] != Ty.Ptr {
+                                alive_mask = alive_mask & (nt ^ std.u64.MAX)
+                            } else if nt != slot_taint[i] {
+                                slot_taint[i] = nt
+                                ch = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !ch {
+                converged = true
+                break
+            }
+        }
+        if !converged || alive_mask == 0 {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        // Audit every instruction in `lp.blocks` (strict direct const-offset scalar Load/Store only)
+        // and in `reach_blks` (`can_reach_entry && !in_loop`, must NOT escape before `L`!).
+        let audit_len = lp.blocks.len() + reach_blks.len()
+        for ai in 0..audit_len {
+            if alive_mask == 0 { break }
+            let in_l = ai < lp.blocks.len()
+            let bi = if in_l { lp.blocks[ai].to_u64() } else { reach_blks[ai - lp.blocks.len()].to_u64() }
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                let flg = f.flags[idx]
+                if in_l {
+                    match op {
+                        Op.SlotAddr | Op.Const | Op.FConst | Op.VConst | Op.Param | Op.GlobalAddr | Op.TlsAddr | Op.Br | Op.Unreachable => {}
+                        Op.PtrAdd => {
+                            let a0 = f.arg0[idx].to_u64()
+                            let a1 = f.arg1[idx].to_u64()
+                            if a1 < n && slot_taint[a1] != 0 {
+                                alive_mask = alive_mask & (slot_taint[a1] ^ std.u64.MAX)
+                            }
+                            if a0 < n && slot_taint[a0] != 0 {
+                                let r = pd.root[idx].to_u64()
+                                let ok_pa = f.ops[a1] == Op.Const && r < n && f.ops[r] == Op.SlotAddr && pd.off[idx] >= 0 && pd.off[idx].to_u64() <= f.slots[f.arg0[r].to_u64()].size.to_u64()
+                                if !ok_pa {
+                                    alive_mask = alive_mask & (slot_taint[a0] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Bitcast => {
+                            let a0 = f.arg0[idx].to_u64()
+                            if a0 < n && slot_taint[a0] != 0 {
+                                let r = pd.root[idx].to_u64()
+                                if !(f.tys[idx] == Ty.Ptr && f.tys[a0] == Ty.Ptr && r < n && f.ops[r] == Op.SlotAddr) {
+                                    alive_mask = alive_mask & (slot_taint[a0] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Load => {
+                            let p = f.arg0[idx].to_u64()
+                            if p < n && slot_taint[p] != 0 {
+                                let r = pd.root[p].to_u64()
+                                let sz = ty_size(f.tys[idx]).to_u64()
+                                let ok_ld = (flg & (INST_VOLATILE | INST_ATOMIC)) == 0
+                                    && ty_is_scalar_mem(f.tys[idx])
+                                    && sz > 0
+                                    && r < n && f.ops[r] == Op.SlotAddr
+                                    && pd.off[p] >= 0
+                                    && pd.off[p].to_u64() + sz <= f.slots[f.arg0[r].to_u64()].size.to_u64()
+                                if !ok_ld {
+                                    alive_mask = alive_mask & (slot_taint[p] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Store => {
+                            let p = f.arg0[idx].to_u64()
+                            let v = f.arg1[idx].to_u64()
+                            if v < n && slot_taint[v] != 0 {
+                                alive_mask = alive_mask & (slot_taint[v] ^ std.u64.MAX)
+                            }
+                            if p < n && slot_taint[p] != 0 {
+                                let r = pd.root[p].to_u64()
+                                let sz = ty_size(f.tys[v]).to_u64()
+                                let ok_st = (flg & (INST_VOLATILE | INST_ATOMIC)) == 0
+                                    && ty_is_scalar_mem(f.tys[v])
+                                    && sz > 0
+                                    && r < n && f.ops[r] == Op.SlotAddr
+                                    && pd.off[p] >= 0
+                                    && pd.off[p].to_u64() + sz <= f.slots[f.arg0[r].to_u64()].size.to_u64()
+                                if !ok_st {
+                                    alive_mask = alive_mask & (slot_taint[p] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Intr => {
+                            let intr = arch_intr_from_u32(f.arg0[idx])
+                            if intr != ArchIntr.Assume {
+                                let argc = f.arg1[idx].to_u64()
+                                let ax = f.aux[idx].to_u64()
+                                for k in 0..argc {
+                                    let u = f.aux_pool[ax + k].to_u64()
+                                    if u < n && slot_taint[u] != 0 {
+                                        alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            uses_buf.clear()
+                            opt_collect_inst_uses(f, idx, mut uses_buf)
+                            for k in 0..uses_buf.len() {
+                                let u = uses_buf[k].to_u64()
+                                if u < n && slot_taint[u] != 0 {
+                                    alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // `can_reach_entry && !in_loop`: reject any escaping use of candidate slots!
+                    match op {
+                        Op.SlotAddr | Op.Const | Op.FConst | Op.VConst | Op.Param | Op.GlobalAddr | Op.TlsAddr | Op.PtrAdd | Op.Bitcast | Op.Phi | Op.Select | Op.Load | Op.Br | Op.Unreachable => {}
+                        Op.Store => {
+                            let v = f.arg1[idx].to_u64()
+                            if v < n && slot_taint[v] != 0 {
+                                alive_mask = alive_mask & (slot_taint[v] ^ std.u64.MAX)
+                            }
+                        }
+                        Op.ICmp => {
+                            let a0 = f.arg0[idx].to_u64()
+                            let a1 = f.arg1[idx].to_u64()
+                            let t0 = if a0 < n { slot_taint[a0] } else { 0 }
+                            let t1 = if a1 < n { slot_taint[a1] } else { 0 }
+                            if t0 != 0 || t1 != 0 {
+                                let a0_null = a0 < n && f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                                let a1_null = a1 < n && f.ops[a1] == Op.Const && f.consts[f.arg0[a1].to_u64()] == 0
+                                let pred = icmp_pred_from_u32(f.aux[idx] & 255)
+                                if !((pred == ICmpPred.Eq || pred == ICmpPred.Ne) && ((t0 != 0 && a1_null) || (t1 != 0 && a0_null))) {
+                                    alive_mask = alive_mask & ((t0 | t1) ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                        Op.Call => {
+                            let csid = f.arg0[idx].to_u64()
+                            let argc = f.arg1[idx].to_u64()
+                            let ax = f.aux[idx].to_u64()
+                            let cmask: u64 = if csid < nsigs { m.sigs[csid].arg_nocapture_mask } else { 0 }
+                            for k in 0..argc {
+                                let u = f.aux_pool[ax + k].to_u64()
+                                if u < n && slot_taint[u] != 0 {
+                                    if k >= 64 || (cmask & (1u64 << k)) == 0 {
+                                        alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                    }
+                                }
+                            }
+                        }
+                        Op.Intr => {
+                            let intr = arch_intr_from_u32(f.arg0[idx])
+                            let argc = f.arg1[idx].to_u64()
+                            let ax = f.aux[idx].to_u64()
+                            if intr == ArchIntr.Assume || intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                                // Non-capturing
+                            } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove) && argc >= 3 {
+                                for k in 2..argc {
+                                    let u = f.aux_pool[ax + k].to_u64()
+                                    if u < n && slot_taint[u] != 0 {
+                                        alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                    }
+                                }
+                            } else if intr == ArchIntr.Memset && argc >= 3 {
+                                for k in 1..argc {
+                                    let u = f.aux_pool[ax + k].to_u64()
+                                    if u < n && slot_taint[u] != 0 {
+                                        alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                    }
+                                }
+                            } else {
+                                for k in 0..argc {
+                                    let u = f.aux_pool[ax + k].to_u64()
+                                    if u < n && slot_taint[u] != 0 {
+                                        alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            uses_buf.clear()
+                            opt_collect_inst_uses(f, idx, mut uses_buf)
+                            for k in 0..uses_buf.len() {
+                                let u = uses_buf[k].to_u64()
+                                if u < n && slot_taint[u] != 0 {
+                                    alive_mask = alive_mask & (slot_taint[u] ^ std.u64.MAX)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if alive_mask == 0 {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        if !all_pred_ready {
+            all_pred_cnt = Vec.filled<u32>(nb, 0)
+            for bi in 0..nb {
+                let b = f.blocks[bi]
+                if b.inst_len == 0 { continue }
+                succs_buf.clear()
+                collect_block_succs(f, bi, mut succs_buf)
+                for k in 0..succs_buf.len() {
+                    let su = succs_buf[k].to_u64()
+                    if su < nb {
+                        all_pred_cnt[su] += 1
+                    }
+                }
+            }
+            all_pred_ready = true
+        }
+
+        // Collect all exit blocks `E` of `L` and check whether read-write promotion is legal
+        // (every exit block `E` is either a dedicated exit OR a trap `Op.Unreachable` block
+        // whose own instructions never touch a surviving candidate slot).
+        let exit_blks: Vec<u32> = []
+        let exit_is_trap: Vec<u8> = []
+        let non_trap_exits: u32 = 0
+        let rw_exits_ok = true
+        let trap_used_mask: u64 = 0
+        for k in 0..lp.blocks.len() {
+            succs_buf.clear()
+            collect_block_succs(f, lp.blocks[k].to_u64(), mut succs_buf)
+            for si in 0..succs_buf.len() {
+                let sb = succs_buf[si]
+                let su = sb.to_u64()
+                if su < nb && in_loop[su] == 0 && !exit_blks.contains(sb) {
+                    exit_blks.push(sb)
+                    let eb = f.blocks[su]
+                    let is_unreach = eb.inst_len > 0 && f.ops[(eb.inst_start + eb.inst_len - 1).to_u64()] == Op.Unreachable
+                    if is_unreach {
+                        exit_is_trap.push(1)
+                        let es = eb.inst_start.to_u64()
+                        let ee = es + eb.inst_len.to_u64()
+                        for idx in es..ee {
+                            if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                            if f.ops[idx] == Op.SlotAddr {
+                                let tsu = f.arg0[idx].to_u64()
+                                if tsu < ns && sid_to_bit[tsu] != 255 {
+                                    trap_used_mask = trap_used_mask | (1u64 << sid_to_bit[tsu].to_u64())
+                                }
+                            }
+                            uses_buf.clear()
+                            opt_collect_inst_uses(f, idx, mut uses_buf)
+                            for ui in 0..uses_buf.len() {
+                                let uu = uses_buf[ui].to_u64()
+                                if uu < n {
+                                    if slot_taint[uu] != 0 {
+                                        trap_used_mask = trap_used_mask | slot_taint[uu]
+                                    }
+                                    let ur = pd.root[uu].to_u64()
+                                    if ur < n && f.ops[ur] == Op.SlotAddr {
+                                        let tsu = f.arg0[ur].to_u64()
+                                        if tsu < ns && sid_to_bit[tsu] != 255 {
+                                            trap_used_mask = trap_used_mask | (1u64 << sid_to_bit[tsu].to_u64())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        exit_is_trap.push(0)
+                        non_trap_exits += 1
+                        // Verify `sb` is a dedicated exit block (all predecessors across `0..nb` are in `L`!).
+                        let p0 = cfg.pred_off[su].to_u64()
+                        let p1 = cfg.pred_off[su + 1].to_u64()
+                        let lp_pred_cnt: u32 = 0
+                        for pi in p0..p1 {
+                            let pr = cfg.pred_flat[pi].to_u64()
+                            if in_loop[pr] == 0 {
+                                rw_exits_ok = false
+                                break
+                            }
+                            lp_pred_cnt += 1
+                        }
+                        if lp_pred_cnt != all_pred_cnt[su] {
+                            rw_exits_ok = false
+                        }
+                    }
+                }
+            }
+        }
+        if non_trap_exits > 2 {
+            rw_exits_ok = false
+        }
+
+        // Collect all distinct `(sid, off, ty)` fields accessed inside `L` on surviving slots.
+        let raw_fields: Vec<LoopSlotFieldCand> = []
+        let raw_hot: Vec<u8> = []
+        for k in 0..lp.blocks.len() {
+            let b_is_hot = blk_cold[k] == 0
+            let b = f.blocks[lp.blocks[k].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                let op = f.ops[idx]
+                if op != Op.Load && op != Op.Store { continue }
+                let p = f.arg0[idx].to_u64()
+                let r = pd.root[p].to_u64()
+                if r >= n || f.ops[r] != Op.SlotAddr { continue }
+                let sid = f.arg0[r]
+                let su = sid.to_u64()
+                if su >= ns || sid_to_bit[su] == 255 { continue }
+                let sbit = 1u64 << sid_to_bit[su].to_u64()
+                if (alive_mask & sbit) == 0 { continue }
+                let off = pd.off[p]
+                let ty = if op == Op.Load { f.tys[idx] } else { f.tys[f.arg1[idx].to_u64()] }
+                let sz = ty_size(ty).to_u64()
+                let raw_align = if op == Op.Load { f.arg1[idx] } else { f.aux[idx] }
+                let align: u32 = if raw_align == 0 { 1 } else { raw_align }
+                let reg = f.regions[idx]
+                let found_fi: u64 = raw_fields.len()
+                for fi in 0..raw_fields.len() {
+                    if raw_fields[fi].sid == sid && raw_fields[fi].off == off && raw_fields[fi].ty == ty {
+                        found_fi = fi
+                        break
+                    }
+                }
+                if found_fi == raw_fields.len() {
+                    raw_fields.push(LoopSlotFieldCand {
+                        sid: sid
+                        off: off
+                        ty: ty
+                        sz: sz
+                        align: align
+                        reg: reg
+                        has_load: op == Op.Load
+                        has_store: op == Op.Store
+                    })
+                    raw_hot.push(if b_is_hot { 1 } else { 0 })
+                } else {
+                    if op == Op.Load { raw_fields[found_fi].has_load = true }
+                    if op == Op.Store { raw_fields[found_fi].has_store = true }
+                    if align < raw_fields[found_fi].align {
+                        raw_fields[found_fi].align = align
+                    }
+                    if raw_fields[found_fi].reg != reg {
+                        raw_fields[found_fi].reg = REGION_GLOBAL
+                    }
+                    if b_is_hot { raw_hot[found_fi] = 1 }
+                }
+            }
+        }
+
+        // Filter out any slot with overlapping mixed-width fields inside `L`, cold-only fields,
+        // and read-write fields if `!rw_exits_ok` or `trap_used_mask` touches that slot.
+        let cands: Vec<LoopSlotFieldCand> = []
+        for a in 0..raw_fields.len() {
+            if raw_hot[a] == 0 { continue }
+            let fa = raw_fields[a]
+            let overlap = for b in 0..raw_fields.len() {
+                if a == b { continue }
+                let fb = raw_fields[b]
+                if fb.sid == fa.sid && fa.off < fb.off + fb.sz.to_i64() && fb.off < fa.off + fa.sz.to_i64() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if overlap { continue }
+            if fa.has_store {
+                // Reject read-write `Ty.Bool`: speculative preheader load + exit writeback on a
+                // no-store path could normalize a non-canonical byte written by a pre-loop `i8` store.
+                if fa.ty == Ty.Bool {
+                    continue
+                }
+                let sbit = 1u64 << sid_to_bit[fa.sid.to_u64()].to_u64()
+                if !rw_exits_ok || (trap_used_mask & sbit) != 0 {
+                    continue
+                }
+            }
+            if cands.len() < 4 {
+                cands.push(fa)
+            }
+        }
+        if cands.is_empty() {
+            done_hdrs[hdr.to_u64()] = 1
+            continue
+        }
+
+        // Sort `lp.blocks` in RPO order (`hdr` is first!)
+        let lp_rpo: Vec<u32> = lp.blocks.clone()
+        for a in 1..lp_rpo.len() {
+            let b = a
+            while b > 0 && cfg.rpo_num[lp_rpo[b - 1].to_u64()] > cfg.rpo_num[lp_rpo[b].to_u64()] {
+                let tmp = lp_rpo[b - 1]
+                lp_rpo[b - 1] = lp_rpo[b]
+                lp_rpo[b] = tmp
+                b -= 1
+            }
+        }
+
+        // Deduplicate latch blocks
+        let uniq_tails: Vec<u32> = []
+        for k in 0..lp.tails.len() {
+            let t = lp.tails[k]
+            if !uniq_tails.contains(t) { uniq_tails.push(t) }
+        }
+
+        // Find or create dedicated preheader `ph_blk`
+        let blk_insts = extract_blk_insts(f)
+        let ph_blk: u32 = INVALID_ID
+        if lp.outside_preds.len() == 1 {
+            let p = lp.outside_preds[0]
+            let pb = f.blocks[p.to_u64()]
+            let pterm = (pb.inst_start + pb.inst_len - 1).to_u64()
+            if f.ops[pterm] == Op.Br && f.arg0[pterm] == hdr {
+                ph_blk = p
+            }
+        }
+        if ph_blk == INVALID_ID {
+            ph_blk = blk_insts.len().to_u32()
+            let ph_list: Vec<u32> = []
+            let is_out = Vec.filled<u8>(nb, 0)
+            for k in 0..lp.outside_preds.len() {
+                is_out[lp.outside_preds[k].to_u64()] = 1
+            }
+            for k in 0..lp.outside_preds.len() {
+                let op_b = lp.outside_preds[k].to_u64()
+                let ob = f.blocks[op_b]
+                let term = (ob.inst_start + ob.inst_len - 1).to_u64()
+                redirect_term_target(mut f, term, hdr, ph_blk)
+            }
+            let hb = f.blocks[hdr.to_u64()]
+            let hstart = hb.inst_start.to_u64()
+            let hend = hstart + hb.inst_len.to_u64()
+            for idx in hstart..hend {
+                if f.ops[idx] != Op.Phi { break }
+                let np = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                let out_blks: Vec<u32> = []
+                let out_vals: Vec<u32> = []
+                let in_blks: Vec<u32> = []
+                let in_vals: Vec<u32> = []
+                for k in 0..np {
+                    let pb = f.aux_pool[ax + k * 2]
+                    let pv = f.aux_pool[ax + k * 2 + 1]
+                    if pb.to_u64() < nb && is_out[pb.to_u64()] != 0 {
+                        out_blks.push(pb)
+                        out_vals.push(pv)
+                    } else {
+                        in_blks.push(pb)
+                        in_vals.push(pv)
+                    }
+                }
+                let ph_val: u32 = if out_vals.len() == 1 {
+                    out_vals[0]
+                } else {
+                    let pax = f.aux_pool.len().to_u32()
+                    for k in 0..out_blks.len() {
+                        f.aux_pool.push(out_blks[k])
+                        f.aux_pool.push(out_vals[k])
+                    }
+                    let ph_phi = raw_emit(mut f, ph_blk, Op.Phi, f.tys[idx], out_blks.len().to_u32(), INVALID_ID, pax)
+                    ph_list.push(ph_phi)
+                    ph_phi
+                }
+                let new_ax = f.aux_pool.len().to_u32()
+                f.aux_pool.push(ph_blk)
+                f.aux_pool.push(ph_val)
+                for k in 0..in_blks.len() {
+                    f.aux_pool.push(in_blks[k])
+                    f.aux_pool.push(in_vals[k])
+                }
+                f.arg0[idx] = (1 + in_blks.len()).to_u32()
+                f.aux[idx] = new_ax
+            }
+            let br_hdr = raw_emit(mut f, ph_blk, Op.Br, Ty.Void, hdr, INVALID_ID, INVALID_ID)
+            ph_list.push(br_hdr)
+            blk_insts.push(ph_list)
+        }
+
+        // Ensure every candidate `sid` has a dominating `Op.SlotAddr(sid)` in `bb0`!
+        let b0_slot_sa = Vec.filled<u32>(ns, INVALID_ID)
+        for j in 0..blk_insts[0].len() {
+            let iid = blk_insts[0][j].to_u64()
+            if iid < n && (f.flags[iid] & INST_DEAD) == 0 && f.ops[iid] == Op.SlotAddr {
+                let su = f.arg0[iid].to_u64()
+                if su < ns && b0_slot_sa[su] == INVALID_ID {
+                    b0_slot_sa[su] = iid.to_u32()
+                }
+            }
+        }
+        let b0_prepends: Vec<u32> = []
+        for ci in 0..cands.len() {
+            let su = cands[ci].sid.to_u64()
+            if b0_slot_sa[su] == INVALID_ID {
+                let sa = raw_emit(mut f, 0, Op.SlotAddr, Ty.Ptr, cands[ci].sid, INVALID_ID, INVALID_ID)
+                b0_slot_sa[su] = sa
+                b0_prepends.push(sa)
+            }
+        }
+        if !b0_prepends.is_empty() {
+            let old_b0 = blk_insts[0]
+            let new_b0: Vec<u32> = Vec.with_capacity<u32>(old_b0.len() + b0_prepends.len())
+            let pos: u64 = 0
+            while pos < old_b0.len() && f.ops[old_b0[pos].to_u64()] == Op.Param {
+                new_b0.push(old_b0[pos])
+                pos += 1
+            }
+            for k in 0..b0_prepends.len() {
+                new_b0.push(b0_prepends[k])
+            }
+            while pos < old_b0.len() {
+                new_b0.push(old_b0[pos])
+                pos += 1
+            }
+            blk_insts[0] = new_b0
+        }
+
+        // Exit writebacks prepended at the start of each non-trap exit block (right after its Phis)
+        let exit_prepends: Vec<Vec<u32>> = []
+        for _ in 0..exit_blks.len() {
+            exit_prepends.push([])
+        }
+
+        let val_fwd = Vec.filled<u32>(f.ops.len() + 64, INVALID_ID)
+        let promoted_any = false
+        let ph_u = ph_blk.to_u64()
+
+        for ci in 0..cands.len() {
+            let cand = cands[ci]
+            let base_sa = b0_slot_sa[cand.sid.to_u64()]
+
+            // Emit preheader Load of `(cand.sid, cand.off, cand.ty)` before `ph_blk`'s terminator
+            let saved_term = blk_insts[ph_u].pop() catch { NotFound { .. } => 0 }
+            let lptr = if cand.off == 0 {
+                base_sa
+            } else {
+                let oc = raw_emit(mut f, ph_blk, Op.Const, Ty.I64, func_add_const(mut f, cand.off.to_u64()), INVALID_ID, INVALID_ID)
+                let pa = raw_emit(mut f, ph_blk, Op.PtrAdd, Ty.Ptr, base_sa, oc, INVALID_ID)
+                blk_insts[ph_u].push(oc)
+                blk_insts[ph_u].push(pa)
+                pa
+            }
+            let init_val = raw_emit(mut f, ph_blk, Op.Load, cand.ty, lptr, cand.align, INVALID_ID)
+            f.regions[init_val.to_u64()] = cand.reg
+            f.scopes[init_val.to_u64()] = alias_scope_empty()
+            blk_insts[ph_u].push(init_val)
+            blk_insts[ph_u].push(saved_term)
+
+            if !cand.has_store {
+                // Read-only field inside `L`: replace every Load inside `L` with `init_val`!
+                for rk in 0..lp_rpo.len() {
+                    let bu = lp_rpo[rk].to_u64()
+                    let blen = blk_insts[bu].len()
+                    for j in 0..blen {
+                        let iid = blk_insts[bu][j].to_u64()
+                        if iid >= n || (f.flags[iid] & INST_DEAD) != 0 { continue }
+                        if f.ops[iid] == Op.Load {
+                            let lp_i = f.arg0[iid].to_u64()
+                            let r = pd.root[lp_i].to_u64()
+                            if r < n && f.ops[r] == Op.SlotAddr && f.arg0[r] == cand.sid && pd.off[lp_i] == cand.off && f.tys[iid] == cand.ty {
+                                while val_fwd.len() <= iid { val_fwd.push(INVALID_ID) }
+                                val_fwd[iid] = init_val
+                                f.flags[iid] = f.flags[iid] | INST_DEAD
+                                stats.loads_forwarded += 1
+                                promoted_any = true
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Read+write (or write-only) field inside `L`: carry in SSA Phi + deaden in-loop Stores
+            // + emit writeback Stores at dedicated exit blocks!
+            let hdr_phi = raw_emit(mut f, hdr, Op.Phi, cand.ty, 0, INVALID_ID, INVALID_ID)
+            blk_insts[hdr.to_u64()].push(hdr_phi)
+
+            let blk_out = Vec.filled<u32>(nb, INVALID_ID)
+            for rk in 0..lp_rpo.len() {
+                let b = lp_rpo[rk]
+                let bu = b.to_u64()
+                let cur_v: u32 = if b == hdr {
+                    hdr_phi
+                } else {
+                    let p0 = cfg.pred_off[bu].to_u64()
+                    let p1 = cfg.pred_off[bu + 1].to_u64()
+                    let first_v: u32 = INVALID_ID
+                    let all_same = true
+                    for pi in p0..p1 {
+                        let pv = blk_out[cfg.pred_flat[pi].to_u64()]
+                        if first_v == INVALID_ID {
+                            first_v = pv
+                        } else if pv != first_v {
+                            all_same = false
+                        }
+                    }
+                    if all_same && first_v != INVALID_ID {
+                        first_v
+                    } else {
+                        let pax = f.aux_pool.len().to_u32()
+                        let np_b: u32 = 0
+                        for pi in p0..p1 {
+                            let pr = cfg.pred_flat[pi]
+                            f.aux_pool.push(pr)
+                            f.aux_pool.push(blk_out[pr.to_u64()])
+                            np_b += 1
+                        }
+                        let mphi = raw_emit(mut f, b, Op.Phi, cand.ty, np_b, INVALID_ID, pax)
+                        blk_insts[bu].push(mphi)
+                        mphi
+                    }
+                }
+
+                let blen = blk_insts[bu].len()
+                for j in 0..blen {
+                    let iid = blk_insts[bu][j].to_u64()
+                    if iid >= n || (f.flags[iid] & INST_DEAD) != 0 { continue }
+                    let op = f.ops[iid]
+                    if op == Op.Load {
+                        let lp_i = f.arg0[iid].to_u64()
+                        let r = pd.root[lp_i].to_u64()
+                        if r < n && f.ops[r] == Op.SlotAddr && f.arg0[r] == cand.sid && pd.off[lp_i] == cand.off && f.tys[iid] == cand.ty {
+                            while val_fwd.len() <= iid { val_fwd.push(INVALID_ID) }
+                            val_fwd[iid] = cur_v
+                            f.flags[iid] = f.flags[iid] | INST_DEAD
+                            stats.loads_forwarded += 1
+                            promoted_any = true
+                        }
+                    } else if op == Op.Store {
+                        let sp = f.arg0[iid].to_u64()
+                        let sv = f.arg1[iid]
+                        let r = pd.root[sp].to_u64()
+                        if r < n && f.ops[r] == Op.SlotAddr && f.arg0[r] == cand.sid && pd.off[sp] == cand.off && f.tys[sv.to_u64()] == cand.ty {
+                            cur_v = sv
+                            f.flags[iid] = f.flags[iid] | INST_DEAD
+                            stats.insts_dce += 1
+                            promoted_any = true
+                        }
+                    }
+                }
+                blk_out[bu] = cur_v
+            }
+
+            // Populate `hdr_phi`: `(ph_blk, init_val)` + `(tail, blk_out[tail])`...
+            let h_ax = f.aux_pool.len().to_u32()
+            f.aux_pool.push(ph_blk)
+            f.aux_pool.push(init_val)
+            for tk in 0..uniq_tails.len() {
+                let tb = uniq_tails[tk]
+                f.aux_pool.push(tb)
+                f.aux_pool.push(blk_out[tb.to_u64()])
+            }
+            f.arg0[hdr_phi.to_u64()] = (1 + uniq_tails.len()).to_u32()
+            f.aux[hdr_phi.to_u64()] = h_ax
+
+            // Emit writeback Store at the start of every non-trap dedicated exit block `E`
+            for ei in 0..exit_blks.len() {
+                if exit_is_trap[ei] != 0 { continue }
+                let eb = exit_blks[ei]
+                let ebu = eb.to_u64()
+                let p0 = cfg.pred_off[ebu].to_u64()
+                let p1 = cfg.pred_off[ebu + 1].to_u64()
+                let first_v: u32 = INVALID_ID
+                let all_same = true
+                for pi in p0..p1 {
+                    let pv = blk_out[cfg.pred_flat[pi].to_u64()]
+                    if first_v == INVALID_ID {
+                        first_v = pv
+                    } else if pv != first_v {
+                        all_same = false
+                    }
+                }
+                let exit_v: u32 = if all_same && first_v != INVALID_ID {
+                    first_v
+                } else {
+                    let eax = f.aux_pool.len().to_u32()
+                    let np_e: u32 = 0
+                    for pi in p0..p1 {
+                        let pr = cfg.pred_flat[pi]
+                        f.aux_pool.push(pr)
+                        f.aux_pool.push(blk_out[pr.to_u64()])
+                        np_e += 1
+                    }
+                    let ephi = raw_emit(mut f, eb, Op.Phi, cand.ty, np_e, INVALID_ID, eax)
+                    blk_insts[ebu].push(ephi)
+                    ephi
+                }
+                let sptr = if cand.off == 0 {
+                    base_sa
+                } else {
+                    let oc = raw_emit(mut f, eb, Op.Const, Ty.I64, func_add_const(mut f, cand.off.to_u64()), INVALID_ID, INVALID_ID)
+                    let pa = raw_emit(mut f, eb, Op.PtrAdd, Ty.Ptr, base_sa, oc, INVALID_ID)
+                    exit_prepends[ei].push(oc)
+                    exit_prepends[ei].push(pa)
+                    pa
+                }
+                let st = raw_emit(mut f, eb, Op.Store, Ty.Void, sptr, exit_v, cand.align)
+                f.regions[st.to_u64()] = cand.reg
+                f.scopes[st.to_u64()] = alias_scope_empty()
+                exit_prepends[ei].push(st)
+            }
+        }
+
+        // Splice exit writebacks right after Phis in each dedicated exit block
+        for ei in 0..exit_blks.len() {
+            if exit_prepends[ei].is_empty() { continue }
+            let ebu = exit_blks[ei].to_u64()
+            let old_e = blk_insts[ebu]
+            let new_e: Vec<u32> = Vec.with_capacity<u32>(old_e.len() + exit_prepends[ei].len())
+            for j in 0..old_e.len() {
+                if f.ops[old_e[j].to_u64()] == Op.Phi {
+                    new_e.push(old_e[j])
+                }
+            }
+            for k in 0..exit_prepends[ei].len() {
+                new_e.push(exit_prepends[ei][k])
+            }
+            for j in 0..old_e.len() {
+                if f.ops[old_e[j].to_u64()] != Op.Phi {
+                    new_e.push(old_e[j])
+                }
+            }
+            blk_insts[ebu] = new_e
+        }
+
+        while val_fwd.len() < f.ops.len() { val_fwd.push(INVALID_ID) }
+        let added_blk = blk_insts.len() != nb
+        let blk_keep = Vec.filled<u8>(blk_insts.len(), 1)
+        compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        break (promoted_any, added_blk)
+    } else {
+        (false, false)
+    }
 }
 
 // ============================================================================
@@ -27734,6 +29635,54 @@ priv fn run_known_bits_with_cfg(
             if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Assume && f.arg1[idx] >= 1 {
                 let acond = f.aux_pool[f.aux[idx].to_u64()]
                 kb_apply_bool_fact(f, acond, true, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz, mut rg)
+                continue
+            }
+
+            // Fold `Op.Switch` when known-bits/range proves the scrutinee is constant OR disjoint
+            // from every switch case (lets `run_sccp` / `cfg_cleanup` prune dead enum drop branches!).
+            if op == Op.Switch {
+                let sw = f.arg0[idx].to_u64()
+                // `ty_is_int_scalar` covers Bool/I8/I16/I32/I64 only (<= 64-bit, never I128).
+                if sw < n && f.ops[sw] != Op.Const && ty_is_int_scalar(f.tys[sw]) {
+                    let sw_ty = f.tys[sw]
+                    let smask = ty_mask(sw_ty)
+                    let lb = lbound[sw] & smask
+                    let ub = ubound[sw] & smask
+                    let kz = kzero[sw]
+                    let fold_const = false
+                    if lb == ub {
+                        fold_const = true
+                    } else {
+                        let ax = f.aux[idx].to_u64()
+                        let ncases = f.aux_pool[ax].to_u64()
+                        let any_feasible = false
+                        let lb_matches_case = false
+                        for k in 0..ncases {
+                            let cidx = f.aux_pool[ax + 1 + k * 2].to_u64()
+                            let cv = f.consts[cidx] & smask
+                            if cv == lb {
+                                lb_matches_case = true
+                            }
+                            if cv >= lb && cv <= ub && (cv & kz) == 0 {
+                                any_feasible = true
+                                break
+                            }
+                        }
+                        if !any_feasible && !lb_matches_case {
+                            fold_const = true
+                        }
+                    }
+                    if fold_const {
+                        if val_fwd.is_empty() {
+                            val_fwd = Vec.filled<u32>(n + 16, INVALID_ID)
+                        }
+                        let c_id = emit_b0_const(mut f, sw_ty, lb, mut val_fwd, mut extra_b0_insts)
+                        f.arg0[idx] = c_id
+                        stats.insts_folded += 1
+                        changed = true
+                        need_compact = true
+                    }
+                }
                 continue
             }
 

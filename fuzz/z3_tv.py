@@ -3813,6 +3813,70 @@ m:
   ret i64 %s3
 }
 """,
+    # Rung 10 Bet 4: Diamond-join GVN non-clobbered load survival + known-bits Switch fold
+    "r10_bet4_diamond_gvn_switch_fold": """
+define i64 @r10_bet4_diamond_gvn_switch_fold(i8 %tag, i64 %x, i64 %y) {
+entry:
+  %slot = alloca [16 x i8], align 8
+  store i8 %tag, ptr %slot, align 1
+  %p8 = getelementptr inbounds i8, ptr %slot, i64 8
+  store i64 %x, ptr %p8, align 8
+  %c = icmp eq i8 %tag, 3
+  br i1 %c, label %arm_a, label %arm_b
+arm_a:
+  br label %join
+arm_b:
+  br label %join
+join:
+  %v = phi i64 [ %x, %arm_a ], [ %y, %arm_b ]
+  %t2 = load i8, ptr %slot, align 1
+  switch i8 %t2, label %other [
+    i8 0, label %tag0
+    i8 1, label %tag1
+  ]
+tag0:
+  %td0 = load i8, ptr %slot, align 1
+  switch i8 %td0, label %ret0 [
+    i8 3, label %bad
+    i8 4, label %bad
+  ]
+ret0:
+  %r0 = add i64 %v, 10
+  ret i64 %r0
+tag1:
+  %td1 = load i8, ptr %slot, align 1
+  switch i8 %td1, label %ret1 [
+    i8 3, label %bad
+    i8 4, label %bad
+  ]
+ret1:
+  %r1 = add i64 %v, 20
+  ret i64 %r1
+other:
+  %p8_2 = load i64, ptr %p8, align 8
+  %ro = add i64 %v, %p8_2
+  ret i64 %ro
+bad:
+  ret i64 999
+}
+""",
+    # Rung 10 Bet 4: Diamond-join side store clobber negative case (must NOT forward across clobber!)
+    "r10_bet4_diamond_gvn_side_clobber": """
+define i64 @r10_bet4_diamond_gvn_side_clobber(i1 %c, i64 %a, i64 %b) {
+entry:
+  %slot = alloca i64, align 8
+  store i64 %a, ptr %slot, align 8
+  br i1 %c, label %arm_a, label %arm_b
+arm_a:
+  store i64 %b, ptr %slot, align 8
+  br label %join
+arm_b:
+  br label %join
+join:
+  %r = load i64, ptr %slot, align 8
+  ret i64 %r
+}
+""",
 }
 
 
@@ -5400,6 +5464,63 @@ done:
   ret i64 %acc
 }
 """,
+    # Rung 10 Bet 4 Part B: Loop-scoped SlotAddr read-write promotion with post-loop load
+    "r10_bet4_loop_slot_rw_promo": """
+define i64 @r10_bet4_loop_slot_rw_promo(i64 %n, i64 %init) {
+entry:
+  %slot = alloca [16 x i8], align 8
+  %p8 = getelementptr inbounds i8, ptr %slot, i64 8
+  store i64 %init, ptr %slot, align 8
+  store i64 0, ptr %p8, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %c = icmp ult i64 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %a = load i64, ptr %slot, align 8
+  %b = load i64, ptr %p8, align 8
+  %b2 = add i64 %b, %a
+  %a2 = add i64 %a, 1
+  store i64 %a2, ptr %slot, align 8
+  store i64 %b2, ptr %p8, align 8
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  %fa = load i64, ptr %slot, align 8
+  %fb = load i64, ptr %p8, align 8
+  %res = add i64 %fa, %fb
+  ret i64 %res
+}
+""",
+    # Rung 10 Bet 4 Part A: Guarded noalias dereferenceable(24) param LICM across multi-pred idom merge
+    "r10_bet4_param_licm_idom_merge": """
+define i64 @r10_bet4_param_licm_idom_merge(ptr noalias nonnull align 8 dereferenceable(24) %p, i1 %c, i64 %n) {
+entry:
+  %p8 = getelementptr inbounds i8, ptr %p, i64 8
+  %init = load i64, ptr %p8, align 8
+  br i1 %c, label %m1, label %m2
+m1:
+  br label %hdr
+m2:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %m1 ], [ 1, %m2 ], [ %next, %body ]
+  %acc = phi i64 [ %init, %m1 ], [ 0, %m2 ], [ %acc2, %body ]
+  %cond = icmp ult i64 %i, %n
+  br i1 %cond, label %body, label %exit
+body:
+  %v0 = load i64, ptr %p, align 8
+  %v8 = load i64, ptr %p8, align 8
+  %s = xor i64 %v0, %v8
+  %t = xor i64 %acc, %s
+  %acc2 = add i64 %t, %i
+  %next = add i64 %i, 1
+  br label %hdr
+exit:
+  ret i64 %acc
+}
+""",
 }
 
 
@@ -6432,6 +6553,152 @@ bb3:
 }
 """,
         ),
+        # --- Rung 10 Bet 4 negative mutation #1: unsound diamond-join forwarding across side store ---
+        (
+            "r10_bet4_unsound_diamond_clobber_fwd_bug",
+            """func global @t(bool, i64, i64) -> i64 {
+  slot s0: size=8 align=8 reg=1
+bb0:
+  %v0: bool = param #0
+  %v1: i64 = param #1
+  %v2: i64 = param #2
+  %v3: ptr = slot_addr s0
+  store [%v3], %v1 align=8 reg=1
+  cond_br %v0, bb1, bb2
+bb1:
+  store [%v3], %v2 align=8 reg=1
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %v4: i64 = load [%v3] align=8 reg=1
+  ret %v4
+}
+""",
+            """func global @t(bool, i64, i64) -> i64 {
+  slot s0: size=8 align=8 reg=1
+bb0:
+  %v0: bool = param #0
+  %v1: i64 = param #1
+  %v2: i64 = param #2
+  %v3: ptr = slot_addr s0
+  store [%v3], %v1 align=8 reg=1
+  cond_br %v0, bb1, bb2
+bb1:
+  store [%v3], %v2 align=8 reg=1
+  br bb3
+bb2:
+  br bb3
+bb3:
+  ret %v1
+}
+""",
+        ),
+        # --- Rung 10 Bet 4 negative mutation #2: loop slot promotion missing exit writeback ---
+        (
+            "r10_bet4_unsound_slot_promo_missing_exit_wb_bug",
+            """func global loops @t(i64, i64) -> i64 {
+  slot s0: size=8 align=8 reg=1
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: ptr = slot_addr s0
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  store [%v2], %v1 align=8 reg=1
+  br bb1
+bb1 [loop_hdr]:
+  %v5: i64 = phi [bb0: %v3], [bb2: %v9]
+  %v6: bool = icmp.ult %v5, %v0
+  cond_br %v6, bb2, bb3
+bb2:
+  %v7: i64 = load [%v2] align=8 reg=1
+  %v8: i64 = add %v7, %v4
+  store [%v2], %v8 align=8 reg=1
+  %v9: i64 = add %v5, %v4
+  br bb1
+bb3:
+  %v10: i64 = load [%v2] align=8 reg=1
+  ret %v10
+}
+""",
+            """func global loops @t(i64, i64) -> i64 {
+  slot s0: size=8 align=8 reg=1
+bb0:
+  %v0: i64 = param #0
+  %v1: i64 = param #1
+  %v2: ptr = slot_addr s0
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  store [%v2], %v1 align=8 reg=1
+  br bb1
+bb1 [loop_hdr]:
+  %v5: i64 = phi [bb0: %v3], [bb2: %v9]
+  %v11: i64 = phi [bb0: %v1], [bb2: %v8]
+  %v6: bool = icmp.ult %v5, %v0
+  cond_br %v6, bb2, bb3
+bb2:
+  %v8: i64 = add %v11, %v4
+  %v9: i64 = add %v5, %v4
+  br bb1
+bb3:
+  %v10: i64 = load [%v2] align=8 reg=1
+  ret %v10
+}
+""",
+        ),
+        # --- Rung 10 Bet 4 negative mutation #3: unsound param LICM over possibly-aliasing store ---
+        (
+            "r10_bet4_unsound_param_licm_aliased_store_bug",
+            """func global loops @t(ptr, ptr, i64) -> i64 {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = param #2
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  %v5: i64 = const 99
+  br bb1
+bb1 [loop_hdr]:
+  %v6: i64 = phi [bb0: %v3], [bb2: %v10]
+  %v7: i64 = phi [bb0: %v3], [bb2: %v9]
+  %v8: bool = icmp.ult %v6, %v2
+  cond_br %v8, bb2, bb3
+bb2:
+  store [%v1], %v5 align=8 reg=0
+  %v11: i64 = load [%v0] align=8 reg=0
+  %v9: i64 = add %v7, %v11
+  %v10: i64 = add %v6, %v4
+  br bb1
+bb3:
+  ret %v7
+}
+""",
+            """func global loops @t(ptr, ptr, i64) -> i64 {
+bb0:
+  %v0: ptr = param #0
+  %v1: ptr = param #1
+  %v2: i64 = param #2
+  %v3: i64 = const 0
+  %v4: i64 = const 1
+  %v5: i64 = const 99
+  %v11: i64 = load [%v0] align=8 reg=0
+  br bb1
+bb1 [loop_hdr]:
+  %v6: i64 = phi [bb0: %v3], [bb2: %v10]
+  %v7: i64 = phi [bb0: %v3], [bb2: %v9]
+  %v8: bool = icmp.ult %v6, %v2
+  cond_br %v8, bb2, bb3
+bb2:
+  store [%v1], %v5 align=8 reg=0
+  %v9: i64 = add %v7, %v11
+  %v10: i64 = add %v6, %v4
+  br bb1
+bb3:
+  ret %v7
+}
+""",
+        ),
     ]
     caught = 0
     total = len(cases)
@@ -6456,10 +6723,10 @@ bb3:
 # Any drop below these floors or unexpected UNSUPPORTED_OP/UNSUPPORTED_LOOP/ERROR fails the
 # inventory gate (exit code 2), separated cleanly from genuine COUNTEREXAMPLEs (exit code 1).
 CORPUS_PROOF_FLOORS: Dict[str, int] = {
-    "scalar_adversarial": 49,   # 49/50 (+2 Rung 9 Commit 3 Phi GVN cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout)
+    "scalar_adversarial": 51,   # +2 Rung 10 Bet 4 diamond GVN + switch fold cases; only i128_mul_lshr is a known 5s Z3 BV mul timeout
     "bounds_relational": 16,    # 16/16 (100%, +6 Wave K2.3e-1 Select bool-fact cases across all 4 positive + 2 negative polarities)
     "vector_adversarial": 16,   # 16/18 (+4 Rung 9 V128 signed-range sub-cmp cases; 2 known 5s Z3 lane/sat timeouts)
-    "bounded_loops": 9,         # 9/10 (+2 Rung 9 Commit 3 self-cycle & mutual-swap Phi cases; 1 known Z3 unknown on dyn_ovf)
+    "bounded_loops": 12,        # 13/14 provable (+2 Rung 10 Bet 4 loop slot promo & param LICM cases; 1 known Z3 unknown on dyn_ovf)
 }
 RANDOM_MIN_PROOF_RATE: Dict[str, float] = {
     "random_scalar_dags": 0.90,
