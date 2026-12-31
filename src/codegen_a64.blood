@@ -1241,6 +1241,181 @@ priv fn compute_rpo(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>,
     (layout_rpo, dfs_rpo, visited, succs_cache, blk_loop_depth, blk_outer_hdr, is_cold_blk, ml_cold_blk, pred_cnt)
 }
 
+/// Rung 9 Bet 1 (Part A): Inside a contiguous hot loop body sequence `seq` (`[B1, ..., L]` for a
+/// rotated loop or `[H, B1, ..., L]` for a bottom-tested loop), detect rare closed-entry side
+/// regions `side = seq[(i+1)..ci]` sitting between an in-loop `CondBr` block `B = seq[i]` and its
+/// other in-loop continuation target `C = seq[ci]` (e.g. `if (byte == delim) { rare_match }`).
+/// Sinking `side` out of the loop body places `C` immediately after `B`, turning 2-taken-branch
+/// scan loops into 1-taken-branch loops (not-taken `b.eq S` + fallthrough `C` + taken `b.lo hdr`).
+priv fn extract_rare_loop_side_blocks(
+    f: Func,
+    seq: [u32],
+    loop_blks: [u32],
+    h_depth: u8,
+    succs_cache: [Vec<u32>],
+    pred_cnt: [u32],
+    blk_loop_depth: [u8],
+    is_loop_hdr: [bool],
+    is_cold_blk: [bool],
+    ml_cold_blk: [bool],
+    locked_blk: [bool],
+    ml_pref_succ: [u32],
+    mut kept: Vec<u32>,
+    mut sunk_hot: Vec<u32>,
+) {
+    kept.clear()
+    let m = seq.len()
+    let nb = f.blocks.len()
+    let i: u64 = 0
+    while i < m {
+        let b = seq[i]
+        kept.push(b)
+        if i + 2 >= m {
+            i += 1
+            continue
+        }
+        let bu = b.to_u64()
+        let bblk = f.blocks[bu]
+        if bblk.inst_len == 0 {
+            i += 1
+            continue
+        }
+        let bterm = (bblk.inst_start + bblk.inst_len - 1).to_u64()
+        if f.ops[bterm] != Op.CondBr {
+            i += 1
+            continue
+        }
+        let t_blk = f.arg1[bterm]
+        let f_blk = f.aux[bterm]
+        if t_blk == f_blk || t_blk == b || f_blk == b {
+            i += 1
+            continue
+        }
+        let s_blk = seq[i + 1]
+        if t_blk != s_blk && f_blk != s_blk {
+            i += 1
+            continue
+        }
+        let c_blk = if t_blk == s_blk { f_blk } else { t_blk }
+        let ci: u64 = m
+        for k in (i + 2)..m {
+            if seq[k] == c_blk {
+                ci = k
+                break
+            }
+        }
+        if ci >= m {
+            i += 1
+            continue
+        }
+        let side_start = i + 1
+        let side_len = ci - side_start
+        if side_len == 0 || side_len > 4 {
+            i += 1
+            continue
+        }
+        // Verify every block in `side = seq[side_start..ci]` is unlocked, same loop depth,
+        // non-header, and forms a closed single-entry hammock entered ONLY from `B -> S`.
+        let side_ok = true
+        for k in side_start..ci {
+            let x = seq[k]
+            let xu = x.to_u64()
+            if x == 0 || xu >= nb || locked_blk[xu] || is_loop_hdr[xu] || blk_loop_depth[xu] != h_depth {
+                side_ok = false
+                break
+            }
+            let in_cnt: u32 = if k == side_start { 1 } else { 0 }
+            for j in side_start..ci {
+                let sc = succs_cache[seq[j].to_u64()]
+                for si in 0..sc.len() {
+                    if sc[si] == x {
+                        in_cnt += 1
+                    }
+                }
+            }
+            if in_cnt != pred_cnt[xu] {
+                side_ok = false
+                break
+            }
+        }
+        if !side_ok {
+            i += 1
+            continue
+        }
+        let pref: u32 = if bu < ml_pref_succ.len() { ml_pref_succ[bu] } else { INVALID_ID }
+        if pref == s_blk {
+            i += 1
+            continue
+        }
+        let cu = c_blk.to_u64()
+        let c_is_exit = cu >= nb || succs_cache[cu].is_empty() || is_cold_blk[cu] || ml_cold_blk[cu]
+        // Detect a genuine non-cold loop exit / early return inside `side`.
+        // IMPORTANT: Do NOT treat `[cold]` panic/bounds-check edges (`is_cold_blk`)
+        // as loop exits — every normal hot `if` body with an array access has a cold trap edge!
+        let side_has_hot_exit = false
+        for k in side_start..ci {
+            let xu = seq[k].to_u64()
+            let sc = succs_cache[xu]
+            if sc.is_empty() {
+                let xblk = f.blocks[xu]
+                if xblk.inst_len > 0 {
+                    let xop = f.ops[(xblk.inst_start + xblk.inst_len - 1).to_u64()]
+                    if xop == Op.Ret || xop == Op.TailCall {
+                        side_has_hot_exit = true
+                        break
+                    }
+                }
+                continue
+            }
+            for si in 0..sc.len() {
+                let y = sc[si]
+                let yu = y.to_u64()
+                if yu >= nb || is_cold_blk[yu] {
+                    continue
+                }
+                let in_lp = for li in 0..loop_blks.len() {
+                    if loop_blks[li] == y { break true }
+                } else {
+                    false
+                }
+                if !in_lp {
+                    side_has_hot_exit = true
+                    break
+                }
+            }
+            if side_has_hot_exit { break }
+        }
+        let is_eq_latch_skip = false
+        if !side_has_hot_exit && side_len <= 2 && pref == INVALID_ID && t_blk == s_blk && c_blk == seq[m - 1] {
+            let cid = f.arg0[bterm].to_u64()
+            if cid < f.ops.len() && f.ops[cid] == Op.ICmp && f.tys[cid] == Ty.Bool && ((f.aux[cid] >> 8) & 0xff) == 0 {
+                let pred = icmp_pred_from_u32(f.aux[cid] & 255)
+                if pred == ICmpPred.Eq {
+                    let a0 = f.arg0[cid].to_u64()
+                    let a1 = f.arg1[cid].to_u64()
+                    let aty = f.tys[a0]
+                    if aty == Ty.I8 || aty == Ty.I16 || aty == Ty.I32 || aty == Ty.I64 {
+                        let a0_zero = f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] == 0
+                        let a1_zero = f.ops[a1] == Op.Const && f.consts[f.arg0[a1].to_u64()] == 0
+                        if !a0_zero && !a1_zero {
+                            is_eq_latch_skip = true
+                        }
+                    }
+                }
+            }
+        }
+        let should_sink = (side_has_hot_exit && !c_is_exit) || is_eq_latch_skip
+        if should_sink {
+            for k in side_start..ci {
+                sunk_hot.push(seq[k])
+            }
+            i = ci
+        } else {
+            i += 1
+        }
+    }
+}
+
 priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<u32>, Vec<bool>, Vec<Vec<u32>>, Vec<u8>, Vec<u32>, Vec<bool>, Vec<bool>, Vec<u32>, Vec<u32>) {
     let nb = f.blocks.len()
     let succs_cache: Vec<Vec<u32>> = Vec.with_capacity(nb)
@@ -1389,6 +1564,9 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
     // place `[B1, ..., L, H]` followed directly by `normal_exit` (sinking up to 4 intervening out-of-loop
     // early-return/exit blocks out of the fallthrough when safe), so BOTH `L -> H` and `H -> normal_exit`
     // fall straight through with ZERO unconditional backedge `b` per iteration!
+    // Rung 9 Bet 1 (Part A): Also sink rare closed-entry side-exit/match blocks sitting inside hot loop
+    // bodies (both rotated loops and already-bottom-tested loops), collapsing 2-taken-branch scan loops
+    // into 1-taken-branch loops.
     let n_lay = layout_rpo.len()
     if has_loop && n_lay >= 3 {
         let pos: Vec<u32> = Vec.filled(nb, INVALID_ID)
@@ -1417,6 +1595,8 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
         let gap_idxs: Vec<u64> = []
         let rot_idxs: Vec<u64> = []
         let rot_blks: Vec<u32> = []
+        let body_seq: Vec<u32> = []
+        let kept_seq: Vec<u32> = []
         // Scan backwards (innermost loops first!) strictly stopping before entry block `hi == 0`.
         let hi = n_lay - 1
         while hi > 0 {
@@ -1454,7 +1634,71 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
             }
             let h_term = (hb.inst_start + hb.inst_len - 1).to_u64()
             let l_term = (lb.inst_start + lb.inst_len - 1).to_u64()
-            if f.ops[l_term] != Op.Br || f.arg0[l_term] != h || f.ops[h_term] != Op.CondBr {
+            let is_br_rot = f.ops[l_term] == Op.Br && f.arg0[l_term] == h && f.ops[h_term] == Op.CondBr
+            let is_bottom_tested = !is_br_rot && f.ops[l_term] == Op.CondBr && (f.arg1[l_term] == h || f.aux[l_term] == h)
+            if !is_br_rot && !is_bottom_tested {
+                hi -= 1
+                continue
+            }
+            // Verify every live block in `[hi..=li]` is a hot loop block within the 32-block cap.
+            let h_depth = blk_loop_depth[hu]
+            rot_idxs.clear()
+            rot_blks.clear()
+            let body_ok = true
+            for k in hi..=li {
+                let bk = layout_rpo[k]
+                if bk == INVALID_ID { continue }
+                let bku = bk.to_u64()
+                if bk == 0 || is_cold_blk[bku] || ml_cold_blk[bku] || blk_loop_depth[bku] < h_depth {
+                    body_ok = false
+                    break
+                }
+                rot_idxs.push(k)
+                rot_blks.push(bk)
+                if rot_idxs.len() > 32 {
+                    body_ok = false
+                    break
+                }
+            }
+            if !body_ok || rot_idxs.len() < 2 {
+                hi -= 1
+                continue
+            }
+            if is_bottom_tested {
+                if rot_blks.len() >= 3 {
+                    let prev_sunk = sunk_hot.len()
+                    extract_rare_loop_side_blocks(
+                        f,
+                        rot_blks.view_of(),
+                        rot_blks.view_of(),
+                        h_depth,
+                        succs_cache.view_of(),
+                        pred_cnt.view_of(),
+                        blk_loop_depth.view_of(),
+                        is_loop_hdr.view_of(),
+                        is_cold_blk.view_of(),
+                        ml_cold_blk.view_of(),
+                        locked_blk.view_of(),
+                        ml_pref_succ.view_of(),
+                        mut kept_seq,
+                        mut sunk_hot,
+                    )
+                    if kept_seq.len() < rot_blks.len() {
+                        let klen = kept_seq.len()
+                        for rj in 0..klen {
+                            let nb_blk = kept_seq[rj]
+                            let dst_i = rot_idxs[rj]
+                            layout_rpo[dst_i] = nb_blk
+                            pos[nb_blk.to_u64()] = dst_i.to_u32()
+                        }
+                        for rj in klen..rot_idxs.len() {
+                            layout_rpo[rot_idxs[rj]] = INVALID_ID
+                        }
+                        for sk in prev_sunk..sunk_hot.len() {
+                            pos[sunk_hot[sk].to_u64()] = INVALID_ID
+                        }
+                    }
+                }
                 hi -= 1
                 continue
             }
@@ -1491,30 +1735,6 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
             // (so the backward conditional branch never needs an out-of-line trampoline!).
             let be_blk = f.blocks[be_u]
             if is_loop_hdr[be_u] || (be_blk.inst_len > 0 && f.ops[be_blk.inst_start.to_u64()] == Op.Phi) {
-                hi -= 1
-                continue
-            }
-            // Verify every live block in `[hi..=li]` is a hot loop block within the 32-block cap.
-            let h_depth = blk_loop_depth[hu]
-            rot_idxs.clear()
-            rot_blks.clear()
-            let body_ok = true
-            for k in hi..=li {
-                let bk = layout_rpo[k]
-                if bk == INVALID_ID { continue }
-                let bku = bk.to_u64()
-                if bk == 0 || is_cold_blk[bku] || ml_cold_blk[bku] || blk_loop_depth[bku] < h_depth {
-                    body_ok = false
-                    break
-                }
-                rot_idxs.push(k)
-                rot_blks.push(bk)
-                if rot_idxs.len() > 32 {
-                    body_ok = false
-                    break
-                }
-            }
-            if !body_ok || rot_idxs.len() < 2 {
                 hi -= 1
                 continue
             }
@@ -1561,17 +1781,53 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
                     pos[gblk.to_u64()] = INVALID_ID
                 }
             }
-            // Rotate `[H, B1, ..., L]` -> `[B1, ..., L, H]` in place across `rot_idxs`!
+            // Refine loop body `[B1, ..., L]` by sinking rare closed-entry side regions out of the loop,
+            // then place `[kept_body..., H]` across `rot_idxs`!
             let rlen = rot_idxs.len()
-            for rj in 0..(rlen - 1) {
-                let nb_blk = rot_blks[rj + 1]
+            body_seq.clear()
+            for rj in 1..rlen {
+                body_seq.push(rot_blks[rj])
+            }
+            let prev_sunk = sunk_hot.len()
+            if body_seq.len() >= 3 {
+                extract_rare_loop_side_blocks(
+                    f,
+                    body_seq.view_of(),
+                    rot_blks.view_of(),
+                    h_depth,
+                    succs_cache.view_of(),
+                    pred_cnt.view_of(),
+                    blk_loop_depth.view_of(),
+                    is_loop_hdr.view_of(),
+                    is_cold_blk.view_of(),
+                    ml_cold_blk.view_of(),
+                    locked_blk.view_of(),
+                    ml_pref_succ.view_of(),
+                    mut kept_seq,
+                    mut sunk_hot,
+                )
+            } else {
+                kept_seq.clear()
+                for rj in 0..body_seq.len() {
+                    kept_seq.push(body_seq[rj])
+                }
+            }
+            let klen = kept_seq.len()
+            for rj in 0..klen {
+                let nb_blk = kept_seq[rj]
                 let dst_i = rot_idxs[rj]
                 layout_rpo[dst_i] = nb_blk
                 pos[nb_blk.to_u64()] = dst_i.to_u32()
             }
-            let h_dst = rot_idxs[rlen - 1]
+            let h_dst = rot_idxs[klen]
             layout_rpo[h_dst] = h
             pos[hu] = h_dst.to_u32()
+            for rj in (klen + 1)..rlen {
+                layout_rpo[rot_idxs[rj]] = INVALID_ID
+            }
+            for sk in prev_sunk..sunk_hot.len() {
+                pos[sunk_hot[sk].to_u64()] = INVALID_ID
+            }
             locked_blk[ne_u] = true
             hi -= 1
         }

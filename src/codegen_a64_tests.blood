@@ -11951,21 +11951,28 @@ entry:
                 continue
             }
             if f.name == "k11_find_nth_byte" || f.name == "k11_swapped_phi_cycle" {
-                // FileCheck:
-                // 1) ZERO unconditional backward `b` (`(w & 0xFC00_0000) == 0x1400_0000` with bit 25 set = negative imm26)
+                // FileCheck (updated for Rung 9 Bet 1 Part A 1-taken-branch scan-loop layout):
+                // 1) Hot loop body has ZERO unconditional backward `b`: any backward `b` (at most 1,
+                //    e.g. `b latch` from the sunk out-of-line rare-match block placed after `exit`)
+                //    MUST appear strictly AFTER the loop's backward conditional branch `b.cond`!
                 // 2) At least one backward conditional branch `b.cond` (bottom-tested loop header!)
                 // 3) Exact `cmp wN, wM, uxtb` (`(w & 0xFFE0_FC1F) == 0x6B20_001F`) and ZERO `uxtb` (`(w & 0xFFFF_FC00) == 0x5300_1C00`)!
                 let back_b_cnt: u64 = 0
+                let back_b_before_bcond: u64 = 0
                 let back_bcond_cnt: u64 = 0
                 let cmp_uxtb_cnt: u64 = 0
                 let uxtb_cnt: u64 = 0
+                let last_back_bcond_wi: u64 = 0
+                let first_back_b_wi: u64 = 999999
                 for wi in 0..(code.len() / 4) {
                     let w = cc_read_u32_le(code.view_of(), wi * 4)
                     if (w & 0xFC00_0000) == 0x1400_0000 && (w & 0x0200_0000) != 0 {
                         back_b_cnt += 1
+                        if wi < first_back_b_wi { first_back_b_wi = wi }
                     }
                     if (w & 0xFF00_0010) == 0x5400_0000 && (w & 0x0080_0000) != 0 {
                         back_bcond_cnt += 1
+                        last_back_bcond_wi = wi
                     }
                     if (w & 0xFFE0_FC1F) == 0x6B20_001F {
                         cmp_uxtb_cnt += 1
@@ -11974,7 +11981,11 @@ entry:
                         uxtb_cnt += 1
                     }
                 }
-                assert back_b_cnt == 0
+                if back_b_cnt > 0 && first_back_b_wi < last_back_bcond_wi {
+                    back_b_before_bcond += 1
+                }
+                assert back_b_cnt <= 1
+                assert back_b_before_bcond == 0
                 assert back_bcond_cnt >= 1
                 assert cmp_uxtb_cnt >= 1
                 assert uxtb_cnt == 0
@@ -16647,6 +16658,325 @@ int main(void) {
             return
         }
         assert code_sc.len() > 1_048_576
+    }
+}
+
+/// Rung 9 Bet 1 (Part A + Part B):
+/// - Part A: 1-taken-branch scan-loop layout (`b.eq rare_match` not-taken + fallthrough `i += 1` +
+///   `b.lo body` taken, rare match sunk after `normal_exit`), plus negative control verifying a hot
+///   `if` body with ONLY a `[cold]` trap edge is NOT sunk, plus clang-differential execution on
+///   empty, first-match, last-match, no-match, and multi-match inputs.
+/// - Part B: Guarded top-level SIMD loop setup sinking (2-block `pos <= len -> len - pos >= 64`
+///   guard executes ZERO `dup`/`movi` before the `<64B` guard and hoists `dup`/`vconst` ONCE
+///   outside the 64B loop for `>=64B` inputs) with clang-differential execution.
+test "Rung 9 Bet 1: 1-taken-branch scan-loop layout + guarded SIMD setup sinking (FileCheck + clang-diff)" {
+    provide { std.sys.Host } {
+        let ll_part_a = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+define i64 @scan_nth_delim(ptr noalias readonly %p, i64 %len, i8 %delim, i64 %nth) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %latch ]
+  %rem = phi i64 [ %nth, %entry ], [ %rem_latch, %latch ]
+  %start = phi i64 [ 0, %entry ], [ %start_latch, %latch ]
+  %cmp = icmp ult i64 %i, %len
+  br i1 %cmp, label %body, label %normal_exit
+body:
+  %gep = getelementptr inbounds i8, ptr %p, i64 %i
+  %b = load i8, ptr %gep, align 1
+  %eq = icmp eq i8 %b, %delim
+  br i1 %eq, label %rare_match, label %latch
+rare_match:
+  %is_last = icmp eq i64 %rem, 1
+  br i1 %is_last, label %early_ret, label %match_update
+early_ret:
+  %pack = shl i64 %start, 32
+  %ans = or i64 %pack, %i
+  ret i64 %ans
+match_update:
+  %rem_dec = sub i64 %rem, 1
+  %start_new = add i64 %i, 1
+  br label %latch
+latch:
+  %rem_latch = phi i64 [ %rem, %body ], [ %rem_dec, %match_update ]
+  %start_latch = phi i64 [ %start, %body ], [ %start_new, %match_update ]
+  %i_next = add i64 %i, 1
+  br label %hdr
+normal_exit:
+  %end_is_one = icmp eq i64 %rem, 1
+  %pack2 = shl i64 %start, 32
+  %ans2 = or i64 %pack2, %len
+  %final = select i1 %end_is_one, i64 %ans2, i64 -1
+  ret i64 %final
+}
+
+define i64 @hot_if_cold_trap_loop(ptr noalias readonly %p, i64 %len, i8 %thresh) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc_latch, %latch ]
+  %c = icmp ult i64 %i, %len
+  br i1 %c, label %body, label %done
+body:
+  %gep = getelementptr inbounds i8, ptr %p, i64 %i
+  %v = load i8, ptr %gep, align 1
+  %gt = icmp ugt i8 %v, %thresh
+  br i1 %gt, label %hot_if, label %latch
+hot_if:
+  %oob = icmp uge i64 %i, %len
+  br i1 %oob, label %trap_cold, label %hot_if_ok, !prof !0
+trap_cold:
+  unreachable
+hot_if_ok:
+  %vz = zext i8 %v to i64
+  %acc2 = add i64 %acc, %vz
+  br label %latch
+latch:
+  %acc_latch = phi i64 [ %acc, %body ], [ %acc2, %hot_if_ok ]
+  %i_next = add i64 %i, 1
+  br label %hdr
+done:
+  ret i64 %acc
+}
+
+!0 = !{!"branch_weights", i32 1, i32 1000000}
+"""
+        let m_a = parse_llvm_ir(ll_part_a)?
+        let empty_s = Set.new<str>()
+        let co_def = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+
+        // 1. Verify Part A scan-loop layout on `scan_nth_delim`:
+        //    Block order in layout_rpo: `[entry, body, latch, hdr, normal_exit, ...(sunk early_ret/rare_match/match_update)]`!
+        let f_scan = m_a.funcs[0]
+        let (lay_rpo, _, _, _, _, _, _, _, _) = compute_rpo(m_a, f_scan, true)
+        let b_hdr: u32 = 0
+        while f_scan.ops[(f_scan.blocks[b_hdr.to_u64()].inst_start + f_scan.blocks[b_hdr.to_u64()].inst_len - 1).to_u64()] == Op.Br {
+            b_hdr = f_scan.arg0[(f_scan.blocks[b_hdr.to_u64()].inst_start + f_scan.blocks[b_hdr.to_u64()].inst_len - 1).to_u64()]
+        }
+        let h_term = (f_scan.blocks[b_hdr.to_u64()].inst_start + f_scan.blocks[b_hdr.to_u64()].inst_len - 1).to_u64()
+        let b_body = f_scan.arg1[h_term]
+        let b_exit = f_scan.aux[h_term]
+        let b_term = (f_scan.blocks[b_body.to_u64()].inst_start + f_scan.blocks[b_body.to_u64()].inst_len - 1).to_u64()
+        let b_rare = f_scan.arg1[b_term]
+        let b_latch = f_scan.aux[b_term]
+        let pos_body: u64 = 99
+        let pos_latch: u64 = 99
+        let pos_hdr: u64 = 99
+        let pos_exit: u64 = 99
+        let pos_rare: u64 = 99
+        for ri in 0..lay_rpo.len() {
+            let b = lay_rpo[ri]
+            if b == b_body { pos_body = ri }
+            if b == b_latch { pos_latch = ri }
+            if b == b_hdr { pos_hdr = ri }
+            if b == b_exit { pos_exit = ri }
+            if b == b_rare { pos_rare = ri }
+        }
+        assert pos_body + 1 == pos_latch
+        assert pos_latch + 1 == pos_hdr
+        assert pos_rare > pos_hdr
+
+        // Also verify with `ml_branch = false` (no ML cold-partitioning of `normal_exit`):
+        // `hdr` falls straight through to `normal_exit` and `rare_match` is sunk after `normal_exit`!
+        let (lay_rpo_noml, _, _, _, _, _, _, _, _) = compute_rpo(m_a, f_scan, false)
+        let nb_body: u64 = 99
+        let nb_latch: u64 = 99
+        let nb_hdr: u64 = 99
+        let nb_exit: u64 = 99
+        let nb_rare: u64 = 99
+        for ri in 0..lay_rpo_noml.len() {
+            let b = lay_rpo_noml[ri]
+            if b == b_body { nb_body = ri }
+            if b == b_latch { nb_latch = ri }
+            if b == b_hdr { nb_hdr = ri }
+            if b == b_exit { nb_exit = ri }
+            if b == b_rare { nb_rare = ri }
+        }
+        assert nb_body + 1 == nb_latch
+        assert nb_latch + 1 == nb_hdr
+        assert nb_hdr + 1 == nb_exit
+        assert nb_rare > nb_exit
+
+        // Verify emitted AArch64 machine words for `scan_nth_delim`:
+        // Forward `b.eq` to `rare_match` (cond == 0, imm19 > 0) AND backward `b.lo` to `body` (cond == 3, imm19 < 0),
+        // with ZERO `b.ne` skipping over `rare_match`!
+        let .Ok((code_scan, _)) = compile_func_checked(m_a, f_scan, empty_s, empty_s, co_def) else {
+            assert false
+            return
+        }
+        let fwd_beq: u64 = 0
+        let bwd_blo: u64 = 0
+        let any_bne: u64 = 0
+        for ii in 0..(code_scan.len() / 4) {
+            let w = cc_read_u32_le(code_scan.view_of(), ii * 4)
+            if (w & 0xFF00_0010) == 0x5400_0000 {
+                let cond = w & 0xF
+                let imm19 = (w >> 5) & 0x7_FFFF
+                let is_neg = (imm19 & 0x4_0000) != 0
+                if cond == 0 && !is_neg { fwd_beq += 1 }
+                if cond == 3 && is_neg { bwd_blo += 1 }
+                if cond == 1 { any_bne += 1 }
+            }
+        }
+        assert fwd_beq >= 1
+        assert bwd_blo == 1
+        assert any_bne == 0
+
+        // 2. Negative control: `hot_if_cold_trap_loop` has ONLY a `[cold]` unreachable edge in `hot_if` —
+        //    `hot_if` MUST stay inside the loop (before `latch`/`hdr`), NOT sunk after `done`!
+        let f_neg = m_a.funcs[1]
+        let (neg_rpo, _, _, _, _, _, _, _, _) = compute_rpo(m_a, f_neg, true)
+        let n_hdr: u32 = 0
+        while f_neg.ops[(f_neg.blocks[n_hdr.to_u64()].inst_start + f_neg.blocks[n_hdr.to_u64()].inst_len - 1).to_u64()] == Op.Br {
+            n_hdr = f_neg.arg0[(f_neg.blocks[n_hdr.to_u64()].inst_start + f_neg.blocks[n_hdr.to_u64()].inst_len - 1).to_u64()]
+        }
+        let n_hterm = (f_neg.blocks[n_hdr.to_u64()].inst_start + f_neg.blocks[n_hdr.to_u64()].inst_len - 1).to_u64()
+        let n_body = f_neg.arg1[n_hterm]
+        let n_bterm = (f_neg.blocks[n_body.to_u64()].inst_start + f_neg.blocks[n_body.to_u64()].inst_len - 1).to_u64()
+        let n_hot_if = f_neg.arg1[n_bterm]
+        let neg_pos_hot_if: u64 = 99
+        let neg_pos_hdr: u64 = 99
+        for ri in 0..neg_rpo.len() {
+            let b = neg_rpo[ri]
+            if b == n_hot_if { neg_pos_hot_if = ri }
+            if b == n_hdr { neg_pos_hdr = ri }
+        }
+        assert neg_pos_hot_if < neg_pos_hdr
+
+        // 3. Native clang-differential execution of Part A across empty, first-match, last-match,
+        //    no-match, and multi-match inputs!
+        let c_driver_a = """
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+extern int64_t scan_nth_delim(const char*, int64_t, uint8_t, int64_t);
+extern int64_t hot_if_cold_trap_loop(const char*, int64_t, uint8_t);
+int main(void) {
+    const char *cases[] = { "", ",abc", "abc,", "abcdef", "a,b,c,d,e", ",,,", "x", "," };
+    int64_t acc = 0;
+    for (int ci = 0; ci < 8; ci++) {
+        int64_t n = (int64_t)strlen(cases[ci]);
+        for (int64_t k = 1; k <= 6; k++) {
+            int64_t r = scan_nth_delim(cases[ci], n, (uint8_t)',', k);
+            acc = acc * 131 + r;
+        }
+        acc = acc * 131 + hot_if_cold_trap_loop(cases[ci], n, (uint8_t)'a');
+    }
+    printf("part_a_acc=%lld\\n", (long long)acc);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-bet1-a-o0", ll_part_a, c_driver_a, 0, co_def)?
+        assert_diff_exec_opts("oxo-r9-bet1-a-o3", ll_part_a, c_driver_a, 3, co_def)?
+
+        // 4. Part B: Guarded top-level 2-block SIMD scan (`pos <= len` -> `len - pos >= 64` -> NEON splat+mask)
+        //    Verify ZERO `dup`/`movi` emitted before the `<64B` guard AND clang-differential execution!
+        let ll_part_b = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+define i64 @guarded_simd_count64(ptr noalias readonly %p, i64 %len, i8 %delim) {
+entry:
+  %z = icmp eq i64 %len, 0
+  br i1 %z, label %ret0, label %loop_hdr
+ret0:
+  ret i64 0
+loop_hdr:
+  %pos = phi i64 [ 0, %entry ], [ %pos_next, %loop_latch ]
+  %cnt = phi i64 [ 0, %entry ], [ %cnt_next, %loop_latch ]
+  %le = icmp ule i64 %pos, %len
+  br i1 %le, label %guard64, label %scalar_hdr
+guard64:
+  %rem = sub nuw i64 %len, %pos
+  %ge64 = icmp uge i64 %rem, 64
+  br i1 %ge64, label %simd_body, label %scalar_hdr
+simd_body:
+  %v0 = insertelement <16 x i8> zeroinitializer, i8 %delim, i32 0
+  %vsplat = shufflevector <16 x i8> %v0, <16 x i8> zeroinitializer, <16 x i32> zeroinitializer
+  %ptr0 = getelementptr inbounds i8, ptr %p, i64 %pos
+  %ld0 = load <16 x i8>, ptr %ptr0, align 1
+  %eq0 = icmp eq <16 x i8> %ld0, %vsplat
+  %eq0s = sext <16 x i1> %eq0 to <16 x i8>
+  %m0 = and <16 x i8> %eq0s, <i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1>
+  %b0 = extractelement <16 x i8> %m0, i32 0
+  %b1 = extractelement <16 x i8> %m0, i32 15
+  %z0 = zext i8 %b0 to i64
+  %z1 = zext i8 %b1 to i64
+  %sum_s = add i64 %z0, %z1
+  %cnt_next = add i64 %cnt, %sum_s
+  br label %loop_latch
+loop_latch:
+  %pos_next = add nuw i64 %pos, 64
+  br label %loop_hdr
+scalar_hdr:
+  %si = phi i64 [ %pos, %loop_hdr ], [ %pos, %guard64 ], [ %si_next, %scalar_body ]
+  %sc = phi i64 [ %cnt, %loop_hdr ], [ %cnt, %guard64 ], [ %sc_next, %scalar_body ]
+  %scond = icmp ult i64 %si, %len
+  br i1 %scond, label %scalar_body, label %exit
+scalar_body:
+  %sgep = getelementptr inbounds i8, ptr %p, i64 %si
+  %sb = load i8, ptr %sgep, align 1
+  %seq = icmp eq i8 %sb, %delim
+  %sz = zext i1 %seq to i64
+  %sc_next = add i64 %sc, %sz
+  %si_next = add nuw i64 %si, 1
+  br label %scalar_hdr
+exit:
+  ret i64 %sc
+}
+"""
+        let m_b = parse_llvm_ir(ll_part_b)?
+        assert optimize_module_checked(mut m_b, 3, true) is .Ok(_)
+        let .Ok((code_b, _)) = compile_func_checked(m_b, m_b.funcs[0], empty_s, empty_s, co_def) else {
+            assert false
+            return
+        }
+        // Scan from function entry up to the first `b.lo` (`cmp len, #64; b.lo` guard):
+        // assert ZERO `DUP` (`0x4E00_0C00` mask `0xFFE0_FC00`) and ZERO `MOVI` (`0x0F00_E400` mask `0xBFFF_FC00`)
+        // appear before the `<64B` guard!
+        let saw_blo = false
+        let simd_before_guard: u64 = 0
+        let dup_total: u64 = 0
+        for ii in 0..(code_b.len() / 4) {
+            let w = cc_read_u32_le(code_b.view_of(), ii * 4)
+            let is_dup = (w & 0xFFE0_FC00) == 0x4E00_0C00
+            let is_movi = (w & 0xBFFF_FC00) == 0x0F00_E400
+            if is_dup { dup_total += 1 }
+            if !saw_blo {
+                if is_dup || is_movi {
+                    simd_before_guard += 1
+                }
+                if (w & 0xFF00_001F) == 0x5400_0003 {
+                    saw_blo = true
+                }
+            }
+        }
+        assert saw_blo
+        assert simd_before_guard == 0
+        assert dup_total >= 1
+
+        let c_driver_b = """
+#include <stdio.h>
+#include <stdint.h>
+extern int64_t guarded_simd_count64(const char*, int64_t, uint8_t);
+int main(void) {
+    char buf[260];
+    for (int i = 0; i < 260; i++) buf[i] = (i % 15 == 0) ? ',' : (char)('a' + (i % 26));
+    int64_t lens[] = { 0, 1, 7, 15, 16, 31, 32, 63, 64, 65, 128, 200 };
+    int64_t acc = 0;
+    for (int k = 0; k < 12; k++) {
+        acc = acc * 131 + guarded_simd_count64(buf, lens[k], (uint8_t)',');
+        acc = acc * 131 + guarded_simd_count64(buf, lens[k], (uint8_t)'z');
+    }
+    printf("part_b_acc=%lld\\n", (long long)acc);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r9-bet1-b-o3", ll_part_b, c_driver_b, 3, co_def)?
     }
 }
 

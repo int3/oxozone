@@ -3752,6 +3752,67 @@ m:
   ret i64 %res
 }
 """,
+    # Rung 9 Bet 1 (Part C): `phi i8 -> phi i1` narrowing positive + negative soundness cases
+    "r9_bet1_phi_i8_narrow_diamond_and_icmp": """
+define i64 @r9_bet1_phi_i8_narrow_diamond_and_icmp(i1 %c1, i1 %c2, i1 %b) {
+entry:
+  br i1 %c1, label %t, label %f
+t:
+  %zb = zext i1 %b to i8
+  br label %m1
+f:
+  br label %m1
+m1:
+  %p1 = phi i8 [ %zb, %t ], [ 1, %f ]
+  br i1 %c2, label %m2, label %f2
+f2:
+  br label %m2
+m2:
+  %p2 = phi i8 [ %p1, %m1 ], [ 0, %f2 ]
+  %tr = trunc i8 %p2 to i1
+  %ne0 = icmp ne i8 %p2, 0
+  %eq0 = icmp eq i8 0, %p2
+  %eq1 = icmp eq i8 %p2, 1
+  %ne1 = icmp ne i8 1, %p2
+  %a0 = select i1 %tr, i64 1, i64 0
+  %a1 = select i1 %ne0, i64 2, i64 0
+  %a2 = select i1 %eq0, i64 4, i64 0
+  %a3 = select i1 %eq1, i64 8, i64 0
+  %a4 = select i1 %ne1, i64 16, i64 0
+  %s1 = add i64 %a0, %a1
+  %s2 = add i64 %a2, %a3
+  %s3 = add i64 %s1, %s2
+  %s4 = add i64 %s3, %a4
+  ret i64 %s4
+}
+""",
+    "r9_bet1_phi_i8_narrow_negatives": """
+define i64 @r9_bet1_phi_i8_narrow_negatives(i1 %c, i8 %x, i1 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  %zb = zext i1 %b to i8
+  br label %m
+f:
+  br label %m
+m:
+  %p_param = phi i8 [ %x, %t ], [ 0, %f ]
+  %p_const2 = phi i8 [ 2, %t ], [ 0, %f ]
+  %p_add = phi i8 [ %zb, %t ], [ 0, %f ]
+  %tr_param = trunc i8 %p_param to i1
+  %ne_param = icmp ne i8 %p_param, 0
+  %ne_c2 = icmp ne i8 %p_const2, 0
+  %inc = add i8 %p_add, 1
+  %incz = zext i8 %inc to i64
+  %a = select i1 %tr_param, i64 100, i64 0
+  %b2 = select i1 %ne_param, i64 10, i64 0
+  %c2 = select i1 %ne_c2, i64 1, i64 0
+  %s1 = add i64 %a, %b2
+  %s2 = add i64 %s1, %c2
+  %s3 = add i64 %s2, %incz
+  ret i64 %s3
+}
+""",
 }
 
 
@@ -5284,6 +5345,61 @@ exit:
   ret i64 %diff
 }
 """,
+    # Rung 9 Bet 1 (Part C): loop-carried `phi i8 -> phi i1` narrowing
+    "loop_r9_bet1_phi_i8_narrow_loop": """
+define i64 @loop_r9_bet1_phi_i8_narrow_loop(i64 %n, i64 %k) {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+  %seen = phi i8 [ 0, %entry ], [ %seen_next, %body ]
+  %cond = icmp ult i64 %i, %n
+  br i1 %cond, label %body, label %exit
+body:
+  %hit = icmp eq i64 %i, %k
+  %prev_b = trunc i8 %seen to i1
+  %any_b = or i1 %prev_b, %hit
+  %seen_next = zext i1 %any_b to i8
+  %inext = add i64 %i, 1
+  br label %hdr
+exit:
+  %eq0 = icmp eq i8 %seen, 0
+  %res = select i1 %eq0, i64 11, i64 22
+  ret i64 %res
+}
+""",
+    # Rung 9 Bet 1 (Part B): 2-block guarded SIMD loop rotation + LICM
+    "loop_r9_bet1_guarded_simd_rotate_licm": """
+define i64 @loop_r9_bet1_guarded_simd_rotate_licm(i64 %len, i8 %delim) {
+entry:
+  %z = icmp eq i64 %len, 0
+  br i1 %z, label %ret0, label %hdr
+ret0:
+  ret i64 0
+hdr:
+  %pos = phi i64 [ 0, %entry ], [ %pos_next, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc_next, %latch ]
+  %le = icmp ule i64 %pos, %len
+  br i1 %le, label %g64, label %done
+g64:
+  %rem = sub nuw i64 %len, %pos
+  %ok = icmp uge i64 %rem, 64
+  br i1 %ok, label %body, label %done
+body:
+  %v0 = insertelement <16 x i8> zeroinitializer, i8 %delim, i32 0
+  %vs = shufflevector <16 x i8> %v0, <16 x i8> zeroinitializer, <16 x i32> zeroinitializer
+  %m = and <16 x i8> %vs, <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>
+  %e0 = extractelement <16 x i8> %m, i32 0
+  %ez = zext i8 %e0 to i64
+  %acc_next = add i64 %acc, %ez
+  br label %latch
+latch:
+  %pos_next = add nuw i64 %pos, 64
+  br label %hdr
+done:
+  ret i64 %acc
+}
+""",
 }
 
 
@@ -6270,6 +6386,49 @@ bb1:
 bb2:
   %v10: i64 = sub %v6, %v6
   ret %v10
+}
+""",
+        ),
+        # --- Rung 9 Bet 1 negative mutation test: unsound narrowing of arbitrary i8 param Phi ---
+        # Incoming `i8` param `%v1 = 2` makes `icmp.ne %p, 0` true (1) while narrowed `trunc %v1` is false (0)!
+        (
+            "r9_bet1_unsound_phi_i8_narrow_param2_bug",
+            """func global @t(bool, i8) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: i8 = param #1
+  %v2: i8 = const 0
+  %v3: i64 = const 10
+  %v4: i64 = const 20
+  cond_br %v0, bb1, bb2
+bb1:
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %v5: i8 = phi [bb1: %v1], [bb2: %v2]
+  %v6: bool = icmp.ne %v5, %v2
+  %v7: i64 = select %v6, %v3, %v4
+  ret %v7
+}
+""",
+            """func global @t(bool, i8) -> i64 {
+bb0:
+  %v0: bool = param #0
+  %v1: i8 = param #1
+  %v2: bool = const 0
+  %v3: i64 = const 10
+  %v4: i64 = const 20
+  cond_br %v0, bb1, bb2
+bb1:
+  %v8: bool = trunc %v1
+  br bb3
+bb2:
+  br bb3
+bb3:
+  %v5: bool = phi [bb1: %v8], [bb2: %v2]
+  %v7: i64 = select %v5, %v3, %v4
+  ret %v7
 }
 """,
         ),

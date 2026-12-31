@@ -9804,6 +9804,10 @@ priv fn run_super_pass(m: Module, mut f: Func, max_rounds: u32, mut stats: OptSt
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
+        if run_narrow_bool_phis(mut f, mut stats) {
+            changed = true
+        }
+        maybe_verify_pass(f, verify_each, "super:narrow_bool_phis")?
         if run_known_bits_bounds(mut f, mut stats) {
             changed = true
         }
@@ -13434,6 +13438,357 @@ priv fn gvn_phis_identical(f: Func, val_fwd: [u32], p1: u64, p2: u64) -> bool {
         if !matched {
             return false
         }
+    }
+    true
+}
+
+/// Rung 9 Bet 1 (Part C): Narrow integer `Op.Phi` nodes (`I8`/`I16`/`I32`/`I64`) to `Ty.Bool`
+/// when EVERY incoming value is proven in `{0, 1}` (`Op.ZExt(Bool)`, `Op.Const(0|1)`, self-cycle,
+/// or another candidate Phi in the same narrowed set) AND EVERY live consumer is either:
+/// - `Op.Trunc(p) -> Ty.Bool`,
+/// - scalar `Op.ICmp(Eq/Ne, p, Const(0|1))` (or commuted), or
+/// - another candidate Phi in the same narrowed set.
+/// Strictly rejects any incoming value not proven in `{0, 1}` (e.g. arbitrary `i8` param/load/Const(2))
+/// and any non-boolean consumer (Store, Add, Call, Switch, etc.). Exposes boolean Phis directly to
+/// downstream `run_jump_threading` and GVN without emitting extra `ZExt`s.
+priv fn run_narrow_bool_phis(mut f: Func, mut stats: OptStats) -> bool {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n == 0 || nb == 0 {
+        return false
+    }
+    let cand_list: Vec<u32> = []
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Phi && f.arg0[i] > 0 {
+            let ty = f.tys[i]
+            if ty == Ty.I8 || ty == Ty.I16 || ty == Ty.I32 || ty == Ty.I64 {
+                cand_list.push(i.to_u32())
+            }
+        }
+    }
+    if cand_list.is_empty() {
+        return false
+    }
+
+    let cand = Vec.filled<u8>(n, 0)
+    for k in 0..cand_list.len() {
+        cand[cand_list[k].to_u64()] = 1
+    }
+    let has_real_consumer = Vec.filled<u8>(n, 0)
+    let has_non_self_in = Vec.filled<u8>(n, 0)
+    let phi_dep_u: Vec<u32> = []
+    let phi_dep_p: Vec<u32> = []
+    let cons_u: Vec<u32> = []
+    let cons_p: Vec<u32> = []
+    let cons_kind: Vec<u8> = []
+    let uses_buf: Vec<u32> = []
+
+    // 1. Single O(N) consumer scan: disqualify any candidate with a non-boolean consumer,
+    //    and collect narrowable consumers (`Trunc->Bool`, scalar `ICmp eq/ne 0/1`) and Phi-to-Phi edges.
+    for u in 0..n {
+        if (f.flags[u] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[u]
+        if op == Op.Phi {
+            let np = f.arg0[u].to_u64()
+            let ax = f.aux[u].to_u64()
+            for k in 0..np {
+                let pv_u = f.aux_pool[ax + k * 2 + 1].to_u64()
+                if pv_u < n && cand[pv_u] != 0 {
+                    if pv_u == u {
+                        continue
+                    }
+                    if cand[u] != 0 && f.tys[u] == f.tys[pv_u] {
+                        phi_dep_u.push(u.to_u32())
+                        phi_dep_p.push(pv_u.to_u32())
+                    } else {
+                        cand[pv_u] = 0
+                    }
+                }
+            }
+            continue
+        }
+        uses_buf.clear()
+        opt_collect_inst_uses(f, u, mut uses_buf)
+        let touches_cand = for k in 0..uses_buf.len() {
+            let uid = uses_buf[k].to_u64()
+            if uid < n && cand[uid] != 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !touches_cand {
+            continue
+        }
+        if op == Op.Trunc && f.tys[u] == Ty.Bool && (f.aux[u] == INVALID_ID || f.aux[u] == 0) {
+            let p_id = f.arg0[u]
+            let p_u = p_id.to_u64()
+            if p_u < n && cand[p_u] != 0 {
+                has_real_consumer[p_u] = 1
+                cons_u.push(u.to_u32())
+                cons_p.push(p_id)
+                cons_kind.push(0)
+                continue
+            }
+        } else if op == Op.ICmp && f.tys[u] == Ty.Bool && ((f.aux[u] >> 8) & 0xff) == 0 {
+            let pred = icmp_pred_from_u32(f.aux[u] & 255)
+            if pred == ICmpPred.Eq || pred == ICmpPred.Ne {
+                let a0 = f.arg0[u]
+                let a1 = f.arg1[u]
+                let a0_u = a0.to_u64()
+                let a1_u = a1.to_u64()
+                if a0 != a1 && a0_u < n && a1_u < n {
+                    let p_id: u32 = INVALID_ID
+                    let c_u: u64 = n
+                    if cand[a0_u] != 0 && f.ops[a1_u] == Op.Const {
+                        p_id = a0
+                        c_u = a1_u
+                    } else if cand[a1_u] != 0 && f.ops[a0_u] == Op.Const {
+                        p_id = a1
+                        c_u = a0_u
+                    }
+                    if p_id != INVALID_ID && c_u < n {
+                        let cv = mask_val(f.consts[f.arg0[c_u].to_u64()], f.tys[p_id.to_u64()])
+                        if cv <= 1 {
+                            let is_id = (pred == ICmpPred.Ne && cv == 0) || (pred == ICmpPred.Eq && cv == 1)
+                            has_real_consumer[p_id.to_u64()] = 1
+                            cons_u.push(u.to_u32())
+                            cons_p.push(p_id)
+                            cons_kind.push(if is_id { 1 } else { 2 })
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Any other use of a candidate Phi disqualifies it!
+        for k in 0..uses_buf.len() {
+            let uid = uses_buf[k].to_u64()
+            if uid < n && cand[uid] != 0 {
+                cand[uid] = 0
+            }
+        }
+    }
+
+    // 2. Strict incoming check on every remaining candidate Phi.
+    for ci in 0..cand_list.len() {
+        let p_u = cand_list[ci].to_u64()
+        if cand[p_u] == 0 {
+            continue
+        }
+        let old_ty = f.tys[p_u]
+        let np = f.arg0[p_u].to_u64()
+        let ax = f.aux[p_u].to_u64()
+        let ok = true
+        for k in 0..np {
+            let pv_u = f.aux_pool[ax + k * 2 + 1].to_u64()
+            if pv_u >= n || (f.flags[pv_u] & INST_DEAD) != 0 {
+                ok = false
+                break
+            }
+            if pv_u == p_u {
+                continue
+            }
+            let pv_op = f.ops[pv_u]
+            if pv_op == Op.ZExt && (f.aux[pv_u] == INVALID_ID || f.aux[pv_u] == 0) {
+                let src_u = f.arg0[pv_u].to_u64()
+                if src_u < n && (f.flags[src_u] & INST_DEAD) == 0 && f.tys[src_u] == Ty.Bool {
+                    has_non_self_in[p_u] = 1
+                    continue
+                }
+                ok = false
+                break
+            } else if pv_op == Op.Const {
+                let cv = mask_val(f.consts[f.arg0[pv_u].to_u64()], old_ty)
+                if cv <= 1 {
+                    has_non_self_in[p_u] = 1
+                    continue
+                }
+                ok = false
+                break
+            } else if pv_op == Op.Phi && cand[pv_u] != 0 && f.tys[pv_u] == old_ty {
+                continue
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok {
+            cand[p_u] = 0
+        }
+    }
+
+    // 3. Propagate bidirectional Phi-to-Phi disqualifications, real-input reachability,
+    //    and real-consumer reachability to fixpoint.
+    let prop = true
+    while prop {
+        prop = false
+        for di in 0..phi_dep_u.len() {
+            let u_u = phi_dep_u[di].to_u64()
+            let p_u = phi_dep_p[di].to_u64()
+            if cand[u_u] == 0 && cand[p_u] != 0 {
+                cand[p_u] = 0
+                prop = true
+            } else if cand[p_u] == 0 && cand[u_u] != 0 {
+                cand[u_u] = 0
+                prop = true
+            }
+        }
+    }
+    let reach_prop = true
+    while reach_prop {
+        reach_prop = false
+        for di in 0..phi_dep_u.len() {
+            let u_u = phi_dep_u[di].to_u64()
+            let p_u = phi_dep_p[di].to_u64()
+            if cand[u_u] != 0 && cand[p_u] != 0 {
+                if has_non_self_in[p_u] != 0 && has_non_self_in[u_u] == 0 {
+                    has_non_self_in[u_u] = 1
+                    reach_prop = true
+                }
+                if has_real_consumer[u_u] != 0 && has_real_consumer[p_u] == 0 {
+                    has_real_consumer[p_u] = 1
+                    reach_prop = true
+                }
+            }
+        }
+    }
+    let any_disq = false
+    for ci in 0..cand_list.len() {
+        let p_u = cand_list[ci].to_u64()
+        if cand[p_u] != 0 && (has_non_self_in[p_u] == 0 || has_real_consumer[p_u] == 0) {
+            cand[p_u] = 0
+            any_disq = true
+        }
+    }
+    if any_disq {
+        let prop2 = true
+        while prop2 {
+            prop2 = false
+            for di in 0..phi_dep_u.len() {
+                let u_u = phi_dep_u[di].to_u64()
+                let p_u = phi_dep_p[di].to_u64()
+                if cand[u_u] == 0 && cand[p_u] != 0 {
+                    cand[p_u] = 0
+                    prop2 = true
+                } else if cand[p_u] == 0 && cand[u_u] != 0 {
+                    cand[u_u] = 0
+                    prop2 = true
+                }
+            }
+        }
+    }
+
+    let any_surviving = for ci in 0..cand_list.len() {
+        if cand[cand_list[ci].to_u64()] != 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_surviving {
+        return false
+    }
+
+    // 4. Apply narrowing rewrite to surviving Phis and their consumers.
+    let val_fwd = Vec.filled<u32>(n + 16, INVALID_ID)
+    let extra_b0_insts: Vec<u32> = []
+    let bool_c0: u32 = INVALID_ID
+    let bool_c1: u32 = INVALID_ID
+
+    for ci in 0..cand_list.len() {
+        let p_u = cand_list[ci].to_u64()
+        if cand[p_u] == 0 {
+            continue
+        }
+        let old_ty = f.tys[p_u]
+        let np = f.arg0[p_u].to_u64()
+        let ax = f.aux[p_u].to_u64()
+        for k in 0..np {
+            let pv_u = f.aux_pool[ax + k * 2 + 1].to_u64()
+            if pv_u == p_u || (pv_u < n && cand[pv_u] != 0) {
+                continue
+            }
+            if f.ops[pv_u] == Op.ZExt {
+                f.aux_pool[ax + k * 2 + 1] = f.arg0[pv_u]
+            } else {
+                let cv = mask_val(f.consts[f.arg0[pv_u].to_u64()], old_ty)
+                let c_id = if cv == 0 {
+                    if bool_c0 == INVALID_ID {
+                        bool_c0 = emit_b0_const(mut f, Ty.Bool, 0, mut val_fwd, mut extra_b0_insts)
+                    }
+                    bool_c0
+                } else {
+                    if bool_c1 == INVALID_ID {
+                        bool_c1 = emit_b0_const(mut f, Ty.Bool, 1, mut val_fwd, mut extra_b0_insts)
+                    }
+                    bool_c1
+                }
+                f.aux_pool[ax + k * 2 + 1] = c_id
+            }
+        }
+        f.tys[p_u] = Ty.Bool
+        f.facts[p_u] = value_fact_none()
+        stats.insts_folded += 1
+    }
+
+    for ki in 0..cons_u.len() {
+        let p_id = cons_p[ki]
+        let p_u = p_id.to_u64()
+        if cand[p_u] == 0 {
+            continue
+        }
+        let u_u = cons_u[ki].to_u64()
+        let kind = cons_kind[ki]
+        if kind == 0 || kind == 1 {
+            val_fwd[u_u] = p_id
+            f.flags[u_u] = f.flags[u_u] | INST_DEAD
+            stats.insts_folded += 1
+        } else {
+            if bool_c1 == INVALID_ID {
+                bool_c1 = emit_b0_const(mut f, Ty.Bool, 1, mut val_fwd, mut extra_b0_insts)
+            }
+            f.ops[u_u] = Op.Xor
+            f.tys[u_u] = Ty.Bool
+            f.arg0[u_u] = p_id
+            f.arg1[u_u] = bool_c1
+            f.aux[u_u] = INVALID_ID
+            f.flags[u_u] = INST_NONE
+            f.facts[u_u] = value_fact_none()
+            stats.insts_folded += 1
+        }
+    }
+
+    let empty_keep: Vec<u8> = []
+    if extra_b0_insts.is_empty() {
+        compact_func_direct(mut f, empty_keep, mut val_fwd)
+    } else {
+        let mod_blk_idx = Vec.filled<u32>(nb, INVALID_ID)
+        let mod_lists: Vec<Vec<u32>> = []
+        let b0 = f.blocks[0]
+        let b0s = b0.inst_start.to_u64()
+        let b0e = b0s + b0.inst_len.to_u64()
+        let new_b0: Vec<u32> = Vec.with_capacity<u32>(b0.inst_len.to_u64() + extra_b0_insts.len())
+        let idx = b0s
+        while idx < b0e && f.ops[idx] == Op.Param {
+            new_b0.push(idx.to_u32())
+            idx += 1
+        }
+        for k in 0..extra_b0_insts.len() {
+            new_b0.push(extra_b0_insts[k])
+        }
+        while idx < b0e {
+            new_b0.push(idx.to_u32())
+            idx += 1
+        }
+        mod_blk_idx[0] = 0
+        mod_lists.push(new_b0)
+        compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut val_fwd)
     }
     true
 }
@@ -19532,6 +19887,22 @@ priv fn run_optimize_loops(m: Module, mut f: Func, allow_unroll: bool, mut stats
     let snap = LoopSnap { cfg: cfg, loops: loops, valid: true }
     let any_changed = false
 
+    // 4A-pre. Guarded top-level (`loop_depth == 1`) SIMD loop rotation BEFORE LICM so pure vector
+    // setup ops (`VConst`/`VInsert`/`VShuffle`) hoist into a length-guarded preheader instead of
+    // executing on `<32B` fast paths, while inner SIMD loops (`loop_depth >= 2`) still hoist to
+    // outer preheaders unchanged! Fast-skipped when `f` has zero vector setup ops.
+    let has_vec_setup = for vi in 0..f.ops.len() {
+        if is_guarded_vector_setup_op(f, vi) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_vec_setup && run_loop_rotate_for_licm_impl(m, mut f, mut stats, mut snap, verify_each, true)? {
+        any_changed = true
+        maybe_verify_pass(f, verify_each, "loops:pre_licm_vec_rotate")?
+    }
+
     // 4A. Region & Same-Base Constant-Offset Aware LICM (hoists invariant base/limit/len/buf first!)
     let (licm_ch, licm_hoisted_load) = run_licm(m, mut f, mut stats, mut snap, verify_each)?
     maybe_verify_pass(f, verify_each, "loops:licm")?
@@ -19764,6 +20135,14 @@ priv fn is_cheap_licm_op(f: Func, idx: u64) -> bool {
         return u <= 4095 || u == std.u64.MAX
     }
     is_cheap_licm_ptradd(f, idx)
+}
+
+/// Returns true iff `idx` is a vector setup op (`VConst` / `VInsert` / `VShuffle`) that should
+/// NOT be speculatively hoisted out of a non-guaranteed-execution loop block into an unguarded
+/// preheader (e.g. hoisting 6 SIMD setup instructions above a `<32B` fast-path guard).
+priv fn is_guarded_vector_setup_op(f: Func, idx: u64) -> bool {
+    let op = f.ops[idx]
+    op == Op.VConst || op == Op.VInsert || op == Op.VShuffle
 }
 
 /// Region & same-base constant-offset aware LICM over all natural loops in `f`.
@@ -21905,11 +22284,53 @@ priv fn clone_hdr_inst(mut f: Func, dst_blk: u32, src_id: u32, val_map: Vec<u32>
     nid
 }
 
+/// Returns true iff block `blk` contains a loop-invariant vector setup op (`VConst`/`VInsert`/`VShuffle`),
+/// so rotating `hdr` into a guarded preheader lets LICM hoist the pure vector setup non-speculatively
+/// outside the loop while keeping short/guarded-out paths 100% SIMD-free!
+priv fn block_has_hoistable_vec_setup(m: Module, f: Func, blk: u32, in_loop: [u8]) -> bool {
+    let b = f.blocks[blk.to_u64()]
+    let s = b.inst_start.to_u64()
+    let e = s + b.inst_len.to_u64()
+    let uses_buf: Vec<u32> = []
+    let inv_in_blk: Vec<u32> = []
+    for idx in s..e {
+        let op = f.ops[idx]
+        if op == Op.Phi || op_is_terminator(op) || op == Op.ExtractResult {
+            continue
+        }
+        if inst_is_pure_non_trapping(m, f, idx) {
+            uses_buf.clear()
+            opt_collect_inst_uses(f, idx, mut uses_buf)
+            let all_inv = for u in 0..uses_buf.len() {
+                let uid = uses_buf[u]
+                let ublk = f.inst_block[uid.to_u64()].to_u64()
+                if ublk < in_loop.len() && in_loop[ublk] != 0 && !inv_in_blk.contains(uid) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_inv {
+                if is_guarded_vector_setup_op(f, idx) {
+                    return true
+                }
+                inv_in_blk.push(idx.to_u32())
+            }
+        }
+    }
+    false
+}
+
 /// Rotate a canonical while-loop (`pre -> hdr -> body .. latch -> hdr`) ONLY when `body` contains
-/// a loop-invariant, alias-free `Load` before any barrier (e.g. `s->buf` in `scan_string`).
-/// Rotation puts the entry guard in `pre` and a guarded preheader right before `body`, turning
-/// `body` into the loop header so LICM hoists the body load non-speculatively!
+/// a loop-invariant, alias-free `Load` before any barrier (e.g. `s->buf` in `scan_string`) — or
+/// in `vec_only` mode, a hoistable vector setup op. Rotation puts the entry guard in `pre` (or
+/// split `pre_chk`) and a guarded preheader right before `body`, turning `body` into the loop
+/// header so LICM hoists non-speculatively!
 priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mut snap: LoopSnap, verify_each: bool) -> Result<bool, str> {
+    run_loop_rotate_for_licm_impl(m, mut f, mut stats, mut snap, verify_each, false)
+}
+
+priv fn run_loop_rotate_for_licm_impl(m: Module, mut f: Func, mut stats: OptStats, mut snap: LoopSnap, verify_each: bool, vec_only: bool) -> Result<bool, str> {
     let any_changed = false
     let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         m.sigs[f.sig_id.to_u64()].arg_noalias_mask
@@ -21939,6 +22360,20 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
             if hdr == 0 || lp.blocks.len() < 2 || lp.outside_preds.len() != 1 || lp.tails.len() != 1 {
                 continue
             }
+            if vec_only {
+                // Only rotate top-level loops (`hdr` not contained in any outer loop) so inner SIMD
+                // loops still hoist `VConst`/`VInsert`/`VShuffle` all the way to the outer preheader!
+                let is_nested = for oj in 0..loops.len() {
+                    if oj != li && loops[oj].blocks.contains(hdr) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_nested {
+                    continue
+                }
+            }
             let pre = lp.outside_preds[0]
             let latch = lp.tails[0]
             if latch == hdr {
@@ -21946,18 +22381,33 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
             }
             let pre_b = f.blocks[pre.to_u64()]
             let pre_term = (pre_b.inst_start + pre_b.inst_len - 1).to_u64()
-            if f.ops[pre_term] != Op.Br || f.arg0[pre_term] != hdr {
+            let pre_is_br = f.ops[pre_term] == Op.Br && f.arg0[pre_term] == hdr
+            let pre_is_condbr = !pre_is_br && f.ops[pre_term] == Op.CondBr && f.arg1[pre_term] != f.aux[pre_term] && (f.arg1[pre_term] == hdr || f.aux[pre_term] == hdr)
+            if !pre_is_br && !pre_is_condbr {
                 continue
             }
             let lat_b = f.blocks[latch.to_u64()]
             let lat_term = (lat_b.inst_start + lat_b.inst_len - 1).to_u64()
-            if f.ops[lat_term] != Op.Br || f.arg0[lat_term] != hdr {
+            let lat_is_br = f.ops[lat_term] == Op.Br && f.arg0[lat_term] == hdr
+            let lat_is_condbr = !lat_is_br && f.ops[lat_term] == Op.CondBr && (f.arg1[lat_term] == hdr || f.aux[lat_term] == hdr)
+            if !lat_is_br && !lat_is_condbr {
                 continue
             }
 
             let in_loop = Vec.filled<u8>(nb, 0)
             for k in 0..lp.blocks.len() {
                 in_loop[lp.blocks[k].to_u64()] = 1
+            }
+            if lat_is_condbr {
+                let lt = f.arg1[lat_term]
+                let lf = f.aux[lat_term]
+                if lt == lf {
+                    continue
+                }
+                let lat_other = if lt == hdr { lf } else { lt }
+                if lat_other.to_u64() >= nb || in_loop[lat_other.to_u64()] != 0 {
+                    continue
+                }
             }
 
             // Check header terminator `CondBr(cond, body, exit)` or swapped
@@ -22062,90 +22512,126 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
                 continue
             }
 
-            // Check if `body` actually has a hoistable loop-invariant alias-free Load before any barrier!
-            let has_opaque_write = false
-            let has_mem_intr = false
-            let write_insts: Vec<u32> = []
-            for k in 0..lp.blocks.len() {
-                let b = f.blocks[lp.blocks[k].to_u64()]
-                let s = b.inst_start.to_u64()
-                let e = s + b.inst_len.to_u64()
-                for idx in s..e {
-                    let op = f.ops[idx]
-                    let flg = f.flags[idx]
-                    if op == Op.Store {
-                        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                            has_opaque_write = true
-                            has_mem_intr = true
-                        } else {
-                            write_insts.push(idx.to_u32())
-                        }
-                    } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
-                        has_opaque_write = true
-                        has_mem_intr = true
-                    } else if op == Op.Load && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                        has_opaque_write = true
-                        has_mem_intr = true
-                    } else if op == Op.Intr {
-                        let ieff = intr_effects(f.arg0[idx])
-                        if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
-                            let intr = arch_intr_from_u32(f.arg0[idx])
-                            if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
-                                has_opaque_write = true
-                                has_mem_intr = true
-                            }
-                        }
-                    } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
-                        if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
-                            has_opaque_write = true
-                        }
-                    }
-                }
-            }
+            // Check if `body` actually has a hoistable loop-invariant alias-free Load before any barrier
+            // (or in `vec_only` mode, a hoistable vector setup op directly or 1 hop through a pure guard)!
             let body_has_hoistable_load = false
             let bb = f.blocks[body.to_u64()]
             let bstart = bb.inst_start.to_u64()
             let bend = bstart + bb.inst_len.to_u64()
-            for idx in bstart..bend {
-                let op = f.ops[idx]
-                if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
-                    let lptr = f.arg0[idx].to_u64()
-                    let lroot = pd.root[lptr]
-                    if in_loop[f.inst_block[lroot.to_u64()].to_u64()] == 0 {
-                        // Also check lptr's operand (could be a PtrAdd(root, const) inside body!)
-                        let ptr_inv = in_loop[f.inst_block[lptr].to_u64()] == 0 || (f.ops[lptr] == Op.PtrAdd && f.ops[f.arg1[lptr].to_u64()] == Op.Const && in_loop[f.inst_block[f.arg0[lptr].to_u64()].to_u64()] == 0)
-                        if ptr_inv {
-                            let alias_ok = if f.regions[idx] == REGION_RODATA || (f.flags[idx] & INST_INVARIANT) != 0 {
-                                true
-                            } else if !has_opaque_write {
-                                for wi in 0..write_insts.len() {
-                                    if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
-                                        break false
-                                    }
-                                } else {
-                                    true
-                                }
-                            } else if !has_mem_intr && f.ops[lroot.to_u64()] == Op.SlotAddr && !f.slots[f.arg0[lroot.to_u64()].to_u64()].escaped {
-                                for wi in 0..write_insts.len() {
-                                    if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
-                                        break false
-                                    }
-                                } else {
-                                    true
-                                }
+            if !vec_only {
+                let has_opaque_write = false
+                let has_mem_intr = false
+                let write_insts: Vec<u32> = []
+                for k in 0..lp.blocks.len() {
+                    let b = f.blocks[lp.blocks[k].to_u64()]
+                    let s = b.inst_start.to_u64()
+                    let e = s + b.inst_len.to_u64()
+                    for idx in s..e {
+                        let op = f.ops[idx]
+                        let flg = f.flags[idx]
+                        if op == Op.Store {
+                            if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                                has_opaque_write = true
+                                has_mem_intr = true
                             } else {
-                                false
+                                write_insts.push(idx.to_u32())
                             }
-                            if alias_ok {
-                                body_has_hoistable_load = true
-                                break
+                        } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
+                            has_opaque_write = true
+                            has_mem_intr = true
+                        } else if op == Op.Load && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                            has_opaque_write = true
+                            has_mem_intr = true
+                        } else if op == Op.Intr {
+                            let ieff = intr_effects(f.arg0[idx])
+                            if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                                let intr = arch_intr_from_u32(f.arg0[idx])
+                                if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
+                                    has_opaque_write = true
+                                    has_mem_intr = true
+                                }
+                            }
+                        } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
+                            if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                                has_opaque_write = true
                             }
                         }
                     }
                 }
-                let eff = inst_effects(m, f, idx)
-                if (eff & (EFF_MAY_TRAP | EFF_MAY_DIVERGE | EFF_IO_SYNC | EFF_WRITES_MEM)) != 0 {
-                    break
+                for idx in bstart..bend {
+                    let op = f.ops[idx]
+                    if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                        let lptr = f.arg0[idx].to_u64()
+                        let lroot = pd.root[lptr]
+                        if in_loop[f.inst_block[lroot.to_u64()].to_u64()] == 0 {
+                            // Also check lptr's operand (could be a PtrAdd(root, const) inside body!)
+                            let ptr_inv = in_loop[f.inst_block[lptr].to_u64()] == 0 || (f.ops[lptr] == Op.PtrAdd && f.ops[f.arg1[lptr].to_u64()] == Op.Const && in_loop[f.inst_block[f.arg0[lptr].to_u64()].to_u64()] == 0)
+                            if ptr_inv {
+                                let alias_ok = if f.regions[idx] == REGION_RODATA || (f.flags[idx] & INST_INVARIANT) != 0 {
+                                    true
+                                } else if !has_opaque_write {
+                                    for wi in 0..write_insts.len() {
+                                        if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                } else if !has_mem_intr && f.ops[lroot.to_u64()] == Op.SlotAddr && !f.slots[f.arg0[lroot.to_u64()].to_u64()].escaped {
+                                    for wi in 0..write_insts.len() {
+                                        if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if alias_ok {
+                                    body_has_hoistable_load = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let eff = inst_effects(m, f, idx)
+                    if (eff & (EFF_MAY_TRAP | EFF_MAY_DIVERGE | EFF_IO_SYNC | EFF_WRITES_MEM)) != 0 {
+                        break
+                    }
+                }
+            }
+            if vec_only && !body_has_hoistable_load {
+                if block_has_hoistable_vec_setup(m, f, body, in_loop.view_of()) {
+                    body_has_hoistable_load = true
+                } else if body != latch && bb.inst_len >= 1 && bb.inst_len <= 10 && f.ops[bend - 1] == Op.CondBr {
+                    // 2-block entry guard (e.g. `pos <= len` -> `len - pos >= 64` -> SIMD body):
+                    // rotate `hdr` first so the next round rotates the second guard too!
+                    let bt = f.arg1[bend - 1]
+                    let bf = f.aux[bend - 1]
+                    let next_body: u32 = INVALID_ID
+                    if bt != bf {
+                        if bf == exit_blk && bt.to_u64() < nb && in_loop[bt.to_u64()] != 0 && bt != hdr && bt != body {
+                            next_body = bt
+                        } else if bt == exit_blk && bf.to_u64() < nb && in_loop[bf.to_u64()] != 0 && bf != hdr && bf != body {
+                            next_body = bf
+                        }
+                    }
+                    if next_body != INVALID_ID
+                        && cfg.pred_off[next_body.to_u64() + 1] - cfg.pred_off[next_body.to_u64()] == 1
+                        && !block_has_phi(f, next_body.to_u64())
+                    {
+                        let guard_pure = for gidx in bstart..(bend - 1) {
+                            if !inst_is_pure_non_trapping(m, f, gidx) || !hdr_inst_is_clonable(f, gidx) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if guard_pure && block_has_hoistable_vec_setup(m, f, next_body, in_loop.view_of()) {
+                            body_has_hoistable_load = true
+                        }
+                    }
                 }
             }
             if !body_has_hoistable_load {
@@ -22262,17 +22748,52 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
             }
             let guard_pre = blk_insts.len().to_u32()
             let exit_merge = guard_pre + 1
+            let next_new_blk = exit_merge + 1
+            let pre_chk = if pre_is_condbr {
+                let id = next_new_blk
+                next_new_blk += 1
+                id
+            } else {
+                INVALID_ID
+            }
+            let lat_chk = if lat_is_condbr {
+                let id = next_new_blk
+                next_new_blk += 1
+                id
+            } else {
+                INVALID_ID
+            }
+            let pre_in_blk = if pre_is_condbr { pre_chk } else { pre }
+            let lat_in_blk = if lat_is_condbr { lat_chk } else { latch }
             let guard_list: Vec<u32> = []
             let em_list: Vec<u32> = []
+            let pre_chk_list: Vec<u32> = []
+            let lat_chk_list: Vec<u32> = []
 
             // Remove old terminators of `pre` and `latch` BEFORE pushing new Phis to `body`
             // (crucial when `body == latch` so we pop `Br(hdr)`, never a newly pushed Phi!).
             let pre_u = pre.to_u64()
-            let pre_old_br = blk_insts[pre_u].pop() catch { NotFound { .. } => 0 }
-            f.flags[pre_old_br.to_u64()] = f.flags[pre_old_br.to_u64()] | INST_DEAD
+            if pre_is_condbr {
+                if f.arg1[pre_term] == hdr {
+                    f.arg1[pre_term] = pre_chk
+                } else {
+                    f.aux[pre_term] = pre_chk
+                }
+            } else {
+                let pre_old_br = blk_insts[pre_u].pop() catch { NotFound { .. } => 0 }
+                f.flags[pre_old_br.to_u64()] = f.flags[pre_old_br.to_u64()] | INST_DEAD
+            }
             let lat_u = latch.to_u64()
-            let lat_old_br = blk_insts[lat_u].pop() catch { NotFound { .. } => 0 }
-            f.flags[lat_old_br.to_u64()] = f.flags[lat_old_br.to_u64()] | INST_DEAD
+            if lat_is_condbr {
+                if f.arg1[lat_term] == hdr {
+                    f.arg1[lat_term] = lat_chk
+                } else {
+                    f.aux[lat_term] = lat_chk
+                }
+            } else {
+                let lat_old_br = blk_insts[lat_u].pop() catch { NotFound { .. } => 0 }
+                f.flags[lat_old_br.to_u64()] = f.flags[lat_old_br.to_u64()] | INST_DEAD
+            }
 
             // 1. Create `body` Phis (mapping hdr_phi -> body_phi)
             let body_map = Vec.filled<u32>(n, INVALID_ID)
@@ -22284,7 +22805,7 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
                 body_map[hp.to_u64()] = bphi
                 blk_insts[body.to_u64()].push(bphi)
             }
-            // Populate `body` Phis incoming pairs: (guard_pre: init_k, latch: mapped_next_k)
+            // Populate `body` Phis incoming pairs: (guard_pre: init_k, lat_in_blk: mapped_next_k)
             let eff_next: Vec<u32> = Vec.with_capacity<u32>(hdr_phis.len())
             for pk in 0..hdr_phis.len() {
                 let nk_raw = hdr_next[pk]
@@ -22297,7 +22818,7 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
                 let pax = f.aux_pool.len().to_u32()
                 f.aux_pool.push(guard_pre)
                 f.aux_pool.push(hdr_init[pk])
-                f.aux_pool.push(latch)
+                f.aux_pool.push(lat_in_blk)
                 f.aux_pool.push(nk)
                 f.aux[body_phis[pk].to_u64()] = pax
             }
@@ -22309,9 +22830,9 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
                 if phi_used_in_ex_phi[pk] != 0 || phi_used_out_nonphi[pk] != 0 {
                     let hp = hdr_phis[pk]
                     let pax = f.aux_pool.len().to_u32()
-                    f.aux_pool.push(pre)
+                    f.aux_pool.push(pre_in_blk)
                     f.aux_pool.push(hdr_init[pk])
-                    f.aux_pool.push(latch)
+                    f.aux_pool.push(lat_in_blk)
                     f.aux_pool.push(eff_next[pk])
                     let ephi = raw_emit(mut f, exit_merge, Op.Phi, f.tys[hp.to_u64()], 2, INVALID_ID, pax)
                     em_phis[pk] = ephi
@@ -22381,11 +22902,15 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
                 }
             }
 
-            // 6. Move `hdr_inv` into `pre`, clone `hdr_pure` into `pre` (substituting hdr_phi -> init_k), and emit `CondBr`
+            // 6. Move `hdr_inv` into `pre_in_blk`, clone `hdr_pure` into `pre_in_blk` (substituting hdr_phi -> init_k), and emit `CondBr`
             for ik in 0..hdr_inv.len() {
                 let iid = hdr_inv[ik]
-                f.inst_block[iid.to_u64()] = pre
-                blk_insts[pre_u].push(iid)
+                f.inst_block[iid.to_u64()] = pre_in_blk
+                if pre_is_condbr {
+                    pre_chk_list.push(iid)
+                } else {
+                    blk_insts[pre_u].push(iid)
+                }
             }
             let pre_map = Vec.filled<u32>(n, INVALID_ID)
             for pk in 0..hdr_phis.len() {
@@ -22393,34 +22918,50 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
             }
             for hk in 0..hdr_pure.len() {
                 let src = hdr_pure[hk]
-                let cl = clone_hdr_inst(mut f, pre, src, pre_map)
+                let cl = clone_hdr_inst(mut f, pre_in_blk, src, pre_map)
                 pre_map[src.to_u64()] = cl
-                blk_insts[pre_u].push(cl)
+                if pre_is_condbr {
+                    pre_chk_list.push(cl)
+                } else {
+                    blk_insts[pre_u].push(cl)
+                }
             }
             let cond_pre = if cond_id.to_u64() < n && pre_map[cond_id.to_u64()] != INVALID_ID { pre_map[cond_id.to_u64()] } else { cond_id }
             let pre_t = if body_on_true { guard_pre } else { exit_merge }
             let pre_f = if body_on_true { exit_merge } else { guard_pre }
-            let pre_cbr = raw_emit(mut f, pre, Op.CondBr, Ty.Void, cond_pre, pre_t, pre_f)
-            blk_insts[pre_u].push(pre_cbr)
+            let pre_cbr = raw_emit(mut f, pre_in_blk, Op.CondBr, Ty.Void, cond_pre, pre_t, pre_f)
+            if pre_is_condbr {
+                pre_chk_list.push(pre_cbr)
+            } else {
+                blk_insts[pre_u].push(pre_cbr)
+            }
 
-            // 7. Clone `hdr_pure` into `latch` (substituting hdr_phi -> eff_next_k) and emit `CondBr`
+            // 7. Clone `hdr_pure` into `lat_in_blk` (substituting hdr_phi -> eff_next_k) and emit `CondBr`
             let lat_map = Vec.filled<u32>(n, INVALID_ID)
             for pk in 0..hdr_phis.len() {
                 lat_map[hdr_phis[pk].to_u64()] = eff_next[pk]
             }
             for hk in 0..hdr_pure.len() {
                 let src = hdr_pure[hk]
-                let cl = clone_hdr_inst(mut f, latch, src, lat_map)
+                let cl = clone_hdr_inst(mut f, lat_in_blk, src, lat_map)
                 lat_map[src.to_u64()] = cl
-                blk_insts[lat_u].push(cl)
+                if lat_is_condbr {
+                    lat_chk_list.push(cl)
+                } else {
+                    blk_insts[lat_u].push(cl)
+                }
             }
             let cond_lat = if cond_id.to_u64() < n && lat_map[cond_id.to_u64()] != INVALID_ID { lat_map[cond_id.to_u64()] } else { cond_id }
             let lat_t = if body_on_true { body } else { exit_merge }
             let lat_f = if body_on_true { exit_merge } else { body }
-            let lat_cbr = raw_emit(mut f, latch, Op.CondBr, Ty.Void, cond_lat, lat_t, lat_f)
-            blk_insts[lat_u].push(lat_cbr)
+            let lat_cbr = raw_emit(mut f, lat_in_blk, Op.CondBr, Ty.Void, cond_lat, lat_t, lat_f)
+            if lat_is_condbr {
+                lat_chk_list.push(lat_cbr)
+            } else {
+                blk_insts[lat_u].push(lat_cbr)
+            }
 
-            // 8. Finalize `guard_pre` and `exit_merge`, delete old `hdr`
+            // 8. Finalize `guard_pre`, `exit_merge`, optional `pre_chk`/`lat_chk`, and delete old `hdr`
             let gp_br = raw_emit(mut f, guard_pre, Op.Br, Ty.Void, body, INVALID_ID, INVALID_ID)
             guard_list.push(gp_br)
             blk_insts.push(guard_list)
@@ -22430,6 +22971,15 @@ priv fn run_loop_rotate_for_licm(m: Module, mut f: Func, mut stats: OptStats, mu
             em_list.push(em_br)
             blk_insts.push(em_list)
             blk_keep.push(1)
+
+            if pre_is_condbr {
+                blk_insts.push(pre_chk_list)
+                blk_keep.push(1)
+            }
+            if lat_is_condbr {
+                blk_insts.push(lat_chk_list)
+                blk_keep.push(1)
+            }
 
             blk_keep[hdr.to_u64()] = 0
             let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
