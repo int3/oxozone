@@ -20,7 +20,7 @@ Traditional optimizing toolchains like LLVM pay an enormous wall-clock tax for g
 
 Compiler theory draws a sharp boundary between **abstractions you can collapse** and **information-flow constraints you cannot**: global optimizations (LICM, liveness and register allocation, dead-store elimination, loop fixpoints) depend on future tokens, backward dataflow, or cyclic equations, so pure streaming cannot reach `-O3`. **Oxozone's bet** is to collapse everything *except* those hard dependencies — and exploit vertical integration from parse to signed executable: **one flat Structure-of-Arrays SSA IR (`OxoIR`)**, **zero MachineIR**, **~5 fused macro-stages**, **in-memory zero-bitcode ThinLTO**, **whole-program calling-convention & aggregate-representation synthesis**, and an **in-process closed-world executable linker** that emits signed ARM64 binaries straight from compiled atoms.
 
-Its first north star is acting as a drop-in LLVM replacement for [Blood's](https://github.com/anomalyco/blood) emitted LLVM IR subset while keeping a frozen 5-interface pre-`BIR` seam (`OxoModule → ResolvedProgram → OptimizationPlan → CompiledUnit → LinkPlan`) for direct non-LLVM frontends.
+Today, Oxozone acts as a drop-in replacement for [Blood's](https://github.com/anomalyco/blood) emitted LLVM IR so we can benchmark apples-to-apples against `clang -flto=thin`. Longer term, `OxoIR` is designed to be targeted directly from higher-level frontend IRs like Blood's `BIR`—bypassing LLVM IR serialization and letting language-specific facts (ownership, borrowing, effects, enum layout) flow straight into the optimizer.
 
 ---
 
@@ -48,7 +48,7 @@ Its first north star is acting as a drop-in LLVM replacement for [Blood's](https
 
 ## Architecture & Ideas Implemented
 
-Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a frozen 5-stage pipeline, and **zero intermediate object files**:
+Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a 5-stage pipeline, and **zero intermediate object files**:
 
 1. **Flat Structure-of-Arrays SSA IR & Zero-Alloc Parser (`src/ir.blood`, `src/llvm_parse.blood`)**
    - Dense `u32`-indexed parallel arrays for instructions, types, operands, and blocks (cache-friendly, zero per-node heap allocations).
