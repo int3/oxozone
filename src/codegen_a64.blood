@@ -780,6 +780,7 @@ priv struct FuncAlloc {
     remat_ptr_base: Vec<u32>  // != INVALID_ID for multi-use PtrAdd(base, small_const) remat
     remat_ptr_off: Vec<i64>   // byte offset relative to remat_ptr_base[idx]
     fused_skip: Vec<bool>     // instructions skipped because fused into consumer
+    trunc_i32_no_zext: Vec<bool> // I32 Op.Trunc whose consumers only read low 32 bits (elide `mov wN, wN`)
     sib_tail_call: Vec<bool>  // true for Op.TailCall lowered as real sibling `B sym`
     use_count: Vec<u32>
     used_callee_gprs: Vec<u8>
@@ -988,22 +989,24 @@ priv fn block_succs(f: Func, blk: u32) -> Vec<u32> {
     out
 }
 
-/// Check if a non-entry block is cold, trap-terminated, or ends in `Op.Unreachable`.
+/// Check if a non-entry block is cold, trap-terminated, calls a cold/noreturn callee, or ends in `Op.Unreachable`.
 priv fn is_block_cold_or_trap(m: Module, f: Func, blk: u32) -> bool {
     if blk == 0 { return false }
     let b = f.blocks[blk.to_u64()]
     if b.is_cold { return true }
     if b.inst_len == 0 { return false }
-    let term = (b.inst_start + b.inst_len - 1).to_u64()
+    let start = b.inst_start.to_u64()
+    let end = start + b.inst_len.to_u64()
+    let term = end - 1
     if f.ops[term] == Op.Unreachable { return true }
-    if b.inst_len >= 2 {
-        let prev = term - 1
-        let pop = f.ops[prev]
-        if pop == Op.Intr && arch_intr_from_u32(f.arg0[prev]) == ArchIntr.Trap {
+    for idx in start..term {
+        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+        let op = f.ops[idx]
+        if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Trap {
             return true
         }
-        if pop == Op.Call || pop == Op.TailCall {
-            let sid = f.arg0[prev].to_u64()
+        if op == Op.Call || op == Op.TailCall {
+            let sid = f.arg0[idx].to_u64()
             if sid < m.sigs.len() && (m.sigs[sid].is_noreturn || m.sigs[sid].is_cold) {
                 return true
             }
@@ -1470,8 +1473,8 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
     let empty_hdr: Vec<bool> = []
     let (dfs_rpo, visited) = compute_rpo_dfs(nb, succs_cache.view_of(), is_cold_blk.view_of(), empty_depth.view_of(), empty_hdr.view_of(), false)
 
-    // Propagate coldness forward: any non-entry block whose EVERY reachable predecessor is cold
-    // (e.g. `bp_grow -> bp_alloc` after a `!prof` cold branch!) is also cold.
+    // Propagate coldness to every reachable non-entry block dominated by cold blocks (i.e. not reachable
+    // from block 0 without passing through an `is_cold_blk`, including cold-only loops after cold calls!).
     let pred_cnt: Vec<u32> = Vec.filled(nb, 0)
     for ri in 0..dfs_rpo.len() {
         let u = dfs_rpo[ri].to_u64()
@@ -1483,30 +1486,29 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
             }
         }
     }
-    let pred_cold: Vec<u32> = Vec.filled(nb, 0)
-    let cold_changed = true
-    while cold_changed {
-        cold_changed = false
-        for ri in 0..dfs_rpo.len() {
-            pred_cold[dfs_rpo[ri].to_u64()] = 0
-        }
-        for ri in 0..dfs_rpo.len() {
-            let u = dfs_rpo[ri].to_u64()
-            if !is_cold_blk[u] { continue }
+    let hot_reach: Vec<bool> = Vec.filled(nb, false)
+    if !is_cold_blk[0] {
+        let hq: Vec<u32> = Vec.with_capacity(nb)
+        hot_reach[0] = true
+        hq.push(0)
+        let hqi: u64 = 0
+        while hqi < hq.len() {
+            let u = hq[hqi].to_u64()
+            hqi += 1
             let sc = succs_cache[u]
             for si in 0..sc.len() {
                 let v = sc[si].to_u64()
-                if v < nb && visited[v] {
-                    pred_cold[v] += 1
+                if v < nb && visited[v] && !is_cold_blk[v] && !hot_reach[v] {
+                    hot_reach[v] = true
+                    hq.push(v.to_u32())
                 }
             }
         }
-        for ri in 0..dfs_rpo.len() {
-            let bi = dfs_rpo[ri].to_u64()
-            if bi != 0 && !is_cold_blk[bi] && pred_cnt[bi] > 0 && pred_cold[bi] == pred_cnt[bi] {
-                is_cold_blk[bi] = true
-                cold_changed = true
-            }
+    }
+    for ri in 0..dfs_rpo.len() {
+        let bi = dfs_rpo[ri].to_u64()
+        if bi != 0 && !is_cold_blk[bi] && !hot_reach[bi] {
+            is_cold_blk[bi] = true
         }
     }
 
@@ -2422,27 +2424,35 @@ priv fn can_fuse_ccmp_bool(
     .Some((c1, c2))
 }
 
-/// Sound O(N) stack-slot escape analysis for codegen sibling tail-call verification.
+/// Sound O(N) per-instruction stack-slot escape analysis for codegen sibling tail-call verification.
+/// Returns `(hard_fail, slot_derived, esc_inst)` where `esc_inst[i] == 1` iff live instruction `i`
+/// may capture a `slot_derived` pointer beyond its own execution (respecting `arg_nocapture_mask`).
 /// Fails closed if `FrameAddr` is present or if the fixpoint does not converge within the cap.
-priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
+priv fn a64_func_slot_escape(m: Module, f: Func) -> (bool, Vec<u8>, Vec<u8>) {
     let n = f.ops.len()
-    let derived = Vec.filled<u8>(n, 0)
     let has_slot = false
     for i in 0..n {
         if (f.flags[i] & INST_DEAD) != 0 {
             continue
         }
         if f.ops[i] == Op.Intr && arch_intr_from_u32(f.arg0[i]) == ArchIntr.FrameAddr {
-            return (true, derived)
+            return (true, [], [])
         }
         if f.ops[i] == Op.SlotAddr {
-            derived[i] = 1
             has_slot = true
         }
     }
     if !has_slot || f.slots.is_empty() {
-        return (false, derived)
+        return (false, [], [])
     }
+    let derived = Vec.filled<u8>(n, 0)
+    for i in 0..n {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.SlotAddr {
+            derived[i] = 1
+        }
+    }
+    let esc_inst = Vec.filled<u8>(n, 0)
+    let any_esc = false
     let converged = for _iter in 0..16 {
         let changed = false
         for i in 0..n {
@@ -2483,7 +2493,7 @@ priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
         false
     }
     if !converged {
-        return (true, derived)
+        return (true, derived, esc_inst)
     }
     for i in 0..n {
         if (f.flags[i] & INST_DEAD) != 0 {
@@ -2491,31 +2501,48 @@ priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
         }
         match f.ops[i] {
             Op.Store | Op.AtomicRmw => {
-                if derived[f.arg1[i].to_u64()] != 0 { return (true, derived) }
+                if derived[f.arg1[i].to_u64()] != 0 { esc_inst[i] = 1; any_esc = true }
             }
             Op.CmpXchg => {
                 let ax = f.aux[i].to_u64()
-                if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux_pool[ax].to_u64()] != 0 { return (true, derived) }
+                if derived[f.arg1[i].to_u64()] != 0 || derived[f.aux_pool[ax].to_u64()] != 0 { esc_inst[i] = 1; any_esc = true }
             }
             Op.PtrToInt => {
-                if derived[f.arg0[i].to_u64()] != 0 { return (true, derived) }
+                if derived[f.arg0[i].to_u64()] != 0 { esc_inst[i] = 1; any_esc = true }
             }
             Op.VInsert => {
-                if derived[f.arg1[i].to_u64()] != 0 { return (true, derived) }
+                if derived[f.arg1[i].to_u64()] != 0 { esc_inst[i] = 1; any_esc = true }
             }
             Op.Call | Op.TailCall => {
+                let sid = f.arg0[i].to_u64()
+                let nc_mask: u64 = if sid < m.sigs.len() { m.sigs[sid].arg_nocapture_mask } else { 0 }
                 let nargs = f.arg1[i].to_u64()
                 let ax = f.aux[i].to_u64()
                 for k in 0..nargs {
-                    if derived[f.aux_pool[ax + k].to_u64()] != 0 { return (true, derived) }
+                    if derived[f.aux_pool[ax + k].to_u64()] != 0 {
+                        let is_nc = k < 64 && (nc_mask & (1u64 << k)) != 0
+                        if !is_nc {
+                            esc_inst[i] = 1
+                            any_esc = true
+                            break
+                        }
+                    }
                 }
             }
             Op.IndirectCall => {
                 let nargs = f.arg1[i].to_u64()
                 let ax = f.aux[i].to_u64()
-                if derived[f.arg0[i].to_u64()] != 0 { return (true, derived) }
-                for k in 0..nargs {
-                    if derived[f.aux_pool[ax + 1 + k].to_u64()] != 0 { return (true, derived) }
+                if derived[f.arg0[i].to_u64()] != 0 {
+                    esc_inst[i] = 1
+                    any_esc = true
+                } else {
+                    for k in 0..nargs {
+                        if derived[f.aux_pool[ax + 1 + k].to_u64()] != 0 {
+                            esc_inst[i] = 1
+                            any_esc = true
+                            break
+                        }
+                    }
                 }
             }
             Op.Ret => {
@@ -2523,10 +2550,14 @@ priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
                 let a1 = f.arg1[i]
                 if a0 != INVALID_ID {
                     if a1 == INVALID_ID || a1 == 1 {
-                        if derived[a0.to_u64()] != 0 { return (true, derived) }
+                        if derived[a0.to_u64()] != 0 { esc_inst[i] = 1; any_esc = true }
                     } else {
                         for k in 0..a1.to_u64() {
-                            if derived[f.aux_pool[a0.to_u64() + k].to_u64()] != 0 { return (true, derived) }
+                            if derived[f.aux_pool[a0.to_u64() + k].to_u64()] != 0 {
+                                esc_inst[i] = 1
+                                any_esc = true
+                                break
+                            }
                         }
                     }
                 }
@@ -2543,14 +2574,18 @@ priv fn a64_func_slot_escape(f: Func) -> (bool, Vec<u8>) {
                     let nargs = f.arg1[i].to_u64()
                     let ax = f.aux[i].to_u64()
                     for k in 0..nargs {
-                        if derived[f.aux_pool[ax + k].to_u64()] != 0 { return (true, derived) }
+                        if derived[f.aux_pool[ax + k].to_u64()] != 0 {
+                            esc_inst[i] = 1
+                            any_esc = true
+                            break
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    (false, derived)
+    if any_esc { (false, derived, esc_inst) } else { (false, derived, []) }
 }
 
 /// True iff `Op.TailCall` at `idx` in `blk` satisfies every AArch64 ABI, tail-position,
@@ -2647,7 +2682,7 @@ priv fn is_real_sibling_tail_call(
     let atys: Vec<Ty> = Vec.with_capacity(nargs)
     for k in 0..nargs {
         let av = f.aux_pool[ax + k].to_u64()
-        if slot_derived[av] != 0 {
+        if !slot_derived.is_empty() && slot_derived[av] != 0 {
             return false
         }
         atys.push(f.tys[av])
@@ -3504,6 +3539,81 @@ priv fn ovf_intr_cond(intr: ArchIntr) -> Option<Cond> {
         ArchIntr.SSubOvf => .Some(Cond.Vs)
         _ => .None
     }
+}
+
+/// If `v` is an exact power of two (`1 << k`), returns `.Some(k)`.
+priv fn pow2_shift_u64(v: u64) -> Option<u8> {
+    if v == 0 || (v & (v - 1)) != 0 {
+        return .None
+    }
+    let k: u8 = 0
+    let cur = v
+    while cur > 1 {
+        cur = cur >> 1
+        k += 1
+    }
+    .Some(k)
+}
+
+/// If `ovf_id` is a 32/64-bit `UMulOvf` with a constant operand, returns `.Some((other_val, masked_const))`.
+priv fn match_umul_ovf_const(f: Func, ovf_id: u64) -> Option<(u32, u64)> {
+    let ty = f.tys[ovf_id]
+    if (ty != Ty.I32 && ty != Ty.I64) || f.ops[ovf_id] != Op.Intr || arch_intr_from_u32(f.arg0[ovf_id]) != ArchIntr.UMulOvf {
+        return .None
+    }
+    let ax = f.aux[ovf_id].to_u64()
+    let a0 = f.aux_pool[ax]
+    let a1 = f.aux_pool[ax + 1]
+    let mask: u64 = if ty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+    if f.ops[a1.to_u64()] == Op.Const {
+        return .Some((a0, f.consts[f.arg0[a1.to_u64()].to_u64()] & mask))
+    }
+    if f.ops[a0.to_u64()] == Op.Const {
+        return .Some((a1, f.consts[f.arg0[a0.to_u64()].to_u64()] & mask))
+    }
+    .None
+}
+
+/// Branch condition code corresponding to overflow (`flag == 1`) for a 32/64-bit checked-arithmetic intrinsic
+/// (`UAddOvf`, `SAddOvf`, `USubOvf`, `SSubOvf`, `UMulOvf`, `SMulOvf`) fused directly into `CondBr`.
+priv fn ovf_intr_cond_for_inst(f: Func, ovf_id: u64) -> Option<Cond> {
+    let ty = f.tys[ovf_id]
+    if (ty != Ty.I32 && ty != Ty.I64) || f.ops[ovf_id] != Op.Intr {
+        return .None
+    }
+    let intr = arch_intr_from_u32(f.arg0[ovf_id])
+    if ovf_intr_cond(intr) is .Some(c) {
+        return .Some(c)
+    }
+    if intr == ArchIntr.UMulOvf {
+        if match_umul_ovf_const(f, ovf_id) is .Some((_, cv)) {
+            if cv == 0 || cv == 1 {
+                return .None
+            }
+            if cv == 2 {
+                return .Some(Cond.Cs)
+            }
+        }
+        return .Some(Cond.Ne)
+    }
+    if intr == ArchIntr.SMulOvf {
+        return .Some(Cond.Ne)
+    }
+    .None
+}
+
+/// Match `VExtract(vec: V128, Const(0|1), eb=64) -> I64` for direct NEON `PMULL`/`PMULL2` fusion.
+priv fn match_v128_extract_i64(f: Func, id: u64) -> Option<(u32, u8)> {
+    if f.ops[id] != Op.VExtract || f.tys[id] != Ty.I64 || f.aux[id] != 64 {
+        return .None
+    }
+    let v = f.arg0[id]
+    let lane_id = f.arg1[id].to_u64()
+    if f.tys[v.to_u64()] != Ty.V128 || f.ops[lane_id] != Op.Const {
+        return .None
+    }
+    let lane: u8 = (f.consts[f.arg0[lane_id].to_u64()] & 1).to_u8()
+    .Some((v, lane))
 }
 
 /// Return true iff `pos` falls inside any half-open live segment `[s, e)` of `iv`.
@@ -4383,30 +4493,47 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             has_fused_child[idx] = true
                         }
                     } else if cop == Op.ExtractResult && f.arg1[cond_id] == 1 && f.arg1[idx] != f.aux[idx] {
-                        // Fuse Blood checked-arithmetic `UAddOvf`/`SAddOvf`/`USubOvf`/`SSubOvf` + `ExtractResult(1)` + `CondBr`!
+                        // Fuse Blood checked-arithmetic `UAddOvf`/`SAddOvf`/`USubOvf`/`SSubOvf`/`UMulOvf`/`SMulOvf` + `ExtractResult(1)` + `CondBr`!
                         let ovf_id = f.arg0[cond_id].to_u64()
-                        if f.inst_block[ovf_id] == bi && f.ops[ovf_id] == Op.Intr && (f.tys[ovf_id] == Ty.I32 || f.tys[ovf_id] == Ty.I64) {
-                            let intr = arch_intr_from_u32(f.arg0[ovf_id])
-                            if ovf_intr_cond(intr) is .Some(_) {
-                                let flags_safe = true
-                                let ovf_u32 = ovf_id.to_u32()
-                                for k in (ovf_id + 1)..idx {
-                                    let kop = f.ops[k]
-                                    let ok_mid = (kop == Op.ExtractResult && f.arg0[k] == ovf_u32)
-                                        || fused_skip[k]
-                                        || always_remat[k]
-                                        || (kop == Op.Intr && (arch_intr_from_u32(f.arg0[k]) == ArchIntr.Assume || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeStart || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeEnd))
-                                    if !ok_mid {
-                                        flags_safe = false
-                                        break
-                                    }
-                                }
-                                if flags_safe {
-                                    fused_skip[cond_id] = true
-                                    has_fused_child[idx] = true
+                        if f.inst_block[ovf_id] == bi && ovf_intr_cond_for_inst(f, ovf_id) is .Some(_) {
+                            let flags_safe = true
+                            let ovf_u32 = ovf_id.to_u32()
+                            for k in (ovf_id + 1)..idx {
+                                let kop = f.ops[k]
+                                let ok_mid = (kop == Op.ExtractResult && f.arg0[k] == ovf_u32)
+                                    || fused_skip[k]
+                                    || always_remat[k]
+                                    || (kop == Op.Intr && (arch_intr_from_u32(f.arg0[k]) == ArchIntr.Assume || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeStart || arch_intr_from_u32(f.arg0[k]) == ArchIntr.LifetimeEnd))
+                                if !ok_mid {
+                                    flags_safe = false
+                                    break
                                 }
                             }
+                            if flags_safe {
+                                fused_skip[cond_id] = true
+                                has_fused_child[idx] = true
+                            }
                         }
+                    }
+                }
+            } else if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.A64NeonPmull64 && f.arg1[idx] == 2 {
+                // Fuse single-use same-block `VExtract(v: V128, Const(0|1), eb=64)` directly into NEON `PMULL`/`PMULL2`!
+                let ax = f.aux[idx].to_u64()
+                let a0 = f.aux_pool[ax].to_u64()
+                let a1 = f.aux_pool[ax + 1].to_u64()
+                if a0 == a1 {
+                    if f.inst_block[a0] == bi && use_count[a0] == 2 && !fused_skip[a0] && !has_fused_child[a0] && match_v128_extract_i64(f, a0) is .Some(_) {
+                        fused_skip[a0] = true
+                        has_fused_child[idx] = true
+                    }
+                } else {
+                    if f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_v128_extract_i64(f, a0) is .Some(_) {
+                        fused_skip[a0] = true
+                        has_fused_child[idx] = true
+                    }
+                    if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_v128_extract_i64(f, a1) is .Some(_) {
+                        fused_skip[a1] = true
+                        has_fused_child[idx] = true
                     }
                 }
             } else if op == Op.Intr && is_inline_mem_intr(f, idx) && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Memset {
@@ -4824,6 +4951,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         fused_idx_uses[oid] += 1
                     } else if match_i32_to_i64_ext(f, oid) is .Some(_) {
                         fused_idx_uses[oid] += 1
+                    } else if f.ops[oid] == Op.Mul && f.tys[oid] == Ty.I64 && (f.aux[oid] == 0 || f.aux[oid] == INVALID_ID) && use_count[oid] == 1 {
+                        let base_id = f.arg0[idx].to_u64()
+                        if remat_ptr_base[base_id] == INVALID_ID && remat_slot_id[base_id] == INVALID_ID {
+                            fused_idx_uses[oid] += 1
+                        }
                     }
                 }
             } else if (op == Op.Shl || op == Op.LShr || op == Op.AShr) && !fused_skip[idx] {
@@ -4900,17 +5032,147 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             }
         }
     }
-    let (any_slot_escaped, slot_derived) = a64_func_slot_escape(f)
-    let sib_tail_call: Vec<bool> = Vec.filled(n, false)
+    // Identify `Op.Trunc -> Ty.I32` instructions whose EVERY reachable consumer only reads bits [31:0]
+    // (pure 32-bit `w`-reg ALU/CMP/STR/SXTW/Trunc/CSEL/FMOV-S), so `mov wN, wN` can be elided when `rd == ra`.
+    // Fast-skip allocation and consumer scan if the function has zero eligible `I64/Ptr -> I32` `Op.Trunc`s.
+    let has_i32_trunc = false
     for ri in 0..rpo.len() {
-        let bi = rpo[ri]
-        let b = f.blocks[bi.to_u64()]
+        let b = f.blocks[rpo[ri].to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if f.ops[idx] == Op.Trunc && f.tys[idx] == Ty.I32 && !fused_skip[idx] && ty_is_64_gpr(f.tys[f.arg0[idx].to_u64()]) {
+                has_i32_trunc = true
+                break
+            }
+        }
+        if has_i32_trunc { break }
+    }
+    let trunc_i32_no_zext: Vec<bool> = if has_i32_trunc { Vec.filled(n, false) } else { [] }
+    if has_i32_trunc {
+        for ri in 0..rpo.len() {
+            let b = f.blocks[rpo[ri].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                if f.ops[idx] == Op.Trunc && f.tys[idx] == Ty.I32 && !fused_skip[idx] && ty_is_64_gpr(f.tys[f.arg0[idx].to_u64()]) {
+                    trunc_i32_no_zext[idx] = true
+                }
+            }
+        }
+        let tmp_tuses: Vec<u32> = []
+        for ri in 0..rpo.len() {
+            let b = f.blocks[rpo[ri].to_u64()]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if op == Op.Phi {
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    for k in 0..pc {
+                        let pb = f.aux_pool[ax + k * 2].to_u64()
+                        let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                        if pb < nb && blk_in_rpo[pb] {
+                            trunc_i32_no_zext[pv] = false
+                        }
+                    }
+                    continue
+                }
+                let pure32_all = match op {
+                    Op.Add | Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.UDiv | Op.SDiv | Op.URem | Op.SRem => f.tys[idx] == Ty.I32
+                    Op.ICmp => (f.aux[idx] >> 8) == 0 && f.tys[f.arg0[idx].to_u64()] == Ty.I32
+                    Op.SExt | Op.Trunc => f.tys[f.arg0[idx].to_u64()] == Ty.I32
+                    Op.Bitcast => f.tys[f.arg0[idx].to_u64()] == Ty.I32 && f.tys[idx] == Ty.F32
+                    _ => false
+                }
+                if pure32_all {
+                    continue
+                }
+                if op == Op.Store && f.tys[f.arg1[idx].to_u64()] == Ty.I32 {
+                    trunc_i32_no_zext[f.arg0[idx].to_u64()] = false
+                    continue
+                }
+                if op == Op.Select && f.tys[idx] == Ty.I32 && f.tys[f.arg0[idx].to_u64()] == Ty.Bool && f.arg1[idx] != f.aux[idx] && f.ops[f.arg0[idx].to_u64()] != Op.Const {
+                    trunc_i32_no_zext[f.arg0[idx].to_u64()] = false
+                    continue
+                }
+                tmp_tuses.clear()
+                collect_inst_uses(f, idx, mut tmp_tuses)
+                for k in 0..tmp_tuses.len() {
+                    trunc_i32_no_zext[tmp_tuses[k].to_u64()] = false
+                }
+            }
+        }
+    }
+
+    // Fast-skip slot-escape analysis & BFS unless the function has at least one `Op.TailCall`!
+    let has_tail_call = false
+    for ri in 0..rpo.len() {
+        let b = f.blocks[rpo[ri].to_u64()]
         let start = b.inst_start.to_u64()
         let end = start + b.inst_len.to_u64()
         for idx in start..end {
             if f.ops[idx] == Op.TailCall {
-                if is_real_sibling_tail_call(m, f, bi, idx, any_slot_escaped, slot_derived.view_of(), has_returns_twice) {
-                    sib_tail_call[idx] = true
+                has_tail_call = true
+                break
+            }
+        }
+        if has_tail_call { break }
+    }
+    let sib_tail_call: Vec<bool> = Vec.filled(n, false)
+    if has_tail_call {
+        let (slot_hard_fail, slot_derived, slot_esc_inst) = a64_func_slot_escape(m, f)
+        let has_any_esc = !slot_esc_inst.is_empty()
+        let slot_esc_reach_in: Vec<u8> = if !slot_hard_fail && has_any_esc { Vec.filled<u8>(nb, 0) } else { [] }
+        if !slot_hard_fail && has_any_esc {
+            let work_esc: Vec<u32> = []
+            let q_esc = Vec.filled<u8>(nb, 0)
+            for ri in 0..rpo.len() {
+                let bi = rpo[ri].to_u64()
+                let b = f.blocks[bi]
+                let start = b.inst_start.to_u64()
+                let end = start + b.inst_len.to_u64()
+                for j in start..end {
+                    if slot_esc_inst[j] != 0 {
+                        q_esc[bi] = 1
+                        work_esc.push(bi.to_u32())
+                        break
+                    }
+                }
+            }
+            let wi_esc: u64 = 0
+            while wi_esc < work_esc.len() {
+                let u = work_esc[wi_esc].to_u64()
+                wi_esc += 1
+                let sc = succs_cache[u]
+                for si in 0..sc.len() {
+                    let s = sc[si].to_u64()
+                    if s < nb && slot_esc_reach_in[s] == 0 {
+                        slot_esc_reach_in[s] = 1
+                        if q_esc[s] == 0 {
+                            q_esc[s] = 1
+                            work_esc.push(s.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri]
+            let biu = bi.to_u64()
+            let b = f.blocks[biu]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            let blk_esc_so_far = slot_hard_fail || (!slot_esc_reach_in.is_empty() && slot_esc_reach_in[biu] != 0)
+            for idx in start..end {
+                if f.ops[idx] == Op.TailCall {
+                    if is_real_sibling_tail_call(m, f, bi, idx, blk_esc_so_far, slot_derived.view_of(), has_returns_twice) {
+                        sib_tail_call[idx] = true
+                    }
+                }
+                if has_any_esc && slot_esc_inst[idx] != 0 {
+                    blk_esc_so_far = true
                 }
             }
         }
@@ -8219,6 +8481,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         remat_ptr_base: remat_ptr_base
         remat_ptr_off: remat_ptr_off
         fused_skip: fused_skip
+        trunc_i32_no_zext: trunc_i32_no_zext
         sib_tail_call: sib_tail_call
         use_count: use_count
         used_callee_gprs: used_callee_gprs
@@ -10142,6 +10405,19 @@ priv fn op_is_int_condbr(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
     true
 }
 
+/// True iff instruction `idx` is an integer `Op.Select` (excludes vector selects and fused `Op.FCmp`/vector `Op.ICmp`).
+priv fn op_is_int_select(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
+    if f.ops[idx] != Op.Select || ty_class(f.tys[idx]) != CLASS_GPR { return false }
+    let cond_id = f.arg0[idx].to_u64()
+    if f.tys[cond_id] != Ty.Bool { return false }
+    if alloc.fused_skip[cond_id] {
+        let cop = f.ops[cond_id]
+        if cop == Op.FCmp { return false }
+        if cop == Op.ICmp && (f.aux[cond_id] >> 8) != 0 { return false }
+    }
+    true
+}
+
 /// True iff instruction `idx` emits 0 machine instructions (pure metadata / skipped remat / dead).
 priv fn inst_emits_zero_code(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
     let op = f.ops[idx]
@@ -10170,6 +10446,7 @@ priv fn op_allows_scratch_cache(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
         Op.Const | Op.PtrAdd | Op.ZExt | Op.SExt | Op.Trunc => ty_class(f.tys[idx]) == CLASS_GPR
         Op.Bitcast => ty_class(f.tys[idx]) == CLASS_GPR && ty_class(f.tys[f.arg0[idx].to_u64()]) == CLASS_GPR
         Op.ICmp => (f.aux[idx] >> 8) == 0
+        Op.Select => op_is_int_select(f, alloc, idx)
         Op.CondBr => op_is_int_condbr(f, alloc, idx)
         _ => false
     }
@@ -14044,6 +14321,174 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                 }
                 return
             }
+            if (ty == Ty.I32 || ty == Ty.I64) && (intr == ArchIntr.UMulOvf || intr == ArchIntr.SMulOvf) {
+                // Fast path for 32/64-bit UMulOvf / SMulOvf:
+                // - Power-of-2 constant UMulOvf: `*0`, `*1`, `*2` (`ADDS rd, x, x` + `Cond.Cs`),
+                //   `*2^k` (`TST x, #high_k; LSL rd, x, #k` + `Cond.Ne`)!
+                // - General I64 UMulOvf/SMulOvf: direct GPR `MUL` + `UMULH`/`SMULH` (0 `fmov`s whenever
+                //   either operand or destination is in a GPR)!
+                // - Direct `CondBr` NZCV flag fusion (skips `CSET` when all `ExtractResult(1)`s are fused)!
+                let dloc0 = alloc.locs[idx]
+                let rd: u8 = if dloc0.kind == LOC_REG { dloc0.reg } else { 255 }
+                let need_cset = false
+                for ei in 0..ers.len() {
+                    let (ridx, er_id) = ers[ei]
+                    if ridx == 0 && rd == 255 && alloc.locs[er_id.to_u64()].kind == LOC_REG {
+                        rd = alloc.locs[er_id.to_u64()].reg
+                    }
+                    if ridx == 1 && !alloc.fused_skip[er_id.to_u64()] && alloc.locs[er_id.to_u64()].kind != LOC_NONE {
+                        need_cset = true
+                    }
+                }
+                if rd == 255 { rd = SCRATCH0 }
+                let res_reg: u8 = rd
+                let handled_pow2 = false
+                if intr == ArchIntr.UMulOvf {
+                    if match_umul_ovf_const(f, idx) is .Some((x_val, cv)) {
+                        if cv == 0 {
+                            emit_mov_reg(mut ec.cb, sf, rd, XZR)
+                            if need_cset { emit_mov_reg(mut ec.cb, false, SCRATCH1, XZR) }
+                            handled_pow2 = true
+                        } else if cv == 1 {
+                            let rx = get_gpr_or_xzr(mut ec, f, alloc, x_val, SCRATCH0)
+                            if rd != rx || !sf { emit_mov_reg(mut ec.cb, sf, rd, rx) }
+                            if need_cset { emit_mov_reg(mut ec.cb, false, SCRATCH1, XZR) }
+                            handled_pow2 = true
+                        } else if pow2_shift_u64(cv) is .Some(sh) {
+                            let rx = get_gpr_or_xzr(mut ec, f, alloc, x_val, SCRATCH0)
+                            if sh == 1 {
+                                emit_adds_reg(mut ec.cb, sf, rd, rx, rx)
+                                if need_cset { emit_cset(mut ec.cb, false, SCRATCH1, Cond.Cs) }
+                            } else {
+                                let wbits: u8 = if sf { 64 } else { 32 }
+                                let high_mask: u64 = if sf {
+                                    std.u64.MAX << (64u64 - sh.to_u64())
+                                } else {
+                                    (0xFFFF_FFFFu64 << (32u64 - sh.to_u64())) & 0xFFFF_FFFFu64
+                                }
+                                if encode_logical_imm(sf, high_mask) is .Some(enc) {
+                                    emit_ands_imm(mut ec.cb, sf, XZR, rx, enc)
+                                    emit_lsl_imm(mut ec.cb, sf, rd, rx, sh)
+                                } else {
+                                    emit_lsr_imm(mut ec.cb, sf, SCRATCH1, rx, wbits - sh)
+                                    emit_lsl_imm(mut ec.cb, sf, rd, rx, sh)
+                                    emit_cmp_imm(mut ec.cb, sf, SCRATCH1, 0, false)
+                                }
+                                if need_cset { emit_cset(mut ec.cb, false, SCRATCH1, Cond.Ne) }
+                            }
+                            handled_pow2 = true
+                        }
+                    }
+                }
+                if !handled_pow2 {
+                    if ty == Ty.I64 {
+                        let lhs = a0
+                        let rhs = a1
+                        if alloc.locs[lhs.to_u64()].kind != LOC_REG && alloc.locs[rhs.to_u64()].kind == LOC_REG {
+                            lhs = a1
+                            rhs = a0
+                        }
+                        let ra = get_gpr(mut ec, f, alloc, lhs, SCRATCH0)
+                        let rb = get_gpr(mut ec, f, alloc, rhs, SCRATCH1)
+                        if rd != SCRATCH0 && rd != SCRATCH1 && rd != ra && rd != rb {
+                            emit_mul(mut ec.cb, true, rd, ra, rb)
+                            if intr == ArchIntr.UMulOvf { emit_umulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            else { emit_smulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            res_reg = rd
+                        } else if ra != SCRATCH0 {
+                            emit_mul(mut ec.cb, true, SCRATCH0, ra, rb)
+                            if intr == ArchIntr.UMulOvf { emit_umulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            else { emit_smulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            res_reg = SCRATCH0
+                        } else if rb != SCRATCH1 {
+                            if intr == ArchIntr.UMulOvf { emit_umulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            else { emit_smulh(mut ec.cb, SCRATCH1, ra, rb) }
+                            emit_mul(mut ec.cb, true, SCRATCH0, ra, rb)
+                            res_reg = SCRATCH0
+                        } else {
+                            // Triple-spill fallback (both inputs non-reg AND all outputs spilled).
+                            emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, SCRATCH0)
+                            emit_mul(mut ec.cb, true, SCRATCH0, ra, rb)
+                            emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH1, SCRATCH0)
+                            emit_fmov_fp_to_gpr(mut ec.cb, true, SCRATCH0, VSCRATCH0)
+                            if intr == ArchIntr.UMulOvf { emit_umulh(mut ec.cb, SCRATCH1, SCRATCH0, rb) }
+                            else { emit_smulh(mut ec.cb, SCRATCH1, SCRATCH0, rb) }
+                            emit_fmov_fp_to_gpr(mut ec.cb, true, SCRATCH0, VSCRATCH1)
+                            res_reg = SCRATCH0
+                        }
+                        if intr == ArchIntr.UMulOvf {
+                            emit_cmp_imm(mut ec.cb, true, SCRATCH1, 0, false)
+                        } else {
+                            emit_subs_reg_shifted(mut ec.cb, true, XZR, SCRATCH1, res_reg, SHIFT_ASR, 63)
+                        }
+                        if need_cset { emit_cset(mut ec.cb, false, SCRATCH1, Cond.Ne) }
+                    } else {
+                        // Ty.I32 general UMulOvf / SMulOvf
+                        let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
+                        let rb = get_gpr(mut ec, f, alloc, a1, SCRATCH1)
+                        if intr == ArchIntr.UMulOvf {
+                            emit_mov_reg(mut ec.cb, false, SCRATCH0, ra)
+                            emit_mov_reg(mut ec.cb, false, SCRATCH1, rb)
+                            emit_mul(mut ec.cb, true, SCRATCH0, SCRATCH0, SCRATCH1)
+                            emit_lsr_imm(mut ec.cb, true, SCRATCH1, SCRATCH0, 32)
+                            emit_cmp_imm(mut ec.cb, true, SCRATCH1, 0, false)
+                            emit_mov_reg(mut ec.cb, false, rd, SCRATCH0)
+                        } else {
+                            emit_sxtw(mut ec.cb, SCRATCH0, ra)
+                            emit_sxtw(mut ec.cb, SCRATCH1, rb)
+                            emit_mul(mut ec.cb, true, SCRATCH0, SCRATCH0, SCRATCH1)
+                            emit_sxtw(mut ec.cb, SCRATCH1, SCRATCH0)
+                            emit_cmp_reg(mut ec.cb, true, SCRATCH0, SCRATCH1)
+                            emit_mov_reg(mut ec.cb, false, rd, SCRATCH0)
+                        }
+                        res_reg = rd
+                        if need_cset { emit_cset(mut ec.cb, false, SCRATCH1, Cond.Ne) }
+                    }
+                }
+                let flag_saved = false
+                if dloc0.kind == LOC_REG {
+                    if dloc0.reg != res_reg { emit_mov_reg(mut ec.cb, sf, dloc0.reg, res_reg) }
+                } else if dloc0.kind == LOC_SPILL {
+                    if need_cset && dloc0.sp_off > 32760 {
+                        emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, SCRATCH1)
+                        flag_saved = true
+                    }
+                    emit_store_mem(mut ec.cb, Ty.I64, res_reg, SP, dloc0.sp_off, SCRATCH1)
+                }
+                for ei in 0..ers.len() {
+                    let (ridx, er_id) = ers[ei]
+                    ec.er_emitted[er_id.to_u64()] = true
+                    if ridx == 0 {
+                        let vloc = alloc.locs[er_id.to_u64()]
+                        if vloc.kind == LOC_REG {
+                            if vloc.reg != res_reg { emit_mov_reg(mut ec.cb, sf, vloc.reg, res_reg) }
+                        } else if vloc.kind == LOC_SPILL {
+                            if need_cset && vloc.sp_off > 32760 && !flag_saved {
+                                emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, SCRATCH1)
+                                flag_saved = true
+                            }
+                            emit_store_mem(mut ec.cb, Ty.I64, res_reg, SP, vloc.sp_off, SCRATCH1)
+                        }
+                    }
+                }
+                if flag_saved {
+                    emit_fmov_fp_to_gpr(mut ec.cb, true, SCRATCH1, VSCRATCH0)
+                }
+                if need_cset {
+                    for ei in 0..ers.len() {
+                        let (ridx, er_id) = ers[ei]
+                        if ridx == 1 && !alloc.fused_skip[er_id.to_u64()] {
+                            let floc = alloc.locs[er_id.to_u64()]
+                            if floc.kind == LOC_REG {
+                                emit_mov_reg(mut ec.cb, false, floc.reg, SCRATCH1)
+                            } else if floc.kind == LOC_SPILL {
+                                emit_store_mem(mut ec.cb, Ty.I64, SCRATCH1, SP, floc.sp_off, SCRATCH0)
+                            }
+                        }
+                    }
+                }
+                return
+            }
             let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
             let rb = get_gpr(mut ec, f, alloc, a1, SCRATCH1)
             // Compute (val -> SCRATCH0, flag -> SCRATCH1) using ONLY SCRATCH0/1 (+ VSCRATCH0/1 if needed).
@@ -14465,12 +14910,56 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
         ArchIntr.A64NeonPmull64 => {
             let a0 = f.aux_pool[ax]
             let a1 = f.aux_pool[ax + 1]
-            let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
-            emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, ra)
-            let rb = get_gpr(mut ec, f, alloc, a1, SCRATCH0)
-            emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH1, rb)
+            let f0: Option<(u32, u8)> = if alloc.fused_skip[a0.to_u64()] { match_v128_extract_i64(f, a0.to_u64()) } else { .None }
+            let f1: Option<(u32, u8)> = if alloc.fused_skip[a1.to_u64()] { match_v128_extract_i64(f, a1.to_u64()) } else { .None }
             let vd = dst_fpr(alloc, id, VSCRATCH2)
-            emit_pmull_1q(mut ec.cb, vd, VSCRATCH0, VSCRATCH1)
+            match (f0, f1) {
+                (.Some((v0, l0)), .Some((v1, l1))) => {
+                    let va = get_fpr(mut ec.cb, f, alloc, v0, VSCRATCH0)
+                    let vb = get_fpr(mut ec.cb, f, alloc, v1, VSCRATCH1)
+                    if l0 == 0 && l1 == 0 {
+                        emit_pmull_1q(mut ec.cb, vd, va, vb)
+                    } else if l0 == 1 && l1 == 1 {
+                        emit_pmull2_1q(mut ec.cb, vd, va, vb)
+                    } else if l0 == 0 && l1 == 1 {
+                        emit_dup_d_scalar(mut ec.cb, VSCRATCH1, vb, 1)
+                        emit_pmull_1q(mut ec.cb, vd, va, VSCRATCH1)
+                    } else {
+                        emit_dup_d_scalar(mut ec.cb, VSCRATCH0, va, 1)
+                        emit_pmull_1q(mut ec.cb, vd, VSCRATCH0, vb)
+                    }
+                }
+                (.Some((v0, l0)), .None) => {
+                    let va = get_fpr(mut ec.cb, f, alloc, v0, VSCRATCH0)
+                    let rb = get_gpr(mut ec, f, alloc, a1, SCRATCH0)
+                    if l0 == 0 {
+                        emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH1, rb)
+                        emit_pmull_1q(mut ec.cb, vd, va, VSCRATCH1)
+                    } else {
+                        emit_dup_v2d(mut ec.cb, VSCRATCH1, rb)
+                        emit_pmull2_1q(mut ec.cb, vd, va, VSCRATCH1)
+                    }
+                }
+                (.None, .Some((v1, l1))) => {
+                    // Load FPR first: `get_fpr` may clobber `SCRATCH0` on `VConst` remat or large spill offset!
+                    let vb = get_fpr(mut ec.cb, f, alloc, v1, VSCRATCH1)
+                    let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
+                    if l1 == 0 {
+                        emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, ra)
+                        emit_pmull_1q(mut ec.cb, vd, VSCRATCH0, vb)
+                    } else {
+                        emit_dup_v2d(mut ec.cb, VSCRATCH0, ra)
+                        emit_pmull2_1q(mut ec.cb, vd, VSCRATCH0, vb)
+                    }
+                }
+                (.None, .None) => {
+                    let ra = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
+                    emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH0, ra)
+                    let rb = get_gpr(mut ec, f, alloc, a1, SCRATCH0)
+                    emit_fmov_gpr_to_fp(mut ec.cb, true, VSCRATCH1, rb)
+                    emit_pmull_1q(mut ec.cb, vd, VSCRATCH0, VSCRATCH1)
+                }
+            }
             commit_fpr(mut ec.cb, f, alloc, id, vd)
         }
         ArchIntr.VPackTrunc8 | ArchIntr.VPackTrunc16 | ArchIntr.VPackTrunc32 => {
@@ -16008,6 +16497,7 @@ priv fn emit_madd_or_msub(
         // All 3 operands spilled/remat: 2-instruction fallback using only SCRATCH0 & SCRATCH1
         let rm0 = get_gpr(mut ec, f, alloc, m0, SCRATCH0)
         let rm1 = get_gpr(mut ec, f, alloc, m1, SCRATCH1)
+        sc_inval_reg(mut ec, SCRATCH0)
         emit_mul(mut ec.cb, sf, SCRATCH0, rm0, rm1)
         let racc = get_gpr(mut ec, f, alloc, acc, SCRATCH1)
         if is_sub {
@@ -16420,6 +16910,10 @@ priv fn emit_block(
                         let rbase = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
                         let ridx = get_gpr_or_xzr(mut ec, f, alloc, w_idx, SCRATCH1)
                         emit_add_ext_reg(mut ec.cb, rd, rbase, ridx, ext_opt, 0)
+                    } else if f.ops[a1.to_u64()] == Op.Mul {
+                        let m0 = f.arg0[a1.to_u64()]
+                        let m1 = f.arg1[a1.to_u64()]
+                        emit_madd_or_msub(mut ec, f, alloc, true, false, rd, m0, m1, a0)
                     } else {
                         let rbase = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
                         let roff = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH1)
@@ -17093,7 +17587,12 @@ priv fn emit_block(
                         Ty.I8 => emit_uxtb(mut ec.cb, rd, ra)
                         Ty.I16 => emit_uxth(mut ec.cb, rd, ra)
                         _ => {
-                            if !(rd == ra && is_already_u32_in_i64(f, a0.to_u64())) {
+                            let same_reg_no_zext = rd == ra
+                                && alloc.locs[idx].kind == LOC_REG
+                                && alloc.locs[a0.to_u64()].kind == LOC_REG
+                                && !alloc.trunc_i32_no_zext.is_empty()
+                                && alloc.trunc_i32_no_zext[idx]
+                            if !(rd == ra && is_already_u32_in_i64(f, a0.to_u64())) && !same_reg_no_zext {
                                 emit_mov_reg(mut ec.cb, false, rd, ra)
                             }
                         }
@@ -18603,10 +19102,9 @@ priv fn emit_block(
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.ExtractResult {
-                    // Blood overflow-check branch fusion: NZCV flags were JUST set by `ADDS`/`SUBS`!
+                    // Blood overflow-check branch fusion: NZCV flags were JUST set by checked add/sub/mul!
                     let ovf_id = f.arg0[cond_id.to_u64()].to_u64()
-                    let intr = arch_intr_from_u32(f.arg0[ovf_id])
-                    let cond = ovf_intr_cond(intr) ?? Cond.Ne
+                    let cond = ovf_intr_cond_for_inst(f, ovf_id) ?? Cond.Ne
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
