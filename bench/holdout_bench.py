@@ -744,125 +744,157 @@ def should_continue_warmup(
     return fast_seen and (post_cold_warmup_ms + last_dt_ms <= WARMUP_BUDGET_MS)
 
 
-def run_cli_subworkload(
+def rotated_mode_order(modes: list[str], round_idx: int) -> list[str]:
+    """Rotate mode execution order each round to cancel thermal/background drift."""
+    if not modes:
+        return []
+    offset = round_idx % len(modes)
+    return modes[offset:] + modes[:offset]
+
+
+def run_cli_subworkload_interleaved(
     name: str,
-    cmd: list[str],
+    mode_cmds: dict[str, list[str]],
     *,
     runs: int,
     expected_exit_codes: tuple[int, ...] = (0,),
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-) -> SubWorkloadRun:
-    out = SubWorkloadRun(name=name)
-    samples: list[float] = []
-    ref_digest: str | None = None
-    ref_rc: int | None = None
+) -> dict[str, SubWorkloadRun]:
+    modes = list(mode_cmds.keys())
+    outcomes: dict[str, SubWorkloadRun] = {m: SubWorkloadRun(name=name) for m in modes}
+    samples: dict[str, list[float]] = {m: [] for m in modes}
+    ref_digest: dict[str, str | None] = {m: None for m in modes}
+    ref_rc: dict[str, int | None] = {m: None for m in modes}
     timed_runs = max(1, runs)
 
-    def _exec_once() -> tuple[float, str | None]:
-        nonlocal ref_digest, ref_rc
+    def _exec_once(mode: str) -> tuple[float, str | None]:
         t0 = time.perf_counter()
-        res = run_cmd_bytes(cmd, cwd=cwd, env=env)
+        res = run_cmd_bytes(mode_cmds[mode], cwd=cwd, env=env)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode not in expected_exit_codes:
             err = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()
-            out.exit_code = res.returncode
+            outcomes[mode].exit_code = res.returncode
             return (
                 dt_ms,
                 f"unexpected exit {res.returncode} (expected {expected_exit_codes}): {err[:400]}",
             )
         digest = sha256_bytes(res.stdout)
-        if ref_digest is None:
-            ref_digest = digest
-            ref_rc = res.returncode
-        elif digest != ref_digest or res.returncode != ref_rc:
+        if ref_digest[mode] is None:
+            ref_digest[mode] = digest
+            ref_rc[mode] = res.returncode
+        elif digest != ref_digest[mode] or res.returncode != ref_rc[mode]:
+            prev = ref_digest[mode] or ""
             return (
                 dt_ms,
-                f"non-deterministic output: rc {ref_rc}->{res.returncode}, "
-                f"sha {ref_digest[:16]} vs {digest[:16]}",
+                f"non-deterministic output: rc {ref_rc[mode]}->{res.returncode}, "
+                f"sha {prev[:16]} vs {digest[:16]}",
             )
         return dt_ms, None
 
-    warmup_count = 0
-    post_cold_warmup_ms = 0.0
-    fast_seen = False
-    while True:
-        dt_ms, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        warmup_count += 1
-        if warmup_count >= 2:
-            post_cold_warmup_ms += dt_ms
-        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
-            fast_seen = True
-        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
-            break
+    # Adaptive warmup per mode first to eliminate cold-start / AMFI ramp tails.
+    for mode in modes:
+        warmup_count = 0
+        post_cold_warmup_ms = 0.0
+        fast_seen = False
+        while True:
+            dt_ms, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                break
+            warmup_count += 1
+            if warmup_count >= 2:
+                post_cold_warmup_ms += dt_ms
+            if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+                fast_seen = True
+            if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+                break
 
-    for _ in range(timed_runs):
-        dt_ms, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        samples.append(dt_ms)
+    # Interleaved timed rounds with rotating mode order across rounds.
+    active_modes = [m for m in modes if not outcomes[m].error]
+    for r in range(timed_runs):
+        for mode in rotated_mode_order(active_modes, r):
+            if outcomes[mode].error:
+                continue
+            dt_ms, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                continue
+            samples[mode].append(dt_ms)
 
-    out.ok = True
-    out.samples_ms = samples
-    out.median_ms = statistics.median(samples)
-    out.digest = ref_digest or ""
-    out.exit_code = ref_rc if ref_rc is not None else 0
-    return out
+    for mode in modes:
+        out = outcomes[mode]
+        if out.error:
+            continue
+        out.ok = True
+        out.samples_ms = samples[mode]
+        out.median_ms = statistics.median(samples[mode])
+        out.digest = ref_digest[mode] or ""
+        out.exit_code = ref_rc[mode] if ref_rc[mode] is not None else 0
+    return outcomes
 
 
-def run_multi_subworkload_app(
-    mode: str,
-    exe: Path,
+def run_multi_subworkload_app_interleaved(
+    mode_exes: dict[str, Path],
     specs: list[tuple[str, list[str], dict[str, str], tuple[int, ...]]],
     runs: int,
-) -> ModeRunOutcome:
-    out = ModeRunOutcome(mode=mode)
-    sig_items: list[tuple[str, int, str]] = []
+) -> dict[str, ModeRunOutcome]:
+    modes = list(mode_exes.keys())
+    outcomes: dict[str, ModeRunOutcome] = {m: ModeRunOutcome(mode=m) for m in modes}
+    sig_items: dict[str, list[tuple[str, int, str]]] = {m: [] for m in modes}
+
     for sub_name, args, extra_env, expected_rcs in specs:
+        live_modes = [m for m in modes if not outcomes[m].error]
+        if not live_modes:
+            break
         env = os.environ.copy()
         env.update(extra_env)
-        sub = run_cli_subworkload(
+        mode_cmds = {m: [str(mode_exes[m])] + args for m in live_modes}
+        sub_outcomes = run_cli_subworkload_interleaved(
             sub_name,
-            [str(exe)] + args,
+            mode_cmds,
             runs=runs,
             expected_exit_codes=expected_rcs,
             env=env,
         )
-        out.sub_workloads[sub_name] = sub
-        if not sub.ok:
-            out.error = f"{sub_name}: {sub.error}"
-            return out
-        out.breakdown_ms[sub_name] = sub.median_ms
-        sig_items.append((sub_name, sub.exit_code, sub.digest))
+        for m in live_modes:
+            sub = sub_outcomes[m]
+            outcomes[m].sub_workloads[sub_name] = sub
+            if not sub.ok:
+                outcomes[m].error = f"{sub_name}: {sub.error}"
+            else:
+                outcomes[m].breakdown_ms[sub_name] = sub.median_ms
+                sig_items[m].append((sub_name, sub.exit_code, sub.digest))
 
-    out.ok = True
-    out.primary_ms = sum(sw.median_ms for sw in out.sub_workloads.values())
-    if len(out.sub_workloads) == 1:
-        only_sw = next(iter(out.sub_workloads.values()))
-        out.samples_ms = list(only_sw.samples_ms)
-    out.parity_signature = tuple(sig_items)
-    return out
+    for m in modes:
+        out = outcomes[m]
+        if out.error:
+            continue
+        out.ok = True
+        out.primary_ms = sum(sw.median_ms for sw in out.sub_workloads.values())
+        if len(out.sub_workloads) == 1:
+            only_sw = next(iter(out.sub_workloads.values()))
+            out.samples_ms = list(only_sw.samples_ms)
+        out.parity_signature = tuple(sig_items[m])
+    return outcomes
 
 
-def run_app_runtime(
+def run_app_runtime_interleaved(
     app: str,
-    mode: str,
-    exe: Path,
+    mode_exes: dict[str, Path],
     *,
     corpus_dir: Path,
     runs: int,
-) -> ModeRunOutcome:
+) -> dict[str, ModeRunOutcome]:
+    if not mode_exes:
+        return {}
     c_env = {"LC_ALL": "C"}
     if app == "bsort":
         specs = [
             ("bsort_nums", ["--parallel=1", "-n", str(corpus_dir / "nums500k.txt")], c_env, (0,)),
             ("bsort_lines", ["--parallel=1", str(corpus_dir / "lines_5m.txt")], c_env, (0,)),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     if app == "bdiff":
         specs = [
             (
@@ -880,17 +912,17 @@ def run_app_runtime(
                 (1,),
             ),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     if app == "bmd":
         specs = [
             ("bmd_gfm", ["--gfm", "--html", str(corpus_dir / "md_corpus.md")], c_env, (0,)),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     if app == "btoml":
         specs = [
             ("btoml_fmt", ["fmt", str(corpus_dir / "toml_corpus.toml")], c_env, (0,)),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     raise ValueError(f"Unknown holdout app: {app}")
 
 
@@ -1020,18 +1052,24 @@ def benchmark_app(
         else:
             print(f"  build {mode:<10}: FAIL ({b.error})", flush=True)
 
+    runnable_exes: dict[str, Path] = {}
     for mode in MODES:
         b = app_res.builds[mode]
         if not b.ok or b.exe_path is None:
             app_res.runs[mode] = ModeRunOutcome(mode=mode, ok=False, error="build failed")
+        else:
+            runnable_exes[mode] = b.exe_path
+
+    run_outcomes = run_app_runtime_interleaved(
+        app,
+        runnable_exes,
+        corpus_dir=corpus_dir,
+        runs=runs,
+    )
+    for mode in MODES:
+        if mode not in run_outcomes:
             continue
-        r = run_app_runtime(
-            app,
-            mode,
-            b.exe_path,
-            corpus_dir=corpus_dir,
-            runs=runs,
-        )
+        r = run_outcomes[mode]
         app_res.runs[mode] = r
         if r.ok:
             print(f"  run   {mode:<10}: {r.primary_ms:8.2f} ms", flush=True)

@@ -14,6 +14,7 @@ Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), 
 ## Roadmap, `notes/`, & README Discipline
 
 - **Rung-only roadmap (from Rung 9 onward):** Do NOT create nested "Wave" / "sub-wave" codes (like `K2.3c-S1`). Use **Rungs (`Rung 9`, `Rung 10`, …)** for major milestone checkpoints (`notes/rung<N>-report.md`) and plain descriptive commit titles inside each rung.
+- **Blood co-design backlog:** When Oxozone has to reconstruct a fact or undo work that Blood could handle more directly, add or update an entry in [notes/future-work.md](notes/future-work.md). Review at rung checkpoints. Record evidence, the proposed upstream change and a way to test it. Keep this work deferred while targeting LLVM parity on identical inputs.
 - **`notes/` discipline:** Keep `notes/` strictly as a chronological record of decisions, tradeoffs, and measured state (`notes/README.md`, `notes/rung<N>-report.md`, plus durable registries like `notes/heuristic-registry.md`). Never put standing agent instructions in `notes/`; if a temporary `notes/handoff-*.md` is ever created, delete it once absorbed.
 - **README & auto-chart discipline:** Keep [README.md](README.md) crisp and human-focused with **only** the logo + the two ThinLTO-only real-world charts (`docs/assets/macro_bench.png`, `docs/assets/holdout_bench.png`) and **only** `docs/spec.md` & `docs/linking-lto-spec.md` under Documentation — never re-introduce synthetic microbenchmarks or non-ThinLTO `clang -O3` bars. `bench/macro_bench.py --record` and `bench/holdout_bench.py --record` automatically refresh both PNGs and `README.md` via `bench/render_charts.py --update-readme` (check freshness anytime with `bench/render_charts.py --check`); commit the refreshed charts + `README.md` alongside checkpoint ledgers.
 - **Periodic pushes:** Run `git push origin master` after every completed, Opus-audited commit so progress stays synced on GitHub.
@@ -49,13 +50,17 @@ oxozone/
   - `--exclusive`: timing benchmarks (`macro_bench.py`, `holdout_bench.py`, `ab_layout.py`) and `/usr/bin/sample`.
   - **No lock:** `claude`/`codex` LLM calls, git/file edits, light scripts (<1 s).
 - **Build & native tests:** `blood check && blood test --release --engine native && blood build --release -o /tmp/oxo`
-- **Full verification gates (after optimizer/codegen/LTO/parser changes):**
-  - `python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes all --seeds 40 --jobs 8 --check-corpus` (6-mode dual-poisoned)
-  - `python3 fuzz/op_type_matrix.py --oxo /tmp/oxo --jobs 6`
-  - `python3 fuzz/z3_tv.py --oxo /tmp/oxo --seeds 80 --vec-seeds 25 --self-test`
-  - `python3 fuzz/metamorphic_test.py --oxo /tmp/oxo` and `python3 fuzz/cc_decode_crosscheck.py --oxo /tmp/oxo` (when changing parser, LTO, codegen, or decoder)
-  - Pass-boundary & ThinLTO stress checks: `--verify-each --verify-alloc` and `--inline-fuzz-seed <N>`
-  - **Self-host gate:** 3-stage bit-exact `--batch --lto thin --direct-exe --verify-alloc` self-host (`Stage 1 == Stage 2 == Stage 3`, `codesign --verify --strict`).
+- **Two-stage verification cadence (fast inner loop, single heavy gate):**
+  - *Builder / implementation:* run `blood check`, `blood test --release --engine native`, and the **targeted subset** of fuzz/Z3/matrix/`--verify-each --verify-alloc` most relevant to the touched subsystem (e.g., `--modes vector`/`memframe`/`structural`, targeted Z3 proofs, `--verify-each --verify-alloc` on affected macro apps) to catch bugs immediately at implementation time, then run 5-seed A/B.
+  - *Post-Opus finish gate (once, after Opus `VERDICT: PASS`):* run the full heavy suite below once before committing:
+    - `python3 fuzz/diff_fuzz.py --oxo /tmp/oxo --modes all --seeds 40 --jobs 8 --check-corpus` (6-mode dual-poisoned)
+    - `python3 fuzz/op_type_matrix.py --oxo /tmp/oxo --jobs 6`
+    - `python3 fuzz/z3_tv.py --oxo /tmp/oxo --seeds 80 --vec-seeds 25 --self-test`
+    - `python3 fuzz/metamorphic_test.py --oxo /tmp/oxo` and `python3 fuzz/cc_decode_crosscheck.py --oxo /tmp/oxo` (when changing parser, LTO, codegen, or decoder)
+    - Pass-boundary & ThinLTO stress checks: `--verify-each --verify-alloc` (824 shards) and `--inline-fuzz-seed <N>`
+    - **Self-host gate:** 3-stage bit-exact `--batch --lto thin --direct-exe --verify-alloc` self-host (`Stage 1 == Stage 2 == Stage 3`, `codesign --verify --strict`).
+- **Continuous guardrail scoreboard (`runs/guardrail_catches.jsonl`):** Whenever any automated verifier (`verify_alloc`, `--verify-each`, `cc_decode`, `diff_fuzz`, `z3_tv`, `op_type_matrix`, `metamorphic_test`, `--inline-fuzz-seed`, or 3-stage self-host) catches a real regression or newly exposed bug during development — *before* Opus audit — append a 1-line JSON entry (`date`, `base_commit`, `change`, `detector`, `severity`, `summary`, `repro_hint`) to `runs/guardrail_catches.jsonl` so we can track which guardrails earn their keep continuously.
+- **External reference repos:** Use the local LLVM checkout at `~/src/llvm-project` when comparing passes or AArch64 lowering against LLVM; if an agent needs to clone any other external repo to inspect it, clone into a scratch directory (e.g. `/tmp/`), never inside this repo.
 - **Benchmark checkpoint gates:**
   - `python3 bench/macro_bench.py --oxo /tmp/oxo --skip-clang-build --runs 5 --jobs 6 --record --label <label>`
   - `python3 bench/holdout_bench.py --oxo /tmp/oxo --skip-clang-build --runs 5 --jobs 6 --record --label <label>`

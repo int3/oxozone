@@ -635,66 +635,86 @@ def should_continue_warmup(
     return fast_seen and (post_cold_warmup_ms + last_dt_ms <= WARMUP_BUDGET_MS)
 
 
-def run_cli_subworkload(
+def rotated_mode_order(modes: list[str], round_idx: int) -> list[str]:
+    """Rotate mode execution order each round to cancel thermal/background drift."""
+    if not modes:
+        return []
+    offset = round_idx % len(modes)
+    return modes[offset:] + modes[:offset]
+
+
+def run_cli_subworkload_interleaved(
     name: str,
-    cmd: list[str],
+    mode_cmds: dict[str, list[str]],
     *,
     runs: int,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-) -> SubWorkloadRun:
-    out = SubWorkloadRun(name=name)
-    samples: list[float] = []
-    ref_digest: str | None = None
-    ref_rc: int | None = None
+) -> dict[str, SubWorkloadRun]:
+    modes = list(mode_cmds.keys())
+    outcomes: dict[str, SubWorkloadRun] = {m: SubWorkloadRun(name=name) for m in modes}
+    samples: dict[str, list[float]] = {m: [] for m in modes}
+    ref_digest: dict[str, str | None] = {m: None for m in modes}
+    ref_rc: dict[str, int | None] = {m: None for m in modes}
     timed_runs = max(1, runs)
 
-    def _exec_once() -> tuple[float, str | None]:
-        nonlocal ref_digest, ref_rc
+    def _exec_once(mode: str) -> tuple[float, str | None]:
         t0 = time.perf_counter()
-        res = run_cmd_bytes(cmd, cwd=cwd, env=env)
+        res = run_cmd_bytes(mode_cmds[mode], cwd=cwd, env=env)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()
-            out.exit_code = res.returncode
+            outcomes[mode].exit_code = res.returncode
             return dt_ms, f"exit {res.returncode}: {err[:400]}"
         digest = sha256_bytes(res.stdout)
-        if ref_digest is None:
-            ref_digest = digest
-            ref_rc = res.returncode
-        elif digest != ref_digest or res.returncode != ref_rc:
-            return dt_ms, f"non-deterministic stdout hash: {ref_digest[:16]} vs {digest[:16]}"
+        if ref_digest[mode] is None:
+            ref_digest[mode] = digest
+            ref_rc[mode] = res.returncode
+        elif digest != ref_digest[mode] or res.returncode != ref_rc[mode]:
+            prev = ref_digest[mode] or ""
+            return dt_ms, f"non-deterministic stdout hash: {prev[:16]} vs {digest[:16]}"
         return dt_ms, None
 
-    warmup_count = 0
-    post_cold_warmup_ms = 0.0
-    fast_seen = False
-    while True:
-        dt_ms, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        warmup_count += 1
-        if warmup_count >= 2:
-            post_cold_warmup_ms += dt_ms
-        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
-            fast_seen = True
-        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
-            break
+    # Adaptive warmup per mode first to eliminate cold-start / AMFI ramp tails.
+    for mode in modes:
+        warmup_count = 0
+        post_cold_warmup_ms = 0.0
+        fast_seen = False
+        while True:
+            dt_ms, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                break
+            warmup_count += 1
+            if warmup_count >= 2:
+                post_cold_warmup_ms += dt_ms
+            if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+                fast_seen = True
+            if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+                break
 
-    for _ in range(timed_runs):
-        dt_ms, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        samples.append(dt_ms)
+    # Interleaved timed rounds with rotating mode order across rounds.
+    active_modes = [m for m in modes if not outcomes[m].error]
+    for r in range(timed_runs):
+        for mode in rotated_mode_order(active_modes, r):
+            if outcomes[mode].error:
+                continue
+            dt_ms, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                continue
+            samples[mode].append(dt_ms)
 
-    out.ok = True
-    out.samples_ms = samples
-    out.median_ms = statistics.median(samples)
-    out.digest = ref_digest or ""
-    out.exit_code = ref_rc or 0
-    return out
+    for mode in modes:
+        out = outcomes[mode]
+        if out.error:
+            continue
+        out.ok = True
+        out.samples_ms = samples[mode]
+        out.median_ms = statistics.median(samples[mode])
+        out.digest = ref_digest[mode] or ""
+        out.exit_code = ref_rc[mode] or 0
+    return outcomes
 
 
 def parse_bsqlite_stdout(stdout: str) -> tuple[dict[str, tuple[int, str]], str | None, str]:
@@ -724,17 +744,22 @@ def parse_bsqlite_stdout(stdout: str) -> tuple[dict[str, tuple[int, str]], str |
     return queries, all_checksum, ""
 
 
-def run_bsqlite_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
-    out = ModeRunOutcome(mode=mode)
-    wall_samples: list[float] = []
-    query_ns_samples: dict[str, list[int]] = {q: [] for q in BSQLITE_QUERIES}
-    ref_sig: tuple[tuple[tuple[str, str], ...], str] | None = None
+def run_bsqlite_interleaved(
+    mode_exes: dict[str, Path],
+    runs: int,
+) -> dict[str, ModeRunOutcome]:
+    modes = list(mode_exes.keys())
+    outcomes: dict[str, ModeRunOutcome] = {m: ModeRunOutcome(mode=m) for m in modes}
+    wall_samples: dict[str, list[float]] = {m: [] for m in modes}
+    query_ns_samples: dict[str, dict[str, list[int]]] = {
+        m: {q: [] for q in BSQLITE_QUERIES} for m in modes
+    }
+    ref_sig: dict[str, tuple[tuple[tuple[str, str], ...], str] | None] = {m: None for m in modes}
     timed_runs = max(1, runs)
 
-    def _exec_once() -> tuple[float, dict[str, tuple[int, str]], str | None]:
-        nonlocal ref_sig
+    def _exec_once(mode: str) -> tuple[float, dict[str, tuple[int, str]], str | None]:
         t0 = time.perf_counter()
-        res = run_cmd_text([str(exe), "all", "30"])
+        res = run_cmd_text([str(mode_exes[mode]), "all", "30"])
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
@@ -743,45 +768,54 @@ def run_bsqlite_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
         if err:
             return dt_ms, {}, err
         sig = (tuple((q, queries[q][1]) for q in BSQLITE_QUERIES), all_cs or "")
-        if ref_sig is None:
-            ref_sig = sig
-        elif sig != ref_sig:
+        if ref_sig[mode] is None:
+            ref_sig[mode] = sig
+        elif sig != ref_sig[mode]:
             return dt_ms, {}, "non-deterministic bsqlite checksums across runs"
         return dt_ms, queries, None
 
-    warmup_count = 0
-    post_cold_warmup_ms = 0.0
-    fast_seen = False
-    while True:
-        dt_ms, _queries, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        warmup_count += 1
-        if warmup_count >= 2:
-            post_cold_warmup_ms += dt_ms
-        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
-            fast_seen = True
-        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
-            break
+    for mode in modes:
+        warmup_count = 0
+        post_cold_warmup_ms = 0.0
+        fast_seen = False
+        while True:
+            dt_ms, _queries, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                break
+            warmup_count += 1
+            if warmup_count >= 2:
+                post_cold_warmup_ms += dt_ms
+            if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+                fast_seen = True
+            if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+                break
 
-    for _ in range(timed_runs):
-        dt_ms, queries, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        wall_samples.append(dt_ms)
+    active_modes = [m for m in modes if not outcomes[m].error]
+    for r in range(timed_runs):
+        for mode in rotated_mode_order(active_modes, r):
+            if outcomes[mode].error:
+                continue
+            dt_ms, queries, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                continue
+            wall_samples[mode].append(dt_ms)
+            for q in BSQLITE_QUERIES:
+                query_ns_samples[mode][q].append(queries[q][0])
+
+    for mode in modes:
+        out = outcomes[mode]
+        if out.error:
+            continue
+        out.ok = True
+        out.samples_ms = wall_samples[mode]
+        out.primary_ms = statistics.median(wall_samples[mode])
+        out.parity_signature = ref_sig[mode]
         for q in BSQLITE_QUERIES:
-            query_ns_samples[q].append(queries[q][0])
-
-    out.ok = True
-    out.samples_ms = wall_samples
-    out.primary_ms = statistics.median(wall_samples)
-    out.parity_signature = ref_sig
-    for q in BSQLITE_QUERIES:
-        out.breakdown_ms[q] = statistics.median(query_ns_samples[q]) / 1e6
-    out.breakdown_ms["sum_query_ms"] = sum(out.breakdown_ms[q] for q in BSQLITE_QUERIES)
-    return out
+            out.breakdown_ms[q] = statistics.median(query_ns_samples[mode][q]) / 1e6
+        out.breakdown_ms["sum_query_ms"] = sum(out.breakdown_ms[q] for q in BSQLITE_QUERIES)
+    return outcomes
 
 
 def parse_compress_stdout(stdout: str) -> tuple[dict[str, tuple[int, int, int, int]], str]:
@@ -809,21 +843,27 @@ def parse_compress_stdout(stdout: str) -> tuple[dict[str, tuple[int, int, int, i
     return rows, ""
 
 
-def run_compress_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
-    out = ModeRunOutcome(mode=mode)
+def run_compress_interleaved(
+    mode_exes: dict[str, Path],
+    runs: int,
+) -> dict[str, ModeRunOutcome]:
+    modes = list(mode_exes.keys())
+    outcomes: dict[str, ModeRunOutcome] = {m: ModeRunOutcome(mode=m) for m in modes}
     if not BLOOD_REPO_DIR.is_dir():
-        out.error = f"missing blood repo dir for compress cwd: {BLOOD_REPO_DIR}"
-        return out
+        for mode in modes:
+            outcomes[mode].error = f"missing blood repo dir for compress cwd: {BLOOD_REPO_DIR}"
+        return outcomes
 
-    sum_ms_samples: list[float] = []
-    row_ns_samples: dict[str, list[int]] = {r: [] for r in COMPRESS_ROWS}
-    ref_sig: tuple[tuple[str, int, int, int], ...] | None = None
+    sum_ms_samples: dict[str, list[float]] = {m: [] for m in modes}
+    row_ns_samples: dict[str, dict[str, list[int]]] = {
+        m: {r: [] for r in COMPRESS_ROWS} for m in modes
+    }
+    ref_sig: dict[str, tuple[tuple[str, int, int, int], ...] | None] = {m: None for m in modes}
     timed_runs = max(1, runs)
 
-    def _exec_once() -> tuple[float, dict[str, tuple[int, int, int, int]], str | None]:
-        nonlocal ref_sig
+    def _exec_once(mode: str) -> tuple[float, dict[str, tuple[int, int, int, int]], str | None]:
         t0 = time.perf_counter()
-        res = run_cmd_text([str(exe)], cwd=BLOOD_REPO_DIR)
+        res = run_cmd_text([str(mode_exes[mode])], cwd=BLOOD_REPO_DIR)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
@@ -832,65 +872,73 @@ def run_compress_mode(mode: str, exe: Path, runs: int) -> ModeRunOutcome:
         if err:
             return dt_ms, {}, err
         sig = tuple((r, rows[r][0], rows[r][1], rows[r][3]) for r in COMPRESS_ROWS)
-        if ref_sig is None:
-            ref_sig = sig
-        elif sig != ref_sig:
+        if ref_sig[mode] is None:
+            ref_sig[mode] = sig
+        elif sig != ref_sig[mode]:
             return dt_ms, {}, "non-deterministic compress (plain, coded, crc32) across runs"
         return dt_ms, rows, None
 
-    warmup_count = 0
-    post_cold_warmup_ms = 0.0
-    fast_seen = False
-    while True:
-        dt_ms, _rows, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        warmup_count += 1
-        if warmup_count >= 2:
-            post_cold_warmup_ms += dt_ms
-        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
-            fast_seen = True
-        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
-            break
+    for mode in modes:
+        warmup_count = 0
+        post_cold_warmup_ms = 0.0
+        fast_seen = False
+        while True:
+            dt_ms, _rows, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                break
+            warmup_count += 1
+            if warmup_count >= 2:
+                post_cold_warmup_ms += dt_ms
+            if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+                fast_seen = True
+            if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+                break
 
-    for _ in range(timed_runs):
-        _dt_ms, rows, err = _exec_once()
-        if err is not None:
-            out.error = err
-            return out
-        total_ns = sum(rows[r][2] for r in COMPRESS_ROWS)
-        sum_ms_samples.append(total_ns / 1e6)
-        for r in COMPRESS_ROWS:
-            row_ns_samples[r].append(rows[r][2])
+    active_modes = [m for m in modes if not outcomes[m].error]
+    for r in range(timed_runs):
+        for mode in rotated_mode_order(active_modes, r):
+            if outcomes[mode].error:
+                continue
+            _dt_ms, rows, err = _exec_once(mode)
+            if err is not None:
+                outcomes[mode].error = err
+                continue
+            total_ns = sum(rows[row][2] for row in COMPRESS_ROWS)
+            sum_ms_samples[mode].append(total_ns / 1e6)
+            for row in COMPRESS_ROWS:
+                row_ns_samples[mode][row].append(rows[row][2])
 
-    out.ok = True
-    out.samples_ms = sum_ms_samples
-    out.primary_ms = statistics.median(sum_ms_samples)
-    out.parity_signature = ref_sig
-    for r in COMPRESS_ROWS:
-        out.breakdown_ms[r] = statistics.median(row_ns_samples[r]) / 1e6
-    return out
+    for mode in modes:
+        out = outcomes[mode]
+        if out.error:
+            continue
+        out.ok = True
+        out.samples_ms = sum_ms_samples[mode]
+        out.primary_ms = statistics.median(sum_ms_samples[mode])
+        out.parity_signature = ref_sig[mode]
+        for row in COMPRESS_ROWS:
+            out.breakdown_ms[row] = statistics.median(row_ns_samples[mode][row]) / 1e6
+    return outcomes
 
 
-def run_oxozone_selfhost_mode(
-    mode: str,
-    exe: Path,
+def run_oxozone_selfhost_interleaved(
+    mode_exes: dict[str, Path],
     blood_bench_manifest: Path,
     runs: int,
-) -> ModeRunOutcome:
-    out = ModeRunOutcome(mode=mode)
-    samples: list[float] = []
-    ref_digest: str | None = None
+) -> dict[str, ModeRunOutcome]:
+    modes = list(mode_exes.keys())
+    outcomes: dict[str, ModeRunOutcome] = {m: ModeRunOutcome(mode=m) for m in modes}
+    samples: dict[str, list[float]] = {m: [] for m in modes}
+    ref_digest: dict[str, str | None] = {m: None for m in modes}
     timed_runs = max(1, runs)
 
-    def _exec_once(check_codesign: bool) -> tuple[float, str | None]:
-        nonlocal ref_digest
+    def _exec_once(mode: str, check_codesign: bool) -> tuple[float, str | None]:
         with tempfile.TemporaryDirectory(prefix=f"macro_oxo_run_{mode}_") as tmp:
             # Same basename `blood_bench` in every temp dir so ad-hoc codesig identifier matches bit-for-bit.
             out_bin = Path(tmp) / "blood_bench"
             cmd = [
-                str(exe),
+                str(mode_exes[mode]),
                 "--batch",
                 "--manifest",
                 str(blood_bench_manifest),
@@ -915,82 +963,104 @@ def run_oxozone_selfhost_mode(
                 if not cs_ok:
                     return dt_ms, f"produced blood_bench failed codesign: {cs_err}"
             digest = sha256_file(out_bin)
-            if ref_digest is None:
-                ref_digest = digest
-            elif digest != ref_digest:
-                return dt_ms, f"non-deterministic blood_bench output sha256: {ref_digest[:16]} vs {digest[:16]}"
+            if ref_digest[mode] is None:
+                ref_digest[mode] = digest
+            elif digest != ref_digest[mode]:
+                prev = ref_digest[mode] or ""
+                return dt_ms, f"non-deterministic blood_bench output sha256: {prev[:16]} vs {digest[:16]}"
             return dt_ms, None
 
-    warmup_count = 0
-    post_cold_warmup_ms = 0.0
-    fast_seen = False
-    while True:
-        dt_ms, err = _exec_once(check_codesign=(warmup_count == 0))
-        if err is not None:
-            out.error = err
-            return out
-        warmup_count += 1
-        if warmup_count >= 2:
-            post_cold_warmup_ms += dt_ms
-        if dt_ms < WARMUP_FAST_THRESHOLD_MS:
-            fast_seen = True
-        if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
-            break
+    for mode in modes:
+        warmup_count = 0
+        post_cold_warmup_ms = 0.0
+        fast_seen = False
+        while True:
+            dt_ms, err = _exec_once(mode, check_codesign=(warmup_count == 0))
+            if err is not None:
+                outcomes[mode].error = err
+                break
+            warmup_count += 1
+            if warmup_count >= 2:
+                post_cold_warmup_ms += dt_ms
+            if dt_ms < WARMUP_FAST_THRESHOLD_MS:
+                fast_seen = True
+            if not should_continue_warmup(warmup_count, dt_ms, post_cold_warmup_ms, fast_seen):
+                break
 
-    for _ in range(timed_runs):
-        dt_ms, err = _exec_once(check_codesign=False)
-        if err is not None:
-            out.error = err
-            return out
-        samples.append(dt_ms)
+    active_modes = [m for m in modes if not outcomes[m].error]
+    for r in range(timed_runs):
+        for mode in rotated_mode_order(active_modes, r):
+            if outcomes[mode].error:
+                continue
+            dt_ms, err = _exec_once(mode, check_codesign=False)
+            if err is not None:
+                outcomes[mode].error = err
+                continue
+            samples[mode].append(dt_ms)
 
-    out.ok = True
-    out.samples_ms = samples
-    out.primary_ms = statistics.median(samples)
-    out.parity_signature = ref_digest
-    return out
+    for mode in modes:
+        out = outcomes[mode]
+        if out.error:
+            continue
+        out.ok = True
+        out.samples_ms = samples[mode]
+        out.primary_ms = statistics.median(samples[mode])
+        out.parity_signature = ref_digest[mode]
+    return outcomes
 
 
-def run_multi_subworkload_app(
-    mode: str,
-    exe: Path,
+def run_multi_subworkload_app_interleaved(
+    mode_exes: dict[str, Path],
     specs: list[tuple[str, list[str], dict[str, str]]],
     runs: int,
-) -> ModeRunOutcome:
-    out = ModeRunOutcome(mode=mode)
-    sig_items: list[tuple[str, int, str]] = []
+) -> dict[str, ModeRunOutcome]:
+    modes = list(mode_exes.keys())
+    outcomes: dict[str, ModeRunOutcome] = {m: ModeRunOutcome(mode=m) for m in modes}
+    sig_items: dict[str, list[tuple[str, int, str]]] = {m: [] for m in modes}
+
     for sub_name, args, extra_env in specs:
+        live_modes = [m for m in modes if not outcomes[m].error]
+        if not live_modes:
+            break
         env = os.environ.copy()
         env.update(extra_env)
-        sub = run_cli_subworkload(sub_name, [str(exe)] + args, runs=runs, env=env)
-        out.sub_workloads[sub_name] = sub
-        if not sub.ok:
-            out.error = f"{sub_name}: {sub.error}"
-            return out
-        out.breakdown_ms[sub_name] = sub.median_ms
-        sig_items.append((sub_name, sub.exit_code, sub.digest))
+        mode_cmds = {m: [str(mode_exes[m])] + args for m in live_modes}
+        sub_outcomes = run_cli_subworkload_interleaved(sub_name, mode_cmds, runs=runs, env=env)
+        for m in live_modes:
+            sub = sub_outcomes[m]
+            outcomes[m].sub_workloads[sub_name] = sub
+            if not sub.ok:
+                outcomes[m].error = f"{sub_name}: {sub.error}"
+            else:
+                outcomes[m].breakdown_ms[sub_name] = sub.median_ms
+                sig_items[m].append((sub_name, sub.exit_code, sub.digest))
 
-    out.ok = True
-    out.primary_ms = sum(sw.median_ms for sw in out.sub_workloads.values())
-    out.parity_signature = tuple(sig_items)
-    return out
+    for m in modes:
+        out = outcomes[m]
+        if out.error:
+            continue
+        out.ok = True
+        out.primary_ms = sum(sw.median_ms for sw in out.sub_workloads.values())
+        out.parity_signature = tuple(sig_items[m])
+    return outcomes
 
 
-def run_app_runtime(
+def run_app_runtime_interleaved(
     app: str,
-    mode: str,
-    exe: Path,
+    mode_exes: dict[str, Path],
     *,
     corpus_dir: Path,
     blood_bench_manifest: Path,
     runs: int,
-) -> ModeRunOutcome:
+) -> dict[str, ModeRunOutcome]:
+    if not mode_exes:
+        return {}
     if app == "bsqlite":
-        return run_bsqlite_mode(mode, exe, runs)
+        return run_bsqlite_interleaved(mode_exes, runs)
     if app == "compress":
-        return run_compress_mode(mode, exe, runs)
+        return run_compress_interleaved(mode_exes, runs)
     if app == "oxozone":
-        return run_oxozone_selfhost_mode(mode, exe, blood_bench_manifest, runs)
+        return run_oxozone_selfhost_interleaved(mode_exes, blood_bench_manifest, runs)
     if app == "bgrep":
         log_path = str(corpus_dir / "log50m.txt")
         env = {"LC_ALL": "C", "BGREP_NO_CACHE": "1"}
@@ -998,21 +1068,21 @@ def run_app_runtime(
             ("bgrep_literal", ["--no-config", "-j1", "-c", "ERROR", log_path], env),
             ("bgrep_regex", ["--no-config", "-j1", "svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}", log_path], env),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     if app == "bjq":
         env = {"LC_ALL": "C"}
         specs = [
             ("bjq_ndjson", ["-c", "select(.status >= 400) | {id, level, ms}", str(corpus_dir / "events.ndjson")], env),
             ("bjq_array", ["-r", ".[] | select(.status >= 500) | .id", str(corpus_dir / "array15m.json")], env),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     if app == "bawk2":
         env = {"LC_ALL": "C"}
         specs = [
             ("bawk2_tsv", ["-F", r"\t", r'{s+=$3} END{printf "%.0f\n", s}', str(corpus_dir / "rows500k.tsv")], env),
             ("bawk2_csv", ["-F,", "NR>1 && $5==500 {n++} END{print n}", str(corpus_dir / "rows500k.csv")], env),
         ]
-        return run_multi_subworkload_app(mode, exe, specs, runs)
+        return run_multi_subworkload_app_interleaved(mode_exes, specs, runs)
     raise ValueError(f"Unknown app: {app}")
 
 
@@ -1149,19 +1219,25 @@ def benchmark_app(
         else:
             print(f"  build {mode:<10}: FAIL ({b.error})", flush=True)
 
+    runnable_exes: dict[str, Path] = {}
     for mode in MODES:
         b = app_res.builds[mode]
         if not b.ok or b.exe_path is None:
             app_res.runs[mode] = ModeRunOutcome(mode=mode, ok=False, error="build failed")
+        else:
+            runnable_exes[mode] = b.exe_path
+
+    run_outcomes = run_app_runtime_interleaved(
+        app,
+        runnable_exes,
+        corpus_dir=corpus_dir,
+        blood_bench_manifest=blood_bench_manifest,
+        runs=runs,
+    )
+    for mode in MODES:
+        if mode not in run_outcomes:
             continue
-        r = run_app_runtime(
-            app,
-            mode,
-            b.exe_path,
-            corpus_dir=corpus_dir,
-            blood_bench_manifest=blood_bench_manifest,
-            runs=runs,
-        )
+        r = run_outcomes[mode]
         app_res.runs[mode] = r
         if r.ok:
             print(f"  run   {mode:<10}: {r.primary_ms:8.2f} ms", flush=True)

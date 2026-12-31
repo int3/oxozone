@@ -4,6 +4,8 @@ Single chronological map of every rung, compile-time and runtime benchmarks agai
 
 > **Latest state & tunable heuristics:** Read [rung8-report.md](rung8-report.md) for the completed Rung 8 record (`173d8f3..895cfe8`) and [heuristic-registry.md](heuristic-registry.md) for the living inventory of tunable heuristics. Standing agent/workflow rules live exclusively in [AGENTS.md](../AGENTS.md).
 
+[Future work with Blood](future-work.md) collects opportunities for language, BIR, runtime and tooling changes that could simplify Oxozone. [LLVM architectural delta map](llvm-delta-map.md) decomposes the remaining post-Rung-8/9 runtime gap vs. `clang -flto=thin` into middle-end vs. backend shares across the 6 macro apps.
+
 ## Chronological Timeline
 
 | Rung | Date | Git SHA | Compile CPU Speedup vs. `clang -O3` (Blood shards) | Compute Geomean (8) vs. `clang -O3` | All-9 Geomean (incl. self-host) | Key Breakthroughs & Mechanism |
