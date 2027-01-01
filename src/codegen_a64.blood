@@ -773,6 +773,8 @@ priv struct FuncAlloc {
     blk_live_in_start: Vec<u32>   // empty if no regions; else len nb (boundary target live-in lists)
     blk_live_in_len: Vec<u32>     // empty if no regions; else len nb
     blk_live_in_vals: Vec<u32>    // flat SoA live-in InstIds for boundary target blocks
+    blk_live_in_gprs: Vec<u32>    // Rung 13 Bet 1: exact live-in GPR bitmask per reachable block
+    blk_live_in_fprs: Vec<u32>    // Rung 13 Bet 1: exact live-in FPR bitmask per reachable block
     slot_sp_off: Vec<i64>
     blk_outer_hdr: Vec<u32>        // Wave K1.4a: outermost natural loop header per block (INVALID_ID if depth 0)
     loop_narrow_st_lo: Vec<i64>    // Wave K1.4a: SP byte range [lo, hi) of unpaired loop stores
@@ -4746,6 +4748,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     // don't waste registers and their inputs stay live until the consumer!
     let fused_skip: Vec<bool> = Vec.filled(n, false)
     let has_fused_child: Vec<bool> = Vec.filled(n, false)
+    let is_ccmp_icmp: Vec<bool> = Vec.filled(n, false)
     let fused_idx_uses: Vec<u32> = Vec.filled(n, 0) // counts Load/Store/PtrAdd folds of Shl/Mul/Ext
     let fused_shift_mask_uses: Vec<u32> = Vec.filled(n, 0) // counts native-width shift folds of And(n, 63/31)
     let er_producer: Vec<u32> = Vec.filled(n, INVALID_ID)
@@ -4783,6 +4786,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         fused_skip[cond_id] = true
                         fused_skip[c1] = true
                         fused_skip[c2] = true
+                        is_ccmp_icmp[c1] = true
+                        is_ccmp_icmp[c2] = true
                         has_fused_child[idx] = true
                     } else if cop == Op.Xor && f.tys[cond_id] == Ty.Bool && (f.aux[cond_id] == 0 || f.aux[cond_id] == INVALID_ID) && !fused_skip[cond_id] && !has_fused_child[cond_id] {
                         let xa0 = f.arg0[cond_id].to_u64()
@@ -5059,6 +5064,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             fused_skip[a0] = true
                             fused_skip[c1] = true
                             fused_skip[c2] = true
+                            is_ccmp_icmp[c1] = true
+                            is_ccmp_icmp[c2] = true
                             has_fused_child[idx] = true
                         }
                     }
@@ -5261,6 +5268,124 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 fused_skip[idx] = true
                 for ci in 0..shared_icmp_cons.len() {
                     has_fused_child[shared_icmp_cons[ci]] = true
+                }
+            }
+        }
+    }
+
+    // 2c. Rung 13 Bet 1: Consumer-driven Bool bit-0 normalization elision (`ldrb; and #1; tbz/tst` -> `ldrb; tbz/tst`):
+    // When a same-block `Op.Trunc(src, Ty.Bool)` or `Op.And(src, Const(1))` has ALL uses in the same block
+    // and EVERY use strictly inspects only bit 0 (`CondBr`, fused `Xor(_, 1)` into `CondBr`, scalar-cond
+    // `Select`, or `ICmp(Eq/Ne, ..., 0)` not inside `ccmp`), mark `fused_skip[idx] = true` so consumers
+    // read `src` directly with `TBZ/TBNZ #0` or `TST #1` and zero `and w, w, #1` is emitted!
+    let bit0_cons: Vec<u64> = []
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri]
+        let b = f.blocks[bi.to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if fused_skip[idx] || has_fused_child[idx] || use_count[idx] == 0 { continue }
+            let op = f.ops[idx]
+            let ty = f.tys[idx]
+            let is_bit0_cand = false
+            if op == Op.Trunc && ty == Ty.Bool {
+                let a0 = f.arg0[idx].to_u64()
+                if ty_class(f.tys[a0]) == CLASS_GPR && f.tys[a0] != Ty.Bool && f.ops[a0] != Op.Const && !fused_skip[a0] {
+                    is_bit0_cand = true
+                }
+            } else if op == Op.And && (f.aux[idx] == 0 || f.aux[idx] == INVALID_ID)
+                && (ty == Ty.Bool || ty == Ty.I8 || ty == Ty.I16 || ty == Ty.I32 || ty == Ty.I64)
+            {
+                let sub_m: u64 = match ty {
+                    Ty.Bool => 1
+                    Ty.I8 => 0xFF
+                    Ty.I16 => 0xFFFF
+                    Ty.I32 => 0xFFFF_FFFF
+                    _ => std.u64.MAX
+                }
+                let a0 = f.arg0[idx].to_u64()
+                let a1 = f.arg1[idx].to_u64()
+                if f.ops[a1] == Op.Const && (f.consts[f.arg0[a1].to_u64()] & sub_m) == 1 && f.ops[a0] != Op.Const && !fused_skip[a0] {
+                    is_bit0_cand = true
+                } else if f.ops[a0] == Op.Const && (f.consts[f.arg0[a0].to_u64()] & sub_m) == 1 && f.ops[a1] != Op.Const && !fused_skip[a1] {
+                    is_bit0_cand = true
+                }
+            }
+            if !is_bit0_cand { continue }
+
+            let idx_u32 = idx.to_u32()
+            let found_uses: u32 = 0
+            let ok = true
+            bit0_cons.clear()
+            for k in (idx + 1)..end {
+                let kop = f.ops[k]
+                if ty == Ty.Bool && kop == Op.CondBr && !fused_skip[k] && f.arg0[k] == idx_u32 {
+                    if f.arg1[k] == f.aux[k] {
+                        ok = false
+                        break
+                    }
+                    found_uses += 1
+                    bit0_cons.push(k)
+                } else if ty == Ty.Bool && kop == Op.Xor && fused_skip[k] && f.tys[k] == Ty.Bool
+                    && (f.aux[k] == 0 || f.aux[k] == INVALID_ID)
+                    && (f.arg0[k] == idx_u32 || f.arg1[k] == idx_u32)
+                {
+                    let xa0 = f.arg0[k].to_u64()
+                    let xa1 = f.arg1[k].to_u64()
+                    let is_not_self = (xa0 == idx && f.ops[xa1] == Op.Const && (f.consts[f.arg0[xa1].to_u64()] & 1) == 1)
+                        || (xa1 == idx && f.ops[xa0] == Op.Const && (f.consts[f.arg0[xa0].to_u64()] & 1) == 1)
+                    if !is_not_self {
+                        ok = false
+                        break
+                    }
+                    found_uses += 1
+                    bit0_cons.push(k)
+                } else if ty == Ty.Bool && kop == Op.Select && !fused_skip[k] && use_count[k] > 0 && f.arg0[k] == idx_u32 {
+                    if f.arg1[k] == f.aux[k] || f.arg1[k] == idx_u32 || f.aux[k] == idx_u32 {
+                        ok = false
+                        break
+                    }
+                    found_uses += 1
+                    bit0_cons.push(k)
+                } else if kop == Op.ICmp && (f.aux[k] >> 8) == 0 && !is_ccmp_icmp[k]
+                    && (f.arg0[k] == idx_u32 || f.arg1[k] == idx_u32)
+                {
+                    let pred = icmp_pred_from_u32(f.aux[k] & 255)
+                    let ksm: u64 = match ty {
+                        Ty.Bool => 1
+                        Ty.I8 => 0xFF
+                        Ty.I16 => 0xFFFF
+                        Ty.I32 => 0xFFFF_FFFF
+                        _ => std.u64.MAX
+                    }
+                    let ka0 = f.arg0[k].to_u64()
+                    let ka1 = f.arg1[k].to_u64()
+                    let is_cmp_zero = (pred == ICmpPred.Eq || pred == ICmpPred.Ne)
+                        && ((ka0 == idx && f.ops[ka1] == Op.Const && (f.consts[f.arg0[ka1].to_u64()] & ksm) == 0)
+                            || (ka1 == idx && f.ops[ka0] == Op.Const && (f.consts[f.arg0[ka0].to_u64()] & ksm) == 0))
+                    if !is_cmp_zero {
+                        ok = false
+                        break
+                    }
+                    found_uses += 1
+                    bit0_cons.push(k)
+                } else {
+                    tmp_uses.clear()
+                    collect_inst_uses(f, k, mut tmp_uses)
+                    for ui in 0..tmp_uses.len() {
+                        if tmp_uses[ui] == idx_u32 {
+                            ok = false
+                            break
+                        }
+                    }
+                    if !ok { break }
+                }
+            }
+            if ok && found_uses == use_count[idx] {
+                fused_skip[idx] = true
+                for ci in 0..bit0_cons.len() {
+                    has_fused_child[bit0_cons[ci]] = true
                 }
             }
         }
@@ -8002,6 +8127,487 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
     }
 
+    // 7-post-recolor: Rung 13 Bet 1 — Post-Allocation `tryHintRecoloring` (LLVM RegAllocGreedy.cpp:2640)
+    // Repairs uncoalesced Phi/copy edges and broken ABI hints across GPRs & FPRs after linear scan
+    // (including eviction-freed registers), with exact interference checking, CSR/contract cost
+    // accounting, and deterministic bounded propagation.
+    if !gpr_ivs.is_empty() {
+        let gpr_val_to_gi: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let rc_reg_ivs: Vec<Vec<u32>> = Vec.with_capacity(29)
+        for _r in 0u64..29 { rc_reg_ivs.push([]) }
+        for gi in 0..gpr_ivs.len() {
+            let v = gpr_ivs[gi].inst.to_u64()
+            gpr_val_to_gi[v] = gi.to_u32()
+            let vl = locs[v]
+            if vl.kind == LOC_REG && vl.reg < 29 {
+                rc_reg_ivs[vl.reg.to_u64()].push(gi.to_u32())
+            }
+        }
+
+        // Build full undirected GPR affinity graph (Phi edges + copy_src_partner) and initial worklist
+        let aff_head: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let aff_dst: Vec<u32> = []
+        let aff_w: Vec<u64> = []
+        let aff_next: Vec<u32> = []
+        let aff_deg: Vec<u32> = Vec.filled(n, 0)
+        // Worklist entries: (edge_weight, u_inst, v_inst) — if v_inst == INVALID_ID, try ABI hint reg_hints[u]
+        let rc_work: Vec<(u64, u32, u32)> = []
+
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if op == Op.Phi {
+                    if ty_class(f.tys[idx]) != CLASS_GPR || locs[idx].kind != LOC_REG || gpr_val_to_gi[idx] == INVALID_ID {
+                        continue
+                    }
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    let p_rpo = rpo_pos_blk[bi]
+                    for k in 0..pc {
+                        let pb = f.aux_pool[ax + k * 2].to_u64()
+                        let pv = f.aux_pool[ax + k * 2 + 1]
+                        let pvu = pv.to_u64()
+                        if pb < nb && blk_in_rpo[pb] && pvu != idx && locs[pvu].kind == LOC_REG && gpr_val_to_gi[pvu] != INVALID_ID {
+                            let dw = depth_weight_mult(blk_loop_depth[pb])
+                            let is_back = rpo_pos_blk[pb] >= p_rpo
+                            let ew_base: u64 = if is_cold_blk[pb] { 1 } else if is_back { dw * 4 } else { dw }
+                            let pblk = f.blocks[pb]
+                            let is_cond_crit = pblk.inst_len > 0 && f.ops[(pblk.inst_start + pblk.inst_len - 1).to_u64()] == Op.CondBr && pred_cnt[bi] > 1
+                            let ew: u64 = if is_cond_crit { ew_base * 2 } else { ew_base }
+                            let e1 = aff_dst.len().to_u32()
+                            aff_dst.push(pv)
+                            aff_w.push(ew)
+                            aff_next.push(aff_head[idx])
+                            aff_head[idx] = e1
+                            aff_deg[idx] += 1
+                            let e2 = aff_dst.len().to_u32()
+                            aff_dst.push(idx.to_u32())
+                            aff_w.push(ew)
+                            aff_next.push(aff_head[pvu])
+                            aff_head[pvu] = e2
+                            aff_deg[pvu] += 1
+                            if locs[idx].reg != locs[pvu].reg {
+                                rc_work.push((ew, idx.to_u32(), pv))
+                            }
+                        }
+                    }
+                } else {
+                    let cs = copy_src_partner[idx]
+                    if cs != INVALID_ID && locs[idx].kind == LOC_REG && gpr_val_to_gi[idx] != INVALID_ID {
+                        let csu = cs.to_u64()
+                        if csu != idx && locs[csu].kind == LOC_REG && gpr_val_to_gi[csu] != INVALID_ID {
+                            let ew: u64 = if is_cold_blk[bi] { 1 } else { depth_weight_mult(blk_loop_depth[bi]) }
+                            let e1 = aff_dst.len().to_u32()
+                            aff_dst.push(cs)
+                            aff_w.push(ew)
+                            aff_next.push(aff_head[idx])
+                            aff_head[idx] = e1
+                            aff_deg[idx] += 1
+                            let e2 = aff_dst.len().to_u32()
+                            aff_dst.push(idx.to_u32())
+                            aff_w.push(ew)
+                            aff_next.push(aff_head[csu])
+                            aff_head[csu] = e2
+                            aff_deg[csu] += 1
+                            if locs[idx].reg != locs[csu].reg {
+                                rc_work.push((ew, idx.to_u32(), cs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also seed broken fixed ABI hints (Param / Call arg / Call ret / Ret)
+        for gi in 0..gpr_ivs.len() {
+            let iv = gpr_ivs[gi]
+            let v = iv.inst.to_u64()
+            if iv.hint_reg < 29 && locs[v].kind == LOC_REG && locs[v].reg != iv.hint_reg {
+                let vb = f.inst_block[v].to_u64()
+                let hw: u64 = if vb < nb {
+                    if is_cold_blk[vb] { 1 } else { depth_weight_mult(blk_loop_depth[vb]) }
+                } else {
+                    1
+                }
+                rc_work.push((hw, iv.inst, INVALID_ID))
+            }
+        }
+
+        if !rc_work.is_empty() {
+            rc_work.sort_by { a, b =>
+                if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+                else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+                else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+            }
+            let max_probes: u64 = if rc_work.len() > 256 { 256 } else { rc_work.len() }
+            let recolor_budget: u32 = 128
+            let prop_q: Vec<(u32, u8)> = []
+
+            let wi: u64 = 0
+            while (wi < max_probes || !prop_q.is_empty()) && recolor_budget > 0 {
+                // Build up to 2 candidate (val, target_reg) pairs for this step
+                let c_val0: u32 = INVALID_ID
+                let c_reg0: u8 = 255
+                let c_val1: u32 = INVALID_ID
+                let c_reg1: u8 = 255
+                if !prop_q.is_empty() {
+                    let (pv, pr) = prop_q.pop() catch { NotFound => (INVALID_ID, 255u8) }
+                    if pv != INVALID_ID && locs[pv.to_u64()].kind == LOC_REG && locs[pv.to_u64()].reg != pr {
+                        c_val0 = pv
+                        c_reg0 = pr
+                    }
+                } else {
+                    let (_, u_id, v_id) = rc_work[wi]
+                    wi += 1
+                    if v_id == INVALID_ID {
+                        let uu = u_id.to_u64()
+                        let hr = reg_hints[uu]
+                        if hr < 29 && locs[uu].kind == LOC_REG && locs[uu].reg != hr {
+                            c_val0 = u_id
+                            c_reg0 = hr
+                        }
+                    } else {
+                        let uu = u_id.to_u64()
+                        let vu = v_id.to_u64()
+                        if locs[uu].kind == LOC_REG && locs[vu].kind == LOC_REG && locs[uu].reg != locs[vu].reg {
+                            c_val0 = u_id
+                            c_reg0 = locs[vu].reg
+                            c_val1 = v_id
+                            c_reg1 = locs[uu].reg
+                        }
+                    }
+                }
+                if c_val0 == INVALID_ID { continue }
+
+                let best_v: u32 = INVALID_ID
+                let best_r: u8 = 255
+                let best_gain: u64 = 0
+                let best_pinned = true
+                let best_deg: u32 = INVALID_ID
+
+                for ci in 0u8..2 {
+                    let cand_v = if ci == 0 { c_val0 } else { c_val1 }
+                    let target_r = if ci == 0 { c_reg0 } else { c_reg1 }
+                    if cand_v == INVALID_ID || target_r >= 29 { continue }
+                    let vu = cand_v.to_u64()
+                    let gi_u32 = gpr_val_to_gi[vu]
+                    if gi_u32 == INVALID_ID || locs[vu].kind != LOC_REG { continue }
+                    let old_r = locs[vu].reg
+                    if old_r == target_r || old_r >= 29 { continue }
+                    let tbit = 1u32 << target_r.to_u32()
+                    if (allowed_gpr_mask & tbit) == 0 { continue }
+                    let iv = gpr_ivs[gi_u32.to_u64()]
+                    if iv.crosses_tls && target_r == 0 { continue }
+                    // Preserve entry fast-path shrink-wrapping: never pull an entry-block / Param
+                    // caller-saved value into a callee-saved register!
+                    if (f.ops[vu] == Op.Param || (f.inst_block[vu] == 0 && !iv.crosses_call)) && old_r <= 15 && target_r >= 19 {
+                        continue
+                    }
+                    let old_sc = interval_reg_split_cost(iv, CLASS_GPR, old_r)
+                    let new_sc = interval_reg_split_cost(iv, CLASS_GPR, target_r)
+                    if has_returns_twice && new_sc > 0 { continue }
+                    if new_sc > old_sc { continue }
+
+                    // Exact weighted net-benefit evaluation (before interference scan to fast-reject!)
+                    let gain_old: u64 = 0
+                    let gain_new: u64 = old_sc - new_sc
+                    let ei = aff_head[vu]
+                    while ei != INVALID_ID {
+                        let eiu = ei.to_u64()
+                        let nb_v = aff_dst[eiu].to_u64()
+                        if locs[nb_v].kind == LOC_REG {
+                            let nr = locs[nb_v].reg
+                            if nr == old_r { gain_old += aff_w[eiu] }
+                            else if nr == target_r { gain_new += aff_w[eiu] }
+                        }
+                        ei = aff_next[eiu]
+                    }
+                    let hr = iv.hint_reg
+                    if hr < 29 {
+                        let vb = f.inst_block[vu].to_u64()
+                        let hw_base: u64 = if vb < nb {
+                            if is_cold_blk[vb] { 1 } else { depth_weight_mult(blk_loop_depth[vb]) * 2 }
+                        } else {
+                            2
+                        }
+                        let hw: u64 = if f.ops[vu] == Op.Param && hw_base < 4 { 4 } else { hw_base }
+                        if hr == old_r { gain_old += hw }
+                        else if hr == target_r { gain_new += hw }
+                    }
+                    if target_r >= 19 && target_r <= 28 && rc_reg_ivs[target_r.to_u64()].is_empty() {
+                        let open_c: u64 = if used_callee_gpr_mask == 0 && !has_calls { 8 } else { 4 }
+                        gain_old += open_c
+                    } else if f.cc_contract != CC_STANDARD && target_r >= 9 && target_r <= 15 && rc_reg_ivs[target_r.to_u64()].is_empty() {
+                        gain_old += 4
+                    }
+                    if old_r >= 19 && old_r <= 28 && rc_reg_ivs[old_r.to_u64()].len() == 1 {
+                        gain_new += 4
+                    }
+                    if gain_new <= gain_old { continue }
+                    let net = gain_new - gain_old
+                    let is_pinned = hr < 29 && hr == old_r
+                    let deg = aff_deg[vu]
+                    let is_better = best_v == INVALID_ID
+                        || net > best_gain
+                        || (net == best_gain && !is_pinned && best_pinned)
+                        || (net == best_gain && is_pinned == best_pinned && deg < best_deg)
+                    if !is_better { continue }
+
+                    // Exact interference check against every interval currently assigned to `target_r`
+                    let rlist = rc_reg_ivs[target_r.to_u64()]
+                    let has_ov = false
+                    for ri2 in 0..rlist.len() {
+                        let a = gpr_ivs[rlist[ri2].to_u64()]
+                        if a.end <= iv.start || iv.end <= a.start { continue }
+                        if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                            has_ov = true
+                            break
+                        }
+                    }
+                    if has_ov { continue }
+
+                    best_v = cand_v
+                    best_r = target_r
+                    best_gain = net
+                    best_pinned = is_pinned
+                    best_deg = deg
+                }
+
+                if best_v != INVALID_ID {
+                    let vu = best_v.to_u64()
+                    let gi_u32 = gpr_val_to_gi[vu]
+                    let old_r = locs[vu].reg
+                    let old_l = rc_reg_ivs[old_r.to_u64()]
+                    for ri2 in 0..old_l.len() {
+                        if old_l[ri2] == gi_u32 {
+                            let last = old_l.len() - 1
+                            if ri2 != last { rc_reg_ivs[old_r.to_u64()][ri2] = rc_reg_ivs[old_r.to_u64()][last] }
+                            let _ = rc_reg_ivs[old_r.to_u64()].pop() catch { NotFound => 0u32 }
+                            break
+                        }
+                    }
+                    rc_reg_ivs[best_r.to_u64()].push(gi_u32)
+                    locs[vu] = loc_reg(best_r)
+                    if best_r >= 19 && best_r <= 28 {
+                        used_callee_gpr_mask = used_callee_gpr_mask | (1u32 << best_r.to_u32())
+                    }
+                    if old_r >= 19 && old_r <= 28 && rc_reg_ivs[old_r.to_u64()].is_empty() {
+                        used_callee_gpr_mask = used_callee_gpr_mask & (~(1u32 << old_r.to_u32()))
+                    }
+                    recolor_budget -= 1
+                    // Propagate new color `best_r` to uncoalesced copy/Phi neighbors
+                    if prop_q.len() < 32 {
+                        let ei = aff_head[vu]
+                        while ei != INVALID_ID {
+                            let eiu = ei.to_u64()
+                            let nb_v = aff_dst[eiu]
+                            if locs[nb_v.to_u64()].kind == LOC_REG && locs[nb_v.to_u64()].reg != best_r {
+                                prop_q.push((nb_v, best_r))
+                                if prop_q.len() >= 32 { break }
+                            }
+                            ei = aff_next[eiu]
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // FPR `tryHintRecoloring` (same exact guarantees, never putting `Ty.V128` into callee-saved `V8..V15`)
+    if !fpr_ivs.is_empty() {
+        let fpr_val_to_fi: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let rc_freg_ivs: Vec<Vec<u32>> = Vec.with_capacity(28)
+        for _r in 0u64..28 { rc_freg_ivs.push([]) }
+        for fi in 0..fpr_ivs.len() {
+            let v = fpr_ivs[fi].inst.to_u64()
+            fpr_val_to_fi[v] = fi.to_u32()
+            let vl = locs[v]
+            if vl.kind == LOC_REG && vl.reg < 28 {
+                rc_freg_ivs[vl.reg.to_u64()].push(fi.to_u32())
+            }
+        }
+        let faff_head: Vec<u32> = Vec.filled(n, INVALID_ID)
+        let faff_dst: Vec<u32> = []
+        let faff_w: Vec<u64> = []
+        let faff_next: Vec<u32> = []
+        let frc_work: Vec<(u64, u32, u32)> = []
+        for ri in 0..rpo.len() {
+            let bi = rpo[ri].to_u64()
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if op == Op.Phi {
+                    if ty_class(f.tys[idx]) != CLASS_FPR || locs[idx].kind != LOC_REG || fpr_val_to_fi[idx] == INVALID_ID {
+                        continue
+                    }
+                    let pc = f.arg0[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    let p_rpo = rpo_pos_blk[bi]
+                    for k in 0..pc {
+                        let pb = f.aux_pool[ax + k * 2].to_u64()
+                        let pv = f.aux_pool[ax + k * 2 + 1]
+                        let pvu = pv.to_u64()
+                        if pb < nb && blk_in_rpo[pb] && pvu != idx && locs[pvu].kind == LOC_REG && fpr_val_to_fi[pvu] != INVALID_ID {
+                            let dw = depth_weight_mult(blk_loop_depth[pb])
+                            let is_back = rpo_pos_blk[pb] >= p_rpo
+                            let ew: u64 = if is_cold_blk[pb] { 1 } else if is_back { dw * 4 } else { dw }
+                            let e1 = faff_dst.len().to_u32()
+                            faff_dst.push(pv)
+                            faff_w.push(ew)
+                            faff_next.push(faff_head[idx])
+                            faff_head[idx] = e1
+                            let e2 = faff_dst.len().to_u32()
+                            faff_dst.push(idx.to_u32())
+                            faff_w.push(ew)
+                            faff_next.push(faff_head[pvu])
+                            faff_head[pvu] = e2
+                            if locs[idx].reg != locs[pvu].reg {
+                                frc_work.push((ew, idx.to_u32(), pv))
+                            }
+                        }
+                    }
+                } else {
+                    let cs = copy_src_partner[idx]
+                    if cs != INVALID_ID && locs[idx].kind == LOC_REG && fpr_val_to_fi[idx] != INVALID_ID {
+                        let csu = cs.to_u64()
+                        if csu != idx && locs[csu].kind == LOC_REG && fpr_val_to_fi[csu] != INVALID_ID {
+                            let ew: u64 = if is_cold_blk[bi] { 1 } else { depth_weight_mult(blk_loop_depth[bi]) }
+                            let e1 = faff_dst.len().to_u32()
+                            faff_dst.push(cs)
+                            faff_w.push(ew)
+                            faff_next.push(faff_head[idx])
+                            faff_head[idx] = e1
+                            let e2 = faff_dst.len().to_u32()
+                            faff_dst.push(idx.to_u32())
+                            faff_w.push(ew)
+                            faff_next.push(faff_head[csu])
+                            faff_head[csu] = e2
+                            if locs[idx].reg != locs[csu].reg {
+                                frc_work.push((ew, idx.to_u32(), cs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !frc_work.is_empty() {
+            frc_work.sort_by { a, b =>
+                if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater }
+                else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
+                else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+            }
+            let max_fprobes: u64 = if frc_work.len() > 128 { 128 } else { frc_work.len() }
+            let frecolor_budget: u32 = 64
+            for wi in 0..max_fprobes {
+                if frecolor_budget == 0 { break }
+                let (_, u_id, v_id) = frc_work[wi]
+                let uu = u_id.to_u64()
+                let vu = v_id.to_u64()
+                if locs[uu].kind != LOC_REG || locs[vu].kind != LOC_REG || locs[uu].reg == locs[vu].reg { continue }
+                let best_v: u32 = INVALID_ID
+                let best_r: u8 = 255
+                let best_gain: u64 = 0
+                for ci in 0u8..2 {
+                    let cand_v = if ci == 0 { u_id } else { v_id }
+                    let target_r = if ci == 0 { locs[vu].reg } else { locs[uu].reg }
+                    if target_r >= 28 { continue }
+                    let cvu = cand_v.to_u64()
+                    let fi_u32 = fpr_val_to_fi[cvu]
+                    if fi_u32 == INVALID_ID || locs[cvu].kind != LOC_REG { continue }
+                    let old_r = locs[cvu].reg
+                    if old_r == target_r || old_r >= 28 { continue }
+                    let tbit = 1u32 << target_r.to_u32()
+                    if (allowed_fpr_mask & tbit) == 0 { continue }
+                    let iv = fpr_ivs[fi_u32.to_u64()]
+                    if iv.ty == Ty.V128 && target_r >= 8 && target_r <= 15 { continue }
+                    if (f.ops[cvu] == Op.Param || (f.inst_block[cvu] == 0 && !iv.crosses_call)) && (old_r < 8 || old_r >= 16) && target_r >= 8 && target_r <= 15 {
+                        continue
+                    }
+                    let old_sc = interval_reg_split_cost(iv, CLASS_FPR, old_r)
+                    let new_sc = interval_reg_split_cost(iv, CLASS_FPR, target_r)
+                    if has_returns_twice && new_sc > 0 { continue }
+                    if new_sc > old_sc { continue }
+                    let gain_old: u64 = 0
+                    let gain_new: u64 = old_sc - new_sc
+                    let ei = faff_head[cvu]
+                    while ei != INVALID_ID {
+                        let eiu = ei.to_u64()
+                        let nb_v = faff_dst[eiu].to_u64()
+                        if locs[nb_v].kind == LOC_REG {
+                            let nr = locs[nb_v].reg
+                            if nr == old_r { gain_old += faff_w[eiu] }
+                            else if nr == target_r { gain_new += faff_w[eiu] }
+                        }
+                        ei = faff_next[eiu]
+                    }
+                    if iv.hint_reg < 28 {
+                        let vb = f.inst_block[cvu].to_u64()
+                        let hw: u64 = if vb < nb {
+                            if is_cold_blk[vb] { 1 } else { depth_weight_mult(blk_loop_depth[vb]) }
+                        } else {
+                            1
+                        }
+                        if iv.hint_reg == old_r { gain_old += hw }
+                        else if iv.hint_reg == target_r { gain_new += hw }
+                    }
+                    if target_r >= 8 && target_r <= 15 && rc_freg_ivs[target_r.to_u64()].is_empty() {
+                        gain_old += if used_callee_fpr_mask == 0 && used_callee_gpr_mask == 0 && !has_calls { 8 } else { 4 }
+                    } else if f.cc_contract != CC_STANDARD && target_r >= 16 && target_r <= 27 && rc_freg_ivs[target_r.to_u64()].is_empty() {
+                        gain_old += 4
+                    }
+                    if old_r >= 8 && old_r <= 15 && rc_freg_ivs[old_r.to_u64()].len() == 1 {
+                        gain_new += 4
+                    }
+                    if gain_new <= gain_old { continue }
+                    let net = gain_new - gain_old
+                    if best_v != INVALID_ID && net <= best_gain { continue }
+                    let rlist = rc_freg_ivs[target_r.to_u64()]
+                    let has_ov = false
+                    for ri2 in 0..rlist.len() {
+                        let a = fpr_ivs[rlist[ri2].to_u64()]
+                        if a.end <= iv.start || iv.end <= a.start { continue }
+                        if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) {
+                            has_ov = true
+                            break
+                        }
+                    }
+                    if has_ov { continue }
+                    best_v = cand_v
+                    best_r = target_r
+                    best_gain = net
+                }
+                if best_v != INVALID_ID {
+                    let cvu = best_v.to_u64()
+                    let fi_u32 = fpr_val_to_fi[cvu]
+                    let old_r = locs[cvu].reg
+                    let old_l = rc_freg_ivs[old_r.to_u64()]
+                    for ri2 in 0..old_l.len() {
+                        if old_l[ri2] == fi_u32 {
+                            let last = old_l.len() - 1
+                            if ri2 != last { rc_freg_ivs[old_r.to_u64()][ri2] = rc_freg_ivs[old_r.to_u64()][last] }
+                            let _ = rc_freg_ivs[old_r.to_u64()].pop() catch { NotFound => 0u32 }
+                            break
+                        }
+                    }
+                    rc_freg_ivs[best_r.to_u64()].push(fi_u32)
+                    locs[cvu] = loc_reg(best_r)
+                    if best_r >= 8 && best_r <= 15 {
+                        used_callee_fpr_mask = used_callee_fpr_mask | (1u32 << best_r.to_u32())
+                    }
+                    if old_r >= 8 && old_r <= 15 && rc_freg_ivs[old_r.to_u64()].is_empty() {
+                        used_callee_fpr_mask = used_callee_fpr_mask & (~(1u32 << old_r.to_u32()))
+                    }
+                    frecolor_budget -= 1
+                }
+            }
+        }
+    }
+
     // 7a. H3c — Loop-Boundary Region Live-Range Splitting via Sparse Location Overrides!
     // Runs ONLY when `!has_returns_twice` and at least one loop-used GPR is spilled or expensive-remat.
     let blk_region: Vec<u32> = []
@@ -8986,6 +9592,55 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 blk_live_in_len[bi] = blk_live_in_vals.len().to_u32() - blk_live_in_start[bi]
             }
         }
+    }
+
+    // Rung 13 Bet 1: Precompute exact per-block live-in GPR & FPR register bitmasks (incorporating H3c
+    // regional overrides!) for sound speculative pre-branch move liveness checks (independently verified
+    // in `verify_alloc`!).
+    let blk_live_in_gprs: Vec<u32> = Vec.filled(nb, 0)
+    let blk_live_in_fprs: Vec<u32> = Vec.filled(nb, 0)
+    for ri in 0..rpo.len() {
+        let bi = rpo[ri].to_u64()
+        let rid: u32 = if !blk_region.is_empty() { blk_region[bi] } else { 0 }
+        let row = bi * nwords
+        let srow = bi * nsum
+        let gmask: u32 = 0
+        let fmask: u32 = 0
+        for sw in 0..nsum {
+            let sm = blk_nz_w[srow + sw]
+            while sm != 0 {
+                let stz = sm.trailing_zeros()
+                let w = (sw << 6) + stz
+                let bits = live_in[row + w]
+                while bits != 0 {
+                    let tz = bits.trailing_zeros()
+                    let v = (w << 6) + tz
+                    if v < n {
+                        let vl = loc_in_region_id(
+                            rid,
+                            v.to_u32(),
+                            locs.view_of(),
+                            region_ovr_start.view_of(),
+                            region_ovr_len.view_of(),
+                            region_ovr_val.view_of(),
+                            region_ovr_loc.view_of(),
+                        )
+                        if vl.kind == LOC_REG {
+                            let cls = ty_class(f.tys[v])
+                            if cls == CLASS_GPR && vl.reg < 31 {
+                                gmask = gmask | (1u32 << vl.reg.to_u32())
+                            } else if cls == CLASS_FPR && vl.reg < 32 {
+                                fmask = fmask | (1u32 << vl.reg.to_u32())
+                            }
+                        }
+                    }
+                    bits = bits & (bits - 1)
+                }
+                sm = sm & (sm - 1)
+            }
+        }
+        blk_live_in_gprs[bi] = gmask
+        blk_live_in_fprs[bi] = fmask
     }
 
     // 7b. Exact per-call-site live caller-saved register bitmasks (checking BOTH global locs AND
@@ -10154,6 +10809,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         blk_live_in_start: blk_live_in_start
         blk_live_in_len: blk_live_in_len
         blk_live_in_vals: blk_live_in_vals
+        blk_live_in_gprs: blk_live_in_gprs
+        blk_live_in_fprs: blk_live_in_fprs
         slot_sp_off: slot_sp_off
         blk_outer_hdr: blk_outer_hdr
         loop_narrow_st_lo: loop_narrow_st_lo
@@ -12143,6 +12800,13 @@ priv fn op_allows_scratch_cache(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
     }
 }
 
+@derive(Copy, Eq)
+priv struct NzcvReplayCheck {
+    blk_rpo: u64
+    start_off: u64
+    end_off: u64
+}
+
 priv struct EmitCtx {
     cb: CodeBuf
     relocs: Vec<PendingReloc>
@@ -12158,6 +12822,7 @@ priv struct EmitCtx {
     cur_blk_rpo: u64
     sc_hits: Vec<ScratchCacheHit>
     borrow_checks: Vec<BorrowReplayCheck>
+    nzcv_checks: Vec<NzcvReplayCheck>
     reg_copy_of: Vec<u8>
     reg_copy_pos: u64
     reg_copy_active: bool
@@ -12611,6 +13276,344 @@ priv fn collect_edge_moves(f: Func, alloc: FuncAlloc, from_blk: u32, to_blk: u32
         }
     }
     moves
+}
+
+/// Collect edge moves on `from_blk -> to_blk`, returning empty if those moves were sunken into `to_blk`'s entry.
+priv fn collect_edge_moves_unsunk(
+    f: Func,
+    alloc: FuncAlloc,
+    sink_entry_pred: [u32],
+    from_blk: u32,
+    to_blk: u32,
+) -> Vec<CopyMove> {
+    let tu = to_blk.to_u64()
+    if tu < sink_entry_pred.len() && sink_entry_pred[tu] == from_blk {
+        return []
+    }
+    collect_edge_moves(f, alloc, from_blk, to_blk)
+}
+
+/// Unwrap consumer-driven fused bit-0 normalization (`Op.Trunc(_, Ty.Bool)` or `Op.And(_, Const(1))`)
+/// for consumers that inspect ONLY bit 0 (`TBZ/TBNZ #0`, `TST #1`).
+priv fn unwrap_fused_bit0(f: Func, alloc: FuncAlloc, val: u32) -> u32 {
+    let cur = val
+    for _hop in 0..8 {
+        let cu = cur.to_u64()
+        if !alloc.fused_skip[cu] { break }
+        let op = f.ops[cu]
+        if op == Op.Trunc && f.tys[cu] == Ty.Bool {
+            cur = f.arg0[cu]
+        } else if op == Op.And && f.tys[cu] == Ty.Bool && (f.aux[cu] == 0 || f.aux[cu] == INVALID_ID) {
+            let a0 = f.arg0[cu]
+            let a1 = f.arg1[cu]
+            if f.ops[a1.to_u64()] == Op.Const && (f.consts[f.arg0[a1.to_u64()].to_u64()] & 1) == 1 {
+                cur = a0
+            } else if f.ops[a0.to_u64()] == Op.Const && (f.consts[f.arg0[a0.to_u64()].to_u64()] & 1) == 1 {
+                cur = a1
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Allocate (or deduplicate) an out-of-line edge-copy trampoline for `from_blk -> to_blk`.
+/// Reuses an existing trampoline targeting `to_blk` when its `CopyMove` sequence and source H3c region
+/// are bit-identical, shrinking `.text` and improving I-cache density with 0 semantic change.
+priv fn alloc_trampoline(
+    mut ec: EmitCtx,
+    f: Func,
+    alloc: FuncAlloc,
+    nb: u32,
+    from_blk: u32,
+    to_blk: u32,
+    moves: [CopyMove],
+) -> u32 {
+    let ntr = ec.trampolines.len()
+    let scan_start: u64 = if ntr > 64 { ntr - 64 } else { 0 }
+    let from_rid: u32 = if !alloc.blk_region.is_empty() { alloc.blk_region[from_blk.to_u64()] } else { 0 }
+    for ti in scan_start..ntr {
+        let tr = ec.trampolines[ti]
+        if tr.to_blk != to_blk { continue }
+        if !alloc.blk_region.is_empty() && alloc.blk_region[tr.from_blk.to_u64()] != from_rid {
+            continue
+        }
+        let ex = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
+        if ex.len() != moves.len() { continue }
+        let same = true
+        for mi in 0..moves.len() {
+            if ex[mi] != moves[mi] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return tr.id
+        }
+    }
+    let tid = nb + ntr.to_u32()
+    ec.trampolines.push(Trampoline { from_blk: from_blk, to_blk: to_blk, id: tid })
+    tid
+}
+
+/// If `val` evaluates to `shared_id` or `!shared_id` (directly, via `Xor(shared_id, 1)`, via
+/// `ZExt(shared_id)` when `allow_zext`, or via `ICmp(Eq/Ne, shared_id | ZExt(shared_id), 0 | 1)` when
+/// `allow_icmp`), returns the equivalent NZCV `Cond`!
+priv fn match_shared_icmp_alias(
+    f: Func,
+    val: u32,
+    shared_id: u32,
+    shared_cond: Cond,
+    allow_icmp: bool,
+    allow_zext: bool,
+) -> Option<Cond> {
+    if shared_id == INVALID_ID { return .None }
+    if val == shared_id { return .Some(shared_cond) }
+    let vu = val.to_u64()
+    let op = f.ops[vu]
+    if allow_zext && op == Op.ZExt && f.tys[f.arg0[vu].to_u64()] == Ty.Bool && f.arg0[vu] == shared_id {
+        return .Some(shared_cond)
+    }
+    if op == Op.Xor && f.tys[vu] == Ty.Bool && (f.aux[vu] == 0 || f.aux[vu] == INVALID_ID) {
+        let xa0 = f.arg0[vu]
+        let xa1 = f.arg1[vu]
+        if xa0 == shared_id && f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+            return .Some(cond_invert(shared_cond))
+        }
+        if xa1 == shared_id && f.ops[xa0.to_u64()] == Op.Const && (f.consts[f.arg0[xa0.to_u64()].to_u64()] & 1) == 1 {
+            return .Some(cond_invert(shared_cond))
+        }
+        return .None
+    }
+    if allow_icmp && op == Op.ICmp && (f.aux[vu] >> 8) == 0 {
+        let pred = icmp_pred_from_u32(f.aux[vu] & 255)
+        if pred != ICmpPred.Eq && pred != ICmpPred.Ne { return .None }
+        let a0 = f.arg0[vu]
+        let a1 = f.arg1[vu]
+        let lty = f.tys[a0.to_u64()]
+        let sub_m: u64 = match lty {
+            Ty.Bool => 1
+            Ty.I8 => 0xFF
+            Ty.I16 => 0xFFFF
+            Ty.I32 => 0xFFFF_FFFF
+            _ => std.u64.MAX
+        }
+        let cand: u32 = INVALID_ID
+        let cv: u64 = 2
+        if f.ops[a1.to_u64()] == Op.Const && f.ops[a0.to_u64()] != Op.Const {
+            cand = a0
+            cv = f.consts[f.arg0[a1.to_u64()].to_u64()] & sub_m
+        } else if f.ops[a0.to_u64()] == Op.Const && f.ops[a1.to_u64()] != Op.Const {
+            cand = a1
+            cv = f.consts[f.arg0[a0.to_u64()].to_u64()] & sub_m
+        }
+        if cand == INVALID_ID || cv > 1 { return .None }
+        let is_match = cand == shared_id
+            || (f.ops[cand.to_u64()] == Op.ZExt
+                && f.tys[f.arg0[cand.to_u64()].to_u64()] == Ty.Bool
+                && f.arg0[cand.to_u64()] == shared_id)
+        if !is_match { return .None }
+        let want_true = (pred == ICmpPred.Ne && cv == 0) || (pred == ICmpPred.Eq && cv == 1)
+        return .Some(if want_true { shared_cond } else { cond_invert(shared_cond) })
+    }
+    .None
+}
+
+priv fn match_shared_icmp_pair(
+    f: Func,
+    val: u32,
+    id0: u32,
+    c0: Cond,
+    id1: u32,
+    c1: Cond,
+    allow_icmp: bool,
+    allow_zext: bool,
+) -> Option<Cond> {
+    if match_shared_icmp_alias(f, val, id0, c0, allow_icmp, allow_zext) is .Some(c) {
+        return .Some(c)
+    }
+    match_shared_icmp_alias(f, val, id1, c1, allow_icmp, allow_zext)
+}
+
+/// True iff `mv` is a pure non-memory, NZCV-preserving, scratch-free register move or small immediate/SlotAddr load
+/// safe to speculate right before a `CondBr` (never spills, never loads memory, never touches NZCV or X16/X17).
+priv fn is_pure_speculatable_move(f: Func, alloc: FuncAlloc, mv: CopyMove) -> bool {
+    if mv.dst.kind != LOC_REG { return false }
+    let cls = ty_class(mv.ty)
+    if cls == CLASS_GPR {
+        let dr = mv.dst.reg
+        if dr >= 29 || dr == SCRATCH0 || dr == SCRATCH1 || dr == 18 { return false }
+        if mv.src.kind == LOC_REG {
+            let sr = mv.src.reg
+            return sr < 29 && sr != SCRATCH0 && sr != SCRATCH1 && sr != 18
+        }
+        if mv.src.kind == LOC_REMAT {
+            let vu = mv.src.sp_off.to_u64()
+            if alloc.remat_ptr_base[vu] != INVALID_ID { return false }
+            if alloc.remat_slot_id[vu] != INVALID_ID {
+                let total = alloc.slot_sp_off[alloc.remat_slot_id[vu].to_u64()] + alloc.remat_slot_off[vu]
+                return total >= 0 && total <= 4095
+            }
+            if f.ops[vu] == Op.Const {
+                let raw = f.consts[f.arg0[vu].to_u64()]
+                return const_mat_cost(ty_is_64_gpr(f.tys[vu]), raw) <= 1
+            }
+            return false
+        }
+        return false
+    }
+    if cls == CLASS_FPR {
+        return mv.dst.reg < 28 && mv.src.kind == LOC_REG && mv.src.reg < 28
+    }
+    false
+}
+
+/// Rung 13 Bet 1: Check whether `br_moves` (a single pure 1-insn non-memory move on `blk -> br_blk`)
+/// can be safely speculated right BEFORE `Op.CondBr` / 1-case `Op.Switch` (`condbr_idx`) to eliminate
+/// an out-of-line trampoline! Proven faster on Apple M4 than 2-move speculation (avoids polluting hot
+/// fallthrough loops like `zstd.encode` and `bjq`).
+priv fn can_speculate_condbr_move(
+    f: Func,
+    alloc: FuncAlloc,
+    blk: u32,
+    condbr_idx: u64,
+    br_blk: u32,
+    fall_blk: u32,
+    fall_phi_pred: u32,
+    br_moves: [CopyMove],
+    fall_moves: [CopyMove],
+    any_active_cb_borrow: bool,
+) -> bool {
+    if br_moves.len() != 1 || any_active_cb_borrow { return false }
+    let bu = blk.to_u64()
+    if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[bu] { return false }
+    if !alloc.blk_region.is_empty() {
+        let br_r = alloc.blk_region[bu]
+        if alloc.blk_region[br_blk.to_u64()] != br_r || alloc.blk_region[fall_blk.to_u64()] != br_r {
+            return false
+        }
+    }
+    let mv = br_moves[0]
+    if !is_pure_speculatable_move(f, alloc, mv) { return false }
+
+    // Build exact live/used register guard masks for `fall_blk` + `fall_moves` + `CondBr` operands!
+    let guard_gpr: u32 = alloc.blk_live_in_gprs[fall_blk.to_u64()]
+    let guard_fpr: u32 = alloc.blk_live_in_fprs[fall_blk.to_u64()]
+
+    // 1. ALL Phi incoming values in `fall_blk` on edge `blk -> fall_blk` (or redirected `fall_phi_pred`)
+    //    (Crucial: catches coalesced Phis whose move was omitted from `fall_moves`!)
+    let fb = f.blocks[fall_blk.to_u64()]
+    let fstart = fb.inst_start.to_u64()
+    let fend = fstart + fb.inst_len.to_u64()
+    for pidx in fstart..fend {
+        if f.ops[pidx] != Op.Phi { break }
+        if loc_in_block(alloc, fall_blk, pidx.to_u32()).kind == LOC_NONE { continue }
+        let pc = f.arg0[pidx].to_u64()
+        let ax = f.aux[pidx].to_u64()
+        for k in 0..pc {
+            let pb = f.aux_pool[ax + k * 2]
+            if pb == blk || pb == fall_phi_pred {
+                let pv = f.aux_pool[ax + k * 2 + 1]
+                let sloc = loc_in_block(alloc, blk, pv)
+                if sloc.kind == LOC_REG {
+                    let cls = ty_class(f.tys[pv.to_u64()])
+                    if cls == CLASS_GPR && sloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << sloc.reg.to_u32()) }
+                    else if cls == CLASS_FPR && sloc.reg < 32 { guard_fpr = guard_fpr | (1u32 << sloc.reg.to_u32()) }
+                } else if sloc.kind == LOC_REMAT && alloc.remat_ptr_base[pv.to_u64()] != INVALID_ID {
+                    let rb = alloc.remat_ptr_base[pv.to_u64()]
+                    let rloc = loc_in_block(alloc, blk, rb)
+                    if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+                }
+            }
+        }
+    }
+
+    // 2. All source registers read by `fall_moves`
+    for fi in 0..fall_moves.len() {
+        let fm = fall_moves[fi]
+        if fm.src.kind == LOC_REG {
+            let cls = ty_class(fm.ty)
+            if cls == CLASS_GPR && fm.src.reg < 31 { guard_gpr = guard_gpr | (1u32 << fm.src.reg.to_u32()) }
+            else if cls == CLASS_FPR && fm.src.reg < 32 { guard_fpr = guard_fpr | (1u32 << fm.src.reg.to_u32()) }
+        } else if fm.src.kind == LOC_REMAT {
+            let vu = fm.src.sp_off.to_u64()
+            if alloc.remat_ptr_base[vu] != INVALID_ID {
+                let rloc = loc_in_block(alloc, blk, alloc.remat_ptr_base[vu])
+                if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+            }
+        }
+    }
+
+    // 3. All registers read by `CondBr` itself and its recursive `fused_skip` / `remat_ptr_base` tree
+    let c_uses: Vec<u32> = []
+    collect_root_eff_uses(f, condbr_idx, alloc.fused_skip.view_of(), mut c_uses)
+    let ui: u64 = 0
+    while ui < c_uses.len() {
+        let u = c_uses[ui]
+        let uu = u.to_u64()
+        if alloc.fused_skip[uu] {
+            if f.ops[uu] != Op.ExtractResult {
+                collect_inst_uses(f, uu, mut c_uses)
+            }
+        } else if alloc.remat_ptr_base[uu] != INVALID_ID {
+            let rloc = loc_in_block(alloc, blk, alloc.remat_ptr_base[uu])
+            if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+        } else {
+            let uloc = loc_in_block(alloc, blk, u)
+            if uloc.kind == LOC_REG {
+                let cls = ty_class(f.tys[uu])
+                if cls == CLASS_GPR && uloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << uloc.reg.to_u32()) }
+                else if cls == CLASS_FPR && uloc.reg < 32 { guard_fpr = guard_fpr | (1u32 << uloc.reg.to_u32()) }
+            }
+        }
+        ui += 1
+    }
+
+    let cls = ty_class(mv.ty)
+    let bit = 1u32 << mv.dst.reg.to_u32()
+    if cls == CLASS_GPR && (guard_gpr & bit) != 0 { return false }
+    if cls == CLASS_FPR && (guard_fpr & bit) != 0 { return false }
+    true
+}
+
+/// Emit a validated pure 1-insn non-memory speculated move directly before `CondBr` / 1-case `Switch`
+/// (preserving NZCV, never touching X16/X17 or memory, invalidating ScratchCache/RCO on dst).
+priv fn emit_speculated_condbr_move(
+    mut ec: EmitCtx,
+    f: Func,
+    alloc: FuncAlloc,
+    mv: CopyMove,
+) {
+    let cls = ty_class(mv.ty)
+    if cls == CLASS_GPR {
+        sc_inval_reg(mut ec, mv.dst.reg)
+        rco_inval_reg(mut ec, mv.dst.reg)
+        if mv.src.kind == LOC_REG {
+            emit_mov_reg(mut ec.cb, true, mv.dst.reg, mv.src.reg)
+        } else {
+            let vu = mv.src.sp_off.to_u64()
+            if alloc.remat_slot_id[vu] != INVALID_ID {
+                let total = alloc.slot_sp_off[alloc.remat_slot_id[vu].to_u64()] + alloc.remat_slot_off[vu]
+                emit_add_imm(mut ec.cb, true, mv.dst.reg, SP, total.to_u16(), false)
+            } else {
+                let raw = f.consts[f.arg0[vu].to_u64()]
+                if ty_is_64_gpr(f.tys[vu]) {
+                    emit_mov_imm64_smart(mut ec.cb, mv.dst.reg, raw)
+                } else {
+                    emit_mov_imm32_smart(mut ec.cb, mv.dst.reg, (raw & 0xFFFF_FFFF).to_u32())
+                }
+            }
+        }
+    } else if cls == CLASS_FPR {
+        if mv.ty == Ty.V128 {
+            emit_mov_v128(mut ec.cb, mv.dst.reg, mv.src.reg)
+        } else {
+            emit_fmov_reg(mut ec.cb, mv.ty == Ty.F64, mv.dst.reg, mv.src.reg)
+        }
+    }
 }
 
 priv fn spill_byte_size(ty: Ty) -> i64 {
@@ -13657,6 +14660,40 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     bits = bits & (bits - 1)
                 }
             }
+        }
+    }
+
+    // Check #5d (Rung 13 Bet 1): Independently verify `alloc.blk_live_in_gprs` and `alloc.blk_live_in_fprs`!
+    if alloc.blk_live_in_gprs.len() != nb || alloc.blk_live_in_fprs.len() != nb {
+        return .Err("blk_live_in_gprs/fprs len mismatch: expected ${nb}")
+    }
+    for ri in 0..alloc.rpo.len() {
+        let bi_u32 = alloc.rpo[ri]
+        let bi = bi_u32.to_u64()
+        let row = bi * nwords
+        let exp_g: u32 = 0
+        let exp_f: u32 = 0
+        for w in 0..nwords {
+            let bits = live_in[row + w]
+            while bits != 0 {
+                let tz = bits.trailing_zeros()
+                let v = (w << 6) + tz
+                if v < n {
+                    let vl = loc_in_block(alloc, bi_u32, v.to_u32())
+                    if vl.kind == LOC_REG {
+                        let cls = ty_class(f.tys[v])
+                        if cls == CLASS_GPR && vl.reg < 31 {
+                            exp_g = exp_g | (1u32 << vl.reg.to_u32())
+                        } else if cls == CLASS_FPR && vl.reg < 32 {
+                            exp_f = exp_f | (1u32 << vl.reg.to_u32())
+                        }
+                    }
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+        if alloc.blk_live_in_gprs[bi] != exp_g || alloc.blk_live_in_fprs[bi] != exp_f {
+            return .Err("blk_live_in reg mask mismatch at bb${bi_u32}: gpr=${alloc.blk_live_in_gprs[bi]} vs ${exp_g}, fpr=${alloc.blk_live_in_fprs[bi]} vs ${exp_f}")
         }
     }
 
@@ -15302,6 +16339,7 @@ priv fn emit_ccmp_bool_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAll
     let is_or = f.ops[cond_id] == Op.Or
     let c1 = f.arg0[cond_id].to_u64()
     let c2 = f.arg1[cond_id].to_u64()
+    assert f.ops[c1] == Op.ICmp && f.ops[c2] == Op.ICmp
     let c1_fused = alloc.fused_skip[f.arg0[c1].to_u64()] || alloc.fused_skip[f.arg1[c1].to_u64()]
     let c2_fused = alloc.fused_skip[f.arg0[c2].to_u64()] || alloc.fused_skip[f.arg1[c2].to_u64()]
     let first = c1
@@ -18776,6 +19814,7 @@ priv fn emit_block(
     cond_redir_to: u32,
     blk_rpo_idx: u64,
     carry_in: bool,
+    sink_entry_pred: [u32],
     local_syms: Set<str>,
     tls_syms: Set<str>,
 ) -> bool {
@@ -18904,13 +19943,18 @@ priv fn emit_block(
     let prev_sc_allowed = blk != 0 && carry_in
     let carry_out = false
     let tested_bool_cond: u32 = INVALID_ID
+    let tested_bool_set_off: u64 = 0
     let paired_skip: Vec<bool> = Vec.filled(end - start, false)
     let deferred_store_pair: Vec<u32> = []
     let mem_wl: Vec<u32> = []
     let subs_flags_consumer: u64 = INVALID_ID.to_u64()
     let subs_flags_cond = Cond.Eq
+    let subs_flags_set_off: u64 = 0
     let shared_icmp_id: u32 = INVALID_ID
     let shared_icmp_cond = Cond.Eq
+    let shared_alias_id: u32 = INVALID_ID
+    let shared_alias_cond = Cond.Eq
+    let shared_icmp_set_off: u64 = 0
 
     // Rung 9 Bet 3B: Local GPR borrow state for `blk` (zero heap work when block has 0 borrows!).
     let has_blk_borrows = !alloc.blk_borrow_len.is_empty() && alloc.blk_borrow_len[blk.to_u64()] > 0
@@ -19022,10 +20066,15 @@ priv fn emit_block(
             tested_bool_cond = INVALID_ID
         }
         if shared_icmp_id != INVALID_ID {
-            let is_shared_cons = (op == Op.Select && f.arg0[idx] == shared_icmp_id)
-                || (op == Op.CondBr && f.arg0[idx] == shared_icmp_id)
+            let is_sw1_zero = op == Op.Switch && f.aux_pool[f.aux[idx].to_u64()] == 1
+                && match_shared_icmp_pair(f, f.arg0[idx], shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, false, true) is .Some(_)
+            let is_shared_cons = (op == Op.Select && match_shared_icmp_pair(f, f.arg0[idx], shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[f.arg0[idx].to_u64()], false) is .Some(_))
+                || (op == Op.CondBr && match_shared_icmp_pair(f, f.arg0[idx], shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[f.arg0[idx].to_u64()], false) is .Some(_))
+                || (op == Op.ICmp && (f.aux[idx] >> 8) == 0 && match_shared_icmp_pair(f, idx.to_u32(), shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, true, false) is .Some(_))
+                || is_sw1_zero
             if !is_shared_cons && !inst_preserves_nzcv_emit(f, alloc, ec.tls_syms, idx) {
                 shared_icmp_id = INVALID_ID
+                shared_alias_id = INVALID_ID
             }
         }
         if subs_flags_consumer != INVALID_ID.to_u64() && idx != subs_flags_consumer {
@@ -19223,6 +20272,7 @@ priv fn emit_block(
                             emit_subs_reg_shifted(mut ec.cb, sf, rd, rx, ry, sk, sh)
                             subs_flags_consumer = cons_k
                             subs_flags_cond = fcond
+                            subs_flags_set_off = codebuf_len(ec.cb)
                         } else {
                             emit_sub_reg_shifted(mut ec.cb, sf, rd, rx, ry, sk, sh)
                         }
@@ -19253,6 +20303,7 @@ priv fn emit_block(
                         emit_subs_reg(mut ec.cb, sf, rd, XZR, rb)
                         subs_flags_consumer = cons_k
                         subs_flags_cond = fcond
+                        subs_flags_set_off = codebuf_len(ec.cb)
                     } else {
                         emit_sub_reg(mut ec.cb, sf, rd, XZR, rb)
                     }
@@ -19277,6 +20328,7 @@ priv fn emit_block(
                             emit_subs_imm(mut ec.cb, sf, rd, ra, cv.to_u16(), false)
                             subs_flags_consumer = cons_k
                             subs_flags_cond = fcond
+                            subs_flags_set_off = codebuf_len(ec.cb)
                         } else {
                             emit_sub_imm(mut ec.cb, sf, rd, ra, cv.to_u16(), false)
                         }
@@ -19291,6 +20343,7 @@ priv fn emit_block(
                             emit_subs_imm(mut ec.cb, sf, rd, ra, (cv >> 12).to_u16(), true)
                             subs_flags_consumer = cons_k
                             subs_flags_cond = fcond
+                            subs_flags_set_off = codebuf_len(ec.cb)
                         } else {
                             emit_sub_imm(mut ec.cb, sf, rd, ra, (cv >> 12).to_u16(), true)
                         }
@@ -19306,6 +20359,7 @@ priv fn emit_block(
                                 emit_subs_imm(mut ec.cb, sf, rd, ra, pos_imm, false)
                                 subs_flags_consumer = cons_k
                                 subs_flags_cond = fcond
+                                subs_flags_set_off = codebuf_len(ec.cb)
                             } else {
                                 emit_sub_imm(mut ec.cb, sf, rd, ra, pos_imm, false)
                             }
@@ -19324,6 +20378,7 @@ priv fn emit_block(
                     emit_subs_reg(mut ec.cb, sf, rd, ra, rb)
                     subs_flags_consumer = cons_k
                     subs_flags_cond = fcond
+                    subs_flags_set_off = codebuf_len(ec.cb)
                 } else {
                     emit_sub_reg(mut ec.cb, sf, rd, ra, rb)
                 }
@@ -20287,15 +21342,49 @@ priv fn emit_block(
                     }
                     continue
                 }
+                let reused_nzcv = false
+                let used_subs_flags = false
                 let eff_cond = if subs_flags_consumer == idx {
+                    used_subs_flags = true
                     subs_flags_consumer = INVALID_ID.to_u64()
                     subs_flags_cond
+                } else if match_shared_icmp_pair(f, id, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, true, false) is .Some(alias_c) {
+                    reused_nzcv = true
+                    if ec.verify_alloc {
+                        ec.nzcv_checks.push(NzcvReplayCheck {
+                            blk_rpo: ec.cur_blk_rpo,
+                            start_off: shared_icmp_set_off,
+                            end_off: codebuf_len(ec.cb),
+                        })
+                    }
+                    alias_c
                 } else {
                     emit_scalar_icmp_flags(mut ec, m, f, alloc, a0, a1, pred)
+                }
+                let cmp_done_off = if reused_nzcv {
+                    shared_icmp_set_off
+                } else if used_subs_flags {
+                    subs_flags_set_off
+                } else {
+                    codebuf_len(ec.cb)
                 }
                 let rd = dst_gpr(alloc, id, SCRATCH0)
                 emit_cset(mut ec.cb, false, rd, eff_cond)
                 commit_gpr(mut ec, f, alloc, id, rd)
+                if !(eff_cond is Cond.Al) {
+                    if reused_nzcv {
+                        shared_alias_id = id
+                        shared_alias_cond = eff_cond
+                    } else {
+                        shared_icmp_id = id
+                        shared_icmp_cond = eff_cond
+                        shared_alias_id = INVALID_ID
+                        shared_icmp_set_off = cmp_done_off
+                    }
+                } else {
+                    shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
+                }
             }
             Op.FCmp => {
                 if alloc.locs[idx].kind == LOC_NONE { continue }
@@ -20324,8 +21413,20 @@ priv fn emit_block(
                 let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH0)
                 let vb = get_fpr(mut ec.cb, f, alloc, a1, VSCRATCH1)
                 emit_fcmp(mut ec.cb, is_f64, va, vb)
+                let fcmp_done_off = codebuf_len(ec.cb)
                 if fcmp_single_cond(pred) is .Some(cond) {
                     emit_cset(mut ec.cb, false, rd, cond)
+                    commit_gpr(mut ec, f, alloc, id, rd)
+                    if !(cond is Cond.Al) {
+                        shared_icmp_id = id
+                        shared_icmp_cond = cond
+                        shared_alias_id = INVALID_ID
+                        shared_icmp_set_off = fcmp_done_off
+                    } else {
+                        shared_icmp_id = INVALID_ID
+                        shared_alias_id = INVALID_ID
+                    }
+                    continue
                 } else if pred == FCmpPred.One {
                     emit_cset(mut ec.cb, false, SCRATCH0, Cond.Ne)
                     emit_cset(mut ec.cb, false, SCRATCH1, Cond.Vc)
@@ -20425,26 +21526,38 @@ priv fn emit_block(
                 // Set NZCV flags (with fused ICmp/FCmp OR multi-use shared ICmp OR SUBS flag reuse OR consecutive same-cond Select flag reuse!)
                 // Subsequent get_gpr/get_fpr/commit helpers never modify NZCV flags!
                 let sel_cond = Cond.Ne
+                let sel_flags_off = shared_icmp_set_off
+                let sel_reused_nzcv = false
+                let sel_reuse_start: u64 = 0
                 if subs_flags_consumer == idx {
                     sel_cond = subs_flags_cond
                     subs_flags_consumer = INVALID_ID.to_u64()
                     tested_bool_cond = INVALID_ID
+                    sel_flags_off = subs_flags_set_off
                     if alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.ICmp {
                         shared_icmp_id = a0
                         shared_icmp_cond = sel_cond
+                        shared_alias_id = INVALID_ID
+                        shared_icmp_set_off = sel_flags_off
                     } else {
                         shared_icmp_id = INVALID_ID
+                        shared_alias_id = INVALID_ID
                     }
-                } else if shared_icmp_id == a0 {
-                    sel_cond = shared_icmp_cond
+                } else if match_shared_icmp_pair(f, a0, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[a0.to_u64()], false) is .Some(alias_c) {
+                    sel_reused_nzcv = true
+                    sel_reuse_start = shared_icmp_set_off
+                    sel_cond = alias_c
                     tested_bool_cond = INVALID_ID
                 } else if alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.ICmp {
                     let lhs = f.arg0[a0.to_u64()]
                     let rhs = f.arg1[a0.to_u64()]
                     let pred = icmp_pred_from_u32(f.aux[a0.to_u64()] & 255)
                     sel_cond = emit_scalar_icmp_flags(mut ec, m, f, alloc, lhs, rhs, pred)
+                    sel_flags_off = codebuf_len(ec.cb)
                     shared_icmp_id = a0
                     shared_icmp_cond = sel_cond
+                    shared_alias_id = INVALID_ID
+                    shared_icmp_set_off = sel_flags_off
                     tested_bool_cond = INVALID_ID
                 } else if alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.FCmp {
                     let lhs = f.arg0[a0.to_u64()]
@@ -20458,19 +21571,36 @@ priv fn emit_block(
                         .Some(c) => c
                         .None => Cond.Ne
                     }
+                    sel_flags_off = codebuf_len(ec.cb)
                     shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
                     tested_bool_cond = INVALID_ID
-                } else if alloc.fused_skip[a0.to_u64()] && (f.ops[a0.to_u64()] == Op.And || f.ops[a0.to_u64()] == Op.Or) {
+                } else if alloc.fused_skip[a0.to_u64()]
+                    && (f.ops[a0.to_u64()] == Op.And || f.ops[a0.to_u64()] == Op.Or)
+                    && f.ops[f.arg0[a0.to_u64()].to_u64()] == Op.ICmp
+                    && f.ops[f.arg1[a0.to_u64()].to_u64()] == Op.ICmp
+                {
                     sel_cond = emit_ccmp_bool_flags(mut ec, m, f, alloc, a0.to_u64())
+                    sel_flags_off = codebuf_len(ec.cb)
                     shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
                     tested_bool_cond = INVALID_ID
-                } else if tested_bool_cond != a0 {
-                    let rcond = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
-                    if encode_logical_imm(false, 1) is .Some(enc) {
-                        emit_ands_imm(mut ec.cb, false, XZR, rcond, enc)
+                } else {
+                    let raw_cond = unwrap_fused_bit0(f, alloc, a0)
+                    if tested_bool_cond != raw_cond {
+                        let rcond = get_gpr(mut ec, f, alloc, raw_cond, SCRATCH0)
+                        if encode_logical_imm(false, 1) is .Some(enc) {
+                            emit_ands_imm(mut ec.cb, false, XZR, rcond, enc)
+                        }
+                        tested_bool_set_off = codebuf_len(ec.cb)
+                        shared_icmp_id = INVALID_ID
+                        shared_alias_id = INVALID_ID
+                        tested_bool_cond = raw_cond
+                    } else {
+                        sel_reused_nzcv = true
+                        sel_reuse_start = tested_bool_set_off
                     }
-                    shared_icmp_id = INVALID_ID
-                    tested_bool_cond = a0
+                    sel_flags_off = tested_bool_set_off
                 }
                 if cls == CLASS_GPR {
                     let rd = dst_gpr(alloc, id, SCRATCH0)
@@ -20482,6 +21612,7 @@ priv fn emit_block(
                             } else {
                                 let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
                                 let rx = if inc_x == ax { rf } else { get_gpr_or_xzr(mut ec, f, alloc, inc_x, SCRATCH1) }
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csinc(mut ec.cb, sf, rd, rf, rx, cond_invert(sel_cond))
                             }
                             commit_gpr(mut ec, f, alloc, id, rd)
@@ -20494,6 +21625,7 @@ priv fn emit_block(
                             } else {
                                 let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
                                 let ry = if neg_y == ax { rf } else { get_gpr_or_xzr(mut ec, f, alloc, neg_y, SCRATCH1) }
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csneg(mut ec.cb, sf, rd, rf, ry, cond_invert(sel_cond))
                             }
                             commit_gpr(mut ec, f, alloc, id, rd)
@@ -20506,6 +21638,7 @@ priv fn emit_block(
                             } else {
                                 let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
                                 let ry = if not_y == ax { rf } else { get_gpr_or_xzr(mut ec, f, alloc, not_y, SCRATCH1) }
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csinv(mut ec.cb, sf, rd, rf, ry, cond_invert(sel_cond))
                             }
                             commit_gpr(mut ec, f, alloc, id, rd)
@@ -20516,6 +21649,7 @@ priv fn emit_block(
                         if match_add_const_one(f, ax.to_u64(), ty) is .Some(inc_x) {
                             let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
                             let rx = if inc_x == a1 { rt } else { get_gpr_or_xzr(mut ec, f, alloc, inc_x, SCRATCH1) }
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinc(mut ec.cb, sf, rd, rt, rx, sel_cond)
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
@@ -20523,6 +21657,7 @@ priv fn emit_block(
                         if match_neg(f, ax.to_u64(), ty) is .Some(neg_y) {
                             let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
                             let ry = if neg_y == a1 { rt } else { get_gpr_or_xzr(mut ec, f, alloc, neg_y, SCRATCH1) }
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csneg(mut ec.cb, sf, rd, rt, ry, sel_cond)
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
@@ -20530,6 +21665,7 @@ priv fn emit_block(
                         if match_bitwise_not(f, ax.to_u64(), ty) is .Some(not_y) {
                             let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
                             let ry = if not_y == a1 { rt } else { get_gpr_or_xzr(mut ec, f, alloc, not_y, SCRATCH1) }
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinv(mut ec.cb, sf, rd, rt, ry, sel_cond)
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
@@ -20550,25 +21686,52 @@ priv fn emit_block(
                         // Select(cond, 1, x) -> CSINC rd, rx, XZR, !cond (subsumes CSET for x==0!)
                         if a1_is_c && c_t == 1 {
                             let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinc(mut ec.cb, sf, rd, rf, XZR, cond_invert(sel_cond))
                             commit_gpr(mut ec, f, alloc, id, rd)
+                            if ax_is_c && c_f == 0 && !(sel_cond is Cond.Al) {
+                                if shared_icmp_id != INVALID_ID {
+                                    shared_alias_id = id
+                                    shared_alias_cond = sel_cond
+                                } else {
+                                    shared_icmp_id = id
+                                    shared_icmp_cond = sel_cond
+                                    shared_alias_id = INVALID_ID
+                                    shared_icmp_set_off = sel_flags_off
+                                }
+                            }
                             continue
                         }
                         if ax_is_c && c_f == 1 {
                             let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinc(mut ec.cb, sf, rd, rt, XZR, sel_cond)
                             commit_gpr(mut ec, f, alloc, id, rd)
+                            if a1_is_c && c_t == 0 && !(sel_cond is Cond.Al) {
+                                let inv_c = cond_invert(sel_cond)
+                                if shared_icmp_id != INVALID_ID {
+                                    shared_alias_id = id
+                                    shared_alias_cond = inv_c
+                                } else {
+                                    shared_icmp_id = id
+                                    shared_icmp_cond = inv_c
+                                    shared_alias_id = INVALID_ID
+                                    shared_icmp_set_off = sel_flags_off
+                                }
+                            }
                             continue
                         }
                         // Select(cond, -1, x) -> CSINV rd, rx, XZR, !cond (subsumes CSETM for x==0!)
                         if (ty == Ty.I32 || ty == Ty.I64 || ty == Ty.Ptr) && a1_is_c && c_t == tymask {
                             let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinv(mut ec.cb, sf, rd, rf, XZR, cond_invert(sel_cond))
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
                         }
                         if (ty == Ty.I32 || ty == Ty.I64 || ty == Ty.Ptr) && ax_is_c && c_f == tymask {
                             let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
+                            record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                             emit_csinv(mut ec.cb, sf, rd, rt, XZR, sel_cond)
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
@@ -20577,18 +21740,21 @@ priv fn emit_block(
                         if (ty == Ty.I32 || ty == Ty.I64) && a1_is_c && ax_is_c {
                             if c_f < tymask && c_f + 1 == c_t {
                                 let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csinc(mut ec.cb, sf, rd, rf, rf, cond_invert(sel_cond))
                                 commit_gpr(mut ec, f, alloc, id, rd)
                                 continue
                             }
                             if c_t < tymask && c_t + 1 == c_f {
                                 let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csinc(mut ec.cb, sf, rd, rt, rt, sel_cond)
                                 commit_gpr(mut ec, f, alloc, id, rd)
                                 continue
                             }
                             if ((~c_f) & tymask) == c_t {
                                 let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH0)
+                                record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                                 emit_csinv(mut ec.cb, sf, rd, rf, rf, cond_invert(sel_cond))
                                 commit_gpr(mut ec, f, alloc, id, rd)
                                 continue
@@ -20597,6 +21763,7 @@ priv fn emit_block(
                     }
                     let rt = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
                     let rf = get_gpr_or_xzr(mut ec, f, alloc, ax, SCRATCH1)
+                    record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                     emit_csel(mut ec.cb, sf, rd, rt, rf, sel_cond)
                     commit_gpr(mut ec, f, alloc, id, rd)
                 } else if cls == CLASS_FPR && ty != Ty.V128 {
@@ -20604,10 +21771,14 @@ priv fn emit_block(
                     let vt = get_fpr(mut ec.cb, f, alloc, a1, VSCRATCH0)
                     let vf = get_fpr(mut ec.cb, f, alloc, ax, VSCRATCH1)
                     let vd = dst_fpr(alloc, id, VSCRATCH2)
+                    record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                     emit_fcsel(mut ec.cb, is_f64, vd, vt, vf, sel_cond)
                     commit_fpr(mut ec.cb, f, alloc, id, vd)
                 } else {
                     tested_bool_cond = INVALID_ID
+                    shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
+                    record_nzcv_reuse_check(mut ec, sel_reused_nzcv, sel_reuse_start)
                     let br_false_off = codebuf_len(ec.cb)
                     emit_b_cond(mut ec.cb, cond_invert(sel_cond), 0)
                     emit_single_move(mut ec, f, alloc, alloc.locs[idx], alloc.locs[a1.to_u64()], ty)
@@ -21268,8 +22439,8 @@ priv fn emit_block(
                         }
                     }
                 }
-                let t_moves = collect_edge_moves(f, alloc, blk, t_blk)
-                let f_moves = collect_edge_moves(f, alloc, blk, f_blk)
+                let t_moves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, t_blk)
+                let f_moves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, f_blk)
                 if any_active_cb_borrow {
                     assert t_moves.is_empty() && f_moves.is_empty()
                     for bi_l in 0..b_cnt {
@@ -21280,14 +22451,18 @@ priv fn emit_block(
                     }
                 }
                 let bypassed_mid = false
+                let t_phi_pred = blk
+                let f_phi_pred = blk
                 if cond_redir_from != INVALID_ID && t_blk != f_blk {
                     if t_blk == cond_redir_from {
                         t_blk = cond_redir_to
                         t_moves = []
+                        t_phi_pred = cond_redir_from
                         bypassed_mid = true
                     } else if f_blk == cond_redir_from {
                         f_blk = cond_redir_to
                         f_moves = []
+                        f_phi_pred = cond_redir_from
                         bypassed_mid = true
                     }
                 }
@@ -21306,18 +22481,56 @@ priv fn emit_block(
                 // Fallthrough branch inversion: if True target is next_blk (or effective fallthrough
                 // across a zero-byte/bypassed block while False is not next_blk), invert condition
                 // and branch to False target so True falls straight through with ZERO unconditional B!
-                let invert = t_blk == next_blk || (t_blk == eff_next_blk && f_blk != next_blk)
+                // When NEITHER target is fallthrough, flip polarity if it eliminates an out-of-line trampoline!
+                let t_is_ft = t_blk == next_blk || (t_blk == eff_next_blk && f_blk != next_blk)
+                let f_is_ft = f_blk == next_blk || f_blk == eff_next_blk
+                let invert = if t_is_ft {
+                    true
+                } else if f_is_ft {
+                    false
+                } else if !t_moves.is_empty() && f_moves.is_empty() {
+                    true
+                } else if !t_moves.is_empty() && !f_moves.is_empty() {
+                    let t_spec = can_speculate_condbr_move(f, alloc, blk, idx, t_blk, f_blk, f_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow)
+                    let f_spec = can_speculate_condbr_move(f, alloc, blk, idx, f_blk, t_blk, t_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow)
+                    f_spec && !t_spec
+                } else {
+                    false
+                }
                 let br_blk = if invert { f_blk } else { t_blk }
                 let br_empty = if invert { f_moves.is_empty() } else { t_moves.is_empty() }
                 let fall_blk = if invert { t_blk } else { f_blk }
                 let fall_moves_empty = if invert { t_moves.is_empty() } else { f_moves.is_empty() }
+                let fall_phi_pred = if invert { t_phi_pred } else { f_phi_pred }
+
+                // Rung 13 Bet 1: Speculative pre-branch move insertion to eliminate critical-edge trampolines!
+                // If the taken branch has a single pure 1-insn non-memory NZCV-preserving move whose
+                // destination is proven dead on `fall_blk` and unread by `CondBr`/`fall_moves`, emit it
+                // BEFORE the branch and jump directly to `br_blk` (zero trampoline, zero unconditional `b`!).
+                if !br_empty {
+                    let can_spec = if invert {
+                        can_speculate_condbr_move(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow)
+                    } else {
+                        can_speculate_condbr_move(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow)
+                    }
+                    if can_spec {
+                        if invert {
+                            emit_speculated_condbr_move(mut ec, f, alloc, f_moves[0])
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_move(mut ec, f, alloc, t_moves[0])
+                            t_moves = []
+                        }
+                        br_empty = true
+                    }
+                }
 
                 let br_target = if br_empty {
                     br_blk
+                } else if invert {
+                    alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
                 } else {
-                    let tid = nb + ec.trampolines.len().to_u32()
-                    ec.trampolines.push(Trampoline { from_blk: blk, to_blk: br_blk, id: tid })
-                    tid
+                    alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
                 }
 
                 let term_br_off: u64 = 0
@@ -21328,13 +22541,22 @@ priv fn emit_block(
                     let cond = subs_flags_cond
                     subs_flags_consumer = INVALID_ID.to_u64()
                     shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
-                } else if shared_icmp_id == cond_id {
-                    let eff_cond = if invert { cond_invert(shared_icmp_cond) } else { shared_icmp_cond }
-                    shared_icmp_id = INVALID_ID
+                } else if match_shared_icmp_pair(f, cond_id, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[cond_id.to_u64()], false) is .Some(alias_c) {
+                    let eff_cond = if invert { cond_invert(alias_c) } else { alias_c }
                     term_br_off = codebuf_len(ec.cb)
+                    if ec.verify_alloc {
+                        ec.nzcv_checks.push(NzcvReplayCheck {
+                            blk_rpo: ec.cur_blk_rpo,
+                            start_off: shared_icmp_set_off,
+                            end_off: term_br_off,
+                        })
+                    }
+                    shared_icmp_id = INVALID_ID
+                    shared_alias_id = INVALID_ID
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.ICmp {
                     let lhs = f.arg0[cond_id.to_u64()]
@@ -21475,11 +22697,12 @@ priv fn emit_block(
                 } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.Xor {
                     let xa0 = f.arg0[cond_id.to_u64()]
                     let xa1 = f.arg1[cond_id.to_u64()]
-                    let inner = if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
+                    let raw_inner = if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
                         xa0
                     } else {
                         xa1
                     }
+                    let inner = unwrap_fused_bit0(f, alloc, raw_inner)
                     let rc = get_gpr(mut ec, f, alloc, inner, SCRATCH0)
                     let xor_invert = !invert
                     term_br_off = codebuf_len(ec.cb)
@@ -21501,7 +22724,11 @@ priv fn emit_block(
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
-                } else if alloc.fused_skip[cond_id.to_u64()] && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or) {
+                } else if alloc.fused_skip[cond_id.to_u64()]
+                    && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or)
+                    && f.ops[f.arg0[cond_id.to_u64()].to_u64()] == Op.ICmp
+                    && f.ops[f.arg1[cond_id.to_u64()].to_u64()] == Op.ICmp
+                {
                     let cond = emit_ccmp_bool_flags(mut ec, m, f, alloc, cond_id.to_u64())
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
@@ -21514,7 +22741,8 @@ priv fn emit_block(
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else {
-                    let rc = get_gpr(mut ec, f, alloc, cond_id, SCRATCH0)
+                    let raw_cond = unwrap_fused_bit0(f, alloc, cond_id)
+                    let rc = get_gpr(mut ec, f, alloc, raw_cond, SCRATCH0)
                     term_br_off = codebuf_len(ec.cb)
                     if invert {
                         emit_tbz_target(mut ec, rc, 0, br_target)
@@ -21543,6 +22771,7 @@ priv fn emit_block(
                     && next_blk != INVALID_ID
                     && next_blk != 0
                     && fall_moves_empty
+                    && sink_entry_pred[next_blk.to_u64()] == INVALID_ID
                     && alloc.pred_cnt[next_blk.to_u64()] == 1
                     && same_region
                 {
@@ -21574,38 +22803,83 @@ priv fn emit_block(
                         Ty.I32 => raw_c & 0xFFFF_FFFF
                         _ => raw_c
                     }
-                    if cval == 0 {
-                        let rv0 = get_gpr(mut ec, f, alloc, val_id, SCRATCH0)
-                        let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
-                        let cmoves = collect_edge_moves(f, alloc, blk, tgt)
+                    if cval == 0 && def_blk != tgt {
+                        let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
+                        let cmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, tgt)
                         let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
-                        let invert_1 = (tgt == next_blk || tgt == eff_next_blk) && cmoves.is_empty() && !def_is_ft && dmoves.is_empty()
-                        let br_t = if invert_1 {
-                            def_blk
-                        } else if cmoves.is_empty() {
-                            tgt
+                        let tgt_is_ft = tgt == next_blk || tgt == eff_next_blk
+                        let invert_1 = if tgt_is_ft && !def_is_ft {
+                            true
+                        } else if !tgt_is_ft && !def_is_ft && !cmoves.is_empty() && dmoves.is_empty() {
+                            true
                         } else {
-                            let tid = nb + ec.trampolines.len().to_u32()
-                            ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
-                            tid
+                            false
                         }
-                        if vty == Ty.Bool {
-                            if invert_1 { emit_tbnz_target(mut ec, rv0, 0, br_t) }
-                            else { emit_tbz_target(mut ec, rv0, 0, br_t) }
-                        } else if ty_is_subword(vty) && !is_already_zext(m, f, val_id.to_u64(), vty) {
-                            let sm: u64 = if vty == Ty.I8 { 0xFF } else { 0xFFFF }
-                            if encode_logical_imm(false, sm) is .Some(enc) {
-                                emit_ands_imm(mut ec.cb, false, XZR, rv0, enc)
+                        let br_blk1 = if invert_1 { def_blk } else { tgt }
+                        let fall_blk1 = if invert_1 { tgt } else { def_blk }
+                        let br_empty1 = if invert_1 { dmoves.is_empty() } else { cmoves.is_empty() }
+                        if !br_empty1 {
+                            let can_spec1 = if invert_1 {
+                                can_speculate_condbr_move(f, alloc, blk, idx, br_blk1, fall_blk1, blk, dmoves.view_of(), cmoves.view_of(), false)
                             } else {
-                                emit_zext_subword(mut ec.cb, vty, SCRATCH0, rv0)
-                                emit_cmp_imm(mut ec.cb, false, SCRATCH0, 0, false)
+                                can_speculate_condbr_move(f, alloc, blk, idx, br_blk1, fall_blk1, blk, cmoves.view_of(), dmoves.view_of(), false)
                             }
-                            emit_cond_br_target(mut ec, if invert_1 { Cond.Ne } else { Cond.Eq }, br_t)
-                        } else {
-                            if invert_1 { emit_cbnz_target(mut ec, vsf, rv0, br_t) }
-                            else { emit_cbz_target(mut ec, vsf, rv0, br_t) }
+                            if can_spec1 {
+                                if invert_1 {
+                                    emit_speculated_condbr_move(mut ec, f, alloc, dmoves[0])
+                                    dmoves = []
+                                } else {
+                                    emit_speculated_condbr_move(mut ec, f, alloc, cmoves[0])
+                                    cmoves = []
+                                }
+                                br_empty1 = true
+                            }
                         }
-                        if !invert_1 {
+                        let br_t = if br_empty1 {
+                            br_blk1
+                        } else if invert_1 {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk1, dmoves.view_of())
+                        } else {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk1, cmoves.view_of())
+                        }
+                        if match_shared_icmp_pair(f, val_id, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, false, true) is .Some(nz_cond) {
+                            if ec.verify_alloc {
+                                ec.nzcv_checks.push(NzcvReplayCheck {
+                                    blk_rpo: ec.cur_blk_rpo,
+                                    start_off: shared_icmp_set_off,
+                                    end_off: codebuf_len(ec.cb),
+                                })
+                            }
+                            shared_icmp_id = INVALID_ID
+                            shared_alias_id = INVALID_ID
+                            emit_cond_br_target(mut ec, if invert_1 { nz_cond } else { cond_invert(nz_cond) }, br_t)
+                        } else {
+                            let rv0 = get_gpr(mut ec, f, alloc, val_id, SCRATCH0)
+                            if vty == Ty.Bool {
+                                if invert_1 { emit_tbnz_target(mut ec, rv0, 0, br_t) }
+                                else { emit_tbz_target(mut ec, rv0, 0, br_t) }
+                            } else if ty_is_subword(vty) && !is_already_zext(m, f, val_id.to_u64(), vty) {
+                                let sm: u64 = if vty == Ty.I8 { 0xFF } else { 0xFFFF }
+                                if encode_logical_imm(false, sm) is .Some(enc) {
+                                    emit_ands_imm(mut ec.cb, false, XZR, rv0, enc)
+                                } else {
+                                    emit_zext_subword(mut ec.cb, vty, SCRATCH0, rv0)
+                                    emit_cmp_imm(mut ec.cb, false, SCRATCH0, 0, false)
+                                }
+                                emit_cond_br_target(mut ec, if invert_1 { Cond.Ne } else { Cond.Eq }, br_t)
+                            } else {
+                                if invert_1 { emit_cbnz_target(mut ec, vsf, rv0, br_t) }
+                                else { emit_cbz_target(mut ec, vsf, rv0, br_t) }
+                            }
+                        }
+                        if invert_1 {
+                            emit_parallel_moves(mut ec, f, alloc, cmoves.view_of())
+                            if !tgt_is_ft {
+                                let off = codebuf_len(ec.cb)
+                                emit_b(mut ec.cb, 0)
+                                ec.patches.push(BranchPatch { code_off: off, target_blk: tgt, kind: .B })
+                            }
+                        } else {
                             emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
                             if !def_is_ft {
                                 let off = codebuf_len(ec.cb)
@@ -21801,16 +23075,14 @@ priv fn emit_block(
                 }
 
                 if use_bm {
-                    let tmoves = collect_edge_moves(f, alloc, blk, bm_tgt)
-                    let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
+                    let tmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, bm_tgt)
+                    let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
                     let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
                     let invert_bm = (bm_tgt == next_blk || bm_tgt == eff_next_blk) && !def_is_ft && tmoves.is_empty()
                     let t_target = if tmoves.is_empty() {
                         bm_tgt
                     } else {
-                        let tid = nb + ec.trampolines.len().to_u32()
-                        ec.trampolines.push(Trampoline { from_blk: blk, to_blk: bm_tgt, id: tid })
-                        tid
+                        alloc_trampoline(mut ec, f, alloc, nb, blk, bm_tgt, tmoves.view_of())
                     }
 
                     // Emit any `<= 3` remaining non-default cases outside the dominant cluster FIRST!
@@ -21836,13 +23108,11 @@ priv fn emit_block(
                                 }
                                 emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
                             }
-                            let cmoves = collect_edge_moves(f, alloc, blk, tgt)
+                            let cmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, tgt)
                             let c_target = if cmoves.is_empty() {
                                 tgt
                             } else {
-                                let tid = nb + ec.trampolines.len().to_u32()
-                                ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
-                                tid
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, tgt, cmoves.view_of())
                             }
                             emit_cond_br_target(mut ec, Cond.Eq, c_target)
                         }
@@ -21906,9 +23176,7 @@ priv fn emit_block(
                             let def_target = if dmoves.is_empty() {
                                 def_blk
                             } else {
-                                let tid = nb + ec.trampolines.len().to_u32()
-                                ec.trampolines.push(Trampoline { from_blk: blk, to_blk: def_blk, id: tid })
-                                tid
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
                             }
                             let off_def = codebuf_len(ec.cb)
                             emit_b(mut ec.cb, 0)
@@ -22010,9 +23278,7 @@ priv fn emit_block(
                         let def_target = if dmoves.is_empty() {
                             def_blk
                         } else {
-                            let tid = nb + ec.trampolines.len().to_u32()
-                            ec.trampolines.push(Trampoline { from_blk: blk, to_blk: def_blk, id: tid })
-                            tid
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
                         }
                         emit_cond_br_target(mut ec, br_cond, def_target)
                         // Fall straight through to `bm_tgt == next_blk` (0 unconditional B!)
@@ -22057,13 +23323,11 @@ priv fn emit_block(
                     // Resolve deduplicated edge targets (reusing one Phi trampoline per distinct target block)
                     let resolved_blks: Vec<u32> = []
                     let resolved_tgts: Vec<u32> = []
-                    let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
+                    let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
                     let def_target = if dmoves.is_empty() {
                         def_blk
                     } else {
-                        let tid = nb + ec.trampolines.len().to_u32()
-                        ec.trampolines.push(Trampoline { from_blk: blk, to_blk: def_blk, id: tid })
-                        tid
+                        alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
                     }
                     resolved_blks.push(def_blk)
                     resolved_tgts.push(def_target)
@@ -22088,13 +23352,11 @@ priv fn emit_block(
                             }
                         }
                         if c_target == INVALID_ID {
-                            let cmoves = collect_edge_moves(f, alloc, blk, tgt)
+                            let cmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, tgt)
                             c_target = if cmoves.is_empty() {
                                 tgt
                             } else {
-                                let tid = nb + ec.trampolines.len().to_u32()
-                                ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
-                                tid
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, tgt, cmoves.view_of())
                             }
                             resolved_blks.push(tgt)
                             resolved_tgts.push(c_target)
@@ -22148,7 +23410,7 @@ priv fn emit_block(
                     continue
                 }
 
-                let dmoves = collect_edge_moves(f, alloc, blk, def_blk)
+                let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
                 let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
                 let inverted_last = false
                 for k in 0..ncases {
@@ -22172,7 +23434,7 @@ priv fn emit_block(
                         }
                         emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
                     }
-                    let cmoves = collect_edge_moves(f, alloc, blk, tgt)
+                    let cmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, tgt)
                     if k + 1 == ncases
                         && (tgt == next_blk || tgt == eff_next_blk)
                         && cmoves.is_empty()
@@ -22185,9 +23447,7 @@ priv fn emit_block(
                         let c_target = if cmoves.is_empty() {
                             tgt
                         } else {
-                            let tid = nb + ec.trampolines.len().to_u32()
-                            ec.trampolines.push(Trampoline { from_blk: blk, to_blk: tgt, id: tid })
-                            tid
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, tgt, cmoves.view_of())
                         }
                         emit_cond_br_target(mut ec, Cond.Eq, c_target)
                     }
@@ -22372,6 +23632,7 @@ priv fn emit_func_body_relaxed_sites_checked(
         cur_blk_rpo: 0
         sc_hits: []
         borrow_checks: []
+        nzcv_checks: []
         reg_copy_of: Vec.filled<u8>(32, 255)
         reg_copy_pos: 0
         reg_copy_active: false
@@ -22385,12 +23646,55 @@ priv fn emit_func_body_relaxed_sites_checked(
         fallthrough_ret_end: 0
     }
 
-    // Precompute single-pred jump-only bypasses and zero-byte fallthrough chains to eliminate
-    // redundant `cbz/b.cc .+8; b L` and `b .+4` jumps cleanly before emitting RPO blocks.
+    // Precompute single-pred non-fallthrough edge-move sinking into target entry blocks
+    // (eliminates trampolines on unique-pred non-critical edges from CondBr & Switch!),
+    // plus single-pred jump-only bypasses and zero-byte fallthrough chains.
     let rpo_len = alloc.rpo.len()
+    let sink_entry_pred: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    let sink_pred_cnt: Vec<u32> = Vec.filled(nb, 0)
+    let sink_uniq_pred: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    for ri in 0..rpo_len {
+        let p = alloc.rpo[ri]
+        let sc = block_succs(f, p)
+        for si in 0..sc.len() {
+            let s = sc[si]
+            let su = s.to_u64()
+            if su >= nb || !alloc.blk_in_rpo[su] { continue }
+            // Deduplicate multi-edge from same `p` to same `s` (e.g. multiple Switch arms to one block)
+            let dup = false
+            for sj in 0..si {
+                if sc[sj] == s { dup = true; break }
+            }
+            if dup { continue }
+            sink_pred_cnt[su] += 1
+            sink_uniq_pred[su] = p
+        }
+    }
+    for ri in 0..rpo_len {
+        let p = alloc.rpo[ri]
+        let next_p = if ri + 1 < rpo_len { alloc.rpo[ri + 1] } else { INVALID_ID }
+        let pb = f.blocks[p.to_u64()]
+        if pb.inst_len == 0 { continue }
+        let pop = f.ops[(pb.inst_start + pb.inst_len - 1).to_u64()]
+        if pop != Op.CondBr && pop != Op.Switch { continue }
+        let sc = block_succs(f, p)
+        for si in 0..sc.len() {
+            let s = sc[si]
+            let su = s.to_u64()
+            if su >= nb || s == 0 || s == p || s == next_p || s == alloc.shrink_wrap_slow_blk { continue }
+            if sink_pred_cnt[su] != 1 || sink_uniq_pred[su] != p || sink_entry_pred[su] != INVALID_ID { continue }
+            if !collect_edge_moves(f, alloc, p, s).is_empty() {
+                sink_entry_pred[su] = p
+            }
+        }
+    }
+
     let pure_jump_tgt: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
     for ri in 0..rpo_len {
-        pure_jump_tgt[ri] = block_pure_jump_target(f, alloc, alloc.rpo[ri])
+        let b_r = alloc.rpo[ri]
+        if sink_entry_pred[b_r.to_u64()] == INVALID_ID {
+            pure_jump_tgt[ri] = block_pure_jump_target(f, alloc, b_r)
+        }
     }
     let skip_jump_blk: Vec<bool> = Vec.filled(rpo_len, false)
     let is_skipped_blk: Vec<bool> = Vec.filled(nb, false)
@@ -22466,6 +23770,33 @@ priv fn emit_func_body_relaxed_sites_checked(
             carry_in = false
             emit_prologue(mut ec.cb, alloc)
         }
+        let spred = sink_entry_pred[blk.to_u64()]
+        if spred != INVALID_ID {
+            sc_clear(mut ec)
+            rco_clear(mut ec)
+            carry_in = false
+            let smoves = collect_edge_moves(f, alloc, spred, blk)
+            let sp_rid = if !alloc.blk_region.is_empty() { alloc.blk_region[spred.to_u64()].to_u64() } else { 0 }
+            if sp_rid != 0 && sp_rid < alloc.region_ovr_start.len() {
+                let os = alloc.region_ovr_start[sp_rid].to_u64()
+                let oe = os + alloc.region_ovr_len[sp_rid].to_u64()
+                for ok in os..oe {
+                    let v = alloc.region_ovr_val[ok].to_u64()
+                    alloc.locs[v] = alloc.region_ovr_loc[ok]
+                }
+            }
+            emit_parallel_moves(mut ec, f, alloc, smoves.view_of())
+            if sp_rid != 0 && sp_rid < alloc.region_ovr_start.len() {
+                let os = alloc.region_ovr_start[sp_rid].to_u64()
+                let oe = os + alloc.region_ovr_len[sp_rid].to_u64()
+                for ok in os..oe {
+                    let v = alloc.region_ovr_val[ok].to_u64()
+                    alloc.locs[v] = alloc.home_locs[v]
+                }
+            }
+            sc_clear(mut ec)
+            rco_clear(mut ec)
+        }
         let rid = if !alloc.blk_region.is_empty() { alloc.blk_region[blk.to_u64()].to_u64() } else { 0 }
         if rid != 0 && rid < alloc.region_ovr_start.len() {
             let os = alloc.region_ovr_start[rid].to_u64()
@@ -22477,7 +23808,8 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
         carry_in = emit_block(
             mut ec, m, f, mut alloc, blk, next_blk, eff_next_arr[ri],
-            cond_redir_from[ri], cond_redir_to[ri], ri, carry_in, local_syms, tls_syms,
+            cond_redir_from[ri], cond_redir_to[ri], ri, carry_in,
+            sink_entry_pred.view_of(), local_syms, tls_syms,
         )
         if is_empty_ft[ri] {
             assert codebuf_len(ec.cb) == blk_start_off
@@ -22725,6 +24057,18 @@ priv fn emit_func_body_relaxed_sites_checked(
             ec.borrow_checks.view_of(),
         ) is .Err(msg) {
             return .Err("Local GPR borrow replay failed in @${f.name}: ${msg}")
+        }
+    }
+    if verify_alloc && !ec.nzcv_checks.is_empty() {
+        if verify_nzcv_replay_for_func(
+            alloc,
+            code.view_of(),
+            ec.relocs.view_of(),
+            ec.blk_offsets.view_of(),
+            jt_data_ranges.view_of(),
+            ec.nzcv_checks.view_of(),
+        ) is .Err(msg) {
+            return .Err("Shared-ICmp NZCV replay failed in @${f.name}: ${msg}")
         }
     }
     if verify_alloc && alloc.shrink_wrap_slow_blk != INVALID_ID {
@@ -23460,6 +24804,178 @@ priv fn verify_borrow_replay_for_func(
         }
         if verify_borrow_replay_range(code, chk, is_branch_target.view_of()) is .Err(msg) {
             return .Err("borrow check #${ci}: ${msg}")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Rung 13 Bet 1: Zero-Trust Post-Emit Machine-Code NZCV Replay Verifier
+// ============================================================================
+
+priv fn record_nzcv_reuse_check(mut ec: EmitCtx, reused: bool, start_off: u64) {
+    if ec.verify_alloc && reused {
+        ec.nzcv_checks.push(NzcvReplayCheck {
+            blk_rpo: ec.cur_blk_rpo,
+            start_off: start_off,
+            end_off: codebuf_len(ec.cb),
+        })
+    }
+}
+
+/// Fail-closed AArch64 NZCV-write classifier: returns `true` if `insn` writes NZCV flags, transfers
+/// control (branch/call/ret/brk), writes system state (`MSR`), or is unrecognized by `cc_decode_insn`.
+pub fn a64_insn_writes_nzcv(insn: u32) -> bool {
+    let (_, _, kind) = cc_decode_insn(insn)
+    if kind != 0 { return true }
+    let op0 = (insn >> 25) & 0xF
+    // 1. Data Processing — Immediate (`op0 == 0b1000 | 0b1001`)
+    if (op0 & 0xE) == 0x8 {
+        if (insn & 0x1F00_0000) == 0x1100_0000 {
+            return (insn & 0x2000_0000) != 0 // ADDS / SUBS imm (bit 29 = S)
+        }
+        if (insn & 0x1F80_0000) == 0x1200_0000 {
+            return (insn & 0x6000_0000) == 0x6000_0000 // ANDS imm (opc == 11)
+        }
+        if (insn & 0x1F00_0000) == 0x1000_0000 // ADR / ADRP
+            || (insn & 0x1F80_0000) == 0x1280_0000 // MOVN / MOVZ / MOVK
+            || (insn & 0x1F80_0000) == 0x1300_0000 // SBFM / BFM / UBFM
+            || (insn & 0x1F80_0000) == 0x1380_0000 // EXTR
+        {
+            return false
+        }
+        return true
+    }
+    // 2. Branches, Exception Generating & System (`op0 == 0b1010 | 0b1011`): allow only NOP in straight-line span
+    if (op0 & 0xE) == 0xA {
+        return insn != 0xD503_201F
+    }
+    // 3. Data Processing — Register (`op0 == 0b0101 | 0b1101`)
+    if (op0 & 0x7) == 0x5 {
+        if (insn & 0x3FE0_0400) == 0x3A40_0000 { return true } // CCMP / CCMN
+        if (insn & 0x1F00_0000) == 0x0A00_0000 {
+            return (insn & 0x6000_0000) == 0x6000_0000 // ANDS / BICS shifted reg
+        }
+        if (insn & 0x1F20_0000) == 0x0B00_0000 || (insn & 0x1FE0_0000) == 0x0B20_0000 {
+            return (insn & 0x2000_0000) != 0 // ADDS / SUBS shifted/extended reg
+        }
+        if (insn & 0x1FE0_FC00) == 0x1A00_0000 {
+            return (insn & 0x2000_0000) != 0 // ADCS / SBCS
+        }
+        if (insn & 0x1FE0_0800) == 0x1A80_0000 // CSEL / CSINC / CSINV / CSNEG (incl. CSET!)
+            || (insn & 0x7FE0_0000) == 0x1AC0_0000 // DP 2-source (S=0; excludes SUBPS/CMPP)
+            || (insn & 0x7FE0_0000) == 0x5AC0_0000 // DP 1-source (S=0)
+            || (insn & 0x1F00_0000) == 0x1B00_0000 // DP 3-source
+        {
+            return false
+        }
+        return true
+    }
+    // 4. Loads & Stores (`(op0 & 0b0101) == 0b0100`): reject FEAT_THE RCW[S]{CLR,SET,SWP} (write NZCV);
+    // RCWCAS* and RCW*P are already rejected as CC_KIND_UNKNOWN by cc_decode_insn above.
+    if (op0 & 0x5) == 0x4 {
+        if (insn & 0xBF20_CC00) == 0x3820_8000 && (insn & 0x3000) != 0 {
+            return true // RCW[S]{CLR,SET,SWP} (opc=001..011; excludes SWP* opc=000 & LDAPR* bit14=1)
+        }
+        return false
+    }
+    // 5. Scalar FP & AdvSIMD (`(op0 & 0b0111) == 0b0111`)
+    if (op0 & 0x7) == 0x7 {
+        if (insn & 0x7F20_3C00) == 0x1E20_2000
+            || (insn & 0x7F20_0C00) == 0x1E20_0400
+            || (insn & 0xFFFF_FC00) == 0x1E7E_0000
+        {
+            return true // FCMP / FCMPE / FCCMP / FCCMPE / FJCVTZS
+        }
+        return false
+    }
+    true
+}
+
+/// Zero-trust post-emit replay verifier for all `NzcvReplayCheck` spans in a compiled function:
+/// verifies `start_off - 4` writes NZCV, ZERO intervening machine instructions in `[start_off, end_off)`
+/// write NZCV or branch, and ZERO branch targets land anywhere in `[start_off, end_off]` inclusive.
+priv fn verify_nzcv_replay_for_func(
+    alloc: FuncAlloc,
+    code: [u8],
+    relocs: [PendingReloc],
+    blk_offsets: [u64],
+    jt_ranges: [(u64, u64)],
+    checks: [NzcvReplayCheck],
+) -> Result<(), str> {
+    if checks.is_empty() { return .Ok(()) }
+    if (code.len() & 3) != 0 {
+        return .Err("nzcv replay: unaligned code len ${code.len()}")
+    }
+    let n_insns = code.len() / 4
+    let is_branch_target: Vec<bool> = Vec.filled(n_insns, false)
+    let branch26_relocs: Set<u32> = Set.new()
+    for ri in 0..relocs.len() {
+        if relocs[ri].kind == RelocKind.Branch26 {
+            let _ = branch26_relocs.insert(relocs[ri].offset)
+        }
+    }
+    for ii in 0..n_insns {
+        let off = ii * 4
+        if cc_in_ranges(off, jt_ranges) { continue }
+        let w = cc_read_u32_le(code, off)
+        let is_ext = branch26_relocs.contains(off.to_u32())
+        match cc_decode_internal_branch_target(w, ii, n_insns, is_ext) {
+            CcBranchDecode.NotBranch => {}
+            CcBranchDecode.OutOfBounds(tgt) => {
+                return .Err("nzcv replay: out-of-range branch target ${tgt} from +${sc_hex_u64(off)}")
+            }
+            CcBranchDecode.Target(tgt_ii) => {
+                is_branch_target[tgt_ii] = true
+            }
+        }
+    }
+    for dri in 0..jt_ranges.len() {
+        let (rs, re) = jt_ranges[dri]
+        let pos = rs
+        while pos + 4 <= re {
+            let delta = cc_sext(cc_read_u32_le(code, pos), 32)
+            let tgt_off = rs.to_i64() + delta
+            if tgt_off >= 0 && (tgt_off & 3) == 0 && tgt_off < code.len().to_i64() {
+                is_branch_target[tgt_off.to_u64() / 4] = true
+            }
+            pos += 4
+        }
+    }
+    for ci in 0..checks.len() {
+        let chk = checks[ci]
+        if chk.blk_rpo >= alloc.rpo.len() {
+            return .Err("nzcv check #${ci}: invalid blk_rpo ${chk.blk_rpo}")
+        }
+        let blk = alloc.rpo[chk.blk_rpo].to_u64()
+        let b_start = blk_offsets[blk]
+        let b_end = if chk.blk_rpo + 1 < alloc.rpo.len() {
+            blk_offsets[alloc.rpo[chk.blk_rpo + 1].to_u64()]
+        } else {
+            code.len()
+        }
+        if (chk.start_off & 3) != 0 || (chk.end_off & 3) != 0
+            || chk.start_off > chk.end_off || chk.start_off < b_start + 4 || chk.end_off > b_end
+        {
+            return .Err("nzcv check #${ci}: invalid span [+${sc_hex_u64(chk.start_off)}, +${sc_hex_u64(chk.end_off)}) in bb${blk} [+${sc_hex_u64(b_start)}, +${sc_hex_u64(b_end)})")
+        }
+        let setter_w = cc_read_u32_le(code, chk.start_off - 4)
+        if !a64_insn_writes_nzcv(setter_w) {
+            return .Err("nzcv check #${ci}: insn before start_off w=${sc_hex_u64(setter_w.to_u64())} at +${sc_hex_u64(chk.start_off - 4)} does not write NZCV")
+        }
+        if chk.end_off < code.len() && is_branch_target[chk.end_off / 4] {
+            return .Err("nzcv check #${ci}: branch target lands on NZCV consumer at +${sc_hex_u64(chk.end_off)}")
+        }
+        let off = chk.start_off
+        while off + 4 <= chk.end_off {
+            if is_branch_target[off / 4] {
+                return .Err("nzcv check #${ci}: branch target lands inside NZCV span at +${sc_hex_u64(off)}")
+            }
+            let w = cc_read_u32_le(code, off)
+            if a64_insn_writes_nzcv(w) {
+                return .Err("nzcv check #${ci}: intervening insn w=${sc_hex_u64(w.to_u64())} at +${sc_hex_u64(off)} clobbers NZCV")
+            }
+            off += 4
         }
     }
     .Ok(())

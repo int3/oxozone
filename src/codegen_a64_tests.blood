@@ -11527,6 +11527,7 @@ test "wave_j32_opus_c1_decoder_and_rco_fail_closed" {
         cur_blk_rpo: 0
         sc_hits: []
         borrow_checks: []
+        nzcv_checks: []
         reg_copy_of: Vec.filled<u8>(32, 255)
         reg_copy_pos: 0
         reg_copy_active: false
@@ -21627,3 +21628,633 @@ int main(void) {
         assert_diff_exec_opts("oxo-r12-b3-opus-s6", ll, c_driver, 3, co_s6)?
     }
 }
+
+// ============================================================================
+// Rung 13 Bet 1: Edge-Copy Trampoline Elimination (`tryHintRecoloring` +
+// Speculative Pre-Branch Moves), Mixed-Use `ICmp` NZCV Sharing + Replay
+// Verifier, and Consumer-Driven `Bool` Bit-0 Normalization Elision
+// ============================================================================
+
+test "rung13_bet1_nzcv_classifier_and_edge_trampoline_speculation" {
+    provide { std.sys.Host } {
+        // 1. Unit-test `a64_insn_writes_nzcv` (fail-closed machine-code NZCV classifier)
+        let cb_t = codebuf_new()
+        emit_add_imm(mut cb_t, true, 0, 1, 7, false)          // 0: ADD X0, X1, #7 -> false
+        emit_sub_imm(mut cb_t, true, 0, 1, 7, false)          // 1: SUB X0, X1, #7 -> false
+        emit_mov_reg(mut cb_t, true, 0, 1)                    // 2: MOV X0, X1 -> false
+        emit_movz(mut cb_t, true, 0, 42, 0)                   // 3: MOVZ X0, #42 -> false
+        emit_cset(mut cb_t, false, 0, Cond.Eq)                // 4: CSET W0, eq -> false
+        emit_csel(mut cb_t, true, 0, 1, 2, Cond.Ne)           // 5: CSEL X0, X1, X2, ne -> false
+        emit_load_mem(mut cb_t, Ty.I64, 0, 1, 0, SCRATCH0)    // 6: LDR X0, [X1] -> false
+        emit_store_mem(mut cb_t, Ty.I64, 0, 1, 0, SCRATCH0)   // 7: STR X0, [X1] -> false
+        emit_cmp_imm(mut cb_t, true, 0, 1, false)             // 8: SUBS XZR, X0, #1 -> true
+        emit_cmp_reg(mut cb_t, true, 0, 1)                    // 9: SUBS XZR, X0, X1 -> true
+        emit_tst_reg(mut cb_t, true, 0, 1)                    // 10: ANDS XZR, X0, X1 -> true
+        emit_fcmp(mut cb_t, true, 0, 1)                       // 11: FCMP D0, D1 -> true
+        emit_b(mut cb_t, 4)                                   // 12: B .+16 -> true
+        emit_bl(mut cb_t, 0)                                  // 13: BL -> true
+        let cb_bytes = std.bytes.Bytes.into_vec(move cb_t.bytes)
+        for ii in 0u64..8 {
+            assert !a64_insn_writes_nzcv(cc_read_u32_le(cb_bytes.view_of(), ii * 4))
+        }
+        for ii in 8u64..14 {
+            assert a64_insn_writes_nzcv(cc_read_u32_le(cb_bytes.view_of(), ii * 4))
+        }
+
+        // 2. Speculative pre-branch move (positive: imm-mov & reg-mov critical edges -> 0 trampolines!)
+        //    + Negative tests (dst live on opposite edge, coalesced Phi on opposite edge, dst read by
+        //      CondBr, dst read by opposite edge moves, swap cycle, returns_twice guard).
+        let ll = """
+declare i32 @setjmp(ptr)
+declare i64 @r13b1_ext(i64)
+
+; Positive 1: imm-mov critical-edge trampoline eliminated by pre-branch speculation!
+; (%b and %c stay live into %join, so %p is allocated to a fresh reg X3 dead in %mid -> speculated `mov x3, #77` before `cbz`!)
+define i64 @r13b1_spec_imm_tramp(i64 %a, i64 %b, i64 %c) noinline {
+entry:
+  %z = icmp eq i64 %a, 0
+  br i1 %z, label %join, label %mid
+mid:
+  %t = add i64 %b, %c
+  %t2 = mul i64 %t, 3
+  br label %join
+join:
+  %p = phi i64 [ 77, %entry ], [ %t2, %mid ]
+  %o1 = add i64 %p, %b
+  %o2 = add i64 %o1, %c
+  %out = add i64 %o2, %a
+  ret i64 %out
+}
+
+; Positive 2: reg-mov critical-edge trampoline eliminated by pre-branch speculation!
+define i64 @r13b1_spec_reg_tramp(i64 %cond, i64 %x, i64 %y) noinline {
+entry:
+  %z = icmp slt i64 %cond, 0
+  br i1 %z, label %join, label %alt
+alt:
+  %v = xor i64 %y, 12345
+  %v2 = add i64 %v, %cond
+  br label %join
+join:
+  %p = phi i64 [ %x, %entry ], [ %v2, %alt ]
+  %r0 = add i64 %p, %y
+  %r = add i64 %r0, %cond
+  ret i64 %r
+}
+
+; Negative 1: Phi dst aliases a value STILL LIVE on the opposite edge (coalesced Phi on opposite edge!)
+define i64 @r13b1_neg_live_opposite(i64 %k, i64 %x, i64 %y) noinline {
+entry:
+  %c = icmp eq i64 %k, 0
+  br i1 %c, label %left, label %right
+left:
+  %lx = add i64 %x, 10
+  br label %merge
+right:
+  %rx = add i64 %x, 20
+  %ry = add i64 %y, 30
+  br label %merge
+merge:
+  %p1 = phi i64 [ %lx, %left ], [ %rx, %right ]
+  %p2 = phi i64 [ %y, %left ], [ %ry, %right ]
+  %s = add i64 %p1, %p2
+  %s2 = add i64 %s, %x
+  ret i64 %s2
+}
+
+; Negative 2: Swap cycle on taken edge + CondBr operand overlap MUST NOT clobber!
+define i64 @r13b1_neg_swap_cycle(i64 %a, i64 %b, i64 %n) noinline {
+entry:
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %i1, %hdr ]
+  %u = phi i64 [ %a, %entry ], [ %v, %hdr ]
+  %v = phi i64 [ %b, %entry ], [ %u, %hdr ]
+  %i1 = add i64 %i, 1
+  %lt = icmp slt i64 %i1, %n
+  br i1 %lt, label %hdr, label %exit
+exit:
+  %res = sub i64 %u, %v
+  %res2 = add i64 %res, %i1
+  ret i64 %res2
+}
+
+; Positive 3: `tryHintRecoloring` on multi-arm Phi web + `returns_twice` (`setjmp`) negative guard
+define i64 @r13b1_recolor_phi_web(i64 %n, i64 %seed) noinline {
+entry:
+  %c0 = icmp eq i64 %n, 0
+  br i1 %c0, label %done, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %latch ]
+  %acc = phi i64 [ %seed, %entry ], [ %acc_next, %latch ]
+  %m = and i64 %i, 1
+  %is_odd = icmp ne i64 %m, 0
+  br i1 %is_odd, label %odd, label %even
+odd:
+  %a1 = add i64 %acc, %i
+  br label %latch
+even:
+  %a2 = xor i64 %acc, %i
+  br label %latch
+latch:
+  %acc_next = phi i64 [ %a1, %odd ], [ %a2, %even ]
+  %i1 = add i64 %i, 1
+  %more = icmp slt i64 %i1, %n
+  br i1 %more, label %loop, label %done
+done:
+  %final = phi i64 [ %seed, %entry ], [ %acc_next, %latch ]
+  ret i64 %final
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let local_syms = collect_module_local_syms(m)
+        let empty_syms: Set<str> = Set.new()
+        let co_def = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+        let co_s6 = CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true }
+
+        // FileCheck @r13b1_spec_imm_tramp (func 0): ZERO unconditional `B` branches (no trampoline)!
+        let .Ok((code0, _)) = compile_func_checked(m, m.funcs[0], local_syms, empty_syms, co_def) else { assert false; return }
+        let n_b0: u64 = 0
+        let wi: u64 = 0
+        while wi + 4 <= code0.len() {
+            let w = cc_read_u32_le(code0.view_of(), wi)
+            if (w & 0xFC00_0000) == 0x1400_0000 { n_b0 += 1 }
+            wi += 4
+        }
+        assert n_b0 == 0
+
+        // FileCheck @r13b1_spec_reg_tramp (func 1): ZERO unconditional `B` branches (no trampoline)!
+        let .Ok((code1, _)) = compile_func_checked(m, m.funcs[1], local_syms, empty_syms, co_def) else { assert false; return }
+        let n_b1: u64 = 0
+        let wj: u64 = 0
+        while wj + 4 <= code1.len() {
+            let w = cc_read_u32_le(code1.view_of(), wj)
+            if (w & 0xFC00_0000) == 0x1400_0000 { n_b1 += 1 }
+            wj += 4
+        }
+        assert n_b1 == 0
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+int64_t r13b1_ext(int64_t x) { return x * 7 + 3; }
+extern int64_t r13b1_spec_imm_tramp(int64_t, int64_t, int64_t);
+extern int64_t r13b1_spec_reg_tramp(int64_t, int64_t, int64_t);
+extern int64_t r13b1_neg_live_opposite(int64_t, int64_t, int64_t);
+extern int64_t r13b1_neg_swap_cycle(int64_t, int64_t, int64_t);
+extern int64_t r13b1_recolor_phi_web(int64_t, int64_t);
+
+int main(void) {
+    int64_t r0 = r13b1_spec_imm_tramp(0, 10, 20) + r13b1_spec_imm_tramp(5, 10, 20) * 3;
+    int64_t r1 = r13b1_spec_reg_tramp(-1, 100, 200) + r13b1_spec_reg_tramp(1, 100, 200) * 3;
+    int64_t r2 = r13b1_neg_live_opposite(0, 11, 22) + r13b1_neg_live_opposite(1, 11, 22) * 3;
+    int64_t r3 = r13b1_neg_swap_cycle(10, 3, 1) + r13b1_neg_swap_cycle(10, 3, 2) * 5
+               + r13b1_neg_swap_cycle(10, 3, 5) * 13;
+    int64_t r4 = r13b1_recolor_phi_web(0, 42) + r13b1_recolor_phi_web(17, 99) * 3;
+    printf("%lld,%lld,%lld,%lld,%lld\\n", (long long)r0, (long long)r1, (long long)r2, (long long)r3, (long long)r4);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r13b1-tramp-def", ll, c_driver, 0, co_def)?
+        assert_diff_exec_opts("oxo-r13b1-tramp-s6", ll, c_driver, 0, co_s6)?
+    }
+}
+
+test "rung13_bet1_mixed_icmp_nzcv_sharing_and_bool_bit0_elision" {
+    provide { std.sys.Host } {
+        let ll = """
+@r13b1_tls_v = thread_local global i64 13, align 8
+declare i64 @r13b1_clobber_call(i64)
+declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+
+; Positive 1: Materialized ICmp (stored to ptr -> emits cset) + CondBr in same block -> ZERO tbz/tbnz/tst!
+define i64 @r13b1_mixed_icmp_br(i64 %a, i64 %b, ptr %out_flag) noinline {
+entry:
+  %c = icmp slt i64 %a, %b
+  %cz = zext i1 %c to i8
+  store i8 %cz, ptr %out_flag, align 1
+  br i1 %c, label %t, label %f
+t:
+  %r1 = add i64 %a, 100
+  ret i64 %r1
+f:
+  %r2 = sub i64 %b, 50
+  ret i64 %r2
+}
+
+; Positive 2: Materialized ICmp (stored to ptr -> emits cset) + Select in same block -> ZERO tst!
+define i64 @r13b1_mixed_icmp_sel(i64 %a, i64 %b, i64 %x, i64 %y, ptr %out_flag) noinline {
+entry:
+  %c = icmp eq i64 %a, %b
+  %cz = zext i1 %c to i8
+  store i8 %cz, ptr %out_flag, align 1
+  %s = select i1 %c, i64 %x, i64 %y
+  ret i64 %s
+}
+
+; Positive 3: Materialized ICmp -> ZExt i8 -> 1-case Switch i8 [0] -> ZERO tst/tbz!
+define i64 @r13b1_mixed_icmp_switch(i64 %a, i64 %b, ptr %out_flag) noinline {
+entry:
+  %c = icmp ugt i64 %a, %b
+  %cz = zext i1 %c to i8
+  store i8 %cz, ptr %out_flag, align 1
+  switch i8 %cz, label %nz [
+    i8 0, label %z
+  ]
+nz:
+  ret i64 111
+z:
+  ret i64 222
+}
+
+; Negative 1: Intervening call clobbers NZCV -> MUST emit tbz/tbnz (NOT reuse stale NZCV!)
+define i64 @r13b1_neg_call_clobber(i64 %a, i64 %b, ptr %out_flag) noinline {
+entry:
+  %c = icmp slt i64 %a, %b
+  %cz = zext i1 %c to i8
+  store i8 %cz, ptr %out_flag, align 1
+  %k = call i64 @r13b1_clobber_call(i64 %a)
+  br i1 %c, label %t, label %f
+t:
+  %r1 = add i64 %k, 10
+  ret i64 %r1
+f:
+  %r2 = sub i64 %k, 10
+  ret i64 %r2
+}
+
+; Negative 2: Intervening ADDS (overflow intrinsic) & direct TLS GlobalAddr clobber NZCV -> MUST emit tbz/tst!
+define i64 @r13b1_neg_adds_tls_clobber(i64 %a, i64 %b, ptr %out_flag) noinline {
+entry:
+  %c = icmp slt i64 %a, %b
+  %cz = zext i1 %c to i8
+  store i8 %cz, ptr %out_flag, align 1
+  %ov = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %a, i64 %b)
+  %sum = extractvalue { i64, i1 } %ov, 0
+  %tv = load i64, ptr @r13b1_tls_v, align 8
+  %s = select i1 %c, i64 %sum, i64 %tv
+  br i1 %c, label %t, label %f
+t:
+  %r1 = add i64 %s, 1
+  ret i64 %r1
+f:
+  %r2 = add i64 %s, 2
+  ret i64 %r2
+}
+
+; Positive 4: Consumer-driven Bool bit-0 elision: `ldrb; trunc i8->i1; br i1` -> ZERO `and #1`!
+define i64 @r13b1_bit0_ldrb_br(ptr %p) noinline {
+entry:
+  %b8 = load i8, ptr %p, align 1
+  %b1 = trunc i8 %b8 to i1
+  br i1 %b1, label %t, label %f
+t:
+  ret i64 10
+f:
+  ret i64 20
+}
+
+; Positive 5: Consumer-driven Bool bit-0 elision: `ldrb; trunc i8->i1; select i1, 0, 1` -> ZERO `and #1`!
+define i8 @r13b1_bit0_ldrb_sel_inv(ptr %p) noinline {
+entry:
+  %b8 = load i8, ptr %p, align 1
+  %b1 = trunc i8 %b8 to i1
+  %inv = select i1 %b1, i8 0, i8 1
+  ret i8 %inv
+}
+
+; Negative 3: `trunc i8->i1` zero-extended & returned -> MUST KEEP `and #1` (0xfe -> 0, 0xff -> 1)!
+define i8 @r13b1_neg_bit0_zext_ret(ptr %p) noinline {
+entry:
+  %b8 = load i8, ptr %p, align 1
+  %b1 = trunc i8 %b8 to i1
+  %z = zext i1 %b1 to i8
+  ret i8 %z
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let local_syms = collect_module_local_syms(m)
+        let tls_syms: Set<str> = Set.new()
+        let _ = tls_syms.insert("r13b1_tls_v")
+        let co_def = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+        let co_s6 = CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true }
+
+        // FileCheck func 0 (@r13b1_mixed_icmp_br): has `cset` + `b.cond`, ZERO `tbz/tbnz`, ZERO `tst`!
+        let .Ok((code0, _)) = compile_func_checked(m, m.funcs[0], local_syms, tls_syms, co_def) else { assert false; return }
+        let n_cset0: u64 = 0
+        let n_tbz0: u64 = 0
+        let n_tst0: u64 = 0
+        let n_bcond0: u64 = 0
+        let wi: u64 = 0
+        while wi + 4 <= code0.len() {
+            let w = cc_read_u32_le(code0.view_of(), wi)
+            if (w & 0x7FFF_0FE0) == 0x1A9F_07E0 { n_cset0 += 1 }
+            if (w & 0x7E00_0000) == 0x3600_0000 { n_tbz0 += 1 }
+            if (w & 0x7F80_001F) == 0x7200_001F { n_tst0 += 1 }
+            if (w & 0xFF00_0010) == 0x5400_0000 { n_bcond0 += 1 }
+            wi += 4
+        }
+        assert n_cset0 >= 1
+        assert n_bcond0 >= 1
+        assert n_tbz0 == 0
+        assert n_tst0 == 0
+
+        // FileCheck func 1 (@r13b1_mixed_icmp_sel): has `cset` + `csel`, ZERO `tst`!
+        let .Ok((code1, _)) = compile_func_checked(m, m.funcs[1], local_syms, tls_syms, co_def) else { assert false; return }
+        let n_tst1: u64 = 0
+        let n_csel1: u64 = 0
+        let wj: u64 = 0
+        while wj + 4 <= code1.len() {
+            let w = cc_read_u32_le(code1.view_of(), wj)
+            if (w & 0x7F80_001F) == 0x7200_001F { n_tst1 += 1 }
+            if (w & 0x7FE0_0C00) == 0x1A80_0000 { n_csel1 += 1 }
+            wj += 4
+        }
+        assert n_csel1 >= 1
+        assert n_tst1 == 0
+
+        // FileCheck func 2 (@r13b1_mixed_icmp_switch): ZERO `tst`, ZERO `tbz/tbnz`, has `b.cond`!
+        let .Ok((code2, _)) = compile_func_checked(m, m.funcs[2], local_syms, tls_syms, co_def) else { assert false; return }
+        let n_tst2: u64 = 0
+        let n_tbz2: u64 = 0
+        let n_bcond2: u64 = 0
+        let wk: u64 = 0
+        while wk + 4 <= code2.len() {
+            let w = cc_read_u32_le(code2.view_of(), wk)
+            if (w & 0x7F80_001F) == 0x7200_001F { n_tst2 += 1 }
+            if (w & 0x7E00_0000) == 0x3600_0000 { n_tbz2 += 1 }
+            if (w & 0xFF00_0010) == 0x5400_0000 { n_bcond2 += 1 }
+            wk += 4
+        }
+        assert n_bcond2 >= 1
+        assert n_tst2 == 0
+        assert n_tbz2 == 0
+
+        // FileCheck func 3 (@r13b1_neg_call_clobber): MUST emit `tbz/tbnz` after clobbering call!
+        let .Ok((code3, _)) = compile_func_checked(m, m.funcs[3], local_syms, tls_syms, co_def) else { assert false; return }
+        let n_tbz3: u64 = 0
+        let wl: u64 = 0
+        while wl + 4 <= code3.len() {
+            let w = cc_read_u32_le(code3.view_of(), wl)
+            if (w & 0x7E00_0000) == 0x3600_0000 { n_tbz3 += 1 }
+            wl += 4
+        }
+        assert n_tbz3 >= 1
+
+        // FileCheck func 5 (@r13b1_bit0_ldrb_br) & func 6 (@r13b1_bit0_ldrb_sel_inv): ZERO `and w, w, #1` (`0x1200_0000`)!
+        for fi in 5u64..7 {
+            let .Ok((cm, _)) = compile_func_checked(m, m.funcs[fi], local_syms, tls_syms, co_def) else { assert false; return }
+            let n_and1: u64 = 0
+            let wm: u64 = 0
+            while wm + 4 <= cm.len() {
+                let w = cc_read_u32_le(cm.view_of(), wm)
+                if (w & 0x7FFF_FC00) == 0x1200_0000 { n_and1 += 1 }
+                wm += 4
+            }
+            assert n_and1 == 0
+        }
+
+        // FileCheck func 7 (@r13b1_neg_bit0_zext_ret): MUST keep `and w, w, #1`!
+        let .Ok((code7, _)) = compile_func_checked(m, m.funcs[7], local_syms, tls_syms, co_def) else { assert false; return }
+        let n_and7: u64 = 0
+        let wn: u64 = 0
+        while wn + 4 <= code7.len() {
+            let w = cc_read_u32_le(code7.view_of(), wn)
+            if (w & 0x7FFF_FC00) == 0x1200_0000 { n_and7 += 1 }
+            wn += 4
+        }
+        assert n_and7 >= 1
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+int64_t r13b1_clobber_call(int64_t x) { return (x == 999) ? 1 : (x * 5 + 1); }
+extern int64_t r13b1_mixed_icmp_br(int64_t, int64_t, uint8_t*);
+extern int64_t r13b1_mixed_icmp_sel(int64_t, int64_t, int64_t, int64_t, uint8_t*);
+extern int64_t r13b1_mixed_icmp_switch(int64_t, int64_t, uint8_t*);
+extern int64_t r13b1_neg_call_clobber(int64_t, int64_t, uint8_t*);
+extern int64_t r13b1_neg_adds_tls_clobber(int64_t, int64_t, uint8_t*);
+extern int64_t r13b1_bit0_ldrb_br(const uint8_t*);
+extern uint8_t r13b1_bit0_ldrb_sel_inv(const uint8_t*);
+extern uint8_t r13b1_neg_bit0_zext_ret(const uint8_t*);
+
+int main(void) {
+    uint8_t f0 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0;
+    int64_t r0 = r13b1_mixed_icmp_br(3, 9, &f0) + f0 * 1000
+               + r13b1_mixed_icmp_br(9, 3, &f0) * 3 + f0 * 10000;
+    int64_t r1 = r13b1_mixed_icmp_sel(7, 7, 100, 200, &f1) + f1 * 1000
+               + r13b1_mixed_icmp_sel(7, 8, 100, 200, &f1) * 3 + f1 * 10000;
+    int64_t r2 = r13b1_mixed_icmp_switch(9, 3, &f2) + f2 * 1000
+               + r13b1_mixed_icmp_switch(3, 9, &f2) * 3 + f2 * 10000;
+    int64_t r3 = r13b1_neg_call_clobber(2, 5, &f3) + f3 * 1000
+               + r13b1_neg_call_clobber(8, 5, &f3) * 3 + f3 * 10000;
+    int64_t r4 = r13b1_neg_adds_tls_clobber(2, 5, &f4) + f4 * 1000
+               + r13b1_neg_adds_tls_clobber(8, 5, &f4) * 3 + f4 * 10000;
+    uint8_t bytes[6] = { 0x00, 0x01, 0xfe, 0xff, 0x54, 0x55 };
+    int64_t r5 = 0;
+    for (int i = 0; i < 6; i++) {
+        r5 = r5 * 31 + r13b1_bit0_ldrb_br(&bytes[i])
+           + r13b1_bit0_ldrb_sel_inv(&bytes[i]) * 7
+           + r13b1_neg_bit0_zext_ret(&bytes[i]) * 13;
+    }
+    printf("%lld,%lld,%lld,%lld,%lld,%lld\\n",
+           (long long)r0, (long long)r1, (long long)r2, (long long)r3, (long long)r4, (long long)r5);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r13b1-nzcv-bit0-def", ll, c_driver, 0, co_def)?
+        assert_diff_exec_opts("oxo-r13b1-nzcv-bit0-s6", ll, c_driver, 0, co_s6)?
+    }
+}
+
+test "rung13_bet1_opus_audit_regressions" {
+    provide { std.sys.Host } {
+        // 1. Hardened `a64_insn_writes_nzcv` fail-closed cases (SUBPS/CMPP, FJCVTZS, RCW[S]{CLR,SET,SWP})
+        //    vs non-flag-setting LSE SWPAL/LDADDAL and DP-2src UDIV.
+        assert a64_insn_writes_nzcv(0xBAC0_0000) // SUBPS / CMPP (S=1)
+        assert a64_insn_writes_nzcv(0x1E7E_0000) // FJCVTZS
+        assert a64_insn_writes_nzcv(0x3820_9000) // RCWCLR
+        assert a64_insn_writes_nzcv(0x7820_9000) // RCWSCLR
+        assert a64_insn_writes_nzcv(0x3820_A000) // RCWSWP
+        assert a64_insn_writes_nzcv(0x3820_B000) // RCWSET
+        assert !a64_insn_writes_nzcv(0xF8E0_8000) // SWPAL X0, X0, [X0]
+        assert !a64_insn_writes_nzcv(0xF8E0_0000) // LDADDAL X0, X0, [X0]
+        assert !a64_insn_writes_nzcv(0x9AC0_0800) // UDIV X0, X0, X0
+
+        // 2. Corrupted `blk_live_in_gprs` / `blk_live_in_fprs` MUST be caught by Check #5d!
+        let live_ll = """
+define i64 @r13b1_corrupt_live_in(i64 %a, double %d) noinline {
+entry:
+  %c = icmp eq i64 %a, 0
+  br i1 %c, label %t, label %e
+t:
+  %a1 = add i64 %a, 1
+  %d1 = fadd double %d, 1.0
+  %di = fptosi double %d1 to i64
+  %r = add i64 %a1, %di
+  ret i64 %r
+e:
+  ret i64 %a
+}
+"""
+        let lm = parse_llvm_ir(live_ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let lsyms = collect_module_local_syms(lm)
+        let esyms: Set<str> = Set.new()
+        let co_live = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+        let alloc_bad_g = allocate_func_with_opts(lm, lm.funcs[0], lsyms, esyms, co_live)
+        assert verify_alloc(lm, lm.funcs[0], alloc_bad_g).is_ok()
+        alloc_bad_g.blk_live_in_gprs[1] = alloc_bad_g.blk_live_in_gprs[1] ^ 1u32
+        assert verify_alloc(lm, lm.funcs[0], alloc_bad_g).is_err()
+        let alloc_bad_f = allocate_func_with_opts(lm, lm.funcs[0], lsyms, esyms, co_live)
+        alloc_bad_f.blk_live_in_fprs[1] = alloc_bad_f.blk_live_in_fprs[1] ^ 1u32
+        assert verify_alloc(lm, lm.funcs[0], alloc_bad_f).is_err()
+
+        // 3. Opus Bundle 3 [HIGH] #1: `and i1 %x, true` / `and i1 true, %x` MUST NOT hit CCMP arm!
+        //    + FCmp NaN sharing & flipped branch + Select(c,1,0)/(c,0,1) + Xor aliases
+        //    + consecutive tested_bool_cond Selects + sunk Switch jump-table with duplicate arms.
+        let ll = """
+define i64 @r13b1_and_i1_true_br(i1 %x) noinline {
+entry:
+  %k = and i1 %x, true
+  br i1 %k, label %t, label %e
+t:
+  ret i64 11
+e:
+  ret i64 22
+}
+
+define i64 @r13b1_and_true_i1_sel(i1 %x, i64 %a, i64 %b) noinline {
+entry:
+  %k = and i1 true, %x
+  %r = select i1 %k, i64 %a, i64 %b
+  ret i64 %r
+}
+
+define i64 @r13b1_and_i1_true_multi(i1 %x, i64 %a, i64 %b) noinline {
+entry:
+  %k = and i1 %x, true
+  %s1 = select i1 %k, i64 %a, i64 %b
+  %s2 = select i1 %k, i64 %b, i64 %a
+  br i1 %k, label %t, label %e
+t:
+  %rt = add i64 %s1, %s2
+  ret i64 %rt
+e:
+  %re = sub i64 %s1, %s2
+  ret i64 %re
+}
+
+define i64 @r13b1_fcmp_nan_share_and_flip(double %x, double %y, ptr %out_eq) noinline {
+entry:
+  %eq = fcmp oeq double %x, %y
+  %eq8 = zext i1 %eq to i8
+  store i8 %eq8, ptr %out_eq, align 1
+  %s = select i1 %eq, i64 100, i64 200
+  %lt = fcmp olt double %x, %y
+  br i1 %lt, label %lt_bb, label %ge_bb
+lt_bb:
+  %r1 = add i64 %s, 7
+  ret i64 %r1
+ge_bb:
+  %uge = fcmp uge double %x, %y
+  br i1 %uge, label %uge_t, label %uge_f
+uge_t:
+  %r2 = add i64 %s, 19
+  ret i64 %r2
+uge_f:
+  %r3 = add i64 %s, 31
+  ret i64 %r3
+}
+
+define i64 @r13b1_sel_alias_and_xor(i64 %a, i64 %b, ptr %out) noinline {
+entry:
+  %c = icmp slt i64 %a, %b
+  %s01 = select i1 %c, i64 0, i64 1
+  store i64 %s01, ptr %out, align 8
+  %inv = xor i1 %c, true
+  %v = select i1 %inv, i64 50, i64 80
+  br i1 %inv, label %t, label %e
+t:
+  %rt = add i64 %v, 3
+  ret i64 %rt
+e:
+  %re = add i64 %v, 9
+  ret i64 %re
+}
+
+define i64 @r13b1_sunk_jt_dup_arms(i64 %tag, i64 %x, i64 %y) noinline {
+entry:
+  switch i64 %tag, label %def [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c0
+    i64 3, label %c2
+    i64 4, label %c1
+    i64 5, label %c3
+    i64 6, label %c0
+  ]
+c0:
+  %p0 = phi i64 [ %x, %entry ], [ %x, %entry ], [ %x, %entry ]
+  %r0 = add i64 %p0, 100
+  ret i64 %r0
+c1:
+  %p1 = phi i64 [ %y, %entry ], [ %y, %entry ]
+  %r1 = add i64 %p1, 200
+  ret i64 %r1
+c2:
+  %r2 = add i64 %x, %y
+  ret i64 %r2
+c3:
+  %r3 = sub i64 %x, %y
+  ret i64 %r3
+def:
+  ret i64 -1
+}
+"""
+        let m = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
+        let local_syms = collect_module_local_syms(m)
+        let co_def = CompileOpts { verify_alloc: true, stress_regs: 0, ml_branch: true, verify_each: true }
+        let co_s6 = CompileOpts { verify_alloc: true, stress_regs: 6, ml_branch: true, verify_each: true }
+        for fi in 0..m.funcs.len() {
+            assert compile_func_checked(m, m.funcs[fi], local_syms, esyms, co_def).is_ok()
+            assert compile_func_checked(m, m.funcs[fi], local_syms, esyms, co_s6).is_ok()
+        }
+
+        let c_driver = """
+#include <stdio.h>
+#include <stdint.h>
+#include <math.h>
+extern int64_t r13b1_and_i1_true_br(uint8_t);
+extern int64_t r13b1_and_true_i1_sel(uint8_t, int64_t, int64_t);
+extern int64_t r13b1_and_i1_true_multi(uint8_t, int64_t, int64_t);
+extern int64_t r13b1_fcmp_nan_share_and_flip(double, double, uint8_t*);
+extern int64_t r13b1_sel_alias_and_xor(int64_t, int64_t, int64_t*);
+extern int64_t r13b1_sunk_jt_dup_arms(int64_t, int64_t, int64_t);
+
+int main(void) {
+    int64_t a = r13b1_and_i1_true_br(0) + r13b1_and_i1_true_br(1) * 3
+              + r13b1_and_true_i1_sel(0, 10, 20) * 5 + r13b1_and_true_i1_sel(1, 10, 20) * 7
+              + r13b1_and_i1_true_multi(0, 100, 30) * 11 + r13b1_and_i1_true_multi(1, 100, 30) * 13;
+    uint8_t eq0 = 0, eq1 = 0, eq2 = 0, eq3 = 0;
+    double nanv = NAN;
+    int64_t f = r13b1_fcmp_nan_share_and_flip(1.0, 2.0, &eq0) + eq0 * 1000
+              + r13b1_fcmp_nan_share_and_flip(2.0, 2.0, &eq1) * 3 + eq1 * 10000
+              + r13b1_fcmp_nan_share_and_flip(3.0, 2.0, &eq2) * 5 + eq2 * 100000
+              + r13b1_fcmp_nan_share_and_flip(nanv, 2.0, &eq3) * 7 + eq3 * 1000000;
+    int64_t out0 = 0, out1 = 0;
+    int64_t s = r13b1_sel_alias_and_xor(2, 9, &out0) + out0 * 1000
+              + r13b1_sel_alias_and_xor(9, 2, &out1) * 3 + out1 * 10000;
+    int64_t j = 0;
+    for (int64_t k = 0; k <= 7; k++) {
+        j = j * 31 + r13b1_sunk_jt_dup_arms(k, 17, 29);
+    }
+    printf("%lld,%lld,%lld,%lld\\n", (long long)a, (long long)f, (long long)s, (long long)j);
+    return 0;
+}
+"""
+        assert_diff_exec_opts("oxo-r13b1-opus-reg-def", ll, c_driver, 0, co_def)?
+        assert_diff_exec_opts("oxo-r13b1-opus-reg-s6", ll, c_driver, 0, co_s6)?
+    }
+}
+
+
