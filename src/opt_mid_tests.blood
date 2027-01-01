@@ -23141,6 +23141,517 @@ y:
     }
 }
 
+priv fn r14b4_count_memcpys(f: Func) -> u64 {
+    let mc_id = arch_intr_to_u32(ArchIntr.Memcpy)
+    let cnt: u64 = 0
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) == 0 && f.ops[i] == Op.Intr && f.arg0[i] == mc_id {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+test "r14b4_slot_copy_elim_pos_and_neg" {
+    // 1. Positive Mode 1 (same-block 208B dead-source direct-write inside a loop with LifetimeEnd,
+    //    even calling an opaque external callee — mirrors bsqlite::finish_windows BB#126!)
+    let ir_mode1 = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare i64 @opaque_consumer(ptr)
+
+define i64 @pos_mode1_loop_208(ptr noalias %in_p, i64 %n) {
+entry:
+  %dst = alloca [26 x i64], align 8
+  %src = alloca [26 x i64], align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %loop ]
+  call void @llvm.lifetime.start.p0(i64 208, ptr %src)
+  call void @llvm.memcpy.p0.p0.i64(ptr %src, ptr %in_p, i64 208, i1 false)
+  %p1 = getelementptr inbounds i8, ptr %src, i64 16
+  store i64 %i, ptr %p1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 208, i1 false)
+  call void @llvm.lifetime.end.p0(i64 208, ptr %src)
+  %r = call i64 @opaque_consumer(ptr %dst)
+  %acc1 = add i64 %acc, %r
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %acc1
+}
+"""
+    let m1 = parse_llvm_ir(ir_mode1) catch { ParseError { .. } => { assert false; module_new() } }
+    let st1 = opt_stats_new()
+    let f1 = m1.funcs[0].clone()
+    let ch1 = run_slot_copy_elim(m1, mut f1, mut st1)
+    assert ch1
+    assert st1.slot_copies_elided == 1
+    assert r14b4_count_memcpys(f1) == 1
+    assert f1.slots.len() == 1
+    assert f1.slots[0].size == 208
+    assert func_verify_pass_invariants(f1) == ""
+
+    // 2. Positive Mode 2 (cross-block dead-source memcpy before verified nocapture callee!)
+    let ir_mode2 = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+
+define internal i64 @nc_sum(ptr nocapture readonly %p) noinline {
+entry:
+  %a = load i64, ptr %p, align 8
+  %p1 = getelementptr inbounds i8, ptr %p, i64 8
+  %b = load i64, ptr %p1, align 8
+  %s = add i64 %a, %b
+  ret i64 %s
+}
+
+define i64 @pos_mode2_cross_block(i1 %cond, i64 %x, i64 %y) {
+entry:
+  %src = alloca [4 x i64], align 8
+  %dst = alloca [4 x i64], align 8
+  br i1 %cond, label %t, label %f
+t:
+  store i64 %x, ptr %src, align 8
+  %tp1 = getelementptr inbounds i8, ptr %src, i64 8
+  store i64 %y, ptr %tp1, align 8
+  br label %join
+f:
+  store i64 %y, ptr %src, align 8
+  %fp1 = getelementptr inbounds i8, ptr %src, i64 8
+  store i64 %x, ptr %fp1, align 8
+  br label %join
+join:
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)
+  call void @llvm.lifetime.end.p0(i64 32, ptr %src)
+  %r = call i64 @nc_sum(ptr %dst)
+  ret i64 %r
+}
+"""
+    let m2 = parse_llvm_ir(ir_mode2) catch { ParseError { .. } => { assert false; module_new() } }
+    compute_module_desc_summaries(mut m2, false)
+    let st2 = opt_stats_new()
+    let f2 = m2.funcs[1].clone()
+    let ch2 = run_slot_copy_elim(m2, mut f2, mut st2)
+    assert ch2
+    assert st2.slot_copies_elided == 1
+    assert r14b4_count_memcpys(f2) == 0
+    assert func_verify_pass_invariants(f2) == ""
+
+    // 3. NEGATIVE tests — EVERY SINGLE ONE MUST REFUSE ELIMINATION!
+    let ir_negs = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare i64 @opaque_ext(ptr)
+declare i32 @_setjmp(ptr)
+
+; Neg A: S_src read AFTER Memcpy (and S_dst mutated before read!)
+define i64 @neg_src_read_after(i64 %x) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  store i64 %x, ptr %src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  store i64 99, ptr %dst, align 8
+  %v = load i64, ptr %src, align 8
+  ret i64 %v
+}
+
+; Neg B: S_src escaped before Memcpy (stored address to out_ptr)
+define i64 @neg_src_escaped(ptr %out_ptr, i64 %x) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  store ptr %src, ptr %out_ptr, align 8
+  store i64 %x, ptr %src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+
+; Neg C: S_dst read BEFORE Memcpy
+define i64 @neg_dst_read_before(i64 %x, i64 %y) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  store i64 %y, ptr %dst, align 8
+  store i64 %x, ptr %src, align 8
+  %old = load i64, ptr %dst, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  %nw = load i64, ptr %dst, align 8
+  %s = add i64 %old, %nw
+  ret i64 %s
+}
+
+; Neg D: S_dst captured across loop backedge with cross-block S_src writes + intervening call
+define i64 @neg_dst_captured_loop(i64 %n) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  store i64 %i, ptr %src, align 8
+  %t = call i64 @opaque_ext(ptr null)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %src)
+  %r = call i64 @opaque_ext(ptr %dst)
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %r
+}
+
+; Neg E: Loop-carried S_src without LifetimeEnd (partial update in loop while S_dst is mutated!)
+define i64 @neg_loop_carried_src(i64 %n) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  store i64 42, ptr %src, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %sum = phi i64 [ 0, %entry ], [ %sum1, %loop ]
+  %sp1 = getelementptr inbounds i8, ptr %src, i64 8
+  store i64 %i, ptr %sp1, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  %v = load i64, ptr %dst, align 8
+  store i64 99, ptr %dst, align 8
+  %sum1 = add i64 %sum, %v
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, %n
+  br i1 %c, label %loop, label %done
+done:
+  ret i64 %sum1
+}
+
+; Neg F: returns_twice (_setjmp)
+define i64 @neg_returns_twice(ptr %env, i64 %x) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  %sj = call i32 @_setjmp(ptr %env)
+  store i64 %x, ptr %src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+
+; Neg G: volatile memcpy
+define i64 @neg_volatile_mc(i64 %x) {
+entry:
+  %src = alloca [2 x i64], align 8
+  %dst = alloca [2 x i64], align 8
+  store i64 %x, ptr %src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 true)
+  %v = load i64, ptr %dst, align 8
+  ret i64 %v
+}
+"""
+    let mn = parse_llvm_ir(ir_negs) catch { ParseError { .. } => { assert false; module_new() } }
+    for fi in 0..mn.funcs.len() {
+        let f = mn.funcs[fi].clone()
+        let st = opt_stats_new()
+        let ch = run_slot_copy_elim(mn, mut f, mut st)
+        assert !ch
+        assert st.slot_copies_elided == 0
+        assert r14b4_count_memcpys(f) == 1
+        assert func_verify_pass_invariants(f) == ""
+    }
+}
+
+test "r14b4_sink_to_single_succ_pos_and_neg" {
+    // 1. Positive: early-exit bb0 with GlobalAddr + PtrAdd + Load used ONLY in unique-pred bb_slow
+    //    (mirrors bsqlite::eval_owned_at BB#0!) + multi-hop bb0 -> bb_mid -> bb_leaf!
+    let ir_pos = """
+@g_empty = external global i8
+
+define i64 @pos_sink_early_exit(ptr %p, i64 %idx) {
+entry:
+  %g = getelementptr inbounds i8, ptr @g_empty, i64 0
+  %p_len = getelementptr inbounds i8, ptr %p, i64 8
+  %len = load i64, ptr %p_len, align 8
+  %p_data = getelementptr inbounds i8, ptr %p, i64 16
+  %data = load i64, ptr %p_data, align 8
+  %oob = icmp uge i64 %idx, %len
+  br i1 %oob, label %trap, label %slow
+trap:
+  ret i64 -1
+slow:
+  %z = icmp eq i64 %idx, 0
+  br i1 %z, label %leaf, label %other
+leaf:
+  %gi = ptrtoint ptr %g to i64
+  %s = add i64 %data, %gi
+  ret i64 %s
+other:
+  ret i64 %data
+}
+"""
+    let mp = parse_llvm_ir(ir_pos) catch { ParseError { .. } => { assert false; module_new() } }
+    let fp = mp.funcs[0].clone()
+    let stp = opt_stats_new()
+    let chp = run_sink_to_single_succ(mp, mut fp, mut stp)
+    assert chp
+    assert stp.insts_sunk >= 3
+    assert func_verify_pass_invariants(fp) == ""
+    // Verify bb0 now has ONLY 1 load (%len) and ZERO GlobalAddr!
+    let b0 = fp.blocks[0]
+    let b0_loads: u64 = 0
+    let b0_gaddrs: u64 = 0
+    for idx in b0.inst_start.to_u64()..(b0.inst_start.to_u64() + b0.inst_len.to_u64()) {
+        if fp.ops[idx] == Op.Load { b0_loads += 1 }
+        if fp.ops[idx] == Op.GlobalAddr { b0_gaddrs += 1 }
+    }
+    assert b0_loads == 1
+    assert b0_gaddrs == 0
+
+    // 2. NEGATIVE tests: intervening aliasing store, multi-pred S, loop header S, volatile/atomic load, Phi in S!
+    let ir_neg = """
+define i64 @neg_intervening_store(ptr %p, ptr %q, i1 %c) {
+entry:
+  %v = load i64, ptr %p, align 8
+  store i64 77, ptr %q, align 8
+  br i1 %c, label %t, label %f
+t:
+  ret i64 %v
+f:
+  ret i64 0
+}
+
+define i64 @neg_multi_pred(ptr %p, i1 %c1, i1 %c2) {
+entry:
+  %v = load i64, ptr %p, align 8
+  br i1 %c1, label %mid, label %join
+mid:
+  br i1 %c2, label %join, label %exit
+join:
+  ret i64 %v
+exit:
+  ret i64 0
+}
+
+define i64 @neg_deeper_loop(ptr %p, i64 %n) {
+entry:
+  %v = load i64, ptr %p, align 8
+  %z = icmp eq i64 %n, 0
+  br i1 %z, label %done, label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %loop ]
+  %acc1 = add i64 %acc, %v
+  %i1 = add i64 %i, 1
+  %c = icmp ult i64 %i1, %n
+  br i1 %c, label %loop, label %done
+done:
+  %res = phi i64 [ 0, %entry ], [ %acc1, %loop ]
+  ret i64 %res
+}
+
+define i64 @neg_volatile_load(ptr %p, i1 %c) {
+entry:
+  %v = load volatile i64, ptr %p, align 8
+  br i1 %c, label %t, label %f
+t:
+  ret i64 %v
+f:
+  ret i64 0
+}
+
+define i64 @neg_atomic_load(ptr %p, i1 %c) {
+entry:
+  %v = load atomic i64, ptr %p acquire, align 8
+  br i1 %c, label %t, label %f
+t:
+  ret i64 %v
+f:
+  ret i64 0
+}
+"""
+    let mn = parse_llvm_ir(ir_neg) catch { ParseError { .. } => { assert false; module_new() } }
+    for fi in 0..mn.funcs.len() {
+        let f = mn.funcs[fi].clone()
+        let st = opt_stats_new()
+        let ch = run_sink_to_single_succ(mn, mut f, mut st)
+        assert !ch
+        assert st.insts_sunk == 0
+        assert func_verify_pass_invariants(f) == ""
+    }
+
+    // 3. Flattened aggregate `{ ptr, i64, i64 }` unused-field load DCE (positive) vs volatile aggregate (negative)
+    let ir_agg = """
+define i64 @agg_unused_cap(ptr %p) {
+entry:
+  %hv = load { ptr, i64, i64 }, ptr %p, align 8
+  %l = extractvalue { ptr, i64, i64 } %hv, 1
+  ret i64 %l
+}
+define i64 @agg_volatile_cap(ptr %p) {
+entry:
+  %hv = load volatile { ptr, i64, i64 }, ptr %p, align 8
+  %l = extractvalue { ptr, i64, i64 } %hv, 1
+  ret i64 %l
+}
+"""
+    let ma = parse_llvm_ir(ir_agg) catch { ParseError { .. } => { assert false; module_new() } }
+    assert optimize_module_checked(mut ma, 3, true).is_ok()
+    // Non-volatile aggregate: unused ptr & cap loads DCE'd -> only 1 load remains!
+    let l0: u64 = 0
+    for i in 0..ma.funcs[0].ops.len() {
+        if ma.funcs[0].ops[i] == Op.Load { l0 += 1 }
+    }
+    assert l0 == 1
+    // Volatile aggregate: all 3 loads MUST remain!
+    let l1: u64 = 0
+    for i in 0..ma.funcs[1].ops.len() {
+        if ma.funcs[1].ops[i] == Op.Load { l1 += 1 }
+    }
+    assert l1 == 3
+}
+
+test "Rung 14 Bet 4 Opus regressions: Mode 2 partial-copy loop guard, merged metadata/invariant clear, INST_PINNED sink guard" {
+    // 1. Opus CRITICAL Finding 1: Mode 2 partial-copy (`clen=8 < size=16`) in a loop where `dst[8..16)`
+    //    carries a value across iterations while `fill(src)` writes `src[0..16)`. MUST NOT merge!
+    let ir_partial_loop = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @r14b4_fill16(ptr nocapture)
+declare void @r14b4_use16(ptr nocapture)
+
+define i64 @neg_mode2_partial_loop(i64 %n) {
+entry:
+  %src = alloca [16 x i8], align 8
+  %dst = alloca [16 x i8], align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %latch ]
+  call void @llvm.lifetime.start.p0(i64 16, ptr %src)
+  call void @r14b4_fill16(ptr nocapture %src)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 8, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %src)
+  %is0 = icmp eq i64 %i, 0
+  br i1 %is0, label %latch, label %later
+later:
+  call void @r14b4_use16(ptr nocapture %dst)
+  br label %latch
+latch:
+  %d8 = getelementptr inbounds i8, ptr %dst, i64 8
+  %v = mul i64 %i, 10
+  store i64 %v, ptr %d8, align 8
+  %i1 = add i64 %i, 1
+  %cont = icmp ult i64 %i1, %n
+  br i1 %cont, label %loop, label %exit
+exit:
+  ret i64 0
+}
+"""
+    let mp = parse_llvm_ir(ir_partial_loop) catch { ParseError { .. } => { assert false; module_new() } }
+    // Explicitly mark arg 0 of `@r14b4_fill16` and `@r14b4_use16` as verified nocapture so Mode 2 is reachable.
+    for si in 0..mp.sigs.len() {
+        if mp.sigs[si].name == "r14b4_fill16" || mp.sigs[si].name == "r14b4_use16" {
+            mp.sigs[si].arg_nocapture_mask = 1u64
+        }
+    }
+    let fp = mp.funcs[0].clone()
+    let stp = opt_stats_new()
+    let chp = run_slot_copy_elim(mp, mut fp, mut stp)
+    assert !chp
+    assert stp.slot_copies_elided == 0
+    assert count_intr(fp, ArchIntr.Memcpy) == 1
+    assert func_verify_pass_invariants(fp) == ""
+
+    // 2. Opus MEDIUM Finding 3 & LOW Finding 6: merging clears `regions`/`scopes` on Calls & Memsets
+    //    AND clears `INST_INVARIANT` on Loads touching merged slots!
+    let ir_meta = """
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @r14b4_consume16(ptr nocapture)
+
+define i64 @pos_mode2_meta_clear(i64 %x) {
+entry:
+  %src = alloca [16 x i8], align 8
+  %dst = alloca [16 x i8], align 8
+  call void @llvm.memset.p0.i64(ptr %src, i8 0, i64 16, i1 false)
+  store i64 %x, ptr %src, align 8
+  %v0 = load i64, ptr %src, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 16, i1 false)
+  call void @r14b4_consume16(ptr nocapture %dst)
+  %v1 = load i64, ptr %dst, align 8
+  %sum = add i64 %v0, %v1
+  ret i64 %sum
+}
+"""
+    let mm = parse_llvm_ir(ir_meta) catch { ParseError { .. } => { assert false; module_new() } }
+    for si in 0..mm.sigs.len() {
+        if mm.sigs[si].name == "r14b4_consume16" {
+            mm.sigs[si].arg_nocapture_mask = 1u64
+        }
+    }
+    let fm = mm.funcs[0].clone()
+    let non_empty_scp = AliasScope { scope_mask: 1u32, noalias_mask: 2u32 }
+    for i in 0..fm.ops.len() {
+        if fm.ops[i] == Op.Load {
+            fm.regions[i] = 7
+            fm.scopes[i] = non_empty_scp
+            fm.flags[i] = fm.flags[i] | INST_INVARIANT
+        } else if fm.ops[i] == Op.Call || (fm.ops[i] == Op.Intr && arch_intr_from_u32(fm.arg0[i]) == ArchIntr.Memset) {
+            fm.regions[i] = 9
+            fm.scopes[i] = non_empty_scp
+        }
+    }
+    let stm = opt_stats_new()
+    let chm = run_slot_copy_elim(mm, mut fm, mut stm)
+    assert chm
+    assert stm.slot_copies_elided == 1
+    assert count_intr(fm, ArchIntr.Memcpy) == 0
+    assert func_verify_pass_invariants(fm) == ""
+    for i in 0..fm.ops.len() {
+        if fm.ops[i] == Op.Load {
+            assert fm.regions[i] == 0
+            assert fm.scopes[i].scope_mask == 0 && fm.scopes[i].noalias_mask == 0
+            assert (fm.flags[i] & INST_INVARIANT) == 0
+        } else if fm.ops[i] == Op.Call || (fm.ops[i] == Op.Intr && arch_intr_from_u32(fm.arg0[i]) == ArchIntr.Memset) {
+            assert fm.regions[i] == 0
+            assert fm.scopes[i].scope_mask == 0 && fm.scopes[i].noalias_mask == 0
+        }
+    }
+
+    // 3. Opus MEDIUM Finding 4: `INST_PINNED` instruction MUST NOT be sunk by `run_sink_to_single_succ`!
+    let ir_pin = """
+define i64 @neg_pinned_load(ptr %p, i1 %c) {
+entry:
+  %v = load i64, ptr %p, align 8
+  br i1 %c, label %t, label %f
+t:
+  ret i64 %v
+f:
+  ret i64 0
+}
+"""
+    let mpin = parse_llvm_ir(ir_pin) catch { ParseError { .. } => { assert false; module_new() } }
+    let fpin = mpin.funcs[0].clone()
+    let found_ld = false
+    for i in 0..fpin.ops.len() {
+        if fpin.ops[i] == Op.Load {
+            fpin.flags[i] = fpin.flags[i] | INST_PINNED
+            found_ld = true
+        }
+    }
+    assert found_ld
+    let stpin = opt_stats_new()
+    let chpin = run_sink_to_single_succ(mpin, mut fpin, mut stpin)
+    assert !chpin
+    assert stpin.insts_sunk == 0
+    assert func_verify_pass_invariants(fpin) == ""
+}
+
+
+
 
 
 

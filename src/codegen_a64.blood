@@ -887,6 +887,62 @@ priv struct AbiLoc {
     stack_off: i64
 }
 
+/// True iff stack-passed `Op.Param` of type `ty` at incoming stack offset `in_off` has an exact
+/// 8B/16B-aligned full-width caller slot compatible with `LOC_SPILL` reload paths (`get_gpr` loads
+/// 8B `Ty.I64`, `get_fpr_with_tmp` loads 8B `Ty.F64` or 16B `Ty.V128`, V256 loads 32B).
+priv fn in_arg_reuse_eligible(f: Func, ty: Ty, in_off: i64) -> bool {
+    if in_off < 0 {
+        return false
+    }
+    let cls = ty_class(ty)
+    if f.is_fastcc && cls == CLASS_GPR {
+        return (in_off % 8) == 0
+    }
+    if ty == Ty.I64 || ty == Ty.Ptr || ty == Ty.F64 {
+        return (in_off % 8) == 0
+    }
+    if ty == Ty.V128 || ty == Ty.V256 {
+        return (in_off % 16) == 0
+    }
+    false
+}
+
+/// True iff instruction `idx` is a pure read-only bit-preserving cast that `emit_block` elides
+/// to ZERO instructions (and ZERO stores!) whenever `locs[idx] == locs[arg0]` (`LOC_SPILL`).
+priv fn is_zero_inst_same_slot_cast(f: Func, idx: u64) -> bool {
+    let op = f.ops[idx]
+    if op == Op.PtrToInt {
+        return f.tys[idx] == Ty.I64
+    }
+    if op == Op.IntToPtr {
+        let a0 = f.arg0[idx].to_u64()
+        return a0 < f.tys.len() && f.tys[a0] == Ty.I64
+    }
+    if op == Op.Bitcast {
+        let a0 = f.arg0[idx].to_u64()
+        if a0 >= f.tys.len() {
+            return false
+        }
+        let sty = f.tys[a0]
+        let ty = f.tys[idx]
+        let ax = f.aux[idx]
+        let seb = if ax == INVALID_ID { 0 } else { ax & 255 }
+        let deb = if ax == INVALID_ID { 0 } else { (ax >> 8) & 255 }
+        if (sty == Ty.V128 || ty == Ty.V128 || sty == Ty.V256 || ty == Ty.V256) && (seb == 1 || deb == 1) {
+            return false
+        }
+        let scls = ty_class(sty)
+        let dcls = ty_class(ty)
+        if scls == CLASS_GPR && dcls == CLASS_GPR {
+            return true
+        }
+        if scls == CLASS_FPR && dcls == CLASS_FPR && sty == ty {
+            return true
+        }
+    }
+    false
+}
+
 /// Compute Darwin AAPCS64 incoming/outgoing argument locations.
 /// - `sret_size > 0`: arg 0 is placed in `X8`.
 /// - `is_vararg`: first `n_fixed` args use regs/packed stack; remaining variadic args
@@ -10527,6 +10583,104 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         sp_cursor += max_call_save_bytes
     }
 
+    // 8a0. Rung 14 Bet 4: Immutable Incoming Stack-Arg Reuse (`[SP + frame_size + in_off]`):
+    //      Exclude eligible spilled stack-passed `Op.Param`s from local spill-slot allocation & coloring
+    //      so they consume ZERO local frame bytes, emit ZERO `bb0` copy instructions, and can NEVER be
+    //      shared/overwritten by any other spilled value (e.g. Phis or expired spills)!
+    let reused_in_params: Vec<(u32, i64)> = []
+    if !has_returns_twice && !fn_vararg && !spill_items.is_empty() && !param_insts_for_abi.is_empty() {
+        let has_sib_tail_call = for i in 0..n {
+            if sib_tail_call[i] || (f.ops[i] == Op.TailCall && (f.flags[i] & INST_MUSTTAIL) != 0) { break true }
+        } else {
+            false
+        }
+        if !has_sib_tail_call {
+            let any_stack_param = for pk in 0..in_arg_abi.len() {
+                if !in_arg_abi[pk].is_reg { break true }
+            } else {
+                false
+            }
+            if any_stack_param {
+                let in_reuse_off: Vec<i64> = Vec.filled(n, -1)
+                let kept_spills: Vec<SpillItem> = Vec.with_capacity(spill_items.len())
+                for si in 0..spill_items.len() {
+                    let item = spill_items[si]
+                    let vu = item.inst.to_u64()
+                    let matched_off: i64 = -1
+                    let param_no_ovr = blk_region.is_empty() || blk_region[f.inst_block[vu].to_u64()] == 0
+                    if param_no_ovr && f.ops[vu] == Op.Param && locs[vu].kind == LOC_SPILL {
+                        for pk in 0..param_insts_for_abi.len() {
+                            if param_insts_for_abi[pk] == item.inst {
+                                if !in_arg_abi[pk].is_reg && in_arg_reuse_eligible(f, f.tys[vu], in_arg_abi[pk].stack_off) {
+                                    matched_off = in_arg_abi[pk].stack_off
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if matched_off >= 0 {
+                        in_reuse_off[vu] = matched_off
+                        reused_in_params.push((item.inst, matched_off))
+                    } else {
+                        kept_spills.push(item)
+                    }
+                }
+                // Propagate immutable incoming stack-arg reuse through non-overlapping zero-instruction
+                // bit-preserving casts (`PtrToInt(Ptr->I64)`, `IntToPtr(I64->Ptr)`, same-slot `Bitcast`),
+                // preserving cast elision with ZERO stores to the immutable incoming arg slot!
+                if !reused_in_params.is_empty() && !kept_spills.is_empty() {
+                    let cast_changed = true
+                    while cast_changed {
+                        cast_changed = false
+                        let next_kept: Vec<SpillItem> = Vec.with_capacity(kept_spills.len())
+                        for ki in 0..kept_spills.len() {
+                            let item = kept_spills[ki]
+                            let vu = item.inst.to_u64()
+                            let adopted = false
+                            if is_zero_inst_same_slot_cast(f, vu) && locs[vu].kind == LOC_SPILL {
+                                let a0u = f.arg0[vu].to_u64()
+                                if a0u < n && in_reuse_off[a0u] >= 0 && spill_byte_size(f.tys[vu]) == spill_byte_size(f.tys[a0u]) {
+                                    let target_off = in_reuse_off[a0u]
+                                    // Verify `vu` does not overlap ANY value already sharing `target_off`
+                                    // AND neither `vu` nor `a0u` has a region override at `vu`'s def block.
+                                    let no_ovr = blk_region.is_empty() || blk_region[f.inst_block[vu].to_u64()] == 0
+                                    if no_ovr {
+                                        let ovl = false
+                                        for ri in 0..reused_in_params.len() {
+                                            let (rv, roff) = reused_in_params[ri]
+                                            if roff == target_off && val_ivs_overlap(
+                                                vu, rv.to_u64(),
+                                                iv_start.view_of(), iv_end.view_of(),
+                                                iv_seg_off.view_of(), val_seg_cnt.view_of(),
+                                                seg_starts.view_of(), seg_ends.view_of(),
+                                            ) {
+                                                ovl = true
+                                                break
+                                            }
+                                        }
+                                        if !ovl {
+                                            in_reuse_off[vu] = target_off
+                                            reused_in_params.push((item.inst, target_off))
+                                            adopted = true
+                                            cast_changed = true
+                                        }
+                                    }
+                                }
+                            }
+                            if !adopted {
+                                next_kept.push(item)
+                            }
+                        }
+                        kept_spills = next_kept
+                    }
+                }
+                if !reused_in_params.is_empty() {
+                    spill_items = kept_spills
+                }
+            }
+        }
+    }
+
     // 8a. Free-list spill-slot coloring with Phi/copy spill-slot coalescing (exact segment-list
     // non-overlap via `val_ivs_overlap`), SEPARATE GPR/FPR/V128/V256 slot classes (Opus Fix #1),
     // and strict `end < start` reuse for V256 32B slots (Opus Fix #4)!
@@ -11034,6 +11188,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
     let save_fp_lr = has_calls || uses_frame_addr
     let fp_lr_sp_off = sp_cursor
     let frame_size = if save_fp_lr { sp_cursor + 16 } else { sp_cursor }
+
+    // 8e. Bind reused immutable incoming stack-arg `Op.Param`s directly to `[SP + frame_size + in_off]`!
+    for ri in 0..reused_in_params.len() {
+        let (pid, in_off) = reused_in_params[ri]
+        locs[pid.to_u64()] = loc_spill(frame_size.to_i64() + in_off)
+    }
 
     // Wave K1.4a: Identify exact SP byte ranges `[lo, hi)` written by UNPAIRED scalar `Op.Store`s
     // inside a non-cold natural loop so scalar stack `LDP` pairing avoids Apple M4 6-cycle
@@ -14422,7 +14582,7 @@ priv fn spill_byte_size(ty: Ty) -> i64 {
     if ty == Ty.V256 { 32 } else if ty == Ty.V128 { 16 } else { 8 }
 }
 
-priv fn verify_val_loc(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, max_cs_bytes: i64, val: u32, loc: ValLoc) -> Result<(), str> {
+priv fn verify_val_loc(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, max_cs_bytes: i64, in_arg_reusable: [i64], val: u32, loc: ValLoc) -> Result<(), str> {
     let vu = val.to_u64()
     if vu >= f.ops.len() {
         return .Err("val %v${val} out of range")
@@ -14451,6 +14611,12 @@ priv fn verify_val_loc(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, max_cs_byt
         let s0 = loc.sp_off
         let sz = spill_byte_size(ty)
         let e0 = s0 + sz
+        if s0 >= alloc.frame_size.to_i64() {
+            if vu < in_arg_reusable.len() && in_arg_reusable[vu] >= 0 && s0 == alloc.frame_size.to_i64() + in_arg_reusable[vu] {
+                return .Ok(())
+            }
+            return .Err("val %v${val} spill [${s0}, ${e0}) outside frame [${alloc.out_arg_size}, ${alloc.frame_size}) and not an eligible immutable incoming stack arg")
+        }
         if s0 < alloc.out_arg_size.to_i64() || e0 > alloc.frame_size.to_i64() {
             return .Err("val %v${val} spill [${s0}, ${e0}) outside frame [${alloc.out_arg_size}, ${alloc.frame_size})")
         }
@@ -14678,6 +14844,59 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         return .Err("returns_twice function must not use split/deferred call-save spans")
     }
 
+    // Independently compute eligible immutable incoming stack-arg offsets (`[SP + frame_size + in_off]`).
+    let in_arg_reusable: Vec<i64> = Vec.filled(n, -1)
+    let fn_sret_v = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() { m.sigs[f.sig_id.to_u64()].sret_size } else { 0 }
+    let fn_va_v = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() { m.sigs[f.sig_id.to_u64()].is_vararg } else { false }
+    let has_sib_tc_v = for i in 0..n {
+        if (i < alloc.sib_tail_call.len() && alloc.sib_tail_call[i]) || (f.ops[i] == Op.TailCall && (f.flags[i] & INST_MUSTTAIL) != 0) { break true }
+    } else {
+        false
+    }
+    if !has_returns_twice && !fn_va_v && !has_sib_tc_v && nb > 0 {
+        let p_tys_v: Vec<Ty> = []
+        let p_ids_v: Vec<u32> = []
+        let b0_v = f.blocks[0]
+        let s0_v = b0_v.inst_start.to_u64()
+        let e0_v = s0_v + b0_v.inst_len.to_u64()
+        for idx in s0_v..e0_v {
+            if f.ops[idx] == Op.Param {
+                p_tys_v.push(f.tys[idx])
+                p_ids_v.push(idx.to_u32())
+            }
+        }
+        if !p_ids_v.is_empty() {
+            let (in_abi_v, _) = compute_arg_abi(p_tys_v.view_of(), f.is_fastcc, fn_sret_v, fn_va_v, p_tys_v.len())
+            for pk in 0..p_ids_v.len() {
+                if !in_abi_v[pk].is_reg && in_arg_reuse_eligible(f, p_tys_v[pk], in_abi_v[pk].stack_off) {
+                    in_arg_reusable[p_ids_v[pk].to_u64()] = in_abi_v[pk].stack_off
+                }
+            }
+            // Propagate verified immutable stack-arg reuse through zero-instruction bit-preserving casts
+            // where `loc_in_block(def_blk, v) == loc_in_block(def_blk, arg0)` (so emit_block emits 0 stores!).
+            let p_ch = true
+            while p_ch {
+                p_ch = false
+                for v in 0..n {
+                    if in_arg_reusable[v] >= 0 { continue }
+                    if !is_zero_inst_same_slot_cast(f, v) { continue }
+                    let a0 = f.arg0[v]
+                    let a0u = a0.to_u64()
+                    if a0u >= n || in_arg_reusable[a0u] < 0 { continue }
+                    if spill_byte_size(f.tys[v]) != spill_byte_size(f.tys[a0u]) { continue }
+                    let dblk = f.inst_block[v]
+                    if dblk.to_u64() >= nb { continue }
+                    let vl = loc_in_block(alloc, dblk, v.to_u32())
+                    let al = loc_in_block(alloc, dblk, a0)
+                    if vl.kind == LOC_SPILL && vl == al && vl == alloc.locs[v] && vl == alloc.locs[a0u] {
+                        in_arg_reusable[v] = in_arg_reusable[a0u]
+                        p_ch = true
+                    }
+                }
+            }
+        }
+    }
+
     // Compute exact call_save scratch area size for frame-area disjointness checks.
     let max_cs_bytes_u: u64 = 0
     for ci in 0..alloc.call_save_gpr_mask.len() {
@@ -14763,7 +14982,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
     for v in 0..n {
         let loc = alloc.locs[v]
         if loc.kind == LOC_NONE { continue }
-        verify_val_loc(f, alloc, tls_syms, max_cs_bytes, v.to_u32(), loc)?
+        verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), v.to_u32(), loc)?
         if loc.kind == LOC_REG || loc.kind == LOC_SPILL {
             has_non_remat[v] = true
         }
@@ -14795,7 +15014,10 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
     for k in 0..alloc.region_ovr_val.len() {
         let v = alloc.region_ovr_val[k]
         let loc = alloc.region_ovr_loc[k]
-        verify_val_loc(f, alloc, tls_syms, max_cs_bytes, v, loc)?
+        if loc.kind == LOC_SPILL && loc.sp_off >= alloc.frame_size.to_i64() {
+            return .Err("region override for %v${v} illegally targets immutable incoming stack arg slot sp_off=${loc.sp_off}")
+        }
+        verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), v, loc)?
         if loc.kind == LOC_REG || loc.kind == LOC_SPILL {
             has_non_remat[v.to_u64()] = true
         }
@@ -15071,7 +15293,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 let dv = defs_buf[di]
                 let dloc = loc_in_block(alloc, bi_u32, dv)
                 if dloc.kind != LOC_NONE {
-                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, dv, dloc)?
+                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), dv, dloc)?
                     if dloc.kind == LOC_REG || dloc.kind == LOC_SPILL {
                         verify_add_live_val(f, bi_u32, "def %v${idx}", dv, dloc, mut gpr_owner, mut fpr_owner, mut live_spills)?
                     }
@@ -15253,7 +15475,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     let rb_u32 = alloc.remat_ptr_base[u]
                     let rb = rb_u32.to_u64()
                     let rloc = loc_in_block(alloc, bi_u32, rb_u32)
-                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, rb_u32, rloc)?
+                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), rb_u32, rloc)?
                     if rloc.kind == LOC_REG && (cs_def_g | cs_def_f | cs_def_v) != 0 {
                         let ucls = ty_class(f.tys[rb])
                         let rbit = 1u32 << rloc.reg.to_u32()
@@ -15273,7 +15495,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     }
                 } else if !prod_only_er[u] {
                     let uloc = loc_in_block(alloc, bi_u32, u_u32)
-                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, u_u32, uloc)?
+                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), u_u32, uloc)?
                     if uloc.kind == LOC_REG && (cs_def_g | cs_def_f | cs_def_v) != 0 {
                         let ucls = ty_class(f.tys[u])
                         let rbit = 1u32 << uloc.reg.to_u32()
@@ -15312,7 +15534,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             if (f.flags[pidx] & INST_DEAD) != 0 { continue }
             let ploc = loc_in_block(alloc, bi_u32, pidx.to_u32())
             if ploc.kind != LOC_NONE {
-                verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pidx.to_u32(), ploc)?
+                verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), pidx.to_u32(), ploc)?
                 if ploc.kind == LOC_REG || ploc.kind == LOC_SPILL {
                     verify_add_live_val(f, bi_u32, "phi_entry", pidx.to_u32(), ploc, mut gpr_owner, mut fpr_owner, mut live_spills)?
                 }
@@ -15329,7 +15551,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 if f.ops[pidx] != Op.Param { continue }
                 let ploc = loc_in_block(alloc, bi_u32, pidx.to_u32())
                 if ploc.kind != LOC_NONE {
-                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pidx.to_u32(), ploc)?
+                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), pidx.to_u32(), ploc)?
                     if ploc.kind == LOC_REG || ploc.kind == LOC_SPILL {
                         verify_add_live_val(f, bi_u32, "param_entry", pidx.to_u32(), ploc, mut gpr_owner, mut fpr_owner, mut live_spills)?
                     }
@@ -15357,9 +15579,12 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 if mi.src.kind != LOC_REG && mi.src.kind != LOC_SPILL && mi.src.kind != LOC_REMAT {
                     return .Err("edge bb${p_blk}->bb${s_blk}: move[${i}] has invalid src kind=${mi.src.kind}")
                 }
+                if mi.dst.kind == LOC_SPILL && mi.dst.sp_off >= alloc.frame_size.to_i64() {
+                    return .Err("edge bb${p_blk}->bb${s_blk}: move[${i}] illegally writes to immutable incoming stack arg slot sp_off=${mi.dst.sp_off}")
+                }
                 if mi.src.kind == LOC_REMAT {
                     let rvid = mi.src.sp_off.to_u32()
-                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, rvid, mi.src)?
+                    verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), rvid, mi.src)?
                     if alloc.remat_ptr_base[rvid.to_u64()] != INVALID_ID {
                         return .Err("edge bb${p_blk}->bb${s_blk}: move[${i}] uses remat_ptr_base val %v${rvid} as LOC_REMAT source")
                     }
@@ -15407,7 +15632,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 if sloc.kind == LOC_NONE {
                     return .Err("edge bb${p_blk}->bb${s_blk}: Phi %v${pidx} incoming %v${pv} has LOC_NONE in bb${p_blk}")
                 }
-                verify_val_loc(f, alloc, tls_syms, max_cs_bytes, pv, sloc)?
+                verify_val_loc(f, alloc, tls_syms, max_cs_bytes, in_arg_reusable.view_of(), pv, sloc)?
                 let hit_idx: u64 = moves.len()
                 for mi in 0..moves.len() {
                     if verify_locs_collide(pcls, dloc, pty, ty_class(moves[mi].ty), moves[mi].dst, moves[mi].ty) {
@@ -21385,12 +21610,15 @@ priv fn emit_block(
             // Then load stack-passed params from [FP + 16 + off] (if save_fp_lr) or [SP + frame_size + off]
             let base_r = if alloc.save_fp_lr { FP } else { SP }
             let base_add: i64 = if alloc.save_fp_lr { 16 } else { alloc.frame_size.to_i64() }
+            let reuse_base: i64 = alloc.frame_size.to_i64()
             let kp: u64 = 0
             while kp < pids.len() {
                 let k = kp
                 kp += 1
                 let dloc = alloc.locs[pids[k].to_u64()]
                 if dloc.kind == LOC_NONE || in_abi[k].is_reg { continue }
+                // Rung 14 Bet 4: Immutable incoming stack-arg slot reused directly in place — 0 instructions!
+                if dloc.kind == LOC_SPILL && dloc.sp_off == reuse_base + in_abi[k].stack_off { continue }
                 let ty = ptys[k]
                 let soff = base_add + in_abi[k].stack_off
                 let cls = ty_class(ty)
@@ -21398,10 +21626,11 @@ priv fn emit_block(
                 if k + 1 < pids.len() && !in_abi[k + 1].is_reg && alloc.locs[pids[k + 1].to_u64()].kind != LOC_NONE {
                     let k2 = k + 1
                     let dloc2 = alloc.locs[pids[k2].to_u64()]
+                    let k2_reused = dloc2.kind == LOC_SPILL && dloc2.sp_off == reuse_base + in_abi[k2].stack_off
                     let ty2 = ptys[k2]
                     let soff2 = base_add + in_abi[k2].stack_off
                     let cls2 = ty_class(ty2)
-                    if cls == CLASS_GPR && cls2 == CLASS_GPR {
+                    if !k2_reused && cls == CLASS_GPR && cls2 == CLASS_GPR {
                         let lty1 = if f.is_fastcc { Ty.I64 } else { ty }
                         let lty2 = if f.is_fastcc { Ty.I64 } else { ty2 }
                         if (lty1 == Ty.I64 || lty1 == Ty.Ptr) && (lty2 == Ty.I64 || lty2 == Ty.Ptr)
@@ -21415,7 +21644,7 @@ priv fn emit_block(
                             kp = k2 + 1
                             continue
                         }
-                    } else if cls == CLASS_FPR && cls2 == CLASS_FPR && ty == Ty.F64 && ty2 == Ty.F64 {
+                    } else if !k2_reused && cls == CLASS_FPR && cls2 == CLASS_FPR && ty == Ty.F64 && ty2 == Ty.F64 {
                         if soff2 == soff + 8 && soff >= -512 && soff <= 504 && (soff % 8) == 0 {
                             let vd0 = dst_fpr(alloc, pids[k], VSCRATCH0)
                             let vd1 = dst_fpr(alloc, pids[k2], VSCRATCH1)
@@ -21427,7 +21656,7 @@ priv fn emit_block(
                                 continue
                             }
                         }
-                    } else if cls == CLASS_FPR && cls2 == CLASS_FPR && ty == Ty.V128 && ty2 == Ty.V128 {
+                    } else if !k2_reused && cls == CLASS_FPR && cls2 == CLASS_FPR && ty == Ty.V128 && ty2 == Ty.V128 {
                         if soff2 == soff + 16 && soff >= -1024 && soff <= 1008 && (soff % 16) == 0 {
                             let vd0 = dst_fpr(alloc, pids[k], VSCRATCH0)
                             let vd1 = dst_fpr(alloc, pids[k2], VSCRATCH1)

@@ -35,6 +35,8 @@ pub struct OptStats {
     pub join_loads_pre: u64
     pub devirt_calls: u64
     pub single_move_inlines: u64
+    pub slot_copies_elided: u64
+    pub insts_sunk: u64
 }
 
 pub fn opt_stats_new() -> OptStats {
@@ -61,6 +63,8 @@ pub fn opt_stats_new() -> OptStats {
         join_loads_pre: 0
         devirt_calls: 0
         single_move_inlines: 0
+        slot_copies_elided: 0
+        insts_sunk: 0
     }
 }
 
@@ -430,6 +434,9 @@ priv fn run_final_func_opt_cached(
         }
         if run_pack_pmull_vconsts(mut f, mut cache, mut stats, verify_each)? {
             maybe_verify_pass(f, verify_each, "pack_pmull_vconsts")?
+        }
+        if run_sink_to_single_succ_cached(m, mut f, mut stats, mut cache, verify_each)? {
+            maybe_verify_pass(f, verify_each, "sink_to_single_succ")?
         }
     }
     if run_demote_call_crossing_tls_merges_cached(m, mut f, mut cache, verify_each)? {
@@ -11842,7 +11849,7 @@ priv fn run_super_pass_cached(
     let sroa_rerun_done = false
     let prev_lcf_ch = true
     let prev_jlp_trigger = true
-    for _round in 0..max_rounds {
+    for round in 0..max_rounds {
         let changed = false
         if run_sccp_cached(m, mut f, mut stats, mut cache, verify_each)? {
             changed = true
@@ -11919,6 +11926,15 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:call_slot_opt")?
+        let sce_ch = if round == 0 || lcf_ch || cso_ch {
+            run_slot_copy_elim_cached(m, mut f, mut stats, mut cache, verify_each)?
+        } else {
+            false
+        }
+        if sce_ch {
+            changed = true
+        }
+        maybe_verify_pass(f, verify_each, "super:slot_copy_elim")?
         if run_range_check_fold_cached(m, mut f, mut stats, mut cache, verify_each)? {
             changed = true
         }
@@ -11933,7 +11949,7 @@ priv fn run_super_pass_cached(
         }
         maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
         let sroa_ch = false
-        if !sroa_rerun_done && !f.slots.is_empty() && (mm_ch || lcf_ch || cso_ch) {
+        if !sroa_rerun_done && !f.slots.is_empty() && (mm_ch || lcf_ch || cso_ch || sce_ch) {
             sroa_rerun_done = true
             if run_mem2reg_and_sroa_cached(m, mut f, mut stats, mut cache, verify_each)? {
                 sroa_ch = true
@@ -11943,7 +11959,7 @@ priv fn run_super_pass_cached(
                 maybe_verify_pass(f, verify_each, "super:post_sroa_dce")?
             }
         }
-        prev_jlp_trigger = jlp_ch || jt_ch || cfg_ch || mm_ch || lcf_ch || cso_ch || sroa_ch
+        prev_jlp_trigger = jlp_ch || jt_ch || cfg_ch || mm_ch || lcf_ch || cso_ch || sce_ch || sroa_ch
         last_changed = changed
         if !changed {
             break
@@ -50594,5 +50610,1356 @@ priv fn run_pack_pmull_vconsts(
     let empty_keep: Vec<u8> = []
     let empty_fwd: Vec<u32> = []
     compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut empty_fwd)
+    .Ok(true)
+}
+
+// ============================================================================
+// Rung 14 Bet 4 — Part A: Forward Slot-to-Slot Memcpy Direct-Write Elimination
+// ============================================================================
+
+/// Check if a `LifetimeEnd` intrinsic at instruction `idx` fully kills slot `sid`
+/// (pointer decomposes to `(sid, 0)` and size operand is `-1` / `u64::MAX` or `>= slot_size`).
+priv fn sce_is_full_lt_end(f: Func, idx: u64, sid: u32, ptr_slot: [u32], ptr_off: [i64]) -> bool {
+    let n = f.ops.len()
+    let argc = f.arg1[idx].to_u64()
+    let ax = f.aux[idx].to_u64()
+    let slot_sz = f.slots[sid.to_u64()].size.to_u64()
+    let matched_ptr = false
+    let size_ok = true
+    for k in 0..argc {
+        let u = f.aux_pool[ax + k].to_u64()
+        if u >= n {
+            continue
+        }
+        if f.tys[u] == Ty.Ptr {
+            if ptr_slot[u] == sid && ptr_off[u] == 0 {
+                matched_ptr = true
+            }
+        } else if f.ops[u] == Op.Const {
+            let cv = f.consts[f.arg0[u].to_u64()]
+            if cv != 0xffff_ffff_ffff_ffff && cv < slot_sz {
+                size_ok = false
+            }
+        } else {
+            size_ok = false
+        }
+    }
+    matched_ptr && size_ok
+}
+
+/// True iff pointer `p` is guaranteed disjoint from local stack slot `dst_sid` even if `dst_sid`
+/// escaped in an earlier iteration (only `S_src`, another distinct `SlotAddr`, `Op.Param`, or `Op.GlobalAddr`).
+priv fn sce_ptr_disjoint_from_dst(f: Func, p: u64, src_sid: u32, dst_sid: u32, pd_root: [u32], ptr_slot: [u32]) -> bool {
+    let n = f.ops.len()
+    if p >= n {
+        return false
+    }
+    let ps = ptr_slot[p]
+    if ps != INVALID_ID {
+        return ps != dst_sid
+    }
+    let r = pd_root[p].to_u64()
+    if r >= n {
+        return false
+    }
+    let rop = f.ops[r]
+    if rop == Op.Param || rop == Op.GlobalAddr {
+        return true
+    }
+    if rop == Op.SlotAddr {
+        return f.arg0[r] != dst_sid
+    }
+    false
+}
+
+/// Forward Slot-to-Slot `Memcpy` Direct-Write Elimination (`MemCpyOpt`):
+/// Eliminates non-volatile `intr.memcpy(S_dst, S_src, Const(len))` where `S_src != S_dst`
+/// via two mathematically sound modes:
+///   - Mode 1 (Same-Block Direct-Write): `S_src` is strictly local (zero calls/escapes), all memory
+///     uses of `S_src` lie in `B_mc` before `mc`, zero calls/traps/aliasing accesses intervene in
+///     `[first_src_pos, mc_pos)`, `len == size(S_dst)`, and (if `B_mc` is in a cycle) `LifetimeEnd(S_src)`
+///     kills `S_src` in `B_mc` after `mc`. Sound even if `S_dst` is passed to a non-`nocapture` call!
+///   - Mode 2 (Cross-Block Dead-Source): BOTH `S_src` and `S_dst` are strictly `nocapture` (verified
+///     `arg_nocapture_mask` only), every memory/call use of `S_dst` is strictly dominated by `mc`,
+///     no `S_src` use or `mc` is reachable from `mc` before full `LifetimeEnd(S_src)`, and no `S_dst`
+///     use is reachable from any `S_src` use without crossing `mc`.
+pub fn run_slot_copy_elim(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    let cache = opt_cache_new()
+    match run_slot_copy_elim_cached(m, mut f, mut stats, mut cache, false) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn run_slot_copy_elim_cached(
+    m: Module,
+    mut f: Func,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    if f.slots.len() < 2 || f.ops.is_empty() || f.blocks.is_empty() {
+        return .Ok(false)
+    }
+    let mc_id = arch_intr_to_u32(ArchIntr.Memcpy)
+    let fa_id = arch_intr_to_u32(ArchIntr.FrameAddr)
+    let has_mc = false
+    for i in 0..f.ops.len() {
+        if (f.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        if f.ops[i] == Op.Intr {
+            let a0 = f.arg0[i]
+            if a0 == fa_id {
+                return .Ok(false)
+            }
+            if a0 == mc_id && !opt_mem_intr_is_volatile(f, i) {
+                has_mc = true
+            }
+        }
+    }
+    if !has_mc || opt_func_has_returns_twice(m, f) {
+        return .Ok(false)
+    }
+
+    let any_changed = false
+    let nsigs = m.sigs.len()
+    for _round in 0..3 {
+        let ns = f.slots.len()
+        let n = f.ops.len()
+        let nb = f.blocks.len()
+        if ns < 2 || n == 0 || nb == 0 {
+            break
+        }
+
+        // 1. Decompose slot pointers & collect candidate slot-to-slot Memcpys.
+        let pd = build_ptr_decomp(f)
+        let ptr_slot = Vec.filled<u32>(n, INVALID_ID)
+        let ptr_off = Vec.filled<i64>(n, 0)
+        // `slot_pure_local[s]`: 1 iff `s` never escapes AND is never passed to any Call.
+        // `slot_nocap[s]`: 1 iff `s` never escapes (only verified `arg_nocapture_mask` Calls allowed).
+        let slot_pure_local = Vec.filled<u8>(ns, 1)
+        let slot_nocap = Vec.filled<u8>(ns, 1)
+        let slot_max_end = Vec.filled<u64>(ns, 0)
+        let cand_mcs: Vec<u32> = []
+
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 {
+                continue
+            }
+            let r = pd.root[i].to_u64()
+            if r < n && f.ops[r] == Op.SlotAddr {
+                let sid = f.arg0[r]
+                let s = sid.to_u64()
+                if s < ns {
+                    let off = pd.off[i]
+                    if off >= 0 && off.to_u64() <= f.slots[s].size.to_u64() {
+                        ptr_slot[i] = sid
+                        ptr_off[i] = off
+                    } else {
+                        slot_pure_local[s] = 0
+                        slot_nocap[s] = 0
+                    }
+                }
+            }
+        }
+
+        // Quick check for any candidate slot-to-slot Memcpy before scanning full use graph.
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 || f.ops[i] != Op.Intr || f.arg0[i] != mc_id {
+                continue
+            }
+            if opt_mem_intr_is_volatile(f, i) || f.arg1[i] < 3 {
+                continue
+            }
+            let ax = f.aux[i].to_u64()
+            let du = f.aux_pool[ax].to_u64()
+            let su = f.aux_pool[ax + 1].to_u64()
+            let lu = f.aux_pool[ax + 2].to_u64()
+            if du >= n || su >= n || lu >= n || f.ops[lu] != Op.Const {
+                continue
+            }
+            let ds = ptr_slot[du]
+            let ss = ptr_slot[su]
+            if ds == INVALID_ID || ss == INVALID_ID || ds == ss {
+                continue
+            }
+            if ptr_off[du] != 0 || ptr_off[su] != 0 {
+                continue
+            }
+            let clen = f.consts[f.arg0[lu].to_u64()]
+            if clen == 0 || clen > f.slots[ds.to_u64()].size.to_u64() || clen > f.slots[ss.to_u64()].size.to_u64() {
+                continue
+            }
+            cand_mcs.push(i.to_u32())
+        }
+        if cand_mcs.is_empty() {
+            break
+        }
+
+        // 2. Fail-closed full-function use audit for every slot.
+        // Record memory/call uses per slot in compact flat lists.
+        let slot_use_cnt = Vec.filled<u32>(ns, 0)
+        let uses_buf: Vec<u32> = []
+        // First pass: audit escape/nocapture properties and count memory/call uses per slot.
+        let inst_slot_a = Vec.filled<u32>(n, INVALID_ID)
+        let inst_slot_b = Vec.filled<u32>(n, INVALID_ID)
+
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[i]
+            let flg = f.flags[i]
+            match op {
+                Op.SlotAddr => {}
+                Op.PtrAdd => {
+                    let base = f.arg0[i].to_u64()
+                    let off_id = f.arg1[i].to_u64()
+                    if off_id < n && ptr_slot[off_id] != INVALID_ID {
+                        let os = ptr_slot[off_id].to_u64()
+                        slot_pure_local[os] = 0
+                        slot_nocap[os] = 0
+                    }
+                    if base < n && ptr_slot[base] != INVALID_ID && ptr_slot[i] != ptr_slot[base] {
+                        let bs = ptr_slot[base].to_u64()
+                        slot_pure_local[bs] = 0
+                        slot_nocap[bs] = 0
+                    }
+                }
+                Op.Bitcast => {
+                    let a0 = f.arg0[i].to_u64()
+                    if a0 < n && ptr_slot[a0] != INVALID_ID && ptr_slot[i] != ptr_slot[a0] {
+                        let bs = ptr_slot[a0].to_u64()
+                        slot_pure_local[bs] = 0
+                        slot_nocap[bs] = 0
+                    }
+                }
+                Op.Load => {
+                    let p = f.arg0[i].to_u64()
+                    if p < n && ptr_slot[p] != INVALID_ID {
+                        let ps = ptr_slot[p]
+                        let psu = ps.to_u64()
+                        let sz = ty_size(f.tys[i]).to_u64()
+                        let end_b = ptr_off[p].to_u64() + sz
+                        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || sz == 0 || end_b > f.slots[psu].size.to_u64() {
+                            slot_pure_local[psu] = 0
+                            slot_nocap[psu] = 0
+                        } else {
+                            if end_b > slot_max_end[psu] {
+                                slot_max_end[psu] = end_b
+                            }
+                            inst_slot_a[i] = ps
+                            slot_use_cnt[psu] += 1
+                        }
+                    }
+                }
+                Op.Store => {
+                    let p = f.arg0[i].to_u64()
+                    let v = f.arg1[i].to_u64()
+                    if v < n && ptr_slot[v] != INVALID_ID {
+                        let vs = ptr_slot[v].to_u64()
+                        slot_pure_local[vs] = 0
+                        slot_nocap[vs] = 0
+                    }
+                    if p < n && ptr_slot[p] != INVALID_ID {
+                        let ps = ptr_slot[p]
+                        let psu = ps.to_u64()
+                        let sz: u64 = if v < n { ty_size(f.tys[v]).to_u64() } else { 0 }
+                        let end_b = ptr_off[p].to_u64() + sz
+                        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || sz == 0 || end_b > f.slots[psu].size.to_u64() {
+                            slot_pure_local[psu] = 0
+                            slot_nocap[psu] = 0
+                        } else {
+                            if end_b > slot_max_end[psu] {
+                                slot_max_end[psu] = end_b
+                            }
+                            inst_slot_a[i] = ps
+                            slot_use_cnt[psu] += 1
+                        }
+                    }
+                }
+                Op.Call => {
+                    let sid = f.arg0[i].to_u64()
+                    let argc = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    // Trust ONLY verified `arg_nocapture_mask` (never `desc_ro_nocap_mask`).
+                    let nc_mask: u64 = if sid < nsigs { m.sigs[sid].arg_nocapture_mask } else { 0 }
+                    let first_s: u32 = INVALID_ID
+                    let second_s: u32 = INVALID_ID
+                    for k in 0..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if u < n && ptr_slot[u] != INVALID_ID {
+                            let ps = ptr_slot[u]
+                            let psu = ps.to_u64()
+                            slot_pure_local[psu] = 0
+                            if k >= 64 || (nc_mask & (1u64 << k)) == 0 {
+                                slot_nocap[psu] = 0
+                            }
+                            slot_max_end[psu] = f.slots[psu].size.to_u64()
+                            if first_s == INVALID_ID {
+                                first_s = ps
+                                slot_use_cnt[psu] += 1
+                            } else if ps != first_s && second_s == INVALID_ID {
+                                second_s = ps
+                                slot_use_cnt[psu] += 1
+                            } else if ps != first_s && ps != second_s {
+                                // >2 distinct slots in one call: mark conservatively.
+                                slot_nocap[psu] = 0
+                                slot_nocap[first_s.to_u64()] = 0
+                                slot_nocap[second_s.to_u64()] = 0
+                            }
+                        }
+                    }
+                    inst_slot_a[i] = first_s
+                    inst_slot_b[i] = second_s
+                }
+                Op.Intr => {
+                    let intr = arch_intr_from_u32(f.arg0[i])
+                    let argc = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume {
+                        // Lifetime / assume markers do not access slot bytes.
+                    } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && argc >= 3 {
+                        let is_vol = opt_mem_intr_is_volatile(f, i)
+                        let ptr_end: u64 = if intr == ArchIntr.Memset { 1 } else { 2 }
+                        let lu = f.aux_pool[ax + 2].to_u64()
+                        let has_cl = lu < n && f.ops[lu] == Op.Const
+                        let cl: u64 = if has_cl { f.consts[f.arg0[lu].to_u64()] } else { 0 }
+                        for k in ptr_end..argc {
+                            let u = f.aux_pool[ax + k].to_u64()
+                            if u < n && ptr_slot[u] != INVALID_ID {
+                                let ks = ptr_slot[u].to_u64()
+                                slot_pure_local[ks] = 0
+                                slot_nocap[ks] = 0
+                            }
+                        }
+                        let s0 = if f.aux_pool[ax].to_u64() < n { ptr_slot[f.aux_pool[ax].to_u64()] } else { INVALID_ID }
+                        let s1 = if ptr_end == 2 && f.aux_pool[ax + 1].to_u64() < n { ptr_slot[f.aux_pool[ax + 1].to_u64()] } else { INVALID_ID }
+                        if s0 != INVALID_ID {
+                            let s0u = s0.to_u64()
+                            let off0 = ptr_off[f.aux_pool[ax].to_u64()].to_u64()
+                            if is_vol {
+                                slot_pure_local[s0u] = 0
+                                slot_nocap[s0u] = 0
+                            } else if has_cl && off0 + cl <= f.slots[s0u].size.to_u64() {
+                                if off0 + cl > slot_max_end[s0u] {
+                                    slot_max_end[s0u] = off0 + cl
+                                }
+                            } else {
+                                slot_max_end[s0u] = f.slots[s0u].size.to_u64()
+                            }
+                            inst_slot_a[i] = s0
+                            slot_use_cnt[s0u] += 1
+                        }
+                        if s1 != INVALID_ID {
+                            let s1u = s1.to_u64()
+                            let off1 = ptr_off[f.aux_pool[ax + 1].to_u64()].to_u64()
+                            if is_vol {
+                                slot_pure_local[s1u] = 0
+                                slot_nocap[s1u] = 0
+                            } else if has_cl && off1 + cl <= f.slots[s1u].size.to_u64() {
+                                if off1 + cl > slot_max_end[s1u] {
+                                    slot_max_end[s1u] = off1 + cl
+                                }
+                            } else {
+                                slot_max_end[s1u] = f.slots[s1u].size.to_u64()
+                            }
+                            if s1 != s0 {
+                                inst_slot_b[i] = s1
+                                slot_use_cnt[s1u] += 1
+                            }
+                        }
+                    } else {
+                        for k in 0..argc {
+                            let u = f.aux_pool[ax + k].to_u64()
+                            if u < n && ptr_slot[u] != INVALID_ID {
+                                let ks = ptr_slot[u].to_u64()
+                                slot_pure_local[ks] = 0
+                                slot_nocap[ks] = 0
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    uses_buf.clear()
+                    opt_collect_inst_uses(f, i, mut uses_buf)
+                    for k in 0..uses_buf.len() {
+                        let u = uses_buf[k].to_u64()
+                        if u < n && ptr_slot[u] != INVALID_ID {
+                            let ks = ptr_slot[u].to_u64()
+                            slot_pure_local[ks] = 0
+                            slot_nocap[ks] = 0
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build per-slot flat use CSR.
+        let slot_use_off = Vec.filled<u32>(ns + 1, 0)
+        for s in 0..ns {
+            slot_use_off[s + 1] = slot_use_off[s] + slot_use_cnt[s]
+        }
+        let tot_uses = slot_use_off[ns].to_u64()
+        let slot_use_flat = Vec.filled<u32>(tot_uses, INVALID_ID)
+        let slot_use_cur = Vec.filled<u32>(ns, 0)
+        for s in 0..ns {
+            slot_use_cur[s] = slot_use_off[s]
+        }
+        for i in 0..n {
+            let sa = inst_slot_a[i]
+            if sa != INVALID_ID {
+                let sau = sa.to_u64()
+                let pos = slot_use_cur[sau].to_u64()
+                slot_use_flat[pos] = i.to_u32()
+                slot_use_cur[sau] = (pos + 1).to_u32()
+            }
+            let sb = inst_slot_b[i]
+            if sb != INVALID_ID {
+                let sbu = sb.to_u64()
+                let pos = slot_use_cur[sbu].to_u64()
+                slot_use_flat[pos] = i.to_u32()
+                slot_use_cur[sbu] = (pos + 1).to_u32()
+            }
+        }
+
+        // Ensure CFG + Dominators and per-block instruction positions.
+        opt_cache_ensure_dom(f, mut cache, verify_each, "slot_copy_elim")?
+        let blk_insts = extract_blk_insts(f)
+        let pos_in_blk = Vec.filled<u32>(n, 0)
+        for bi in 0..nb {
+            let bl = blk_insts[bi]
+            for pos in 0..bl.len() {
+                let id_u = bl[pos].to_u64()
+                if id_u < n {
+                    pos_in_blk[id_u] = pos.to_u32()
+                }
+            }
+        }
+
+        // 3. Validate each candidate Memcpy and collect non-overlapping merges.
+        let slot_touched = Vec.filled<u8>(ns, 0)
+        let merge_src_to_dst = Vec.filled<u32>(ns, INVALID_ID)
+        let strip_lt_slot = Vec.filled<u8>(ns, 0)
+        let clear_meta_slot = Vec.filled<u8>(ns, 0)
+        let round_changed = false
+
+        for ci in 0..cand_mcs.len() {
+            let mc_u32 = cand_mcs[ci]
+            let mc_idx = mc_u32.to_u64()
+            if (f.flags[mc_idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let ax = f.aux[mc_idx].to_u64()
+            let dst_u = f.aux_pool[ax].to_u64()
+            let src_u = f.aux_pool[ax + 1].to_u64()
+            let len_u = f.aux_pool[ax + 2].to_u64()
+            let clen = f.consts[f.arg0[len_u].to_u64()]
+            let dst_sid = ptr_slot[dst_u]
+            let src_sid = ptr_slot[src_u]
+            let ds = dst_sid.to_u64()
+            let ss = src_sid.to_u64()
+            if slot_touched[ds] != 0 || slot_touched[ss] != 0 {
+                continue
+            }
+            if slot_nocap[ss] == 0 {
+                continue
+            }
+            let mc_blk = f.inst_block[mc_idx]
+            let mc_pos = pos_in_blk[mc_idx].to_u64()
+            if cache.cfg.rpo_num[mc_blk.to_u64()] == INVALID_ID {
+                continue
+            }
+
+            let ok_merge = false
+
+            // --- Mode 1: Same-Block Direct-Write Elimination (works even if S_dst is non-nocap!) ---
+            if slot_pure_local[ss] != 0 && clen == f.slots[ds].size.to_u64() && slot_max_end[ss] <= clen {
+                let all_src_in_bmc = true
+                let first_src_pos: u64 = mc_pos
+                let s_u0 = slot_use_off[ss].to_u64()
+                let s_u1 = slot_use_off[ss + 1].to_u64()
+                for ui in s_u0..s_u1 {
+                    let u_id = slot_use_flat[ui]
+                    if u_id == mc_u32 {
+                        continue
+                    }
+                    let u_u = u_id.to_u64()
+                    if f.inst_block[u_u] != mc_blk || pos_in_blk[u_u].to_u64() >= mc_pos {
+                        all_src_in_bmc = false
+                        break
+                    }
+                    let up = pos_in_blk[u_u].to_u64()
+                    if up < first_src_pos {
+                        first_src_pos = up
+                    }
+                }
+                if all_src_in_bmc {
+                    let cur_blist = blk_insts[mc_blk.to_u64()]
+                    // If `mc_blk` is in a cycle, require full `LifetimeEnd(src_sid)` after `mc` in `mc_blk`
+                    // so `S_src` carries zero state across iterations.
+                    let cycle_ok = true
+                    if opt_blk_can_reach(cache.cfg, mc_blk, mc_blk, true) {
+                        cycle_ok = false
+                        for ap in (mc_pos + 1)..cur_blist.len() {
+                            let aid = cur_blist[ap].to_u64()
+                            if (f.flags[aid] & INST_DEAD) != 0 {
+                                continue
+                            }
+                            if f.ops[aid] == Op.Intr && arch_intr_from_u32(f.arg0[aid]) == ArchIntr.LifetimeEnd {
+                                if sce_is_full_lt_end(f, aid, src_sid, ptr_slot.view_of(), ptr_off.view_of()) {
+                                    cycle_ok = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if cycle_ok {
+                        let win_ok = true
+                        let dst_nc = slot_nocap[ds] != 0
+                        for mp in first_src_pos..mc_pos {
+                            let mid = cur_blist[mp].to_u64()
+                            if (f.flags[mid] & INST_DEAD) != 0 {
+                                continue
+                            }
+                            let mop = f.ops[mid]
+                            let mflg = f.flags[mid]
+                            match mop {
+                                Op.Call | Op.TailCall | Op.IndirectCall | Op.Fence | Op.AtomicRmw | Op.CmpXchg | Op.TlsAddr => {
+                                    win_ok = false
+                                    break
+                                }
+                                Op.Load => {
+                                    let p = f.arg0[mid].to_u64()
+                                    if (mflg & (INST_VOLATILE | INST_ATOMIC)) != 0
+                                        || ptr_slot[p] == dst_sid
+                                        || (!dst_nc && !sce_ptr_disjoint_from_dst(f, p, src_sid, dst_sid, pd.root.view_of(), ptr_slot.view_of()))
+                                    {
+                                        win_ok = false
+                                        break
+                                    }
+                                }
+                                Op.Store => {
+                                    let p = f.arg0[mid].to_u64()
+                                    let v = f.arg1[mid].to_u64()
+                                    if (mflg & (INST_VOLATILE | INST_ATOMIC)) != 0
+                                        || ptr_slot[p] == dst_sid
+                                        || (v < n && ptr_slot[v] == dst_sid)
+                                        || (!dst_nc && !sce_ptr_disjoint_from_dst(f, p, src_sid, dst_sid, pd.root.view_of(), ptr_slot.view_of()))
+                                    {
+                                        win_ok = false
+                                        break
+                                    }
+                                }
+                                Op.Intr => {
+                                    let intr = arch_intr_from_u32(f.arg0[mid])
+                                    let margc = f.arg1[mid].to_u64()
+                                    let max = f.aux[mid].to_u64()
+                                    if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume {
+                                        // Safe (we strip lifetime markers on both merged slots).
+                                    } else if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset) && margc >= 3 {
+                                        if opt_mem_intr_is_volatile(f, mid) {
+                                            win_ok = false
+                                            break
+                                        }
+                                        let ptr_end: u64 = if intr == ArchIntr.Memset { 1 } else { 2 }
+                                        for k in 0..ptr_end {
+                                            let p = f.aux_pool[max + k].to_u64()
+                                            if p >= n || ptr_slot[p] == dst_sid
+                                                || (!dst_nc && !sce_ptr_disjoint_from_dst(f, p, src_sid, dst_sid, pd.root.view_of(), ptr_slot.view_of()))
+                                            {
+                                                win_ok = false
+                                                break
+                                            }
+                                        }
+                                        if !win_ok {
+                                            break
+                                        }
+                                    } else if intr == ArchIntr.FrameAddr || intr_effects(f.arg0[mid]) != EFF_PURE {
+                                        win_ok = false
+                                        break
+                                    }
+                                }
+                                _ => {
+                                    if op_is_terminator(mop) {
+                                        win_ok = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if win_ok {
+                            ok_merge = true
+                        }
+                    }
+                }
+            }
+
+            // --- Mode 2: Cross-Block Dead-Source Elimination (both slots strictly `nocapture`) ---
+            // Partial-copy loop guard: if `clen < size(S_dst)` and `mc_blk` is in a cycle, bytes of
+            // `S_dst` past `clen` can carry state across iterations; require full copy, no access past
+            // `clen` on either slot, or `mc_blk` acyclic so merging cannot clobber live tail bytes!
+            if !ok_merge && slot_nocap[ss] != 0 && slot_nocap[ds] != 0 {
+                let partial_loop_ok = clen == f.slots[ds].size.to_u64()
+                    || slot_max_end[ss] <= clen
+                    || slot_max_end[ds] <= clen
+                    || !opt_blk_can_reach(cache.cfg, mc_blk, mc_blk, true)
+                // (2) Every memory/call use of `S_dst` must be strictly dominated by `mc`.
+                let d_u0 = slot_use_off[ds].to_u64()
+                let d_u1 = slot_use_off[ds + 1].to_u64()
+                let dst_dom_ok = partial_loop_ok
+                if dst_dom_ok {
+                    for ui in d_u0..d_u1 {
+                        let u_id = slot_use_flat[ui]
+                        if u_id == mc_u32 {
+                            continue
+                        }
+                        let u_u = u_id.to_u64()
+                        let ub = f.inst_block[u_u]
+                        if cache.cfg.rpo_num[ub.to_u64()] == INVALID_ID {
+                            continue
+                        }
+                        if !cfg_dominates(cache.cfg, mc_blk, ub) {
+                            dst_dom_ok = false
+                            break
+                        }
+                        if ub == mc_blk && pos_in_blk[u_u].to_u64() <= mc_pos {
+                            dst_dom_ok = false
+                            break
+                        }
+                    }
+                }
+                if dst_dom_ok {
+                    // Mark per-block `S_src` and `S_dst` use flags for fast BFS.
+                    let is_src_use_inst = Vec.filled<u8>(n, 0)
+                    let is_dst_use_inst = Vec.filled<u8>(n, 0)
+                    let src_use_blks: Vec<u32> = []
+                    let blk_has_src = Vec.filled<u8>(nb, 0)
+                    let s_u0 = slot_use_off[ss].to_u64()
+                    let s_u1 = slot_use_off[ss + 1].to_u64()
+                    for ui in s_u0..s_u1 {
+                        let u_id = slot_use_flat[ui]
+                        if u_id == mc_u32 {
+                            continue
+                        }
+                        let u_u = u_id.to_u64()
+                        let ub = f.inst_block[u_u]
+                        if cache.cfg.rpo_num[ub.to_u64()] == INVALID_ID {
+                            continue
+                        }
+                        is_src_use_inst[u_u] = 1
+                        if blk_has_src[ub.to_u64()] == 0 {
+                            blk_has_src[ub.to_u64()] = 1
+                            src_use_blks.push(ub)
+                        }
+                    }
+                    for ui in d_u0..d_u1 {
+                        let u_id = slot_use_flat[ui]
+                        if u_id == mc_u32 {
+                            continue
+                        }
+                        let u_u = u_id.to_u64()
+                        if cache.cfg.rpo_num[f.inst_block[u_u].to_u64()] != INVALID_ID {
+                            is_dst_use_inst[u_u] = 1
+                        }
+                    }
+
+                    // (3) Starting right after `mc` and stopping at full `LifetimeEnd(S_src)`,
+                    //     neither `mc` nor any `S_src` use may be reachable!
+                    let post_mc_ok = true
+                    let killed_in_bmc = false
+                    let bmc_list = blk_insts[mc_blk.to_u64()]
+                    for ap in (mc_pos + 1)..bmc_list.len() {
+                        let aid = bmc_list[ap].to_u64()
+                        if (f.flags[aid] & INST_DEAD) != 0 {
+                            continue
+                        }
+                        if is_src_use_inst[aid] != 0 {
+                            post_mc_ok = false
+                            break
+                        }
+                        if f.ops[aid] == Op.Intr && arch_intr_from_u32(f.arg0[aid]) == ArchIntr.LifetimeEnd {
+                            if sce_is_full_lt_end(f, aid, src_sid, ptr_slot.view_of(), ptr_off.view_of()) {
+                                killed_in_bmc = true
+                                break
+                            }
+                        }
+                    }
+                    if post_mc_ok && !killed_in_bmc {
+                        let vis3 = Vec.filled<u8>(nb, 0)
+                        let q3: Vec<u32> = []
+                        let e0 = cache.cfg.succ_off[mc_blk.to_u64()].to_u64()
+                        let e1 = cache.cfg.succ_off[mc_blk.to_u64() + 1].to_u64()
+                        for ei in e0..e1 {
+                            let nxt = cache.cfg.succ_flat[ei]
+                            if nxt.to_u64() < nb && vis3[nxt.to_u64()] == 0 {
+                                vis3[nxt.to_u64()] = 1
+                                q3.push(nxt)
+                            }
+                        }
+                        let qh: u64 = 0
+                        while qh < q3.len() && post_mc_ok {
+                            let cur = q3[qh]
+                            qh += 1
+                            let clist = blk_insts[cur.to_u64()]
+                            let killed_here = false
+                            for p in 0..clist.len() {
+                                let iid = clist[p]
+                                let iu = iid.to_u64()
+                                if (f.flags[iu] & INST_DEAD) != 0 {
+                                    continue
+                                }
+                                if iid == mc_u32 || is_src_use_inst[iu] != 0 {
+                                    post_mc_ok = false
+                                    break
+                                }
+                                if f.ops[iu] == Op.Intr && arch_intr_from_u32(f.arg0[iu]) == ArchIntr.LifetimeEnd {
+                                    if sce_is_full_lt_end(f, iu, src_sid, ptr_slot.view_of(), ptr_off.view_of()) {
+                                        killed_here = true
+                                        break
+                                    }
+                                }
+                            }
+                            if post_mc_ok && !killed_here {
+                                let se0 = cache.cfg.succ_off[cur.to_u64()].to_u64()
+                                let se1 = cache.cfg.succ_off[cur.to_u64() + 1].to_u64()
+                                for ei in se0..se1 {
+                                    let nxt = cache.cfg.succ_flat[ei]
+                                    if nxt.to_u64() < nb && vis3[nxt.to_u64()] == 0 {
+                                        vis3[nxt.to_u64()] = 1
+                                        q3.push(nxt)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // (4) Starting from every `S_src` use and stopping at `mc`,
+                    //     NO `S_dst` use may be reachable!
+                    if post_mc_ok {
+                        let sep_ok = true
+                        let vis4 = Vec.filled<u8>(nb, 0)
+                        let q4: Vec<u32> = []
+                        for si in 0..src_use_blks.len() {
+                            if !sep_ok {
+                                break
+                            }
+                            let sb = src_use_blks[si]
+                            let slist = blk_insts[sb.to_u64()]
+                            let active = false
+                            for p in 0..slist.len() {
+                                let iid = slist[p]
+                                let iu = iid.to_u64()
+                                if (f.flags[iu] & INST_DEAD) != 0 {
+                                    continue
+                                }
+                                if iid == mc_u32 {
+                                    active = false
+                                    continue
+                                }
+                                if is_src_use_inst[iu] != 0 {
+                                    active = true
+                                }
+                                if active && is_dst_use_inst[iu] != 0 {
+                                    sep_ok = false
+                                    break
+                                }
+                            }
+                            if sep_ok && active {
+                                let se0 = cache.cfg.succ_off[sb.to_u64()].to_u64()
+                                let se1 = cache.cfg.succ_off[sb.to_u64() + 1].to_u64()
+                                for ei in se0..se1 {
+                                    let nxt = cache.cfg.succ_flat[ei]
+                                    if nxt.to_u64() < nb && vis4[nxt.to_u64()] == 0 {
+                                        vis4[nxt.to_u64()] = 1
+                                        q4.push(nxt)
+                                    }
+                                }
+                            }
+                        }
+                        let qh4: u64 = 0
+                        while qh4 < q4.len() && sep_ok {
+                            let cur = q4[qh4]
+                            qh4 += 1
+                            let clist = blk_insts[cur.to_u64()]
+                            let hit_mc = false
+                            for p in 0..clist.len() {
+                                let iid = clist[p]
+                                let iu = iid.to_u64()
+                                if (f.flags[iu] & INST_DEAD) != 0 {
+                                    continue
+                                }
+                                if iid == mc_u32 {
+                                    hit_mc = true
+                                    break
+                                }
+                                if is_dst_use_inst[iu] != 0 {
+                                    sep_ok = false
+                                    break
+                                }
+                            }
+                            if sep_ok && !hit_mc {
+                                let se0 = cache.cfg.succ_off[cur.to_u64()].to_u64()
+                                let se1 = cache.cfg.succ_off[cur.to_u64() + 1].to_u64()
+                                for ei in se0..se1 {
+                                    let nxt = cache.cfg.succ_flat[ei]
+                                    if nxt.to_u64() < nb && vis4[nxt.to_u64()] == 0 {
+                                        vis4[nxt.to_u64()] = 1
+                                        q4.push(nxt)
+                                    }
+                                }
+                            }
+                        }
+                        if sep_ok {
+                            ok_merge = true
+                        }
+                    }
+                }
+            }
+
+            if !ok_merge {
+                continue
+            }
+
+            // Apply merge: redirect `S_src` -> `S_dst`, widen size/align, clear region/scope/lifetimes, delete `mc`.
+            if f.slots[ss].size > f.slots[ds].size {
+                f.slots[ds].size = f.slots[ss].size
+            }
+            if f.slots[ss].align > f.slots[ds].align {
+                f.slots[ds].align = f.slots[ss].align
+            }
+            f.slots[ds].region_id = 0
+            f.flags[mc_idx] = f.flags[mc_idx] | INST_DEAD
+            merge_src_to_dst[ss] = dst_sid
+            strip_lt_slot[ss] = 1
+            strip_lt_slot[ds] = 1
+            clear_meta_slot[ss] = 1
+            clear_meta_slot[ds] = 1
+            slot_touched[ss] = 1
+            slot_touched[ds] = 1
+            stats.slot_copies_elided += 1
+            round_changed = true
+            any_changed = true
+        }
+
+        if !round_changed {
+            break
+        }
+
+        // Rewrite `Op.SlotAddr(S_src)` -> `Op.SlotAddr(S_dst)`, normalize alias metadata & `INST_INVARIANT`
+        // on EVERY instruction touching a merged slot (loads, stores, mem intrinsics, calls), and strip lifetimes.
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[i]
+            let touches_merged = (inst_slot_a[i] != INVALID_ID && clear_meta_slot[inst_slot_a[i].to_u64()] != 0)
+                || (inst_slot_b[i] != INVALID_ID && clear_meta_slot[inst_slot_b[i].to_u64()] != 0)
+            if !touches_merged && (op == Op.Load || op == Op.Store) {
+                let p = f.arg0[i].to_u64()
+                if p < n && ptr_slot[p] != INVALID_ID && clear_meta_slot[ptr_slot[p].to_u64()] != 0 {
+                    touches_merged = true
+                }
+            }
+            if touches_merged {
+                f.regions[i] = 0
+                f.scopes[i] = alias_scope_empty()
+                if op == Op.Load {
+                    f.flags[i] = f.flags[i] & (INST_INVARIANT ^ 0xffff)
+                }
+            }
+            if op == Op.SlotAddr {
+                let s = f.arg0[i].to_u64()
+                if s < ns && merge_src_to_dst[s] != INVALID_ID {
+                    f.arg0[i] = merge_src_to_dst[s]
+                }
+            } else if op == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[i])
+                if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+                    let argc = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..argc {
+                        let u = f.aux_pool[ax + k].to_u64()
+                        if u < n && f.tys[u] == Ty.Ptr && ptr_slot[u] != INVALID_ID {
+                            if strip_lt_slot[ptr_slot[u].to_u64()] != 0 {
+                                f.flags[i] = f.flags[i] | INST_DEAD
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let blk_keep = Vec.filled<u8>(nb, 1)
+        let val_fwd = Vec.filled<u32>(n, INVALID_ID)
+        compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
+        let _ = compact_slots(mut f)
+        cache.gvn_ctx_valid = false
+    }
+
+    .Ok(any_changed)
+}
+
+// ============================================================================
+// Rung 14 Bet 4 — Part C: Single-Successor Branch Load & GlobalAddr Sinking
+// ============================================================================
+
+priv fn sink_op_is_candidate(f: Func, idx: u64, tls_syms: Set<str>) -> bool {
+    let op = f.ops[idx]
+    let flg = f.flags[idx]
+    if (flg & INST_PINNED) != 0 {
+        return false
+    }
+    match op {
+        Op.Load => (flg & (INST_VOLATILE | INST_ATOMIC)) == 0
+        Op.GlobalAddr => {
+            let si = f.arg0[idx].to_u64()
+            if si >= f.sym_names.len() {
+                false
+            } else if tls_syms.is_empty() {
+                true
+            } else {
+                !tls_syms.contains(f.sym_names[si])
+            }
+        }
+        Op.PtrAdd | Op.Add | Op.Sub | Op.Mul | Op.Shl | Op.LShr | Op.AShr
+        | Op.And | Op.Or | Op.Xor | Op.ZExt | Op.SExt | Op.Trunc | Op.Bitcast => true
+        _ => false
+    }
+}
+
+/// Single-Successor Branch Load & `GlobalAddr` Sinking (inspired by LLVM `Sink.cpp`):
+/// In a single forward-RPO sweep, scans each multi-successor block `B` (`CondBr`/`Switch`) backwards
+/// and sinks non-volatile/non-atomic `Op.Load`s, non-TLS `Op.GlobalAddr`s, `Op.PtrAdd`s, and cheap
+/// pure ops into a unique-predecessor successor `S` (`pred_cnt[S] == 1`, `S != B`,
+/// `loop_depth[S] <= loop_depth[B]`) when ALL live uses lie in blocks dominated by `S` (treating
+/// `Op.Phi` uses at their incoming predecessor block!) and no intervening write/call may clobber
+/// a sunk `Op.Load`. Forward RPO handles multi-hop chains (`bb0 -> bb2 -> bb3`) in one pass.
+pub fn run_sink_to_single_succ(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    let cache = opt_cache_new()
+    match run_sink_to_single_succ_cached(m, mut f, mut stats, mut cache, false) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn run_sink_to_single_succ_cached(
+    m: Module,
+    mut f: Func,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    let nb = f.blocks.len()
+    let n = f.ops.len()
+    if nb < 2 || n == 0 || opt_func_has_returns_twice(m, f) {
+        return .Ok(false)
+    }
+
+    opt_cache_ensure_dom(f, mut cache, verify_each, "sink_to_single_succ")?
+    let cfg = cache.cfg
+
+    // Quick gate: must have at least one multi-successor block with a unique-predecessor successor.
+    let has_sink_target = false
+    for ri in 0..cfg.rpo.len() {
+        let bi = cfg.rpo[ri].to_u64()
+        let s0 = cfg.succ_off[bi].to_u64()
+        let s1 = cfg.succ_off[bi + 1].to_u64()
+        if s1 - s0 < 2 {
+            continue
+        }
+        for ei in s0..s1 {
+            let su_u32 = cfg.succ_flat[ei]
+            let su = su_u32.to_u64()
+            if su != 0 && su != bi && su < nb && cfg_dominates(cfg, cfg.rpo[ri], su_u32) && (cfg.pred_off[su + 1] - cfg.pred_off[su]) == 1 {
+                has_sink_target = true
+                break
+            }
+        }
+        if has_sink_target {
+            break
+        }
+    }
+    if !has_sink_target {
+        return .Ok(false)
+    }
+
+    // Compute per-block natural loop depth when function has loops so we NEVER sink deeper.
+    let blk_depth = Vec.filled<u16>(nb, 0)
+    if f.has_loops {
+        opt_cache_ensure_loops(f, mut cache, verify_each, "sink_to_single_succ:loops")?
+        for li in 0..cache.loops.len() {
+            let lp_blks = cache.loops[li].blocks
+            for k in 0..lp_blks.len() {
+                let bu = lp_blks[k].to_u64()
+                if bu < nb {
+                    blk_depth[bu] += 1
+                }
+            }
+        }
+    }
+    let cfg = cache.cfg
+
+    // Collect TLS globals only if any global in `m` is TLS.
+    let has_tls = for gi in 0..m.globals.len() {
+        if m.globals[gi].is_tls {
+            break true
+        }
+    } else {
+        false
+    }
+    let tls_syms: Set<str> = if has_tls { collect_module_tls_syms(m) } else { Set.new() }
+
+    // Build flat use-CSR across all live instructions (Phi uses anchored at `pred_b`!).
+    // Scanning all blocks `0..nb` ensures unreachable blocks referencing `I` conservatively block sinking.
+    let use_cnt = Vec.filled<u32>(n, 0)
+    let ubuf: Vec<u32> = []
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            if f.ops[idx] == Op.Phi {
+                let pc = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..pc {
+                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                    if pv < n {
+                        use_cnt[pv] += 1
+                    }
+                }
+            } else {
+                ubuf.clear()
+                opt_collect_inst_uses(f, idx, mut ubuf)
+                for k in 0..ubuf.len() {
+                    let u = ubuf[k].to_u64()
+                    if u < n {
+                        use_cnt[u] += 1
+                    }
+                }
+            }
+        }
+    }
+    let use_off = Vec.filled<u32>(n + 1, 0)
+    for i in 0..n {
+        use_off[i + 1] = use_off[i] + use_cnt[i]
+    }
+    let tot_u = use_off[n].to_u64()
+    let use_user = Vec.filled<u32>(tot_u, INVALID_ID)
+    let use_phi_pred = Vec.filled<u32>(tot_u, INVALID_ID)
+    let use_cur = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        use_cur[i] = use_off[i]
+    }
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let iu32 = idx.to_u32()
+            if f.ops[idx] == Op.Phi {
+                let pc = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..pc {
+                    let pb = f.aux_pool[ax + k * 2]
+                    let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                    if pv < n {
+                        let p = use_cur[pv].to_u64()
+                        use_user[p] = iu32
+                        use_phi_pred[p] = pb
+                        use_cur[pv] = (p + 1).to_u32()
+                    }
+                }
+            } else {
+                ubuf.clear()
+                opt_collect_inst_uses(f, idx, mut ubuf)
+                for k in 0..ubuf.len() {
+                    let u = ubuf[k].to_u64()
+                    if u < n {
+                        let p = use_cur[u].to_u64()
+                        use_user[p] = iu32
+                        use_phi_pred[p] = INVALID_ID
+                        use_cur[u] = (p + 1).to_u32()
+                    }
+                }
+            }
+        }
+    }
+
+    // Lazily decompose pointers only when a candidate `Op.Load` needs store-disjointness checks.
+    let pd_built = false
+    let pd = PtrDecomp { root: [], off: [] }
+
+    let inst_cur_blk = Vec.filled<u32>(n, INVALID_ID)
+    for i in 0..n {
+        inst_cur_blk[i] = f.inst_block[i]
+    }
+    let blk_sunk_rev: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    for _ in 0..nb {
+        blk_sunk_rev.push([])
+    }
+    let blk_mod = Vec.filled<u8>(nb, 0)
+    let inst_removed_from = Vec.filled<u32>(n, INVALID_ID)
+    let blk_final_list: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nb)
+    for _ in 0..nb {
+        blk_final_list.push([])
+    }
+
+    let any_sunk = false
+    let uniq_succs: Vec<u32> = []
+    let stores_since_term: Vec<u32> = []
+    let eff_list: Vec<u32> = []
+
+    // Single forward-RPO sweep: because `B` strictly dominates every unique-pred successor `S`,
+    // `rpo_num[B] < rpo_num[S]`, so sunk instructions are visible in `S` for multi-hop sinking!
+    for ri in 0..cfg.rpo.len() {
+        let b_u32 = cfg.rpo[ri]
+        let bi = b_u32.to_u64()
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        let has_incoming_sunk = !blk_sunk_rev[bi].is_empty()
+
+        // Collect unique-predecessor successors `S` of `B` with `loop_depth[S] <= loop_depth[B]`.
+        uniq_succs.clear()
+        let s0 = cfg.succ_off[bi].to_u64()
+        let s1 = cfg.succ_off[bi + 1].to_u64()
+        if s1 - s0 >= 2 && end > start {
+            let term_op = f.ops[end - 1]
+            if term_op == Op.CondBr || term_op == Op.Switch {
+                let bd = blk_depth[bi]
+                for ei in s0..s1 {
+                    let su_u32 = cfg.succ_flat[ei]
+                    let su = su_u32.to_u64()
+                    if su != 0 && su != bi && su < nb && cfg_dominates(cfg, b_u32, su_u32) && (cfg.pred_off[su + 1] - cfg.pred_off[su]) == 1 && blk_depth[su] <= bd {
+                        uniq_succs.push(su_u32)
+                    }
+                }
+            }
+        }
+
+        if uniq_succs.is_empty() {
+            if has_incoming_sunk {
+                // Record final block list with incoming sunk insts placed right after Phis/Params.
+                let out_l: Vec<u32> = Vec.with_capacity<u32>(b.inst_len.to_u64() + blk_sunk_rev[bi].len())
+                let inserted = false
+                for idx in start..end {
+                    if (f.flags[idx] & INST_DEAD) != 0 {
+                        continue
+                    }
+                    let op = f.ops[idx]
+                    if !inserted && op != Op.Phi && op != Op.Param {
+                        let k = blk_sunk_rev[bi].len()
+                        while k > 0 {
+                            k -= 1
+                            out_l.push(blk_sunk_rev[bi][k])
+                        }
+                        inserted = true
+                    }
+                    out_l.push(idx.to_u32())
+                }
+                if !inserted {
+                    let k = blk_sunk_rev[bi].len()
+                    while k > 0 {
+                        k -= 1
+                        out_l.push(blk_sunk_rev[bi][k])
+                    }
+                }
+                blk_final_list[bi] = out_l
+                blk_mod[bi] = 1
+            }
+            continue
+        }
+
+        // Materialize `B`'s effective instruction list (Phis/Params, incoming sunk in order, original non-Phi/Param).
+        eff_list.clear()
+        let first_non_phi: u64 = 0
+        let inserted = false
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            if !inserted && op != Op.Phi && op != Op.Param {
+                first_non_phi = eff_list.len()
+                if has_incoming_sunk {
+                    let k = blk_sunk_rev[bi].len()
+                    while k > 0 {
+                        k -= 1
+                        eff_list.push(blk_sunk_rev[bi][k])
+                    }
+                }
+                inserted = true
+            }
+            eff_list.push(idx.to_u32())
+        }
+        if !inserted || eff_list.len() <= first_non_phi + 1 {
+            if has_incoming_sunk {
+                blk_final_list[bi] = eff_list.clone()
+                blk_mod[bi] = 1
+            }
+            continue
+        }
+
+        // Scan backwards from `term - 1` down to `first_non_phi` (capped at 64 non-const insts/block).
+        let barrier_hit = false
+        stores_since_term.clear()
+        let sunk_from_b = false
+        let scan_pos = eff_list.len() - 1
+        let scanned: u64 = 0
+        while scan_pos > first_non_phi && scanned < 64 {
+            scan_pos -= 1
+            let id_u32 = eff_list[scan_pos]
+            let idx = id_u32.to_u64()
+            let op = f.ops[idx]
+            if op == Op.Const || op == Op.FConst || op == Op.VConst || op == Op.SlotAddr {
+                continue
+            }
+            scanned += 1
+            let flg = f.flags[idx]
+
+            let can_try = sink_op_is_candidate(f, idx, tls_syms)
+            let is_load = op == Op.Load
+            let sunk_this = false
+
+            if can_try && (!is_load || !barrier_hit) {
+                let u0 = use_off[idx].to_u64()
+                let u1 = use_off[idx + 1].to_u64()
+                if u1 > u0 {
+                    // Check that ALL live uses lie in blocks dominated by ONE unique-pred successor `S`.
+                    let target_s: u32 = INVALID_ID
+                    let all_in_s = true
+                    for uk in u0..u1 {
+                        let pp = use_phi_pred[uk]
+                        let ub = if pp != INVALID_ID { pp } else { inst_cur_blk[use_user[uk].to_u64()] }
+                        if ub == b_u32 || ub.to_u64() >= nb || cfg.rpo_num[ub.to_u64()] == INVALID_ID {
+                            all_in_s = false
+                            break
+                        }
+                        if target_s == INVALID_ID {
+                            for si in 0..uniq_succs.len() {
+                                let cand_s = uniq_succs[si]
+                                if cfg_dominates(cfg, cand_s, ub) {
+                                    target_s = cand_s
+                                    break
+                                }
+                            }
+                            if target_s == INVALID_ID {
+                                all_in_s = false
+                                break
+                            }
+                        } else if !cfg_dominates(cfg, target_s, ub) {
+                            all_in_s = false
+                            break
+                        }
+                    }
+
+                    if all_in_s && target_s != INVALID_ID {
+                        let mem_ok = true
+                        if is_load && !stores_since_term.is_empty() {
+                            if !pd_built {
+                                pd = build_ptr_decomp(f)
+                                pd_built = true
+                            }
+                            let lp = f.arg0[idx].to_u64()
+                            let lroot = pd.root[lp]
+                            let loff = pd.off[lp]
+                            let lty = f.tys[idx]
+                            let lreg = f.regions[idx]
+                            let lscp = f.scopes[idx]
+                            for sk in 0..stores_since_term.len() {
+                                let st = stores_since_term[sk].to_u64()
+                                let sp = f.arg0[st].to_u64()
+                                let sv = f.arg1[st].to_u64()
+                                if !mem_roots_disjoint(
+                                    f,
+                                    pd.root[sp], pd.off[sp], f.tys[sv], f.regions[st], f.scopes[st],
+                                    lroot, loff, lty, lreg, lscp,
+                                ) {
+                                    mem_ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if mem_ok {
+                            inst_cur_blk[idx] = target_s
+                            inst_removed_from[idx] = b_u32
+                            blk_sunk_rev[target_s.to_u64()].push(id_u32)
+                            blk_mod[bi] = 1
+                            blk_mod[target_s.to_u64()] = 1
+                            sunk_this = true
+                            sunk_from_b = true
+                            any_sunk = true
+                            stats.insts_sunk += 1
+                        }
+                    }
+                }
+            }
+
+            // If this instruction stays in `B`, update intervening memory-clobber state for earlier loads.
+            if !sunk_this && !barrier_hit {
+                if op == Op.Store {
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 || stores_since_term.len() >= 16 {
+                        barrier_hit = true
+                    } else {
+                        stores_since_term.push(id_u32)
+                    }
+                } else if op == Op.Load {
+                    if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                        barrier_hit = true
+                    }
+                } else {
+                    let eff = inst_effects(m, f, idx)
+                    if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                        barrier_hit = true
+                    } else if op == Op.Intr {
+                        let intr = arch_intr_from_u32(f.arg0[idx])
+                        if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Trap {
+                            barrier_hit = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if sunk_from_b || has_incoming_sunk {
+            let out_l: Vec<u32> = Vec.with_capacity<u32>(eff_list.len())
+            for k in 0..eff_list.len() {
+                let id_u32 = eff_list[k]
+                if inst_removed_from[id_u32.to_u64()] != b_u32 {
+                    out_l.push(id_u32)
+                }
+            }
+            blk_final_list[bi] = out_l
+            blk_mod[bi] = 1
+        }
+    }
+
+    if !any_sunk {
+        return .Ok(false)
+    }
+
+    let mod_blk_idx = Vec.filled<u32>(nb, INVALID_ID)
+    let mod_lists: Vec<Vec<u32>> = []
+    for bi in 0..nb {
+        if blk_mod[bi] == 0 {
+            continue
+        }
+        mod_blk_idx[bi] = mod_lists.len().to_u32()
+        let lst = std.mem.replace(mut blk_final_list[bi], [])
+        mod_lists.push(move lst)
+    }
+    let empty_keep: Vec<u8> = []
+    let empty_fwd: Vec<u32> = []
+    compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut empty_fwd)
+    cache.gvn_ctx_valid = false
     .Ok(true)
 }
