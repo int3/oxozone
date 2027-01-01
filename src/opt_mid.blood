@@ -1830,7 +1830,7 @@ priv fn noalias_roots_disjoint(f: Func, ua: u32, ub: u32, noalias_mask: u64, loc
 ///   constant-offset disjointness is ONLY sound when `ptr_root` is defined outside the loop!
 /// - PRECONDITION for `noalias_mask != 0`: Callers MUST ONLY pass a non-zero `noalias_mask` when at
 ///   least one of `a_id` / `b_id` is a write (`Op.Store`); enforced fail-closed below.
-pub fn mem_access_disjoint_ex(
+priv fn mem_access_disjoint_ex_scoped(
     f: Func,
     pd: PtrDecomp,
     a_id: u32,
@@ -1838,7 +1838,8 @@ pub fn mem_access_disjoint_ex(
     same_iter_only: bool,
     in_loop: Vec<u8>,
     noalias_mask: u64,
-    local_nocap_mask: u64
+    local_nocap_mask: u64,
+    ignore_scopes: bool
 ) -> bool {
     let ai = a_id.to_u64()
     let bi = b_id.to_u64()
@@ -1848,7 +1849,9 @@ pub fn mem_access_disjoint_ex(
     if (f.flags[ai] & (INST_VOLATILE | INST_ATOMIC)) != 0 || (f.flags[bi] & (INST_VOLATILE | INST_ATOMIC)) != 0 {
         return false
     }
-    if alias_disjoint(f.regions[ai], f.scopes[ai], f.regions[bi], f.scopes[bi]) {
+    let sa = if ignore_scopes { alias_scope_empty() } else { f.scopes[ai] }
+    let sb = if ignore_scopes { alias_scope_empty() } else { f.scopes[bi] }
+    if alias_disjoint(f.regions[ai], sa, f.regions[bi], sb) {
         return true
     }
     let op_a = f.ops[ai]
@@ -1907,6 +1910,19 @@ pub fn mem_access_disjoint_ex(
         }
     }
     false
+}
+
+pub fn mem_access_disjoint_ex(
+    f: Func,
+    pd: PtrDecomp,
+    a_id: u32,
+    b_id: u32,
+    same_iter_only: bool,
+    in_loop: Vec<u8>,
+    noalias_mask: u64,
+    local_nocap_mask: u64
+) -> bool {
+    mem_access_disjoint_ex_scoped(f, pd, a_id, b_id, same_iter_only, in_loop, noalias_mask, local_nocap_mask, false)
 }
 
 pub fn mem_access_disjoint(
@@ -25384,6 +25400,21 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
                             }
                         }
                     }
+                    if !elig && total_nd == 5 {
+                        // Sparse 5-key non-default prefix (`span > 24`, e.g. ASCII lexer/parser byte
+                        // dispatch like `body_has_phi`): lowered via balanced binary search (`cmp #piv; b.hi`)
+                        // without converting dense frequency-ordered ladders into jump tables!
+                        let all_min: u64 = std.u64.MAX
+                        let all_max: u64 = 0
+                        for ci in 0..tgt_list.len() {
+                            if tgt_list[ci] == def_bb { continue }
+                            if tgt_mins[ci] < all_min { all_min = tgt_mins[ci] }
+                            if tgt_maxs[ci] > all_max { all_max = tgt_maxs[ci] }
+                        }
+                        if all_max >= all_min && (all_max - all_min) > 24 {
+                            elig = true
+                        }
+                    }
                     if elig {
                         eligible_lens.push(i + 1)
                     }
@@ -26343,9 +26374,11 @@ priv fn run_optimize_loops_cached(
     }
 
     // 4E. Small Counted-Loop Full Unrolling + Sound 2x f64 NEON Vectorization + 4x Runtime-Count Unrolling (level >= 3)
+    let did_unroll = false
     if allow_unroll {
         if run_small_loop_unroll(mut f, mut stats, mut cache, verify_each)? {
             any_changed = true
+            did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:small_loop_unroll")?
         }
         let vec_hdrs: Vec<u32> = []
@@ -26359,11 +26392,23 @@ priv fn run_optimize_loops_cached(
         }
         if run_runtime_unroll_4x(mut f, mut stats, vec_hdrs, mut cache, verify_each)? {
             any_changed = true
+            did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:runtime_unroll_4x")?
         }
         if run_early_exit_unroll_4x(mut f, mut stats, vec_hdrs, mut cache, verify_each)? {
             any_changed = true
+            did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:early_exit_unroll_4x")?
+        }
+        // Targeted post-unroll BCE: collapse `iv + 1..3 <u len` bounds checks immediately ONLY on
+        // functions where unrolling actually fired (zero compile-time overhead on all other functions!).
+        if did_unroll {
+            let kb_ch = run_known_bits_bounds_cached(mut f, mut stats, mut cache, verify_each)?
+            maybe_verify_pass(f, verify_each, "loops:post_unroll_known_bits")?
+            if kb_ch {
+                let _ = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
+                maybe_verify_pass(f, verify_each, "loops:post_unroll_cfg_cleanup")?
+            }
         }
     }
 
@@ -31411,6 +31456,62 @@ priv fn run_memcpy_idiom_step(
 // Phase 4C: Loop-Carried Store-to-Load Forwarding (Struct Field Promotion to Phi)
 // ============================================================================
 
+/// Returns `true` iff accesses `a_id` and `b_id` (at least one a write) are provably disjoint
+/// because one targets a `noalias + local_nocap` `Param(p)` and the other's pointer is untainted
+/// by `Param(p)` under strict non-capturing taint propagation (e.g. heap buffer `Phi(Load, Call)`
+/// vs `&mut Vec` parameter!).
+priv fn noalias_param_disjoint_via_taint(
+    f: Func,
+    pd: PtrDecomp,
+    a_id: u32,
+    b_id: u32,
+    noalias_mask: u64,
+    local_nocap_mask: u64,
+    param_taint: [u64],
+) -> bool {
+    let safe_mask = noalias_mask & local_nocap_mask
+    if safe_mask == 0 || param_taint.is_empty() {
+        return false
+    }
+    let ai = a_id.to_u64()
+    let bi = b_id.to_u64()
+    let n = f.ops.len()
+    if ai >= n || bi >= n {
+        return false
+    }
+    if (f.flags[ai] & (INST_VOLATILE | INST_ATOMIC)) != 0 || (f.flags[bi] & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+        return false
+    }
+    let op_a = f.ops[ai]
+    let op_b = f.ops[bi]
+    if op_a != Op.Store && op_b != Op.Store {
+        return false
+    }
+    if (op_a != Op.Load && op_a != Op.Store) || (op_b != Op.Load && op_b != Op.Store) {
+        return false
+    }
+    let ptr_a = f.arg0[ai].to_u64()
+    let ptr_b = f.arg0[bi].to_u64()
+    if ptr_a >= param_taint.len() || ptr_b >= param_taint.len() {
+        return false
+    }
+    let ra_u = pd.root[ptr_a].to_u64()
+    let rb_u = pd.root[ptr_b].to_u64()
+    if ra_u < n && f.ops[ra_u] == Op.Param {
+        let p = f.arg0[ra_u].to_u64()
+        if p < 64 && (safe_mask & (1u64 << p)) != 0 && (param_taint[ptr_b] & (1u64 << p)) == 0 {
+            return true
+        }
+    }
+    if rb_u < n && f.ops[rb_u] == Op.Param {
+        let p = f.arg0[rb_u].to_u64()
+        if p < 64 && (safe_mask & (1u64 << p)) != 0 && (param_taint[ptr_a] & (1u64 << p)) == 0 {
+            return true
+        }
+    }
+    false
+}
+
 @derive(Copy, Eq)
 priv struct LoopFieldCand {
     pub root: u32
@@ -31420,30 +31521,50 @@ priv struct LoopFieldCand {
     pub reg: u16
     pub scope: AliasScope
     pub sample_load: u32
+    pub is_spec: bool
 }
 
-/// Promote loop-carried reads of loop-invariant `(root, off, ty)` fields (e.g. `s->pos`) to SSA
-/// Phis in the loop header (and internal loop join blocks), keeping the `Store`s in place so any
-/// indirect/aliasing loads in the loop continue to observe exact memory semantics.
+/// Promote loop-carried reads of loop-invariant `(root, off, ty)` fields (e.g. `s->pos`, `&mut Vec.{ptr,len,cap}`)
+/// to SSA Phis in the loop header (and internal loop join blocks), keeping the `Store`s in place so any
+/// indirect/aliasing loads or early exits continue to observe exact memory semantics.
 priv fn run_loop_store_load_forward(m: Module, mut f: Func, mut stats: OptStats, mut cache: OptAnalysisCache, verify_each: bool) -> Result<bool, str> {
     let any_changed = false
-    let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+    let has_rt = opt_func_has_returns_twice(m, f)
+    let noalias_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         m.sigs[f.sig_id.to_u64()].arg_noalias_mask
     } else {
         0
     }
+    let readonly_mask: u64 = if !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].arg_readonly_mask
+    } else {
+        0
+    }
+    let imm_param_mask: u64 = noalias_mask & readonly_mask
     let local_nocap_mask: u64 = if noalias_mask != 0 {
         opt_compute_local_nocap_mask(m, f)
     } else {
         0
     }
+    let has_arg_deref = !has_rt && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() && !m.sigs[f.sig_id.to_u64()].arg_deref_bytes.is_empty()
 
     for _round in 0..4 {
         opt_cache_ensure_loops(f, mut cache, verify_each, "lslf")?
         if cache.loops.is_empty() {
             break
         }
-        let (did_one, added_blk) = run_lslf_step(m, mut f, cache.cfg, cache.loops, noalias_mask, local_nocap_mask, mut stats)
+        let (did_one, added_blk) = run_lslf_step(
+            m,
+            mut f,
+            cache.cfg,
+            cache.loops,
+            noalias_mask,
+            imm_param_mask,
+            local_nocap_mask,
+            has_arg_deref,
+            has_rt,
+            mut stats,
+        )
         if !did_one {
             break
         }
@@ -31462,11 +31583,18 @@ priv fn run_lslf_step(
     cfg: CfgInfo,
     loops: Vec<NaturalLoop>,
     noalias_mask: u64,
+    imm_param_mask: u64,
     local_nocap_mask: u64,
+    has_arg_deref: bool,
+    has_returns_twice: bool,
     mut stats: OptStats,
 ) -> (bool, bool) {
     let pd = build_ptr_decomp(f)
     let slot_ro = compute_slot_call_ro_info_with_pd(m, f, pd)
+    let eff_local_nocap_mask = local_nocap_mask
+    let safe_param_mask = noalias_mask & eff_local_nocap_mask
+    let param_taint_ready = false
+    let param_taint: Vec<u64> = []
     let nb = f.blocks.len()
     let n = f.ops.len()
 
@@ -31505,10 +31633,13 @@ priv fn run_lslf_step(
                 continue
             }
 
-            // Summarize loop writes
+            // Summarize loop writes & calls
             let has_opaque_write = false
             let has_mem_intr = false
+            let has_safe_param_access = false
+            let loop_param_clobber_mask: u64 = 0
             let write_insts: Vec<u32> = []
+            let opaque_call_insts: Vec<u32> = []
             for k in 0..lp.blocks.len() {
                 let b = f.blocks[lp.blocks[k].to_u64()]
                 let start = b.inst_start.to_u64()
@@ -31520,15 +31651,28 @@ priv fn run_lslf_step(
                         if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
                             has_opaque_write = true
                             has_mem_intr = true
+                            loop_param_clobber_mask = std.u64.MAX
                         } else {
                             write_insts.push(idx.to_u32())
                         }
                     } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
                         has_opaque_write = true
                         has_mem_intr = true
-                    } else if op == Op.Load && (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
-                        has_opaque_write = true
-                        has_mem_intr = true
+                        loop_param_clobber_mask = std.u64.MAX
+                    } else if op == Op.Load {
+                        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                            has_opaque_write = true
+                            has_mem_intr = true
+                            loop_param_clobber_mask = std.u64.MAX
+                        } else if safe_param_mask != 0 && !has_safe_param_access {
+                            let lr = pd.root[f.arg0[idx].to_u64()].to_u64()
+                            if lr < n && f.ops[lr] == Op.Param {
+                                let p = f.arg0[lr].to_u64()
+                                if p < 64 && (safe_param_mask & (1u64 << p)) != 0 {
+                                    has_safe_param_access = true
+                                }
+                            }
+                        }
                     } else if op == Op.Intr {
                         let ieff = intr_effects(f.arg0[idx])
                         if (ieff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
@@ -31536,11 +31680,13 @@ priv fn run_lslf_step(
                             if intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
                                 has_opaque_write = true
                                 has_mem_intr = true
+                                loop_param_clobber_mask = std.u64.MAX
                             }
                         }
                     } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
                         if (inst_effects(m, f, idx) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
                             has_opaque_write = true
+                            opaque_call_insts.push(idx.to_u32())
                         }
                     }
                 }
@@ -31548,64 +31694,228 @@ priv fn run_lslf_step(
             if write_insts.is_empty() {
                 continue
             }
+            if has_safe_param_access && !has_mem_intr {
+                if !param_taint_ready {
+                    let (nc_now, nt) = opt_compute_local_nocap_and_taint(m, f)
+                    eff_local_nocap_mask = eff_local_nocap_mask & nc_now
+                    safe_param_mask = noalias_mask & eff_local_nocap_mask
+                    param_taint = nt
+                    param_taint_ready = true
+                }
+                for ci in 0..opaque_call_insts.len() {
+                    let (_, pm) = inst_call_clobbers_param_mask(m, f, opaque_call_insts[ci].to_u64(), param_taint.view_of())
+                    loop_param_clobber_mask = loop_param_clobber_mask | pm
+                    if loop_param_clobber_mask == std.u64.MAX { break }
+                }
+            }
 
-            // Collect candidate header Loads (before any trap/diverge/write barrier in `hdr`)
-            let cands: Vec<LoopFieldCand> = []
-            let hb = f.blocks[hdr.to_u64()]
-            let hstart = hb.inst_start.to_u64()
-            let hend = hstart + hb.inst_len.to_u64()
-            for idx in hstart..hend {
-                let op = f.ops[idx]
-                if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
-                    let lty = f.tys[idx]
-                    if ty_is_scalar_mem(lty) && ty_size(lty) > 0 && cands.len() < 8 {
-                        let lptr = f.arg0[idx].to_u64()
-                        let root = pd.root[lptr]
-                        let off = pd.off[lptr]
-                        // Root MUST be loop-invariant!
-                        if in_loop[f.inst_block[root.to_u64()].to_u64()] == 0 {
-                            let opaque_ok = !has_opaque_write || (!has_mem_intr && f.ops[root.to_u64()] == Op.SlotAddr && f.arg0[root.to_u64()].to_u64() < f.slots.len() && (!f.slots[f.arg0[root.to_u64()].to_u64()].escaped || (f.arg0[root.to_u64()].to_u64() < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[f.arg0[root.to_u64()].to_u64()] != 0)))
-                            if opaque_ok {
-                                let dup = for ci in 0..cands.len() {
-                                    if cands[ci].root == root && cands[ci].off == off && cands[ci].ty == lty {
-                                        break true
-                                    }
-                                } else {
-                                    false
-                                }
-                                if !dup {
-                                    let has_exact_store = false
-                                    let all_writes_ok = for wi in 0..write_insts.len() {
-                                        let w = write_insts[wi].to_u64()
-                                        let wp = f.arg0[w].to_u64()
-                                        let wty = f.tys[f.arg1[w].to_u64()]
-                                        if pd.root[wp] == root && pd.off[wp] == off && wty == lty {
-                                            has_exact_store = true
-                                        } else if !mem_access_disjoint_ex(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, local_nocap_mask) {
-                                            break false
-                                        }
-                                    } else {
-                                        true
-                                    }
-                                    if all_writes_ok && has_exact_store {
-                                        cands.push(LoopFieldCand {
-                                            root: root
-                                            off: off
-                                            ty: lty
-                                            align: f.arg1[idx]
-                                            reg: f.regions[idx]
-                                            scope: f.scopes[idx]
-                                            sample_load: idx.to_u32()
-                                        })
+            let dom_derefs_ready = false
+            let dom_derefs: Vec<DomDeref> = []
+            let dom_accessed_safe_params: u64 = 0
+            let all_pre_loop_param_may_free: u64 = std.u64.MAX
+            let pre_loop_no_free_ready = false
+            let pre_loop_no_free = false
+            let pre_loop_no_eff_free = false
+
+            // Estimate existing loop register pressure (header Phis + outside-defined scalar values used in `lp`)
+            // so speculative body-block field promotion NEVER pushes a loop past the GPR / CSR budget and causes spills!
+            let lp_reg_budget: u64 = if opaque_call_insts.is_empty() { 14 } else { 9 }
+            let lp_live_cnt: u64 = 0
+            let body_cand_cap: u64 = 0
+            if !has_mem_intr && !has_returns_twice && (safe_param_mask != 0 || !f.slots.is_empty()) {
+                let seen_live = Vec.filled<u8>(n, 0)
+                let live_uses: Vec<u32> = []
+                for bk in 0..lp.blocks.len() {
+                    let b = f.blocks[lp.blocks[bk].to_u64()]
+                    let bs = b.inst_start.to_u64()
+                    let be = bs + b.inst_len.to_u64()
+                    for idx in bs..be {
+                        if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                        if f.ops[idx] == Op.Phi && lp.blocks[bk] == hdr {
+                            lp_live_cnt += 1
+                            continue
+                        }
+                        live_uses.clear()
+                        opt_collect_inst_uses(f, idx, mut live_uses)
+                        for u in 0..live_uses.len() {
+                            let uid = live_uses[u].to_u64()
+                            if uid < n && seen_live[uid] == 0 {
+                                let ublk = f.inst_block[uid].to_u64()
+                                if ublk < nb && in_loop[ublk] == 0 {
+                                    let uop = f.ops[uid]
+                                    if uop != Op.Const && uop != Op.FConst && uop != Op.VConst && uop != Op.GlobalAddr && ty_is_int_or_ptr(f.tys[uid]) {
+                                        seen_live[uid] = 1
+                                        lp_live_cnt += 1
                                     }
                                 }
                             }
                         }
                     }
                 }
-                let eff = inst_effects(m, f, idx)
-                if (eff & (EFF_MAY_TRAP | EFF_MAY_DIVERGE | EFF_IO_SYNC | EFF_WRITES_MEM)) != 0 {
-                    break
+                if lp_live_cnt < lp_reg_budget {
+                    body_cand_cap = lp_reg_budget - lp_live_cnt
+                    if body_cand_cap > 4 { body_cand_cap = 4 }
+                }
+            }
+            let body_cands_added: u64 = 0
+
+            // Collect candidate Loads:
+            // 1. Header loads before any trap/diverge/write barrier (guaranteed exec, non-speculative), AND
+            // 2. Body-block loads of `noalias + local_nocap` Params or in-bounds non-escaping `SlotAddr`s
+            //    proven dereferenceable in the preheader, gated by `body_cand_cap` to avoid register spills!
+            let cands: Vec<LoopFieldCand> = []
+            let hb = f.blocks[hdr.to_u64()]
+            let hstart = hb.inst_start.to_u64()
+            let hend = hstart + hb.inst_len.to_u64()
+            for bk in 0..lp.blocks.len() {
+                if cands.len() >= 8 { break }
+                let blk_id = lp.blocks[bk]
+                let is_hdr_blk = blk_id == hdr
+                // Body-block scan only needed when `!has_mem_intr`, register pressure allows it, and safe params or slots exist.
+                if !is_hdr_blk && (body_cands_added >= body_cand_cap || has_mem_intr || has_returns_twice || (safe_param_mask == 0 && f.slots.is_empty())) {
+                    continue
+                }
+                let b = f.blocks[blk_id.to_u64()]
+                let bstart = b.inst_start.to_u64()
+                let bend = bstart + b.inst_len.to_u64()
+                let hdr_barrier = false
+                for idx in bstart..bend {
+                    if cands.len() >= 8 { break }
+                    if !is_hdr_blk && body_cands_added >= body_cand_cap { break }
+                    let op = f.ops[idx]
+                    if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+                        let lty = f.tys[idx]
+                        let lsz = ty_size(lty).to_u64()
+                        if ty_is_scalar_mem(lty) && lsz > 0 {
+                            let lptr = f.arg0[idx].to_u64()
+                            let root = pd.root[lptr]
+                            let off = pd.off[lptr]
+                            let root_u = root.to_u64()
+                            let root_op = f.ops[root_u]
+                            // Root MUST be loop-invariant!
+                            if in_loop[f.inst_block[root_u].to_u64()] == 0 {
+                                let is_safe_param = !has_mem_intr
+                                    && root_op == Op.Param
+                                    && f.arg0[root_u].to_u64() < 64
+                                    && (safe_param_mask & (1u64 << f.arg0[root_u].to_u64())) != 0
+                                    && (loop_param_clobber_mask & (1u64 << f.arg0[root_u].to_u64())) == 0
+                                let is_safe_slot = !has_mem_intr
+                                    && root_op == Op.SlotAddr
+                                    && f.arg0[root_u].to_u64() < f.slots.len()
+                                    && (!f.slots[f.arg0[root_u].to_u64()].escaped
+                                        || (f.arg0[root_u].to_u64() < slot_ro.call_ro_non_esc.len() && slot_ro.call_ro_non_esc[f.arg0[root_u].to_u64()] != 0))
+                                let opaque_ok = !has_opaque_write || is_safe_slot || is_safe_param
+                                if opaque_ok {
+                                    // Non-speculative fault-safety check for body-block (or post-barrier header) loads
+                                    let guaranteed_exec = is_hdr_blk && !hdr_barrier
+                                    let safe_deref = guaranteed_exec
+                                    if !safe_deref && body_cands_added < body_cand_cap && !has_returns_twice && (is_safe_param || is_safe_slot) {
+                                        if is_safe_slot {
+                                            let sid = f.arg0[root_u].to_u64()
+                                            if off >= 0 && off.to_u64() + lsz <= f.slots[sid].size.to_u64() {
+                                                safe_deref = true
+                                            }
+                                        } else if is_safe_param {
+                                            if !dom_derefs_ready {
+                                                let (dd, dasp, aplf) = collect_dom_derefs_ex(
+                                                    m,
+                                                    f,
+                                                    cfg,
+                                                    pd,
+                                                    hdr,
+                                                    lp.outside_preds,
+                                                    noalias_mask,
+                                                    eff_local_nocap_mask,
+                                                    param_taint.view_of(),
+                                                )
+                                                dom_derefs = dd
+                                                dom_accessed_safe_params = dasp
+                                                all_pre_loop_param_may_free = aplf
+                                                dom_derefs_ready = true
+                                            }
+                                            if dom_derefs_cover(dom_derefs, root, off, lsz) {
+                                                safe_deref = true
+                                            } else if has_arg_deref && off >= 0 {
+                                                let pidx = f.arg0[root_u].to_u64()
+                                                if !pre_loop_no_free_ready {
+                                                    let nf_mask = pre_loop_has_no_may_free(m, f, cfg, lp.outside_preds)
+                                                    pre_loop_no_free = (nf_mask & 1) != 0
+                                                    pre_loop_no_eff_free = (nf_mask & 2) != 0
+                                                    pre_loop_no_free_ready = true
+                                                }
+                                                let is_imm_p = pidx < 64 && (imm_param_mask & (1u64 << pidx)) != 0
+                                                let deref_ok = is_imm_p
+                                                    || pre_loop_no_free
+                                                    || (pidx < 64
+                                                        && (all_pre_loop_param_may_free & (1u64 << pidx)) == 0
+                                                        && ((dom_accessed_safe_params & (1u64 << pidx)) != 0 || pre_loop_no_eff_free))
+                                                if deref_ok {
+                                                    let deref_vec = m.sigs[f.sig_id.to_u64()].arg_deref_bytes.view_of()
+                                                    if pidx < deref_vec.len() {
+                                                        let db = deref_vec[pidx]
+                                                        let off_u = off.to_u64()
+                                                        if off_u <= db && lsz <= db - off_u {
+                                                            safe_deref = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if safe_deref {
+                                        let dup = for ci in 0..cands.len() {
+                                            if cands[ci].root == root && cands[ci].off == off && cands[ci].ty == lty {
+                                                break true
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                        if !dup {
+                                            let has_exact_store = false
+                                            let all_writes_ok = for wi in 0..write_insts.len() {
+                                                let w = write_insts[wi].to_u64()
+                                                let wp = f.arg0[w].to_u64()
+                                                let wty = f.tys[f.arg1[w].to_u64()]
+                                                if pd.root[wp] == root && pd.off[wp] == off && wty == lty {
+                                                    has_exact_store = true
+                                                } else if !mem_access_disjoint_ex_scoped(f, pd, idx.to_u32(), write_insts[wi], false, in_loop, noalias_mask, eff_local_nocap_mask, !guaranteed_exec)
+                                                    && !noalias_param_disjoint_via_taint(f, pd, idx.to_u32(), write_insts[wi], noalias_mask, eff_local_nocap_mask, param_taint.view_of())
+                                                {
+                                                    break false
+                                                }
+                                            } else {
+                                                true
+                                            }
+                                            if all_writes_ok && has_exact_store {
+                                                if !guaranteed_exec {
+                                                    body_cands_added += 1
+                                                }
+                                                cands.push(LoopFieldCand {
+                                                    root: root
+                                                    off: off
+                                                    ty: lty
+                                                    align: f.arg1[idx]
+                                                    reg: f.regions[idx]
+                                                    scope: f.scopes[idx]
+                                                    sample_load: idx.to_u32()
+                                                    is_spec: !guaranteed_exec
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_hdr_blk && !hdr_barrier {
+                        let eff = inst_effects(m, f, idx)
+                        if (eff & (EFF_MAY_TRAP | EFF_MAY_DIVERGE | EFF_IO_SYNC | EFF_WRITES_MEM)) != 0 {
+                            hdr_barrier = true
+                            if body_cands_added >= body_cand_cap || has_mem_intr || has_returns_twice || (safe_param_mask == 0 && f.slots.is_empty()) {
+                                break
+                            }
+                        }
+                    }
                 }
             }
 
@@ -31736,7 +32046,9 @@ priv fn run_lslf_step(
                                 init_val = sv
                                 break
                             }
-                            if !mem_access_disjoint_ex(f, pd, cand.sample_load, iid.to_u32(), true, in_loop, noalias_mask, local_nocap_mask) {
+                            if !mem_access_disjoint_ex_scoped(f, pd, cand.sample_load, iid.to_u32(), true, in_loop, noalias_mask, eff_local_nocap_mask, cand.is_spec)
+                                && !noalias_param_disjoint_via_taint(f, pd, cand.sample_load, iid.to_u32(), noalias_mask, eff_local_nocap_mask, param_taint.view_of())
+                            {
                                 break
                             }
                         } else if op == Op.Load && (f.flags[iid] & (INST_VOLATILE | INST_ATOMIC)) == 0 {
@@ -31769,9 +32081,10 @@ priv fn run_lslf_step(
                         blk_insts[ph_u].push(pa)
                         pa
                     }
-                    let ld = raw_emit(mut f, ph_blk, Op.Load, cand.ty, lptr, cand.align, INVALID_ID)
+                    let ld_align: u32 = if cand.is_spec { 1 } else { cand.align }
+                    let ld = raw_emit(mut f, ph_blk, Op.Load, cand.ty, lptr, ld_align, INVALID_ID)
                     f.regions[ld.to_u64()] = cand.reg
-                    f.scopes[ld.to_u64()] = cand.scope
+                    f.scopes[ld.to_u64()] = if cand.is_spec { alias_scope_empty() } else { cand.scope }
                     blk_insts[ph_u].push(ld)
                     blk_insts[ph_u].push(saved_term)
                     init_val = ld
@@ -33174,7 +33487,11 @@ priv fn run_loop_rotate_step(
     for li in 0..loops.len() {
             let lp = loops[li]
             let hdr = lp.header
-            if hdr == 0 || lp.blocks.len() < 2 || lp.outside_preds.len() != 1 || lp.tails.len() != 1 {
+            let is_multi_latch = lp.tails.len() >= 2
+            if hdr == 0 || lp.blocks.len() < 2 || lp.outside_preds.len() != 1 || lp.tails.is_empty() {
+                continue
+            }
+            if is_multi_latch && (vec_only || lp.tails.len() > 16 || lp.tails.contains(hdr)) {
                 continue
             }
             if vec_only {
@@ -33193,7 +33510,7 @@ priv fn run_loop_rotate_step(
             }
             let pre = lp.outside_preds[0]
             let latch = lp.tails[0]
-            if latch == hdr {
+            if !is_multi_latch && latch == hdr {
                 continue
             }
             let pre_b = f.blocks[pre.to_u64()]
@@ -33203,19 +33520,24 @@ priv fn run_loop_rotate_step(
             if !pre_is_br && !pre_is_condbr {
                 continue
             }
-            let lat_b = f.blocks[latch.to_u64()]
-            let lat_term = (lat_b.inst_start + lat_b.inst_len - 1).to_u64()
-            let lat_is_br = f.ops[lat_term] == Op.Br && f.arg0[lat_term] == hdr
-            let lat_is_condbr = !lat_is_br && f.ops[lat_term] == Op.CondBr && (f.arg1[lat_term] == hdr || f.aux[lat_term] == hdr)
-            if !lat_is_br && !lat_is_condbr {
-                continue
+            let lat_term: u64 = 0
+            let lat_is_br = false
+            let lat_is_condbr = false
+            if !is_multi_latch {
+                let lat_b = f.blocks[latch.to_u64()]
+                lat_term = (lat_b.inst_start + lat_b.inst_len - 1).to_u64()
+                lat_is_br = f.ops[lat_term] == Op.Br && f.arg0[lat_term] == hdr
+                lat_is_condbr = !lat_is_br && f.ops[lat_term] == Op.CondBr && (f.arg1[lat_term] == hdr || f.aux[lat_term] == hdr)
+                if !lat_is_br && !lat_is_condbr {
+                    continue
+                }
             }
 
             let in_loop = Vec.filled<u8>(nb, 0)
             for k in 0..lp.blocks.len() {
                 in_loop[lp.blocks[k].to_u64()] = 1
             }
-            if lat_is_condbr {
+            if !is_multi_latch && lat_is_condbr {
                 let lt = f.arg1[lat_term]
                 let lf = f.aux[lat_term]
                 if lt == lf {
@@ -33259,7 +33581,7 @@ priv fn run_loop_rotate_step(
 
             // Collect header Phis and partition non-Phi header insts into:
             // - `hdr_inv`: pure non-trapping loop-invariant insts (e.g. cheap PtrAdd(ps, 16)) -> move to `pre`
-            // - `hdr_pure`: pure non-trapping insts depending on `hdr_phis` -> clone into `pre` and `latch`
+            // - `hdr_pure`: pure non-trapping insts depending on `hdr_phis` -> clone into `pre` (and `latch` for single-latch)
             let hdr_phis: Vec<u32> = []
             let hdr_init: Vec<u32> = []
             let hdr_next: Vec<u32> = []
@@ -33270,24 +33592,57 @@ priv fn run_loop_rotate_step(
             let hdr_ok = for idx in hstart..(hend - 1) {
                 let op = f.ops[idx]
                 if op == Op.Phi {
-                    if f.arg0[idx] != 2 {
-                        break false
-                    }
+                    let np = f.arg0[idx].to_u64()
                     let ax = f.aux[idx].to_u64()
-                    let iv: u32 = INVALID_ID
-                    let nv: u32 = INVALID_ID
-                    for k in 0..2 {
-                        let pb = f.aux_pool[ax + k * 2]
-                        let pv = f.aux_pool[ax + k * 2 + 1]
-                        if pb == pre { iv = pv }
-                        if pb == latch { nv = pv }
+                    if !is_multi_latch {
+                        if np != 2 {
+                            break false
+                        }
+                        let iv: u32 = INVALID_ID
+                        let nv: u32 = INVALID_ID
+                        for k in 0..2 {
+                            let pb = f.aux_pool[ax + k * 2]
+                            let pv = f.aux_pool[ax + k * 2 + 1]
+                            if pb == pre { iv = pv }
+                            if pb == latch { nv = pv }
+                        }
+                        if iv == INVALID_ID || nv == INVALID_ID {
+                            break false
+                        }
+                        hdr_phis.push(idx.to_u32())
+                        hdr_init.push(iv)
+                        hdr_next.push(nv)
+                    } else {
+                        if np < 2 {
+                            break false
+                        }
+                        let iv: u32 = INVALID_ID
+                        let pre_cnt: u32 = 0
+                        let lat_cnt: u32 = 0
+                        let phi_vals_ok = true
+                        for k in 0..np {
+                            let pb = f.aux_pool[ax + k * 2]
+                            let pv = f.aux_pool[ax + k * 2 + 1]
+                            if pb == pre {
+                                iv = pv
+                                pre_cnt += 1
+                            } else if pb.to_u64() < nb && in_loop[pb.to_u64()] != 0 && pb != hdr {
+                                lat_cnt += 1
+                                let pvu = pv.to_u64()
+                                if pvu < n && f.inst_block[pvu] == hdr && f.ops[pvu] != Op.Phi {
+                                    phi_vals_ok = false
+                                }
+                            } else {
+                                phi_vals_ok = false
+                            }
+                        }
+                        if !phi_vals_ok || pre_cnt != 1 || lat_cnt < 1 || iv == INVALID_ID {
+                            break false
+                        }
+                        hdr_phis.push(idx.to_u32())
+                        hdr_init.push(iv)
+                        hdr_next.push(idx.to_u32())
                     }
-                    if iv == INVALID_ID || nv == INVALID_ID {
-                        break false
-                    }
-                    hdr_phis.push(idx.to_u32())
-                    hdr_init.push(iv)
-                    hdr_next.push(nv)
                 } else {
                     if !inst_is_pure_non_trapping(m, f, idx) || !hdr_inst_is_clonable(f, idx) {
                         break false
@@ -33316,14 +33671,18 @@ priv fn run_loop_rotate_step(
                 continue
             }
             // Reject if any header Phi's latch value `hdr_next[pk]` is defined in `hdr_pure`
-            // (not a Phi and not moved to `pre`), since `hdr` will be deleted!
-            let next_ok = for pk in 0..hdr_phis.len() {
-                let nv = hdr_next[pk].to_u64()
-                if f.inst_block[nv] == hdr && f.ops[nv] != Op.Phi && is_hdr_inv[nv] == 0 {
-                    break false
-                }
-            } else {
+            // (not a Phi and not moved to `pre`), since `hdr` will be deleted (or moved past `body`).
+            let next_ok = if is_multi_latch {
                 true
+            } else {
+                for pk in 0..hdr_phis.len() {
+                    let nv = hdr_next[pk].to_u64()
+                    if f.inst_block[nv] == hdr && f.ops[nv] != Op.Phi && is_hdr_inv[nv] == 0 {
+                        break false
+                    }
+                } else {
+                    true
+                }
             }
             if !next_ok {
                 continue
@@ -33488,6 +33847,9 @@ priv fn run_loop_rotate_step(
                     if in_loop[ublk.to_u64()] == 0 {
                         if ublk == exit_blk && f.ops[idx] == Op.Phi {
                             phi_used_in_ex_phi[pk.to_u64()] = 1
+                        } else if cfg_dominates(cfg, body, ublk) {
+                            // Loop-body exit / cold trap block strictly dominated by `body`:
+                            // `body_phis[pk]` strictly dominates `ublk` and has the exact same value!
                         } else {
                             if !cfg_dominates(cfg, exit_blk, ublk) {
                                 uses_ok = false
@@ -33573,7 +33935,7 @@ priv fn run_loop_rotate_step(
             } else {
                 INVALID_ID
             }
-            let lat_chk = if lat_is_condbr {
+            let lat_chk = if !is_multi_latch && lat_is_condbr {
                 let id = next_new_blk
                 next_new_blk += 1
                 id
@@ -33581,13 +33943,19 @@ priv fn run_loop_rotate_step(
                 INVALID_ID
             }
             let pre_in_blk = if pre_is_condbr { pre_chk } else { pre }
-            let lat_in_blk = if lat_is_condbr { lat_chk } else { latch }
+            let lat_in_blk = if is_multi_latch {
+                hdr
+            } else if lat_is_condbr {
+                lat_chk
+            } else {
+                latch
+            }
             let guard_list: Vec<u32> = []
             let em_list: Vec<u32> = []
             let pre_chk_list: Vec<u32> = []
             let lat_chk_list: Vec<u32> = []
 
-            // Remove old terminators of `pre` and `latch` BEFORE pushing new Phis to `body`
+            // Remove old terminators of `pre` (and `latch` for single-latch) BEFORE pushing new Phis to `body`
             // (crucial when `body == latch` so we pop `Br(hdr)`, never a newly pushed Phi!).
             let pre_u = pre.to_u64()
             if pre_is_condbr {
@@ -33601,15 +33969,17 @@ priv fn run_loop_rotate_step(
                 f.flags[pre_old_br.to_u64()] = f.flags[pre_old_br.to_u64()] | INST_DEAD
             }
             let lat_u = latch.to_u64()
-            if lat_is_condbr {
-                if f.arg1[lat_term] == hdr {
-                    f.arg1[lat_term] = lat_chk
+            if !is_multi_latch {
+                if lat_is_condbr {
+                    if f.arg1[lat_term] == hdr {
+                        f.arg1[lat_term] = lat_chk
+                    } else {
+                        f.aux[lat_term] = lat_chk
+                    }
                 } else {
-                    f.aux[lat_term] = lat_chk
+                    let lat_old_br = blk_insts[lat_u].pop() catch { NotFound { .. } => 0 }
+                    f.flags[lat_old_br.to_u64()] = f.flags[lat_old_br.to_u64()] | INST_DEAD
                 }
-            } else {
-                let lat_old_br = blk_insts[lat_u].pop() catch { NotFound { .. } => 0 }
-                f.flags[lat_old_br.to_u64()] = f.flags[lat_old_br.to_u64()] | INST_DEAD
             }
 
             // 1. Create `body` Phis (mapping hdr_phi -> body_phi)
@@ -33622,14 +33992,20 @@ priv fn run_loop_rotate_step(
                 body_map[hp.to_u64()] = bphi
                 blk_insts[body.to_u64()].push(bphi)
             }
-            // Populate `body` Phis incoming pairs: (guard_pre: init_k, lat_in_blk: mapped_next_k)
+            // Populate `body` Phis incoming pairs:
+            // - single-latch: (guard_pre: init_k, lat_in_blk: mapped_next_k)
+            // - multi-latch:  (guard_pre: init_k, hdr: hdr_phis[pk]) (hdr stays as shared latch!)
             let eff_next: Vec<u32> = Vec.with_capacity<u32>(hdr_phis.len())
             for pk in 0..hdr_phis.len() {
-                let nk_raw = hdr_next[pk]
-                let nk = if nk_raw.to_u64() < n && body_map[nk_raw.to_u64()] != INVALID_ID {
-                    body_map[nk_raw.to_u64()]
+                let nk = if is_multi_latch {
+                    hdr_phis[pk]
                 } else {
-                    nk_raw
+                    let nk_raw = hdr_next[pk]
+                    if nk_raw.to_u64() < n && body_map[nk_raw.to_u64()] != INVALID_ID {
+                        body_map[nk_raw.to_u64()]
+                    } else {
+                        nk_raw
+                    }
                 }
                 eff_next.push(nk)
                 let pax = f.aux_pool.len().to_u32()
@@ -33673,11 +34049,11 @@ priv fn run_loop_rotate_step(
                 }
             }
 
-            // 3. Rewrite inside-loop instructions (`lp.blocks \ {hdr}`) to use `body_phis`
-            for bk in 0..lp.blocks.len() {
-                let b = lp.blocks[bk]
+            // 3. Rewrite inside-loop instructions (`lp.blocks \ {hdr}`) AND body-dominated exit/trap blocks to use `body_phis`
+            for bu in 0..nb {
+                let b = bu.to_u32()
                 if b == hdr { continue }
-                let bu = b.to_u64()
+                if in_loop[bu] == 0 && !cfg_dominates(cfg, body, b) { continue }
                 for j in 0..blk_insts[bu].len() {
                     let iid = blk_insts[bu][j].to_u64()
                     if iid < n {
@@ -33753,32 +34129,76 @@ priv fn run_loop_rotate_step(
                 blk_insts[pre_u].push(pre_cbr)
             }
 
-            // 7. Clone `hdr_pure` into `lat_in_blk` (substituting hdr_phi -> eff_next_k) and emit `CondBr`
-            let lat_map = Vec.filled<u32>(n, INVALID_ID)
-            for pk in 0..hdr_phis.len() {
-                lat_map[hdr_phis[pk].to_u64()] = eff_next[pk]
-            }
-            for hk in 0..hdr_pure.len() {
-                let src = hdr_pure[hk]
-                let cl = clone_hdr_inst(mut f, lat_in_blk, src, lat_map)
-                lat_map[src.to_u64()] = cl
-                if lat_is_condbr {
-                    lat_chk_list.push(cl)
+            // 7. Single-latch: clone `hdr_pure` into `lat_in_blk` and delete `hdr`.
+            //    Multi-latch: keep `hdr` as shared latch (remove `pre` from `hdr_phis`, rewrite latch
+            //    incoming values matching `hdr_phis -> body_phis`, remove moved `hdr_inv`, and retarget exit -> `exit_merge`).
+            if is_multi_latch {
+                for pk in 0..hdr_phis.len() {
+                    let hp_u = hdr_phis[pk].to_u64()
+                    let np = f.arg0[hp_u].to_u64()
+                    let ax = f.aux[hp_u].to_u64()
+                    let new_ax = f.aux_pool.len().to_u32()
+                    let new_np: u32 = 0
+                    for k in 0..np {
+                        let pb = f.aux_pool[ax + k * 2]
+                        let pv = f.aux_pool[ax + k * 2 + 1]
+                        if pb != pre {
+                            let new_pv = if pv.to_u64() < n && body_map[pv.to_u64()] != INVALID_ID {
+                                body_map[pv.to_u64()]
+                            } else {
+                                pv
+                            }
+                            f.aux_pool.push(pb)
+                            f.aux_pool.push(new_pv)
+                            new_np += 1
+                        }
+                    }
+                    f.arg0[hp_u] = new_np
+                    f.aux[hp_u] = new_ax
+                }
+                if !hdr_inv.is_empty() {
+                    let new_hdr_list: Vec<u32> = []
+                    let hu = hdr.to_u64()
+                    for j in 0..blk_insts[hu].len() {
+                        let iid = blk_insts[hu][j]
+                        if iid.to_u64() >= n || is_hdr_inv[iid.to_u64()] == 0 {
+                            new_hdr_list.push(iid)
+                        }
+                    }
+                    blk_insts[hu] = new_hdr_list
+                }
+                if body_on_true {
+                    f.aux[hterm] = exit_merge
                 } else {
-                    blk_insts[lat_u].push(cl)
+                    f.arg1[hterm] = exit_merge
+                }
+            } else {
+                let lat_map = Vec.filled<u32>(n, INVALID_ID)
+                for pk in 0..hdr_phis.len() {
+                    lat_map[hdr_phis[pk].to_u64()] = eff_next[pk]
+                }
+                for hk in 0..hdr_pure.len() {
+                    let src = hdr_pure[hk]
+                    let cl = clone_hdr_inst(mut f, lat_in_blk, src, lat_map)
+                    lat_map[src.to_u64()] = cl
+                    if lat_is_condbr {
+                        lat_chk_list.push(cl)
+                    } else {
+                        blk_insts[lat_u].push(cl)
+                    }
+                }
+                let cond_lat = if cond_id.to_u64() < n && lat_map[cond_id.to_u64()] != INVALID_ID { lat_map[cond_id.to_u64()] } else { cond_id }
+                let lat_t = if body_on_true { body } else { exit_merge }
+                let lat_f = if body_on_true { exit_merge } else { body }
+                let lat_cbr = raw_emit(mut f, lat_in_blk, Op.CondBr, Ty.Void, cond_lat, lat_t, lat_f)
+                if lat_is_condbr {
+                    lat_chk_list.push(lat_cbr)
+                } else {
+                    blk_insts[lat_u].push(lat_cbr)
                 }
             }
-            let cond_lat = if cond_id.to_u64() < n && lat_map[cond_id.to_u64()] != INVALID_ID { lat_map[cond_id.to_u64()] } else { cond_id }
-            let lat_t = if body_on_true { body } else { exit_merge }
-            let lat_f = if body_on_true { exit_merge } else { body }
-            let lat_cbr = raw_emit(mut f, lat_in_blk, Op.CondBr, Ty.Void, cond_lat, lat_t, lat_f)
-            if lat_is_condbr {
-                lat_chk_list.push(lat_cbr)
-            } else {
-                blk_insts[lat_u].push(lat_cbr)
-            }
 
-            // 8. Finalize `guard_pre`, `exit_merge`, optional `pre_chk`/`lat_chk`, and delete old `hdr`
+            // 8. Finalize `guard_pre`, `exit_merge`, optional `pre_chk`/`lat_chk`, and delete old `hdr` (single-latch only)
             let gp_br = raw_emit(mut f, guard_pre, Op.Br, Ty.Void, body, INVALID_ID, INVALID_ID)
             guard_list.push(gp_br)
             blk_insts.push(guard_list)
@@ -33793,12 +34213,14 @@ priv fn run_loop_rotate_step(
                 blk_insts.push(pre_chk_list)
                 blk_keep.push(1)
             }
-            if lat_is_condbr {
+            if !is_multi_latch && lat_is_condbr {
                 blk_insts.push(lat_chk_list)
                 blk_keep.push(1)
             }
 
-            blk_keep[hdr.to_u64()] = 0
+            if !is_multi_latch {
+                blk_keep[hdr.to_u64()] = 0
+            }
             let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
             compact_func(mut f, blk_insts, blk_keep, mut val_fwd)
             stats.insts_folded += 1
@@ -40562,6 +40984,34 @@ priv fn u64_msb_mask(v_in: u64) -> u64 {
     v
 }
 
+priv fn kb_contig_low_zero_mask(kz: u64, mask: u64) -> u64 {
+    let low_nz = (kz & mask) ^ std.u64.MAX
+    if low_nz == 0 {
+        mask
+    } else {
+        ((low_nz & wrap_sub_u64(0, low_nz)) - 1) & mask
+    }
+}
+
+/// Largest power-of-2 `s = 2^k` (`1 <= s <= 524288`) dividing BOTH values whose known-zero bitmasks
+/// are `kz_a` and `kz_b`. If `a <u b` and both are multiples of `s`, then `a <=u b - s` in Z.
+priv fn kb_shared_pow2_stride(kz_a: u64, kz_b: u64, mask: u64) -> u64 {
+    let shared = kz_a & kz_b & mask
+    let inv = shared ^ std.u64.MAX
+    if inv == 0 {
+        return 1
+    }
+    let stride = inv & wrap_sub_u64(0, inv)
+    if stride == 0 || stride > mask {
+        return 1
+    }
+    if stride > 524288 {
+        524288
+    } else {
+        stride
+    }
+}
+
 priv fn tighten_ub_kz(ub_in: u64, kz_in: u64, mask: u64) -> (u64, u64) {
     let ub = if ub_in < mask { ub_in } else { mask }
     let inv_mask = mask ^ std.u64.MAX
@@ -40570,6 +41020,17 @@ priv fn tighten_ub_kz(ub_in: u64, kz_in: u64, mask: u64) -> (u64, u64) {
     let kz_max = (kz ^ std.u64.MAX) & mask
     if kz_max < ub {
         ub = kz_max
+    }
+    // Clear contiguous trailing known-zero bits from `ub`: for any `x <= ub` with `(x & (2^k - 1)) == 0`,
+    // `x <= ub & ~(2^k - 1)` is exact!
+    let low_zm = kb_contig_low_zero_mask(kz, mask)
+    if low_zm != 0 {
+        let cleared = ub & (low_zm ^ std.u64.MAX)
+        if cleared < ub {
+            ub = cleared
+            let msb_m2 = u64_msb_mask(ub)
+            kz = kz | (msb_m2 ^ std.u64.MAX)
+        }
     }
     (ub, kz)
 }
@@ -41507,6 +41968,52 @@ priv fn rel_try_link_sub_const(f: Func, mut rg: RelGraph, v: u32, lbound: [u64])
     if !ty_is_int_or_ptr(ty) {
         return
     }
+    if f.ops[vi] == Op.Select && lbound[vi] >= 1 {
+        // Guarded saturating sub: `v = Select(a >=u k, Sub(a, k), 0)` (or swapped `a <u k`).
+        // Since `v >= 1`, the non-zero arm MUST be taken, proving `a >=u k` (no underflow) and `v == a - k`!
+        let sc = f.arg0[vi].to_u64()
+        let tv = f.arg1[vi]
+        let fv = f.aux[vi]
+        if sc < f.ops.len() && f.ops[sc] == Op.ICmp && ((f.aux[sc] >> 8) & 0xff) == 0 {
+            let mask = ty_mask(ty)
+            let tv_zero = f.ops[tv.to_u64()] == Op.Const && (f.consts[f.arg0[tv.to_u64()].to_u64()] & mask) == 0
+            let fv_zero = f.ops[fv.to_u64()] == Op.Const && (f.consts[f.arg0[fv.to_u64()].to_u64()] & mask) == 0
+            if tv_zero != fv_zero {
+                let sub_arm = if fv_zero { tv } else { fv }
+                if rel_match_scalar_sub(f, sub_arm) is .Some((sa0, sa1)) {
+                    if f.ops[sa1.to_u64()] == Op.Const {
+                        let k = f.consts[f.arg0[sa1.to_u64()].to_u64()] & mask
+                        if k >= 1 && k <= REL_CONST_LIMIT {
+                            let pred = icmp_pred_from_u32(f.aux[sc] & 255)
+                            // Need condition polarity that selects `sub_arm` (true if `fv_zero`, false if `tv_zero`)
+                            if tv_zero {
+                                pred = invert_icmp_pred(pred)
+                            }
+                            let cl = f.arg0[sc]
+                            let cr = f.arg1[sc]
+                            if cr == sa0 && cl != sa0 {
+                                let tmp = cl
+                                cl = cr
+                                cr = tmp
+                                pred = flip_icmp_pred(pred)
+                            }
+                            if cl == sa0 && f.ops[cr.to_u64()] == Op.Const {
+                                let cc = f.consts[f.arg0[cr.to_u64()].to_u64()] & mask
+                                let guard_ok = (pred == ICmpPred.Uge && cc >= k)
+                                    || (pred == ICmpPred.Ugt && cc >= k - 1)
+                                if guard_ok {
+                                    let ki = k.to_i64()
+                                    rel_add_edge(f, mut rg, v, sa0, -ki)
+                                    rel_add_edge(f, mut rg, sa0, v, ki)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     let .Some((a0, a1)) = rel_match_scalar_sub(f, v) else {
         return
     }
@@ -42091,13 +42598,18 @@ priv fn kb_apply_bool_fact(
     let kzy = kzero[rhs.to_u64()]
     match pred {
         ICmpPred.Ult => {
-            if uy > 0 {
+            let stride = kb_shared_pow2_stride(kzx, kzy, mask)
+            if uy >= stride {
+                kb_narrow(f, lhs, 0, uy - stride, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            } else if uy > 0 {
                 kb_narrow(f, lhs, 0, uy - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
             }
-            if lx < mask {
+            if lx <= mask - stride {
+                kb_narrow(f, rhs, lx + stride, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            } else if lx < mask {
                 kb_narrow(f, rhs, lx + 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
             }
-            rel_add_edge(f, mut rg, lhs, rhs, -1)
+            rel_add_edge(f, mut rg, lhs, rhs, -(stride.to_i64()))
             rel_try_link_sub_const(f, mut rg, lhs, lbound.view_of())
             rel_try_link_sub_const(f, mut rg, rhs, lbound.view_of())
         }
@@ -42116,13 +42628,18 @@ priv fn kb_apply_bool_fact(
             rel_try_link_sub_const(f, mut rg, rhs, lbound.view_of())
         }
         ICmpPred.Ugt => {
-            if ly < mask {
+            let stride = kb_shared_pow2_stride(kzx, kzy, mask)
+            if ly <= mask - stride {
+                kb_narrow(f, lhs, ly + stride, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            } else if ly < mask {
                 kb_narrow(f, lhs, ly + 1, mask, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
             }
-            if ux > 0 {
+            if ux >= stride {
+                kb_narrow(f, rhs, 0, ux - stride, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
+            } else if ux > 0 {
                 kb_narrow(f, rhs, 0, ux - 1, 0, mut lbound, mut ubound, mut kzero, mut undo_id, mut undo_lb, mut undo_ub, mut undo_kz)
             }
-            rel_add_edge(f, mut rg, rhs, lhs, -1)
+            rel_add_edge(f, mut rg, rhs, lhs, -(stride.to_i64()))
             rel_try_link_sub_const(f, mut rg, lhs, lbound.view_of())
             rel_try_link_sub_const(f, mut rg, rhs, lbound.view_of())
         }
@@ -42453,6 +42970,7 @@ priv fn rel_loop_iv_step_nowrap(
     step: u64,
     lbound: [u64],
     ubound: [u64],
+    kzero: [u64],
     mut rg: RelGraph,
 ) -> bool {
     let ty = f.tys[i_phi.to_u64()]
@@ -42596,9 +43114,17 @@ priv fn rel_loop_iv_step_nowrap(
     }
     match pred {
         ICmpPred.Ult => {
-            // `i < limit` => `i <= limit - 1`. Always safe for `step == 1`; for `step > 1`, need `limit <= mask - (step - 1)`.
+            // `i < limit` => `i <= limit - 1`. Always safe for `step == 1`; for `step > 1`, safe if
+            // EITHER both `i` and `limit` are multiples of power-of-2 `step` (so `i <= limit - step <= mask - step`)
+            // OR `limit <= mask - (step - 1)`.
             if step == 1 {
                 return true
+            }
+            if (step & (step - 1)) == 0 {
+                let sm = step - 1
+                if (kzero[i_phi.to_u64()] & sm) == sm && (kzero[lim_i] & sm) == sm {
+                    return true
+                }
             }
             return rel_can_add_nowrap(f, mut rg, lim, step - 1, mask, ubound)
         }
@@ -43155,11 +43681,16 @@ priv fn run_known_bits_with_cfg(
                     if !is_vec {
                         let a0 = f.arg0[idx].to_u64()
                         let a1 = f.arg1[idx].to_u64()
+                        let low_kz = kb_contig_low_zero_mask(kzero[a0] & kzero[a1], mask)
                         if ubound[a0] <= mask - ubound[a1] {
                             let lb = lbound[a0] + lbound[a1]
                             let ub_raw = ubound[a0] + ubound[a1]
-                            let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                            let (ub, kz) = tighten_ub_kz(ub_raw, low_kz, mask)
                             lbound[idx] = if lb <= ub { lb } else { 0 }
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        } else if low_kz != 0 {
+                            let (ub, kz) = tighten_ub_kz(mask, low_kz, mask)
                             ubound[idx] = ub
                             kzero[idx] = kz
                         }
@@ -43185,11 +43716,16 @@ priv fn run_known_bits_with_cfg(
                     if !is_vec {
                         let a0 = f.arg0[idx].to_u64()
                         let a1 = f.arg1[idx].to_u64()
+                        let low_kz = kb_contig_low_zero_mask(kzero[a0] & kzero[a1], mask)
                         if lbound[a0] >= ubound[a1] {
                             let lb = lbound[a0] - ubound[a1]
                             let ub_raw = ubound[a0] - lbound[a1]
-                            let (ub, kz) = tighten_ub_kz(ub_raw, 0, mask)
+                            let (ub, kz) = tighten_ub_kz(ub_raw, low_kz, mask)
                             lbound[idx] = if lb <= ub { lb } else { 0 }
+                            ubound[idx] = ub
+                            kzero[idx] = kz
+                        } else if low_kz != 0 {
+                            let (ub, kz) = tighten_ub_kz(mask, low_kz, mask)
                             ubound[idx] = ub
                             kzero[idx] = kz
                         }
@@ -43613,10 +44149,21 @@ priv fn run_known_bits_with_cfg(
                                     }
                                 }
                                 if step_c >= 1 && step_c <= REL_CONST_LIMIT {
-                                    if rel_loop_iv_step_nowrap(f, cfg, b, lp_latch, lp_in.view_of(), idx.to_u32(), next_v, step_c, lbound.view_of(), ubound.view_of(), mut rg) {
+                                    // Unconditional modular trailing-zero alignment: if `(init_v & (2^k - 1)) == 0`
+                                    // and `(step_c & (2^k - 1)) == 0` (`k <= W`), then `(i & (2^k - 1)) == 0` on
+                                    // EVERY iteration in `Z / 2^W Z` (even if `i + step_c` were to wrap)!
+                                    let step_lsb = step_c & wrap_sub_u64(0, step_c)
+                                    let step_tz = step_lsb - 1
+                                    let iv_low_kz = kb_contig_low_zero_mask(kzero[init_v.to_u64()] & step_tz, mask)
+                                    if iv_low_kz != 0 {
+                                        let (ub_iv, kz_iv) = tighten_ub_kz(ubound[idx], kzero[idx] | iv_low_kz, mask)
+                                        ubound[idx] = ub_iv
+                                        kzero[idx] = kz_iv
+                                    }
+                                    if rel_loop_iv_step_nowrap(f, cfg, b, lp_latch, lp_in.view_of(), idx.to_u32(), next_v, step_c, lbound.view_of(), ubound.view_of(), kzero.view_of(), mut rg) {
                                         rel_add_edge(f, mut rg, init_v, idx.to_u32(), 0)
                                         let ilb = lbound[init_v.to_u64()]
-                                        if ilb > 0 {
+                                        if ilb > 0 && ilb <= ubound[idx] {
                                             lbound[idx] = ilb
                                         }
                                     }

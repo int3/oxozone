@@ -24082,7 +24082,13 @@ priv fn emit_block(
                         if cval > max_c { max_c = cval }
                     }
                     if max_c >= min_c && (max_c - min_c) <= 128 {
-                        use_jt = true
+                        let span_jt = max_c - min_c
+                        // Require >= 40% table density when span > 24 (optsize-style density threshold)
+                        // so sparse ASCII/errno switches lower to compact balanced binary search instead
+                        // of bloating .text with 400-512B indirect jump tables.
+                        if span_jt <= 24 || ncases * 5 >= (span_jt + 1) * 2 {
+                            use_jt = true
+                        }
                     }
                 }
 
@@ -24181,6 +24187,268 @@ priv fn emit_block(
 
                 let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
                 let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
+                // Range-merged & balanced binary-search `Switch` lowering (`ncases >= 3`, non-Bool):
+                // 1. Sort distinct non-default cases and collapse contiguous same-target runs `>= 3` into
+                //    `sub tmp, rv, #lo; cmp tmp, #(hi-lo); b.ls tgt` (2-3 insns instead of `hi-lo+1` compares).
+                // 2. When `runs.len() >= 7 || (runs.len() >= 5 && span > 24)`, emit a balanced midpoint binary split
+                //    (`cmp rv, #piv; b.hi right`) so sparse multi-target switches execute `O(log N)` compares!
+                let did_range_or_tree = false
+                if ncases >= 3 && ncases <= 128 && vty != Ty.Bool {
+                    let seen_keys: Vec<u64> = Vec.with_capacity<u64>(ncases)
+                    let skeys: Vec<u64> = Vec.with_capacity<u64>(ncases)
+                    let stgts: Vec<u32> = Vec.with_capacity<u32>(ncases)
+                    let no_dup_sw = true
+                    for k in 0..ncases {
+                        let cidx = f.aux_pool[ax.to_u64() + 1 + k * 2]
+                        let tgt = f.aux_pool[ax.to_u64() + 1 + k * 2 + 1]
+                        let raw_c = f.consts[cidx.to_u64()]
+                        let cval: u64 = match vty {
+                            Ty.I8 => raw_c & 0xFF
+                            Ty.I16 => raw_c & 0xFFFF
+                            Ty.I32 => raw_c & 0xFFFF_FFFF
+                            _ => raw_c
+                        }
+                        for j in 0..seen_keys.len() {
+                            if seen_keys[j] == cval {
+                                no_dup_sw = false
+                                break
+                            }
+                        }
+                        if !no_dup_sw { break }
+                        seen_keys.push(cval)
+                        if tgt != def_blk {
+                            skeys.push(cval)
+                            stgts.push(tgt)
+                        }
+                    }
+                    if no_dup_sw && skeys.len() >= 3 {
+                        // Insertion sort `(skeys, stgts)` ascending by unsigned `cval`
+                        for si in 1..skeys.len() {
+                            let kv = skeys[si]
+                            let tv = stgts[si]
+                            let sj = si
+                            while sj > 0 && skeys[sj - 1] > kv {
+                                skeys[sj] = skeys[sj - 1]
+                                stgts[sj] = stgts[sj - 1]
+                                sj -= 1
+                            }
+                            skeys[sj] = kv
+                            stgts[sj] = tv
+                        }
+                        // Merge contiguous same-target runs of length `>= 3` (only when scratch regs can handle them safely)
+                        let r_lo: Vec<u64> = []
+                        let r_hi: Vec<u64> = []
+                        let r_tgt: Vec<u32> = []
+                        let has_merged_range = false
+                        let si: u64 = 0
+                        while si < skeys.len() {
+                            let sj = si + 1
+                            while sj < skeys.len() && stgts[sj] == stgts[si] && skeys[sj] == skeys[sj - 1] + 1 {
+                                sj += 1
+                            }
+                            let run_len = sj - si
+                            let lo_v = skeys[si]
+                            let hi_v = skeys[sj - 1]
+                            let span_v = hi_v - lo_v
+                            let can_range = run_len >= 3
+                                && (rv != SCRATCH0 || lo_v == 0 || (lo_v <= 4095 && span_v <= 4095))
+                            if can_range {
+                                r_lo.push(lo_v)
+                                r_hi.push(hi_v)
+                                r_tgt.push(stgts[si])
+                                has_merged_range = true
+                            } else {
+                                for m_k in si..sj {
+                                    r_lo.push(skeys[m_k])
+                                    r_hi.push(skeys[m_k])
+                                    r_tgt.push(stgts[m_k])
+                                }
+                            }
+                            si = sj
+                        }
+                        let total_span = if !r_lo.is_empty() { r_hi[r_lo.len() - 1] - r_lo[0] } else { 0 }
+                        let want_tree = r_lo.len() >= 7 || (r_lo.len() >= 5 && total_span > 24)
+                        if has_merged_range || want_tree {
+                            did_range_or_tree = true
+                            // Only allocate a default trampoline when the root actually splits (non-rightmost leaves branch to it).
+                            let def_target: u32 = if !want_tree || dmoves.is_empty() {
+                                def_blk
+                            } else {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
+                            }
+                            // Resolve deduplicated edge targets per unique destination block
+                            let res_blks: Vec<u32> = []
+                            let res_tgts: Vec<u32> = []
+                            let res_empty: Vec<bool> = []
+                            let run_resolved: Vec<u32> = Vec.with_capacity<u32>(r_lo.len())
+                            let run_empty: Vec<bool> = Vec.with_capacity<bool>(r_lo.len())
+                            for ri in 0..r_lo.len() {
+                                let tgt = r_tgt[ri]
+                                let found_r: u64 = res_blks.len()
+                                for fi in 0..res_blks.len() {
+                                    if res_blks[fi] == tgt {
+                                        found_r = fi
+                                        break
+                                    }
+                                }
+                                if found_r == res_blks.len() {
+                                    let cmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, tgt)
+                                    let ct = if cmoves.is_empty() {
+                                        tgt
+                                    } else {
+                                        alloc_trampoline(mut ec, f, alloc, nb, blk, tgt, cmoves.view_of())
+                                    }
+                                    res_blks.push(tgt)
+                                    res_tgts.push(ct)
+                                    res_empty.push(cmoves.is_empty())
+                                    run_resolved.push(ct)
+                                    run_empty.push(cmoves.is_empty())
+                                } else {
+                                    run_resolved.push(res_tgts[found_r])
+                                    run_empty.push(res_empty[found_r])
+                                }
+                            }
+                            // Explicit stack for balanced binary-search emission: `(lo_i, hi_i, is_rightmost, patch_off)`
+                            let stk_lo: Vec<u64> = [0]
+                            let stk_hi: Vec<u64> = [r_lo.len()]
+                            let stk_rm: Vec<bool> = [true]
+                            let stk_patch: Vec<u64> = [std.u64.MAX]
+                            let inverted_rightmost = false
+                            while !stk_lo.is_empty() {
+                                let lo_i = stk_lo.pop() catch { NotFound { .. } => 0 }
+                                let hi_i = stk_hi.pop() catch { NotFound { .. } => 0 }
+                                let is_rm = stk_rm.pop() catch { NotFound { .. } => false }
+                                let p_off = stk_patch.pop() catch { NotFound { .. } => std.u64.MAX }
+                                if p_off != std.u64.MAX {
+                                    let cur_off = codebuf_len(ec.cb)
+                                    let delta = (cur_off - p_off) / 4
+                                    codebuf_patch32(mut ec.cb, p_off, enc_b_cond(Cond.Hi, delta.to_i32()))
+                                }
+                                let cnt = hi_i - lo_i
+                                let sub_span = if cnt > 0 { r_hi[hi_i - 1] - r_lo[lo_i] } else { 0 }
+                                if cnt >= 7 || (cnt >= 5 && sub_span > 24) {
+                                    let mid = lo_i + cnt / 2
+                                    let piv = r_lo[mid] - 1
+                                    if piv <= 4095 {
+                                        emit_cmp_imm(mut ec.cb, vsf, rv, piv.to_u16(), false)
+                                    } else {
+                                        if vsf {
+                                            emit_mov_imm64_smart(mut ec.cb, SCRATCH1, piv)
+                                        } else {
+                                            emit_mov_imm32_smart(mut ec.cb, SCRATCH1, (piv & 0xFFFF_FFFF).to_u32())
+                                        }
+                                        emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
+                                    }
+                                    let br_off = codebuf_len(ec.cb)
+                                    emit_b_cond(mut ec.cb, Cond.Hi, 0)
+                                    // Push right half first (emitted second, patched at `br_off`), then left half!
+                                    stk_lo.push(mid)
+                                    stk_hi.push(hi_i)
+                                    stk_rm.push(is_rm)
+                                    stk_patch.push(br_off)
+                                    stk_lo.push(lo_i)
+                                    stk_hi.push(mid)
+                                    stk_rm.push(false)
+                                    stk_patch.push(std.u64.MAX)
+                                } else {
+                                    let did_leaf_def = false
+                                    for ri in lo_i..hi_i {
+                                        let lv = r_lo[ri]
+                                        let hv = r_hi[ri]
+                                        let tgt = r_tgt[ri]
+                                        let ct = run_resolved[ri]
+                                        let is_last_in_leaf = ri + 1 == hi_i
+                                        if lv == hv {
+                                            if lv <= 4095 {
+                                                emit_cmp_imm(mut ec.cb, vsf, rv, lv.to_u16(), false)
+                                            } else {
+                                                if vsf {
+                                                    emit_mov_imm64_smart(mut ec.cb, SCRATCH1, lv)
+                                                } else {
+                                                    emit_mov_imm32_smart(mut ec.cb, SCRATCH1, (lv & 0xFFFF_FFFF).to_u32())
+                                                }
+                                                emit_cmp_reg(mut ec.cb, vsf, rv, SCRATCH1)
+                                            }
+                                            if is_last_in_leaf && is_rm && (tgt == next_blk || tgt == eff_next_blk) && run_empty[ri] && !def_is_ft && dmoves.is_empty() {
+                                                emit_cond_br_target(mut ec, Cond.Ne, def_blk)
+                                                inverted_rightmost = true
+                                                did_leaf_def = true
+                                            } else if is_last_in_leaf && !is_rm {
+                                                // Left-subtree leaf: invert last check so hot default takes 1 branch (`b.ne def`)!
+                                                emit_cond_br_target(mut ec, Cond.Ne, def_target)
+                                                let off_c = codebuf_len(ec.cb)
+                                                emit_b(mut ec.cb, 0)
+                                                ec.patches.push(BranchPatch { code_off: off_c, target_blk: ct, kind: .B })
+                                                did_leaf_def = true
+                                            } else {
+                                                emit_cond_br_target(mut ec, Cond.Eq, ct)
+                                            }
+                                        } else {
+                                            // Contiguous range `[lv..=hv]` -> `(rv - lv) <=u (hv - lv)`
+                                            let span_r = hv - lv
+                                            let tmp_r: u8 = if lv == 0 {
+                                                rv
+                                            } else {
+                                                let dst_r = if rv == SCRATCH0 { SCRATCH1 } else { SCRATCH0 }
+                                                if lv <= 4095 {
+                                                    emit_sub_imm(mut ec.cb, vsf, dst_r, rv, lv.to_u16(), false)
+                                                } else {
+                                                    if vsf {
+                                                        emit_mov_imm64_smart(mut ec.cb, SCRATCH1, lv)
+                                                    } else {
+                                                        emit_mov_imm32_smart(mut ec.cb, SCRATCH1, (lv & 0xFFFF_FFFF).to_u32())
+                                                    }
+                                                    emit_sub_reg(mut ec.cb, vsf, dst_r, rv, SCRATCH1)
+                                                }
+                                                dst_r
+                                            }
+                                            if span_r <= 4095 {
+                                                emit_cmp_imm(mut ec.cb, vsf, tmp_r, span_r.to_u16(), false)
+                                            } else {
+                                                if vsf {
+                                                    emit_mov_imm64_smart(mut ec.cb, SCRATCH1, span_r)
+                                                } else {
+                                                    emit_mov_imm32_smart(mut ec.cb, SCRATCH1, (span_r & 0xFFFF_FFFF).to_u32())
+                                                }
+                                                emit_cmp_reg(mut ec.cb, vsf, tmp_r, SCRATCH1)
+                                            }
+                                            if is_last_in_leaf && is_rm && (tgt == next_blk || tgt == eff_next_blk) && run_empty[ri] && !def_is_ft && dmoves.is_empty() {
+                                                emit_cond_br_target(mut ec, Cond.Hi, def_blk)
+                                                inverted_rightmost = true
+                                                did_leaf_def = true
+                                            } else if is_last_in_leaf && !is_rm {
+                                                emit_cond_br_target(mut ec, Cond.Hi, def_target)
+                                                let off_c = codebuf_len(ec.cb)
+                                                emit_b(mut ec.cb, 0)
+                                                ec.patches.push(BranchPatch { code_off: off_c, target_blk: ct, kind: .B })
+                                                did_leaf_def = true
+                                            } else {
+                                                emit_cond_br_target(mut ec, Cond.Ls, ct)
+                                            }
+                                        }
+                                    }
+                                    if !did_leaf_def {
+                                        if is_rm {
+                                            if !inverted_rightmost {
+                                                emit_parallel_moves(mut ec, f, alloc, dmoves.view_of())
+                                                if !def_is_ft {
+                                                    let off = codebuf_len(ec.cb)
+                                                    emit_b(mut ec.cb, 0)
+                                                    ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
+                                                }
+                                            }
+                                        } else {
+                                            let off_d = codebuf_len(ec.cb)
+                                            emit_b(mut ec.cb, 0)
+                                            ec.patches.push(BranchPatch { code_off: off_d, target_blk: def_target, kind: .B })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !did_range_or_tree {
                 let inverted_last = false
                 for k in 0..ncases {
                     let cidx = f.aux_pool[ax.to_u64() + 1 + k * 2]
@@ -24228,6 +24496,7 @@ priv fn emit_block(
                         emit_b(mut ec.cb, 0)
                         ec.patches.push(BranchPatch { code_off: off, target_blk: def_blk, kind: .B })
                     }
+                }
                 }
             }
             Op.Ret => {
