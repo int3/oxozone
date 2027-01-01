@@ -785,6 +785,7 @@ priv struct FuncAlloc {
     remat_ptr_base: Vec<u32>  // != INVALID_ID for multi-use PtrAdd(base, small_const) remat
     remat_ptr_off: Vec<i64>   // byte offset relative to remat_ptr_base[idx]
     fused_skip: Vec<bool>     // instructions skipped because fused into consumer
+    icmp_bit0_only: Vec<bool> // empty if none; else len n (materialized bit-test ICmp needing only bit 0)
     trunc_i32_no_zext: Vec<bool> // I32 Op.Trunc whose consumers only read low 32 bits (elide `mov wN, wN`)
     sib_tail_call: Vec<bool>  // true for Op.TailCall lowered as real sibling `B sym`
     use_count: Vec<u32>
@@ -3157,7 +3158,8 @@ priv fn match_shifted_index(f: Func, idx_id: u64) -> Option<(u32, u8)> {
     .None
 }
 
-/// If `val_id` is `SExt` or `ZExt` from `Ty.I32` -> `Ty.I64`, returns `.Some((src_i32, EXT_SXTW|EXT_UXTW))`.
+/// If `val_id` is `SExt`/`ZExt` from `Ty.I32` -> `Ty.I64`, OR `And(x, 0xFFFF_FFFF)` on `Ty.I64`,
+/// returns `.Some((src, EXT_SXTW|EXT_UXTW))`.
 priv fn match_i32_to_i64_ext(f: Func, val_id: u64) -> Option<(u32, u8)> {
     let op = f.ops[val_id]
     if (op == Op.SExt || op == Op.ZExt) && f.tys[val_id] == Ty.I64 {
@@ -3166,7 +3168,53 @@ priv fn match_i32_to_i64_ext(f: Func, val_id: u64) -> Option<(u32, u8)> {
             return .Some((src, if op == Op.SExt { EXT_SXTW } else { EXT_UXTW }))
         }
     }
+    if op == Op.And && f.tys[val_id] == Ty.I64 && (f.aux[val_id] == 0 || f.aux[val_id] == INVALID_ID) {
+        let a0 = f.arg0[val_id]
+        let a1 = f.arg1[val_id]
+        if f.ops[a1.to_u64()] == Op.Const && f.consts[f.arg0[a1.to_u64()].to_u64()] == 0xFFFF_FFFF {
+            if f.ops[a0.to_u64()] != Op.Const && ty_class(f.tys[a0.to_u64()]) == CLASS_GPR {
+                return .Some((a0, EXT_UXTW))
+            }
+        }
+        if f.ops[a0.to_u64()] == Op.Const && f.consts[f.arg0[a0.to_u64()].to_u64()] == 0xFFFF_FFFF {
+            if f.ops[a1.to_u64()] != Op.Const && ty_class(f.tys[a1.to_u64()]) == CLASS_GPR {
+                return .Some((a1, EXT_UXTW))
+            }
+        }
+    }
     .None
+}
+
+/// If `shl_id` is scalar `Shl(Const(1), shift)` of type `ty` (`I32`/`I64`) with non-Const `shift`,
+/// returns `.Some(shift)` for single-bit `LSR + TBZ/TBNZ #0` bit-test fusion!
+priv fn match_shl_one(f: Func, shl_id: u64, ty: Ty) -> Option<u32> {
+    if (ty != Ty.I32 && ty != Ty.I64) || f.ops[shl_id] != Op.Shl || f.tys[shl_id] != ty {
+        return .None
+    }
+    let ax = f.aux[shl_id]
+    if ax != 0 && ax != INVALID_ID { return .None }
+    let mask: u64 = if ty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+    let s0 = f.arg0[shl_id].to_u64()
+    let s1 = f.arg1[shl_id]
+    if f.ops[s0] == Op.Const && (f.consts[f.arg0[s0].to_u64()] & mask) == 1 && f.ops[s1.to_u64()] != Op.Const {
+        return .Some(s1)
+    }
+    .None
+}
+
+/// Peels any `fused_skip` `And(n, 63/31)` or width cast off a hardware-masked `I32`/`I64` shift count.
+priv fn peel_fused_shift_count(f: Func, alloc: FuncAlloc, sh_arg_in: u32, ty: Ty) -> u32 {
+    let sh_arg = sh_arg_in
+    if ty == Ty.I32 || ty == Ty.I64 {
+        while alloc.fused_skip[sh_arg.to_u64()] {
+            if match_shift_count_step(f, sh_arg.to_u64(), ty) is .Some(inner) {
+                sh_arg = inner
+            } else {
+                break
+            }
+        }
+    }
+    sh_arg
 }
 
 priv fn is_shift_count_int(t: Ty) -> bool {
@@ -5037,6 +5085,16 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         if sub_ok {
                             fused_skip[cand] = true
                             has_fused_child[idx] = true
+                            // Chain-fuse `And(mask, Shl(1, shift))` -> `LSR + TBZ/TBNZ #0` (or `LSR + TST #1`)!
+                            if !is_sub && !has_fused_child[cand] {
+                                if f.inst_block[ca1] == bi && use_count[ca1] == 1 && !fused_skip[ca1] && !has_fused_child[ca1] && match_shl_one(f, ca1, lty) is .Some(_) {
+                                    fused_skip[ca1] = true
+                                    has_fused_child[cand] = true
+                                } else if f.inst_block[ca0] == bi && use_count[ca0] == 1 && !fused_skip[ca0] && !has_fused_child[ca0] && match_shl_one(f, ca0, lty) is .Some(_) {
+                                    fused_skip[ca0] = true
+                                    has_fused_child[cand] = true
+                                }
+                            }
                         }
                     } else {
                         // Fuse single-use same-block `Trunc(x, Bool/I8/I16)` or `ZExt(Trunc(x, Bool/I8/I16))`
@@ -5067,6 +5125,21 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                 }
                             }
                         }
+                    }
+                }
+                // Fuse single-use same-block constant shift into `CMP Xn, Xm, LSL/LSR/ASR #sh`!
+                if !has_fused_child[idx] && (lty == Ty.I32 || lty == Ty.I64) {
+                    let a0 = f.arg0[idx].to_u64()
+                    let a1 = f.arg1[idx].to_u64()
+                    let sub_m: u64 = if lty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+                    let a0_ok_other = f.ops[a0] != Op.Const || ((pred == ICmpPred.Eq || pred == ICmpPred.Ne) && (f.consts[f.arg0[a0].to_u64()] & sub_m) == 0)
+                    let a1_ok_other = f.ops[a1] != Op.Const || ((pred == ICmpPred.Eq || pred == ICmpPred.Ne) && (f.consts[f.arg0[a1].to_u64()] & sub_m) == 0)
+                    if a0_ok_other && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_alu_shift(f, a1, lty) is .Some(_) {
+                        fused_skip[a1] = true
+                        has_fused_child[idx] = true
+                    } else if a1_ok_other && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_alu_shift(f, a0, lty) is .Some(_) {
+                        fused_skip[a0] = true
+                        has_fused_child[idx] = true
                     }
                 }
             } else if op == Op.And || op == Op.Or || op == Op.Xor {
@@ -5161,10 +5234,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                     if !did_ror && !did_ubfx && !did_narrow_load && !did_bitmask && !did_not && !is_not_xor {
-                        if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_alu_shift(f, a1, ty) is .Some(_) {
+                        let a0_is_log_imm = f.ops[a0] == Op.Const && (encode_logical_imm(ty == Ty.I64, if ty == Ty.I64 { f.consts[f.arg0[a0].to_u64()] } else { f.consts[f.arg0[a0].to_u64()] & 0xFFFF_FFFF }) is .Some(_))
+                        let a1_is_log_imm = f.ops[a1] == Op.Const && (encode_logical_imm(ty == Ty.I64, if ty == Ty.I64 { f.consts[f.arg0[a1].to_u64()] } else { f.consts[f.arg0[a1].to_u64()] & 0xFFFF_FFFF }) is .Some(_))
+                        if !a0_is_log_imm && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_alu_shift(f, a1, ty) is .Some(_) {
                             fused_skip[a1] = true
                             has_fused_child[idx] = true
-                        } else if f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_alu_shift(f, a0, ty) is .Some(_) {
+                        } else if !a1_is_log_imm && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_alu_shift(f, a0, ty) is .Some(_) {
                             fused_skip[a0] = true
                             has_fused_child[idx] = true
                         }
@@ -5337,12 +5412,43 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                     if !did_mul {
-                        if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_alu_shift(f, a1, ty) is .Some(_) {
-                            fused_skip[a1] = true
-                            has_fused_child[idx] = true
-                        } else if op == Op.Add && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_alu_shift(f, a0, ty) is .Some(_) {
-                            fused_skip[a0] = true
-                            has_fused_child[idx] = true
+                        let did_shift = false
+                        if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] {
+                            if match_alu_shift(f, a1, ty) is .Some((sy, sk, sh)) {
+                                fused_skip[a1] = true
+                                has_fused_child[idx] = true
+                                did_shift = true
+                                if ty == Ty.I64 && sk == SHIFT_LSL && sh <= 4 && f.ops[a0] != Op.Const {
+                                    let syu = sy.to_u64()
+                                    if f.inst_block[syu] == bi && use_count[syu] == 1 && !fused_skip[syu] && !has_fused_child[syu] && match_i32_to_i64_ext(f, syu) is .Some(_) {
+                                        fused_skip[syu] = true
+                                        has_fused_child[a1] = true
+                                    }
+                                }
+                            }
+                        }
+                        if !did_shift && op == Op.Add && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] {
+                            if match_alu_shift(f, a0, ty) is .Some((sy, sk, sh)) {
+                                fused_skip[a0] = true
+                                has_fused_child[idx] = true
+                                did_shift = true
+                                if ty == Ty.I64 && sk == SHIFT_LSL && sh <= 4 && f.ops[a1] != Op.Const {
+                                    let syu = sy.to_u64()
+                                    if f.inst_block[syu] == bi && use_count[syu] == 1 && !fused_skip[syu] && !has_fused_child[syu] && match_i32_to_i64_ext(f, syu) is .Some(_) {
+                                        fused_skip[syu] = true
+                                        has_fused_child[a0] = true
+                                    }
+                                }
+                            }
+                        }
+                        if !did_shift && ty == Ty.I64 {
+                            if f.ops[a0] != Op.Const && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_i32_to_i64_ext(f, a1) is .Some(_) {
+                                fused_skip[a1] = true
+                                has_fused_child[idx] = true
+                            } else if op == Op.Add && f.ops[a1] != Op.Const && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] && match_i32_to_i64_ext(f, a0) is .Some(_) {
+                                fused_skip[a0] = true
+                                has_fused_child[idx] = true
+                            }
                         }
                     }
                 }
@@ -5678,16 +5784,18 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                 }
-            } else if (op == Op.Shl || op == Op.LShr || op == Op.AShr) && !fused_skip[idx] {
+            } else if (op == Op.Shl || op == Op.LShr || op == Op.AShr) && use_count[idx] > 0 {
                 let ty = f.tys[idx]
                 if (ty == Ty.I32 || ty == Ty.I64) && (f.aux[idx] == 0 || f.aux[idx] == INVALID_ID) {
                     let a1 = f.arg1[idx].to_u64()
-                    let def_d = blk_loop_depth[f.inst_block[a1].to_u64()]
-                    if bd <= def_d && !fused_skip[a1] && !has_fused_child[a1] && match_shift_count_step(f, a1, ty) is .Some(_) {
-                        fused_shift_mask_uses[a1] += 1
-                        let req: u8 = if ty == Ty.I64 { 2 } else { 1 }
-                        if req > fused_shift_mask_req[a1] {
-                            fused_shift_mask_req[a1] = req
+                    if f.ops[a1] != Op.Const {
+                        let def_d = blk_loop_depth[f.inst_block[a1].to_u64()]
+                        if bd <= def_d && !fused_skip[a1] && !has_fused_child[a1] && match_shift_count_step(f, a1, ty) is .Some(_) {
+                            fused_shift_mask_uses[a1] += 1
+                            let req: u8 = if ty == Ty.I64 { 2 } else { 1 }
+                            if req > fused_shift_mask_req[a1] {
+                                fused_shift_mask_req[a1] = req
+                            }
                         }
                     }
                 }
@@ -5727,6 +5835,57 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 2d. Bit-0-only materialized `ICmp(Ne, And(mask, Shl(1, shift)), 0)` feeding a `Select(Bool)` -> `CondBr`:
+    // allows `lsr rd, mask, shift` directly without trailing `and wD, wD, #1` (exact Clang match on walk_trie BB#66!).
+    let icmp_bit0_only: Vec<bool> = []
+    for ri in 0..rpo.len() {
+        let b = f.blocks[rpo[ri].to_u64()]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        if end == 0 || f.ops[end - 1] != Op.CondBr { continue }
+        let br_cond = f.arg0[end - 1]
+        let bcu = br_cond.to_u64()
+        if bcu < start || bcu >= end - 1 || f.ops[bcu] != Op.Select || f.tys[bcu] != Ty.Bool || fused_skip[bcu] || use_count[bcu] != 1 {
+            continue
+        }
+        let sel_a0 = f.arg0[bcu]
+        let sel_a1 = f.arg1[bcu]
+        let sel_ax = f.aux[bcu]
+        for arm in 0u8..2 {
+            let cand_u32 = if arm == 0 { sel_a1 } else { sel_ax }
+            if cand_u32 == sel_a0 { continue }
+            let idx = cand_u32.to_u64()
+            if idx < start || idx >= bcu || fused_skip[idx] || !has_fused_child[idx] || use_count[idx] != 1 {
+                continue
+            }
+            if f.ops[idx] != Op.ICmp || (f.aux[idx] >> 8) != 0 || icmp_pred_from_u32(f.aux[idx] & 255) != ICmpPred.Ne {
+                continue
+            }
+            let a0 = f.arg0[idx].to_u64()
+            let a1 = f.arg1[idx].to_u64()
+            let lty = f.tys[a0]
+            if lty != Ty.I32 && lty != Ty.I64 { continue }
+            let sub_m: u64 = if lty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+            let and_u: u64 = INVALID_ID.to_u64()
+            if f.ops[a1] == Op.Const && (f.consts[f.arg0[a1].to_u64()] & sub_m) == 0 && fused_skip[a0] && f.ops[a0] == Op.And {
+                and_u = a0
+            } else if f.ops[a0] == Op.Const && (f.consts[f.arg0[a0].to_u64()] & sub_m) == 0 && fused_skip[a1] && f.ops[a1] == Op.And {
+                and_u = a1
+            }
+            if and_u == INVALID_ID.to_u64() { continue }
+            let ca0 = f.arg0[and_u].to_u64()
+            let ca1 = f.arg1[and_u].to_u64()
+            let is_bittest = (fused_skip[ca1] && match_shl_one(f, ca1, lty) is .Some(_))
+                || (fused_skip[ca0] && match_shl_one(f, ca0, lty) is .Some(_))
+            if is_bittest {
+                if icmp_bit0_only.is_empty() {
+                    icmp_bit0_only = Vec.filled(n, false)
+                }
+                icmp_bit0_only[idx] = true
             }
         }
     }
@@ -8367,9 +8526,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         let pv = f.aux_pool[ax + k * 2 + 1]
                         let pvu = pv.to_u64()
                         if pb < nb && blk_in_rpo[pb] && pvu != idx && locs[pvu].kind == LOC_REG && gpr_val_to_gi[pvu] != INVALID_ID {
-                            let dw = depth_weight_mult(blk_loop_depth[pb])
+                            let is_cold_edge = is_cold_blk[pb] || is_cold_blk[bi]
+                            let d_pb = blk_loop_depth[pb]
+                            let is_hot = !is_cold_edge && d_pb > 0
+                            let dw: u64 = if is_hot { depth_weight_mult(d_pb) } else { 1 }
                             let is_back = rpo_pos_blk[pb] >= p_rpo
-                            let ew_base: u64 = if is_cold_blk[pb] { 1 } else if is_back { dw * 4 } else { dw }
+                            let ew_base: u64 = if !is_hot { 1 } else if is_back { dw * 4 } else { dw }
                             let pblk = f.blocks[pb]
                             let is_cond_crit = pblk.inst_len > 0 && f.ops[(pblk.inst_start + pblk.inst_len - 1).to_u64()] == Op.CondBr && pred_cnt[bi] > 1
                             let ew: u64 = if is_cond_crit { ew_base * 2 } else { ew_base }
@@ -8395,7 +8557,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     if cs != INVALID_ID && locs[idx].kind == LOC_REG && gpr_val_to_gi[idx] != INVALID_ID {
                         let csu = cs.to_u64()
                         if csu != idx && locs[csu].kind == LOC_REG && gpr_val_to_gi[csu] != INVALID_ID {
-                            let ew: u64 = if is_cold_blk[bi] { 1 } else { depth_weight_mult(blk_loop_depth[bi]) }
+                            let d_bi = blk_loop_depth[bi]
+                            let ew: u64 = if is_cold_blk[bi] || d_bi == 0 {
+                                1
+                            } else {
+                                depth_weight_mult(d_bi)
+                            }
                             let e1 = aff_dst.len().to_u32()
                             aff_dst.push(cs)
                             aff_w.push(ew)
@@ -8423,7 +8590,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
             if iv.hint_reg < 29 && locs[v].kind == LOC_REG && locs[v].reg != iv.hint_reg {
                 let vb = f.inst_block[v].to_u64()
                 let hw: u64 = if vb < nb {
-                    if is_cold_blk[vb] { 1 } else { depth_weight_mult(blk_loop_depth[vb]) }
+                    let d_vb = blk_loop_depth[vb]
+                    if is_cold_blk[vb] || d_vb == 0 {
+                        1
+                    } else {
+                        depth_weight_mult(d_vb)
+                    }
                 } else {
                     1
                 }
@@ -8432,6 +8604,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
 
         if !rc_work.is_empty() {
+            let hot_rc_cands: u64 = 0
+            for rwi in 0..rc_work.len() {
+                if rc_work[rwi].0 >= 16 {
+                    hot_rc_cands += 1
+                }
+            }
             let rc_reg_ivs: Vec<Vec<u32>> = Vec.with_capacity(29)
             for _r in 0u64..29 { rc_reg_ivs.push([]) }
             for gi in 0..gpr_ivs.len() {
@@ -8445,8 +8623,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater }
                 else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
             }
-            let max_probes: u64 = if rc_work.len() > 256 { 256 } else { rc_work.len() }
-            let recolor_budget: u32 = 128
+            let probe_cap: u64 = if hot_rc_cands > 256 { 512 } else { 256 }
+            let max_probes: u64 = if rc_work.len() > probe_cap { probe_cap } else { rc_work.len() }
+            let recolor_budget: u32 = if hot_rc_cands > 256 { 256 } else { 128 }
             let prop_q: Vec<(u32, u8)> = []
 
             let wi: u64 = 0
@@ -8687,9 +8866,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         let pv = f.aux_pool[ax + k * 2 + 1]
                         let pvu = pv.to_u64()
                         if pb < nb && blk_in_rpo[pb] && pvu != idx && locs[pvu].kind == LOC_REG && fpr_val_to_fi[pvu] != INVALID_ID {
-                            let dw = depth_weight_mult(blk_loop_depth[pb])
+                            let is_cold_edge = is_cold_blk[pb] || is_cold_blk[bi]
+                            let d_pb = blk_loop_depth[pb]
+                            let is_hot = !is_cold_edge && d_pb > 0
+                            let dw: u64 = if is_hot { depth_weight_mult(d_pb) } else { 1 }
                             let is_back = rpo_pos_blk[pb] >= p_rpo
-                            let ew: u64 = if is_cold_blk[pb] { 1 } else if is_back { dw * 4 } else { dw }
+                            let ew: u64 = if !is_hot { 1 } else if is_back { dw * 4 } else { dw }
                             let e1 = faff_dst.len().to_u32()
                             faff_dst.push(pv)
                             faff_w.push(ew)
@@ -11110,6 +11292,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         remat_ptr_base: remat_ptr_base
         remat_ptr_off: remat_ptr_off
         fused_skip: fused_skip
+        icmp_bit0_only: icmp_bit0_only
         trunc_i32_no_zext: trunc_i32_no_zext
         sib_tail_call: sib_tail_call
         use_count: use_count
@@ -12662,6 +12845,7 @@ priv fn emit_parallel_moves(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, moves: [
 
 pub const SCRATCH_KIND_SPILL_VAL: u8 = 0
 pub const SCRATCH_KIND_SP_ADDR: u8 = 1
+pub const SCRATCH_KIND_MINUS_ONE: u8 = 2
 
 @derive(Copy, Eq)
 priv struct ScratchSlot {
@@ -12856,6 +13040,74 @@ priv fn emit_sp_addr_cached(mut ec: EmitCtx, rd: u8, eff_off: i64) {
             val_id: INVALID_ID,
             sp_off: eff_off,
             is64: true,
+            write_pos: fill_end,
+            fill_start_off: fill_start,
+            fill_code_off: fill_end,
+            fill_blk_rpo: ec.cur_blk_rpo,
+        }
+        if rd == SCRATCH0 {
+            ec.sc.s0 = slot
+        } else {
+            ec.sc.s1 = slot
+        }
+    }
+}
+
+/// Materialize `-1` (`MVN rd, XZR/WZR`) into scratch register `rd` (`SCRATCH0` or `SCRATCH1`),
+/// reusing a cached `SCRATCH_KIND_MINUS_ONE` when `ec.sc.enabled`.
+priv fn emit_minus_one_cached(mut ec: EmitCtx, rd: u8, sf: bool) {
+    assert rd == SCRATCH0 || rd == SCRATCH1
+    if ec.sc.enabled {
+        sc_sanitize(mut ec)
+        if rd == SCRATCH0 {
+            if ec.sc.s0.valid && ec.sc.s0.kind == SCRATCH_KIND_MINUS_ONE && ec.sc.s0.is64 == sf {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_MINUS_ONE,
+                        fill_start_off: ec.sc.s0.fill_start_off,
+                        fill_code_off: ec.sc.s0.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s0.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH0,
+                        val_id: INVALID_ID,
+                        sp_off: -1,
+                        is64: sf,
+                    })
+                }
+                return
+            }
+        } else {
+            if ec.sc.s1.valid && ec.sc.s1.kind == SCRATCH_KIND_MINUS_ONE && ec.sc.s1.is64 == sf {
+                if ec.verify_alloc {
+                    ec.sc_hits.push(ScratchCacheHit {
+                        kind: SCRATCH_KIND_MINUS_ONE,
+                        fill_start_off: ec.sc.s1.fill_start_off,
+                        fill_code_off: ec.sc.s1.fill_code_off,
+                        hit_code_off: codebuf_len(ec.cb),
+                        fill_blk_rpo: ec.sc.s1.fill_blk_rpo,
+                        hit_blk_rpo: ec.cur_blk_rpo,
+                        reg: SCRATCH1,
+                        val_id: INVALID_ID,
+                        sp_off: -1,
+                        is64: sf,
+                    })
+                }
+                return
+            }
+        }
+    }
+    sc_inval_reg(mut ec, rd)
+    let fill_start = codebuf_len(ec.cb)
+    emit_orn_reg(mut ec.cb, sf, rd, XZR, XZR)
+    let fill_end = codebuf_len(ec.cb)
+    if ec.sc.enabled {
+        let slot = ScratchSlot {
+            valid: true,
+            kind: SCRATCH_KIND_MINUS_ONE,
+            val_id: INVALID_ID,
+            sp_off: -1,
+            is64: sf,
             write_pos: fill_end,
             fill_start_off: fill_start,
             fill_code_off: fill_end,
@@ -15621,6 +15873,33 @@ priv fn emit_scalar_icmp_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncA
         if and_id != INVALID_ID {
             let ax0 = f.arg0[and_id.to_u64()]
             let ax1 = f.arg1[and_id.to_u64()]
+            // Check `And(mask, Shl(Const(1), shift))` -> `LSR SCRATCH0, mask, shift; TST SCRATCH0, #1`!
+            if !ty_is_subword(ty) && alloc.fused_skip[ax1.to_u64()] {
+                if match_shl_one(f, ax1.to_u64(), ty) is .Some(sh_id) {
+                    let sh_eff = peel_fused_shift_count(f, alloc, sh_id, ty)
+                    let rm = get_gpr_or_xzr(mut ec, f, alloc, ax0, SCRATCH0)
+                    let rs = get_gpr_or_xzr(mut ec, f, alloc, sh_eff, if rm == SCRATCH0 { SCRATCH1 } else { SCRATCH0 })
+                    sc_inval_reg(mut ec, SCRATCH0)
+                    emit_lsrv(mut ec.cb, sf, SCRATCH0, rm, rs)
+                    if encode_logical_imm(false, 1) is .Some(enc) {
+                        emit_ands_imm(mut ec.cb, false, XZR, SCRATCH0, enc)
+                    }
+                    return icmp_to_cond(pred)
+                }
+            }
+            if !ty_is_subword(ty) && alloc.fused_skip[ax0.to_u64()] {
+                if match_shl_one(f, ax0.to_u64(), ty) is .Some(sh_id) {
+                    let sh_eff = peel_fused_shift_count(f, alloc, sh_id, ty)
+                    let rm = get_gpr_or_xzr(mut ec, f, alloc, ax1, SCRATCH0)
+                    let rs = get_gpr_or_xzr(mut ec, f, alloc, sh_eff, if rm == SCRATCH0 { SCRATCH1 } else { SCRATCH0 })
+                    sc_inval_reg(mut ec, SCRATCH0)
+                    emit_lsrv(mut ec.cb, sf, SCRATCH0, rm, rs)
+                    if encode_logical_imm(false, 1) is .Some(enc) {
+                        emit_ands_imm(mut ec.cb, false, XZR, SCRATCH0, enc)
+                    }
+                    return icmp_to_cond(pred)
+                }
+            }
             // Check `And(LShr(x, s), mask)` -> single `TST rx, #(mask << s)` (`ANDS XZR, rx, #imm`)!
             // Strictly Eq/Ne only: `TST` tests Z flag and cannot substitute for signed `<`/`>=` when `s + w == bw`.
             if !ty_is_subword(ty) && alloc.fused_skip[ax0.to_u64()] {
@@ -15758,6 +16037,26 @@ priv fn emit_scalar_icmp_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncA
         }
     }
 
+    // Fused shifted-register `CMP Xn, Xm, LSL/LSR/ASR #sh` (including `CMP XZR, Xm, shift #sh` for Eq/Ne vs 0)!
+    if ty == Ty.I32 || ty == Ty.I64 {
+        if alloc.fused_skip[rhs.to_u64()] {
+            if match_alu_shift(f, rhs.to_u64(), ty) is .Some((sy, sk, sh)) {
+                let ra = get_gpr_or_xzr(mut ec, f, alloc, lhs, SCRATCH0)
+                let ry = get_gpr_or_xzr(mut ec, f, alloc, sy, SCRATCH1)
+                emit_subs_reg_shifted(mut ec.cb, sf, XZR, ra, ry, sk, sh)
+                return icmp_to_cond(pred)
+            }
+        }
+        if alloc.fused_skip[lhs.to_u64()] {
+            if match_alu_shift(f, lhs.to_u64(), ty) is .Some((sy, sk, sh)) {
+                let ra = get_gpr_or_xzr(mut ec, f, alloc, rhs, SCRATCH0)
+                let ry = get_gpr_or_xzr(mut ec, f, alloc, sy, SCRATCH1)
+                emit_subs_reg_shifted(mut ec.cb, sf, XZR, ra, ry, sk, sh)
+                return icmp_to_cond(swap_icmp_pred(pred))
+            }
+        }
+    }
+
     // Commute constant to RHS for immediate fusion!
     if f.ops[lhs.to_u64()] == Op.Const && f.ops[rhs.to_u64()] != Op.Const {
         let tmp = lhs
@@ -15802,9 +16101,59 @@ priv fn emit_scalar_icmp_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncA
             emit_sext_subword(mut ec.cb, ty, false, SCRATCH0, ra)
             ra = SCRATCH0
         } else if !is_already_zext(m, f, lhs.to_u64(), ty) {
-            sc_inval_reg(mut ec, SCRATCH0)
-            emit_zext_subword(mut ec.cb, ty, SCRATCH0, ra)
-            ra = SCRATCH0
+            // Unsigned/eq range-check wrap equivalence (`ldrb; sub w, #K; cmp w, #C` without `uxtb`!):
+            // If `lhs` is `Sub(x_zext, K)` (0 <= K <= sub_m) or `Add(x_zext, -K)` (1 <= K <= sub_m)
+            // and `rhs` is `Const(C)` with `K + C < lim` (`<= lim` for `Ult`/`Uge`), 32-bit wrap
+            // produces values >= 2^32 - K > C identically to subword wrap values >= lim - K > C!
+            let skip_subword_zext = false
+            if (ty == Ty.I8 || ty == Ty.I16) && f.ops[rhs.to_u64()] == Op.Const {
+                let sub_m: u64 = if ty == Ty.I8 { 0xFF } else { 0xFFFF }
+                let lim: u64 = sub_m + 1
+                let lu = lhs.to_u64()
+                let lop = f.ops[lu]
+                if (lop == Op.Sub || lop == Op.Add) && (f.aux[lu] == 0 || f.aux[lu] == INVALID_ID) {
+                    let s0 = f.arg0[lu].to_u64()
+                    let s1 = f.arg1[lu].to_u64()
+                    let k_opt_ok = false
+                    let k_val: u64 = 0
+                    if lop == Op.Sub && f.ops[s1] == Op.Const && is_already_zext(m, f, s0, ty) {
+                        let kraw = f.consts[f.arg0[s1].to_u64()] & 0xFFFF_FFFF
+                        if kraw <= sub_m {
+                            k_val = kraw
+                            k_opt_ok = true
+                        }
+                    } else if lop == Op.Add {
+                        let (x_u, c_u) = if f.ops[s1] == Op.Const && f.ops[s0] != Op.Const {
+                            (s0, s1)
+                        } else if f.ops[s0] == Op.Const && f.ops[s1] != Op.Const {
+                            (s1, s0)
+                        } else {
+                            (INVALID_ID.to_u64(), INVALID_ID.to_u64())
+                        }
+                        if x_u != INVALID_ID.to_u64() && is_already_zext(m, f, x_u, ty) {
+                            let craw = f.consts[f.arg0[c_u].to_u64()] & 0xFFFF_FFFF
+                            let sv = craw.to_i64() - (if (craw & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
+                            if sv < 0 && (-sv).to_u64() <= sub_m {
+                                k_val = (-sv).to_u64()
+                                k_opt_ok = true
+                            }
+                        }
+                    }
+                    if k_opt_ok {
+                        let c_val = f.consts[f.arg0[rhs.to_u64()].to_u64()] & sub_m
+                        if pred == ICmpPred.Ult || pred == ICmpPred.Uge {
+                            skip_subword_zext = k_val + c_val <= lim
+                        } else {
+                            skip_subword_zext = k_val + c_val < lim
+                        }
+                    }
+                }
+            }
+            if !skip_subword_zext {
+                sc_inval_reg(mut ec, SCRATCH0)
+                emit_zext_subword(mut ec.cb, ty, SCRATCH0, ra)
+                ra = SCRATCH0
+            }
         }
     }
 
@@ -19423,7 +19772,11 @@ priv fn emit_cmpxchg(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, blk: u32, idx: 
 }
 
 /// Check if an SSA value `val_id` of integer type `sty` is already zero-extended to 64 bits
-/// by AArch64 hardware semantics or Darwin AAPCS64 `zeroext` parameter ABI.
+/// True iff SSA value `val_id` of type `sty` already has upper bits zero-extended
+/// by AArch64 hardware semantics or Darwin AAPCS64 `zeroext` ABI.
+/// Note: For `Op.Call`/`Op.Param` `EXT_ZERO` on `Bool`/`I8`/`I16`, AAPCS64 only guarantees
+/// bits `[31:bw] == 0` in `W0..W7` (NOT `[63:32]` in `X0..X7`), so 64-bit consumers
+/// (`Op.ZExt`, `Op.IntToPtr`) must still clear `[63:32]` via `mov wD, wN`.
 priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
     let op = f.ops[val_id]
     match sty {
@@ -19437,6 +19790,10 @@ priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
                     || (f.ops[a0] == Op.Const && f.consts[f.arg0[a0].to_u64()] <= 1) {
                     return true
                 }
+            }
+            if op == Op.Call {
+                let sid = f.arg0[val_id].to_u64()
+                if sid < m.sigs.len() && m.sigs[sid].ret_tys.len() == 1 && m.sigs[sid].ret_ext == EXT_ZERO { return true }
             }
             false
         }
@@ -19482,6 +19839,12 @@ priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
                     return true
                 }
             }
+            if op == Op.Call {
+                let sid = f.arg0[val_id].to_u64()
+                if sid < m.sigs.len() && m.sigs[sid].ret_tys.len() == 1 && m.sigs[sid].ret_ext == EXT_ZERO {
+                    return true
+                }
+            }
             false
         }
         Ty.I32 => {
@@ -19523,13 +19886,8 @@ priv fn is_already_zext(m: Module, f: Func, val_id: u64, sty: Ty) -> bool {
             if op == Op.Const && f.consts[f.arg0[val_id].to_u64()] <= 0xFFFF_FFFF {
                 return true
             }
-            if op == Op.Param && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
-                let p_idx = f.arg0[val_id].to_u64()
-                let sig = m.sigs[f.sig_id.to_u64()]
-                if p_idx < sig.param_ext.len() && sig.param_ext[p_idx] == EXT_ZERO {
-                    return true
-                }
-            }
+            // Note: Darwin AAPCS64 does NOT guarantee bits [63:32] of X0..X7 are zero for 32-bit
+            // `i32` params or return values (even with `zeroext`), nor does `Op.Ret` extend `I32`.
             false
         }
         _ => false
@@ -19543,7 +19901,7 @@ priv fn is_already_u32_in_i64(f: Func, val_id: u64) -> bool {
     if op == Op.ZExt {
         let src_id = f.arg0[val_id].to_u64()
         let sty = f.tys[src_id]
-        return f.ops[src_id] != Op.Param && (sty == Ty.Bool || sty == Ty.I8 || sty == Ty.I16 || sty == Ty.I32)
+        return f.ops[src_id] != Op.Param && f.ops[src_id] != Op.Call && (sty == Ty.Bool || sty == Ty.I8 || sty == Ty.I16 || sty == Ty.I32)
     }
     if op == Op.Const {
         return f.consts[f.arg0[val_id].to_u64()] <= 0xFFFF_FFFF
@@ -20504,6 +20862,462 @@ priv fn block_pure_jump_target(f: Func, alloc: FuncAlloc, blk: u32) -> u32 {
     tgt
 }
 
+/// Collect all SSA values consumed anywhere outside `alloc.shrink_wrap_fast` (including
+/// through `Op.Phi` incoming operands, `fused_skip` chains, and `remat_ptr_base` chains).
+priv fn collect_values_used_in_slow(f: Func, alloc: FuncAlloc) -> Vec<bool> {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u32> = []
+    for ri in 0..alloc.rpo.len() {
+        let blk = alloc.rpo[ri]
+        let bu = blk.to_u64()
+        if bu >= nb || alloc.shrink_wrap_fast[bu] { continue }
+        let b = f.blocks[bu]
+        let st = b.inst_start.to_u64()
+        let en = st + b.inst_len.to_u64()
+        for idx in st..en {
+            if (f.flags[idx] & INST_DEAD) != 0 || alloc.fused_skip[idx] { continue }
+            let op = f.ops[idx]
+            if op == Op.Phi {
+                if alloc.locs[idx].kind == LOC_NONE { continue }
+                let np = f.arg0[idx].to_u64()
+                let ax = f.aux[idx].to_u64()
+                for k in 0..np {
+                    let pb = f.aux_pool[ax + k * 2].to_u64()
+                    let pv = f.aux_pool[ax + k * 2 + 1]
+                    if pb < nb && alloc.blk_in_rpo[pb] {
+                        work.push(pv)
+                    }
+                }
+            } else {
+                collect_root_eff_uses(f, idx, alloc.fused_skip.view_of(), mut work)
+            }
+        }
+    }
+    let wi: u64 = 0
+    while wi < work.len() {
+        let u = work[wi].to_u64()
+        wi += 1
+        if u >= n || used[u] { continue }
+        used[u] = true
+        if alloc.fused_skip[u] {
+            collect_inst_uses(f, u, mut work)
+        }
+        if !alloc.remat_ptr_base.is_empty() && u < alloc.remat_ptr_base.len() {
+            let rb = alloc.remat_ptr_base[u]
+            if rb != INVALID_ID {
+                work.push(rb)
+            }
+        }
+    }
+    used
+}
+
+/// Rung 14 Bet 3: When entry fast-path shrink-wrapping is active (`shrink_wrap_slow_blk != INVALID_ID`),
+/// check if ALL incoming register-passed `Op.Param` parallel moves can be safely deferred from `bb0`
+/// to `shrink_wrap_slow_blk` (right after `emit_prologue`), so fast-path guards like `cbz x0, ret`
+/// execute directly on incoming ABI registers with zero wasted entry arg shuffles!
+priv fn compute_deferred_entry_param_moves(
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+) -> (bool, Vec<u32>, Vec<ValLoc>, Vec<ValLoc>, Vec<CopyMove>) {
+    let empty_u: Vec<u32> = []
+    let empty_l0: Vec<ValLoc> = []
+    let empty_l1: Vec<ValLoc> = []
+    let empty_m: Vec<CopyMove> = []
+    if alloc.shrink_wrap_slow_blk == INVALID_ID || alloc.shrink_wrap_fast.is_empty() {
+        return (false, empty_u, empty_l0, empty_l1, empty_m)
+    }
+    let nb = f.blocks.len()
+    let su = alloc.shrink_wrap_slow_blk.to_u64()
+    if su >= nb || !alloc.blk_in_rpo[su] || !alloc.shrink_wrap_fast[0] || alloc.shrink_wrap_fast[su] {
+        return (false, empty_u, empty_l0, empty_l1, empty_m)
+    }
+    let b0 = f.blocks[0]
+    let start0 = b0.inst_start.to_u64()
+    let end0 = start0 + b0.inst_len.to_u64()
+    let ptys: Vec<Ty> = []
+    let pids: Vec<u32> = []
+    for idx in start0..end0 {
+        if f.ops[idx] == Op.Param {
+            ptys.push(f.tys[idx])
+            pids.push(idx.to_u32())
+        }
+    }
+    if pids.is_empty() {
+        return (false, empty_u, empty_l0, empty_l1, empty_m)
+    }
+    let fn_sret = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].sret_size
+    } else {
+        0
+    }
+    let fn_va = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].is_vararg
+    } else {
+        false
+    }
+    let (in_abi, param_stack_bytes) = compute_arg_abi(ptys.view_of(), f.is_fastcc, fn_sret, fn_va, ptys.len())
+    if param_stack_bytes > 0 {
+        return (false, empty_u, empty_l0, empty_l1, empty_m)
+    }
+    let used_in_slow = collect_values_used_in_slow(f, alloc)
+    let param_ids: Vec<u32> = []
+    let param_abi_locs: Vec<ValLoc> = []
+    let param_home_locs: Vec<ValLoc> = []
+    let reg_moves: Vec<CopyMove> = []
+    let has_non_id_move = false
+    let abi_gpr_mask: u32 = 0
+    let abi_fpr_mask: u32 = 0
+    let def_dst_gpr_mask: u32 = 0
+    let def_dst_fpr_mask: u32 = 0
+    for k in 0..pids.len() {
+        let dloc = alloc.locs[pids[k].to_u64()]
+        if dloc.kind == LOC_NONE { continue }
+        if !in_abi[k].is_reg || dloc.kind != LOC_REG {
+            return (false, empty_u, empty_l0, empty_l1, empty_m)
+        }
+        let sloc = loc_reg(in_abi[k].reg)
+        if dloc != sloc {
+            has_non_id_move = true
+        }
+        let cls = ty_class(ptys[k])
+        let live_slow = used_in_slow[pids[k].to_u64()]
+        if cls == CLASS_GPR {
+            if in_abi[k].reg >= 31 || dloc.reg >= 31 { return (false, empty_u, empty_l0, empty_l1, empty_m) }
+            abi_gpr_mask = abi_gpr_mask | (1u32 << in_abi[k].reg.to_u32())
+            if live_slow {
+                let dbit = 1u32 << dloc.reg.to_u32()
+                if (def_dst_gpr_mask & dbit) != 0 { return (false, empty_u, empty_l0, empty_l1, empty_m) }
+                def_dst_gpr_mask = def_dst_gpr_mask | dbit
+            }
+        } else if cls == CLASS_FPR {
+            if in_abi[k].reg >= 32 || dloc.reg >= 32 { return (false, empty_u, empty_l0, empty_l1, empty_m) }
+            abi_fpr_mask = abi_fpr_mask | (1u32 << in_abi[k].reg.to_u32())
+            if live_slow {
+                let dbit = 1u32 << dloc.reg.to_u32()
+                if (def_dst_fpr_mask & dbit) != 0 { return (false, empty_u, empty_l0, empty_l1, empty_m) }
+                def_dst_fpr_mask = def_dst_fpr_mask | dbit
+            }
+        } else {
+            return (false, empty_u, empty_l0, empty_l1, empty_m)
+        }
+        param_ids.push(pids[k])
+        param_abi_locs.push(sloc)
+        param_home_locs.push(dloc)
+        if live_slow {
+            reg_moves.push(CopyMove { dst: dloc, src: sloc, ty: ptys[k] })
+        }
+    }
+    if !has_non_id_move {
+        return (false, empty_u, empty_l0, empty_l1, empty_m)
+    }
+    // Reject if any Op.Phi in S takes an Op.Param from F (which would create an edge move under ABI override)
+    // or occupies any deferred param's home register (which would be overwritten by `reg_moves` at S).
+    let bs = f.blocks[su]
+    let st_s = bs.inst_start.to_u64()
+    let en_s = st_s + bs.inst_len.to_u64()
+    for idx in st_s..en_s {
+        if f.ops[idx] != Op.Phi { continue }
+        if (f.flags[idx] & INST_DEAD) != 0 || alloc.locs[idx].kind == LOC_NONE { continue }
+        let np = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        for k in 0..np {
+            let pb = f.aux_pool[ax + k * 2].to_u64()
+            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+            if pb < nb && alloc.blk_in_rpo[pb] && alloc.shrink_wrap_fast[pb] && f.ops[pv] == Op.Param {
+                return (false, empty_u, empty_l0, empty_l1, empty_m)
+            }
+        }
+        let ploc = alloc.locs[idx]
+        if ploc.kind == LOC_REG {
+            let pcls = ty_class(f.tys[idx])
+            if pcls == CLASS_GPR {
+                if ploc.reg < 31 && (def_dst_gpr_mask & (1u32 << ploc.reg.to_u32())) != 0 {
+                    return (false, empty_u, empty_l0, empty_l1, empty_m)
+                }
+            } else if pcls == CLASS_FPR {
+                if ploc.reg < 32 && (def_dst_fpr_mask & (1u32 << ploc.reg.to_u32())) != 0 {
+                    return (false, empty_u, empty_l0, empty_l1, empty_m)
+                }
+            }
+        }
+    }
+    // Verify EVERY fast-path block preserves all live incoming ABI parameter registers,
+    // writes zero registers in `def_dst_*_mask` (preventing late `reg_moves` at S from clobbering
+    // any live-into-S fast-path value!), and has zero edge moves.
+    let forb_gpr_f = abi_gpr_mask | def_dst_gpr_mask
+    let forb_fpr_f = abi_fpr_mask | def_dst_fpr_mask
+    for ri in 0..alloc.rpo.len() {
+        let blk = alloc.rpo[ri]
+        let bu = blk.to_u64()
+        if bu >= nb || !alloc.shrink_wrap_fast[bu] { continue }
+        if !alloc.blk_region.is_empty() && alloc.blk_region[bu] != 0 {
+            return (false, empty_u, empty_l0, empty_l1, empty_m)
+        }
+        let b = f.blocks[bu]
+        let st = b.inst_start.to_u64()
+        let en = st + b.inst_len.to_u64()
+        for idx in st..en {
+            let op = f.ops[idx]
+            if op == Op.Param { continue }
+            if op == Op.Phi || op == Op.Call || op == Op.TailCall || op == Op.IndirectCall || op == Op.TlsAddr || op == Op.FRem {
+                return (false, empty_u, empty_l0, empty_l1, empty_m)
+            }
+            if op == Op.Intr {
+                let intr = arch_intr_from_u32(f.arg0[idx])
+                if intr != ArchIntr.Assume && intr != ArchIntr.LifetimeStart && intr != ArchIntr.LifetimeEnd {
+                    return (false, empty_u, empty_l0, empty_l1, empty_m)
+                }
+            }
+            let dloc = alloc.locs[idx]
+            if dloc.kind == LOC_SPILL {
+                return (false, empty_u, empty_l0, empty_l1, empty_m)
+            }
+            if dloc.kind == LOC_REG {
+                let cls = ty_class(f.tys[idx])
+                if cls == CLASS_GPR {
+                    if dloc.reg >= 31 || (forb_gpr_f & (1u32 << dloc.reg.to_u32())) != 0 {
+                        return (false, empty_u, empty_l0, empty_l1, empty_m)
+                    }
+                } else if cls == CLASS_FPR {
+                    if dloc.reg >= 32 || (forb_fpr_f & (1u32 << dloc.reg.to_u32())) != 0 {
+                        return (false, empty_u, empty_l0, empty_l1, empty_m)
+                    }
+                } else {
+                    return (false, empty_u, empty_l0, empty_l1, empty_m)
+                }
+            }
+        }
+        let sc = block_succs(f, blk)
+        for si in 0..sc.len() {
+            if !collect_edge_moves(f, alloc, blk, sc[si]).is_empty() {
+                return (false, empty_u, empty_l0, empty_l1, empty_m)
+            }
+        }
+    }
+    (true, param_ids, param_abi_locs, param_home_locs, reg_moves)
+}
+
+/// Independent pre-emit replay verifier for deferred entry-param moves (`--verify-alloc`):
+/// starts every live `Op.Param` in its ABI register, checks every block & outgoing edge in `F`
+/// under BOTH home and ABI-overridden locations, simulates `deferred_param_moves` in parallel
+/// at `shrink_wrap_slow_blk`, and proves every value live into `S` arrives in its exact home!
+priv fn verify_deferred_entry_param_moves(
+    m: Module,
+    f: Func,
+    mut alloc: FuncAlloc,
+    defer_param_ids: [u32],
+    defer_param_abi_locs: [ValLoc],
+    defer_param_home_locs: [ValLoc],
+    deferred_param_moves: [CopyMove],
+) -> Result<(), str> {
+    let nb = f.blocks.len()
+    let s_blk = alloc.shrink_wrap_slow_blk
+    let su = s_blk.to_u64()
+    if s_blk == INVALID_ID || su >= nb || !alloc.blk_in_rpo[su] || alloc.shrink_wrap_fast.len() != nb {
+        return .Err("deferred_params: invalid shrink-wrap metadata")
+    }
+    if !alloc.shrink_wrap_fast[0] || alloc.shrink_wrap_fast[su] {
+        return .Err("deferred_params: invalid fast/slow partition")
+    }
+    if defer_param_ids.len() != defer_param_abi_locs.len() || defer_param_ids.len() != defer_param_home_locs.len() {
+        return .Err("deferred_params: parallel array length mismatch")
+    }
+    // 1. Independently recompute incoming ABI locations for every Op.Param in bb0.
+    let b0 = f.blocks[0]
+    let st0 = b0.inst_start.to_u64()
+    let en0 = st0 + b0.inst_len.to_u64()
+    let ptys: Vec<Ty> = []
+    let pids: Vec<u32> = []
+    for idx in st0..en0 {
+        if f.ops[idx] == Op.Param {
+            ptys.push(f.tys[idx])
+            pids.push(idx.to_u32())
+        }
+    }
+    let fn_sret = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].sret_size
+    } else {
+        0
+    }
+    let fn_va = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].is_vararg
+    } else {
+        false
+    }
+    let (in_abi, pstack) = compute_arg_abi(ptys.view_of(), f.is_fastcc, fn_sret, fn_va, ptys.len())
+    if pstack > 0 {
+        return .Err("deferred_params: stack-passed params not permitted")
+    }
+    let n = f.ops.len()
+    let param_abi_reg: Vec<u8> = Vec.filled(n, 255)
+    let param_cls: Vec<u8> = Vec.filled(n, 255)
+    let abi_gpr_mask: u32 = 0
+    let abi_fpr_mask: u32 = 0
+    let live_param_cnt: u64 = 0
+    for k in 0..pids.len() {
+        let pu = pids[k].to_u64()
+        let hloc = alloc.locs[pu]
+        if hloc.kind == LOC_NONE { continue }
+        if !in_abi[k].is_reg || hloc.kind != LOC_REG {
+            return .Err("deferred_params: param %v${pu} not reg->reg")
+        }
+        let cls = ty_class(ptys[k])
+        param_abi_reg[pu] = in_abi[k].reg
+        param_cls[pu] = cls
+        if cls == CLASS_GPR {
+            if in_abi[k].reg >= 31 || hloc.reg >= 31 { return .Err("deferred_params: invalid GPR param reg") }
+            abi_gpr_mask = abi_gpr_mask | (1u32 << in_abi[k].reg.to_u32())
+        } else if cls == CLASS_FPR {
+            if in_abi[k].reg >= 32 || hloc.reg >= 32 { return .Err("deferred_params: invalid FPR param reg") }
+            abi_fpr_mask = abi_fpr_mask | (1u32 << in_abi[k].reg.to_u32())
+        } else {
+            return .Err("deferred_params: unsupported param class")
+        }
+        live_param_cnt += 1
+    }
+    if defer_param_ids.len() != live_param_cnt {
+        return .Err("deferred_params: override count ${defer_param_ids.len()} != live params ${live_param_cnt}")
+    }
+    for k in 0..defer_param_ids.len() {
+        let pu = defer_param_ids[k].to_u64()
+        if pu >= n || param_abi_reg[pu] == 255 {
+            return .Err("deferred_params: invalid override param %v${pu}")
+        }
+        if defer_param_abi_locs[k] != loc_reg(param_abi_reg[pu]) || defer_param_home_locs[k] != alloc.locs[pu] {
+            return .Err("deferred_params: override loc mismatch for %v${pu}")
+        }
+    }
+    // 2. Validate deferred parallel moves at S: pairwise-disjoint destinations, exact ABI->home mapping.
+    let mv_dst_gpr_mask: u32 = 0
+    let mv_dst_fpr_mask: u32 = 0
+    let param_moved: Vec<bool> = Vec.filled(n, false)
+    for mi in 0..deferred_param_moves.len() {
+        let mv = deferred_param_moves[mi]
+        if mv.dst.kind != LOC_REG || mv.src.kind != LOC_REG {
+            return .Err("deferred_params: non-reg move at index ${mi}")
+        }
+        let cls = ty_class(mv.ty)
+        if cls == CLASS_GPR {
+            if mv.dst.reg >= 31 || mv.src.reg >= 31 { return .Err("deferred_params: invalid GPR move reg") }
+            let bit = 1u32 << mv.dst.reg.to_u32()
+            if (mv_dst_gpr_mask & bit) != 0 {
+                return .Err("deferred_params: duplicate GPR destination x${mv.dst.reg}")
+            }
+            mv_dst_gpr_mask = mv_dst_gpr_mask | bit
+        } else if cls == CLASS_FPR {
+            if mv.dst.reg >= 32 || mv.src.reg >= 32 { return .Err("deferred_params: invalid FPR move reg") }
+            let bit = 1u32 << mv.dst.reg.to_u32()
+            if (mv_dst_fpr_mask & bit) != 0 {
+                return .Err("deferred_params: duplicate FPR destination v${mv.dst.reg}")
+            }
+            mv_dst_fpr_mask = mv_dst_fpr_mask | bit
+        } else {
+            return .Err("deferred_params: unsupported move class")
+        }
+        let matched = false
+        for k in 0..pids.len() {
+            let pu = pids[k].to_u64()
+            if param_abi_reg[pu] == mv.src.reg && param_cls[pu] == cls && alloc.locs[pu] == mv.dst {
+                param_moved[pu] = true
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return .Err("deferred_params: move #${mi} does not match any live Op.Param")
+        }
+    }
+    // 3. Independently compute exact values used outside F and verify every slow-live value lands in home.
+    let used_in_slow = collect_values_used_in_slow(f, alloc)
+    for k in 0..pids.len() {
+        let pu = pids[k].to_u64()
+        if used_in_slow[pu] && alloc.locs[pu].kind != LOC_NONE && !param_moved[pu] {
+            return .Err("deferred_params: slow-live param %v${pu} missing from deferred_param_moves")
+        }
+    }
+    // 4. Replay every block & outgoing edge in F under BOTH home and ABI-overridden locations!
+    for ri in 0..alloc.rpo.len() {
+        let blk = alloc.rpo[ri]
+        let bu = blk.to_u64()
+        if bu >= nb || !alloc.shrink_wrap_fast[bu] { continue }
+        let b = f.blocks[bu]
+        let st = b.inst_start.to_u64()
+        let en = st + b.inst_len.to_u64()
+        for idx in st..en {
+            let op = f.ops[idx]
+            if op == Op.Param { continue }
+            let dloc = alloc.locs[idx]
+            if dloc.kind == LOC_REG {
+                let cls = ty_class(f.tys[idx])
+                if cls == CLASS_GPR {
+                    let bit = 1u32 << dloc.reg.to_u32()
+                    if (abi_gpr_mask & bit) != 0 {
+                        return .Err("deferred_params: fast block bb${bu} %v${idx} clobbers ABI GPR x${dloc.reg}")
+                    }
+                    if (mv_dst_gpr_mask & bit) != 0 {
+                        return .Err("deferred_params: fast block bb${bu} %v${idx} writes deferred-move dst GPR x${dloc.reg}")
+                    }
+                } else if cls == CLASS_FPR {
+                    let bit = 1u32 << dloc.reg.to_u32()
+                    if (abi_fpr_mask & bit) != 0 {
+                        return .Err("deferred_params: fast block bb${bu} %v${idx} clobbers ABI FPR v${dloc.reg}")
+                    }
+                    if (mv_dst_fpr_mask & bit) != 0 {
+                        return .Err("deferred_params: fast block bb${bu} %v${idx} writes deferred-move dst FPR v${dloc.reg}")
+                    }
+                }
+            }
+        }
+        let sc = block_succs(f, blk)
+        for si in 0..sc.len() {
+            if !collect_edge_moves(f, alloc, blk, sc[si]).is_empty() {
+                return .Err("deferred_params: non-empty home edge moves on bb${bu}->bb${sc[si]}")
+            }
+            for pk in 0..defer_param_ids.len() {
+                alloc.locs[defer_param_ids[pk].to_u64()] = defer_param_abi_locs[pk]
+            }
+            let ovr_empty = collect_edge_moves(f, alloc, blk, sc[si]).is_empty()
+            for pk in 0..defer_param_ids.len() {
+                alloc.locs[defer_param_ids[pk].to_u64()] = defer_param_home_locs[pk]
+            }
+            if !ovr_empty {
+                return .Err("deferred_params: non-empty ABI-overridden edge moves on bb${bu}->bb${sc[si]}")
+            }
+        }
+    }
+    // 5. Verify S's Phis neither consume a Param from F nor collide with deferred move destinations.
+    let bs = f.blocks[su]
+    let st_s = bs.inst_start.to_u64()
+    let en_s = st_s + bs.inst_len.to_u64()
+    for idx in st_s..en_s {
+        if f.ops[idx] != Op.Phi || (f.flags[idx] & INST_DEAD) != 0 || alloc.locs[idx].kind == LOC_NONE { continue }
+        let np = f.arg0[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        for k in 0..np {
+            let pb = f.aux_pool[ax + k * 2].to_u64()
+            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+            if pb < nb && alloc.blk_in_rpo[pb] && alloc.shrink_wrap_fast[pb] && f.ops[pv] == Op.Param {
+                return .Err("deferred_params: S phi %v${idx} reads Op.Param %v${pv} from fast block bb${pb}")
+            }
+        }
+        let ploc = alloc.locs[idx]
+        if ploc.kind == LOC_REG {
+            let pcls = ty_class(f.tys[idx])
+            if pcls == CLASS_GPR && ploc.reg < 31 && (mv_dst_gpr_mask & (1u32 << ploc.reg.to_u32())) != 0 {
+                return .Err("deferred_params: S phi %v${idx} in x${ploc.reg} clobbered by deferred move")
+            }
+            if pcls == CLASS_FPR && ploc.reg < 32 && (mv_dst_fpr_mask & (1u32 << ploc.reg.to_u32())) != 0 {
+                return .Err("deferred_params: S phi %v${idx} in v${ploc.reg} clobbered by deferred move")
+            }
+        }
+    }
+    .Ok(())
+}
+
 /// Emit one basic block's instructions (Pass 4b).
 /// Returns `true` iff `ScratchCache` entries safely carry across a single-predecessor layout fallthrough
 /// into `next_blk`.
@@ -20519,6 +21333,7 @@ priv fn emit_block(
     cond_redir_to: u32,
     blk_rpo_idx: u64,
     carry_in: bool,
+    skip_entry_reg_param_moves: bool,
     sink_entry_pred: [u32],
     local_syms: Set<str>,
     tls_syms: Set<str>,
@@ -20554,17 +21369,19 @@ priv fn emit_block(
                 false
             }
             let (in_abi, _) = compute_arg_abi(ptys.view_of(), f.is_fastcc, fn_sret, fn_va, ptys.len())
-            // First move register params in parallel
-            let reg_moves: Vec<CopyMove> = []
-            for k in 0..pids.len() {
-                let dloc = alloc.locs[pids[k].to_u64()]
-                if dloc.kind == LOC_NONE { continue }
-                if in_abi[k].is_reg {
-                    reg_moves.push(CopyMove { dst: dloc, src: loc_reg(in_abi[k].reg), ty: ptys[k] })
+            if !skip_entry_reg_param_moves {
+                // First move register params in parallel
+                let reg_moves: Vec<CopyMove> = []
+                for k in 0..pids.len() {
+                    let dloc = alloc.locs[pids[k].to_u64()]
+                    if dloc.kind == LOC_NONE { continue }
+                    if in_abi[k].is_reg {
+                        reg_moves.push(CopyMove { dst: dloc, src: loc_reg(in_abi[k].reg), ty: ptys[k] })
+                    }
                 }
+                emit_parallel_moves(mut ec, f, alloc, reg_moves.view_of())
+                rco_record_parallel_moves(mut ec, reg_moves.view_of())
             }
-            emit_parallel_moves(mut ec, f, alloc, reg_moves.view_of())
-            rco_record_parallel_moves(mut ec, reg_moves.view_of())
             // Then load stack-passed params from [FP + 16 + off] (if save_fp_lr) or [SP + frame_size + off]
             let base_r = if alloc.save_fp_lr { FP } else { SP }
             let base_add: i64 = if alloc.save_fp_lr { 16 } else { alloc.frame_size.to_i64() }
@@ -20966,9 +21783,28 @@ priv fn emit_block(
                     commit_gpr(mut ec, f, alloc, id, rd)
                     continue
                 }
-                // Check shifted-register ADD / SUB fusion!
+                // Check shifted-register and extended-register (`UXTW`/`SXTW {#sh}`) ADD / SUB fusion!
                 if (ty == Ty.I32 || ty == Ty.I64) && alloc.fused_skip[a1.to_u64()] {
                     if match_alu_shift(f, a1.to_u64(), ty) is .Some((sy, sk, sh)) {
+                        if ty == Ty.I64 && sk == SHIFT_LSL && sh <= 4 && alloc.fused_skip[sy.to_u64()] {
+                            if match_i32_to_i64_ext(f, sy.to_u64()) is .Some((w_idx, ext_opt)) {
+                                // Extended ADD/SUB treats Rn=31 as SP (never XZR!), so always use `get_gpr` for Rn!
+                                let rx = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
+                                let ry = get_gpr_or_xzr(mut ec, f, alloc, w_idx, SCRATCH1)
+                                if op == Op.Add {
+                                    emit_add_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, sh)
+                                } else if shared_icmp_id == INVALID_ID && try_find_subs_flag_consumer(f, alloc, ec.er_emitted.view_of(), paired_skip.view_of(), start, idx, end, true, a0, a1, false, 0, false) is .Some((cons_k, fcond)) {
+                                    emit_subs_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, sh)
+                                    subs_flags_consumer = cons_k
+                                    subs_flags_cond = fcond
+                                    subs_flags_set_off = codebuf_len(ec.cb)
+                                } else {
+                                    emit_sub_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, sh)
+                                }
+                                commit_gpr(mut ec, f, alloc, id, rd)
+                                continue
+                            }
+                        }
                         let rx = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                         let ry = get_gpr_or_xzr(mut ec, f, alloc, sy, SCRATCH1)
                         if op == Op.Add {
@@ -20984,14 +21820,50 @@ priv fn emit_block(
                         commit_gpr(mut ec, f, alloc, id, rd)
                         continue
                     }
+                    if ty == Ty.I64 {
+                        if match_i32_to_i64_ext(f, a1.to_u64()) is .Some((w_idx, ext_opt)) {
+                            let rx = get_gpr(mut ec, f, alloc, a0, SCRATCH0)
+                            let ry = get_gpr_or_xzr(mut ec, f, alloc, w_idx, SCRATCH1)
+                            if op == Op.Add {
+                                emit_add_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, 0)
+                            } else if shared_icmp_id == INVALID_ID && try_find_subs_flag_consumer(f, alloc, ec.er_emitted.view_of(), paired_skip.view_of(), start, idx, end, true, a0, a1, false, 0, false) is .Some((cons_k, fcond)) {
+                                emit_subs_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, 0)
+                                subs_flags_consumer = cons_k
+                                subs_flags_cond = fcond
+                                subs_flags_set_off = codebuf_len(ec.cb)
+                            } else {
+                                emit_sub_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, 0)
+                            }
+                            commit_gpr(mut ec, f, alloc, id, rd)
+                            continue
+                        }
+                    }
                 }
                 if op == Op.Add && (ty == Ty.I32 || ty == Ty.I64) && alloc.fused_skip[a0.to_u64()] {
                     if match_alu_shift(f, a0.to_u64(), ty) is .Some((sy, sk, sh)) {
+                        if ty == Ty.I64 && sk == SHIFT_LSL && sh <= 4 && alloc.fused_skip[sy.to_u64()] {
+                            if match_i32_to_i64_ext(f, sy.to_u64()) is .Some((w_idx, ext_opt)) {
+                                let rx = get_gpr(mut ec, f, alloc, a1, SCRATCH0)
+                                let ry = get_gpr_or_xzr(mut ec, f, alloc, w_idx, SCRATCH1)
+                                emit_add_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, sh)
+                                commit_gpr(mut ec, f, alloc, id, rd)
+                                continue
+                            }
+                        }
                         let rx = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH0)
                         let ry = get_gpr_or_xzr(mut ec, f, alloc, sy, SCRATCH1)
                         emit_add_reg_shifted(mut ec.cb, sf, rd, rx, ry, sk, sh)
                         commit_gpr(mut ec, f, alloc, id, rd)
                         continue
+                    }
+                    if ty == Ty.I64 {
+                        if match_i32_to_i64_ext(f, a0.to_u64()) is .Some((w_idx, ext_opt)) {
+                            let rx = get_gpr(mut ec, f, alloc, a1, SCRATCH0)
+                            let ry = get_gpr_or_xzr(mut ec, f, alloc, w_idx, SCRATCH1)
+                            emit_add_reg_ext(mut ec.cb, true, rd, rx, ry, ext_opt, 0)
+                            commit_gpr(mut ec, f, alloc, id, rd)
+                            continue
+                        }
                     }
                 }
                 // Commute Add(Const, x) -> Add(x, Const) for immediate fusion!
@@ -21339,35 +22211,51 @@ priv fn emit_block(
                         continue
                     }
                 }
-                // Fused `And(x, Sub(Shl(1, n), 1))` -> `MVN SCRATCH0, XZR; LSL SCRATCH0, SCRATCH0, n; BIC rd, x, SCRATCH0`!
+                // Fused `And(x, Sub(Shl(1, n), 1))` -> cached `MVN SCRATCH1, XZR; LSL SCRATCH0, SCRATCH1, n; BIC rd, x, SCRATCH0`!
                 if op == Op.And && (ty == Ty.I32 || ty == Ty.I64) {
+                    let bm_x: u32 = INVALID_ID
+                    let bm_n: u32 = INVALID_ID
                     if alloc.fused_skip[a1.to_u64()] {
                         if match_bitmask_lsl1_sub1(f, a1.to_u64(), ty) is .Some((shl_id, n_id)) {
                             if alloc.fused_skip[shl_id] {
-                                let rn = get_gpr_or_xzr(mut ec, f, alloc, n_id, SCRATCH1)
-                                sc_inval_reg(mut ec, SCRATCH0)
-                                emit_orn_reg(mut ec.cb, sf, SCRATCH0, XZR, XZR)
-                                emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH0, rn)
-                                let rx = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH1)
-                                emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
-                                commit_gpr(mut ec, f, alloc, id, rd)
-                                continue
+                                bm_x = a0
+                                bm_n = n_id
                             }
                         }
                     }
-                    if alloc.fused_skip[a0.to_u64()] {
+                    if bm_x == INVALID_ID && alloc.fused_skip[a0.to_u64()] {
                         if match_bitmask_lsl1_sub1(f, a0.to_u64(), ty) is .Some((shl_id, n_id)) {
                             if alloc.fused_skip[shl_id] {
-                                let rn = get_gpr_or_xzr(mut ec, f, alloc, n_id, SCRATCH1)
+                                bm_x = a1
+                                bm_n = n_id
+                            }
+                        }
+                    }
+                    if bm_x != INVALID_ID {
+                        let n_eff = peel_fused_shift_count(f, alloc, bm_n, ty)
+                        if alloc.locs[bm_x.to_u64()].kind == LOC_REG {
+                            let rn = get_gpr_or_xzr(mut ec, f, alloc, n_eff, SCRATCH0)
+                            if rn != SCRATCH1 {
+                                emit_minus_one_cached(mut ec, SCRATCH1, sf)
+                                sc_inval_reg(mut ec, SCRATCH0)
+                                emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH1, rn)
+                            } else {
                                 sc_inval_reg(mut ec, SCRATCH0)
                                 emit_orn_reg(mut ec.cb, sf, SCRATCH0, XZR, XZR)
                                 emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH0, rn)
-                                let rx = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH1)
-                                emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
-                                commit_gpr(mut ec, f, alloc, id, rd)
-                                continue
                             }
+                            let rx = alloc.locs[bm_x.to_u64()].reg
+                            emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
+                        } else {
+                            let rn = get_gpr_or_xzr(mut ec, f, alloc, n_eff, SCRATCH1)
+                            sc_inval_reg(mut ec, SCRATCH0)
+                            emit_orn_reg(mut ec.cb, sf, SCRATCH0, XZR, XZR)
+                            emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH0, rn)
+                            let rx = get_gpr_or_xzr(mut ec, f, alloc, bm_x, SCRATCH1)
+                            emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
                         }
+                        commit_gpr(mut ec, f, alloc, id, rd)
+                        continue
                     }
                 }
                 // Fused `And(x, Xor(y, -1))` -> `BIC`, `Or(x, Xor(y, -1))` -> `ORN`, `Xor(x, Xor(y, -1))` -> `EON`!
@@ -21552,16 +22440,7 @@ priv fn emit_block(
                     commit_gpr(mut ec, f, alloc, id, rd)
                     continue
                 }
-                let sh_arg = a1
-                if ty == Ty.I32 || ty == Ty.I64 {
-                    while alloc.fused_skip[sh_arg.to_u64()] {
-                        if match_shift_count_step(f, sh_arg.to_u64(), ty) is .Some(inner) {
-                            sh_arg = inner
-                        } else {
-                            break
-                        }
-                    }
-                }
+                let sh_arg = peel_fused_shift_count(f, alloc, a1, ty)
                 let rb = get_gpr_or_xzr(mut ec, f, alloc, sh_arg, SCRATCH1)
                 if op == Op.Shl { emit_lslv(mut ec.cb, sf, rd, ra, rb) }
                 else if op == Op.LShr { emit_lsrv(mut ec.cb, sf, rd, ra, rb) }
@@ -21873,8 +22752,14 @@ priv fn emit_block(
                     if is_sext {
                         emit_sext_subword(mut ec.cb, sty, sf, rd, ra)
                     } else if is_already_zext(m, f, a0.to_u64(), sty) {
-                        // Already zero-extended to 64 bits (e.g. ldrb/ldrh/ldr w/cset/zeroext param)!
-                        if rd != ra { emit_mov_reg(mut ec.cb, true, rd, ra) }
+                        let sop = f.ops[a0.to_u64()]
+                        if sop == Op.Call || sop == Op.Param {
+                            // AAPCS64 `zeroext` only guarantees bits [31:bw] == 0 in W; always clear [63:32]!
+                            emit_mov_reg(mut ec.cb, false, rd, ra)
+                        } else if rd != ra {
+                            // Already zero-extended to 64 bits (e.g. ldrb/ldrh/ldr w/cset/32-bit ALU)!
+                            emit_mov_reg(mut ec.cb, true, rd, ra)
+                        }
                     } else {
                         match sty {
                             Ty.Bool => {
@@ -22004,8 +22889,14 @@ priv fn emit_block(
                 }
                 let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
                 let rd = dst_gpr(alloc, id, SCRATCH0)
-                if ty_is_subword(sty) && !is_already_zext(m, f, a0.to_u64(), sty) {
-                    emit_zext_subword(mut ec.cb, sty, rd, ra)
+                if ty_is_subword(sty) {
+                    if !is_already_zext(m, f, a0.to_u64(), sty) {
+                        emit_zext_subword(mut ec.cb, sty, rd, ra)
+                    } else if f.ops[a0.to_u64()] == Op.Call || f.ops[a0.to_u64()] == Op.Param {
+                        emit_mov_reg(mut ec.cb, false, rd, ra)
+                    } else if rd != ra {
+                        emit_mov_reg(mut ec.cb, true, rd, ra)
+                    }
                 } else if sty == Ty.I32 && !is_already_zext(m, f, a0.to_u64(), sty) {
                     emit_mov_reg(mut ec.cb, false, rd, ra)
                 } else if rd != ra {
@@ -22080,6 +22971,54 @@ priv fn emit_block(
                 }
                 let reused_nzcv = false
                 let used_subs_flags = false
+                // Fused `ICmp(Ne, And(mask, Shl(1, shift)), 0)` -> `LSR rd, mask, shift` (+ `AND w_rd, w_rd, #1` unless bit0-only)!
+                if pred == ICmpPred.Ne && subs_flags_consumer != idx {
+                    let lty = f.tys[a0.to_u64()]
+                    if lty == Ty.I32 || lty == Ty.I64 {
+                        let sub_m: u64 = if lty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+                        let and_id: u32 = INVALID_ID
+                        if f.ops[a1.to_u64()] == Op.Const && (f.consts[f.arg0[a1.to_u64()].to_u64()] & sub_m) == 0 && alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.And {
+                            and_id = a0
+                        } else if f.ops[a0.to_u64()] == Op.Const && (f.consts[f.arg0[a0.to_u64()].to_u64()] & sub_m) == 0 && alloc.fused_skip[a1.to_u64()] && f.ops[a1.to_u64()] == Op.And {
+                            and_id = a1
+                        }
+                        if and_id != INVALID_ID {
+                            let ca0 = f.arg0[and_id.to_u64()]
+                            let ca1 = f.arg1[and_id.to_u64()]
+                            let bt_mask: u32 = INVALID_ID
+                            let bt_sh: u32 = INVALID_ID
+                            if alloc.fused_skip[ca1.to_u64()] {
+                                if match_shl_one(f, ca1.to_u64(), lty) is .Some(s) {
+                                    bt_mask = ca0
+                                    bt_sh = s
+                                }
+                            } else if alloc.fused_skip[ca0.to_u64()] {
+                                if match_shl_one(f, ca0.to_u64(), lty) is .Some(s) {
+                                    bt_mask = ca1
+                                    bt_sh = s
+                                }
+                            }
+                            if bt_mask != INVALID_ID {
+                                let lsf = lty == Ty.I64
+                                let sh_eff = peel_fused_shift_count(f, alloc, bt_sh, lty)
+                                let rm = get_gpr_or_xzr(mut ec, f, alloc, bt_mask, SCRATCH0)
+                                let rs = get_gpr_or_xzr(mut ec, f, alloc, sh_eff, if rm == SCRATCH0 { SCRATCH1 } else { SCRATCH0 })
+                                let rd = dst_gpr(alloc, id, SCRATCH0)
+                                emit_lsrv(mut ec.cb, lsf, rd, rm, rs)
+                                let bit0_only = !alloc.icmp_bit0_only.is_empty() && alloc.icmp_bit0_only[idx]
+                                if !bit0_only {
+                                    if encode_logical_imm(false, 1) is .Some(enc) {
+                                        emit_and_imm(mut ec.cb, false, rd, rd, enc)
+                                    }
+                                }
+                                commit_gpr(mut ec, f, alloc, id, rd)
+                                shared_icmp_id = INVALID_ID
+                                shared_alias_id = INVALID_ID
+                                continue
+                            }
+                        }
+                    }
+                }
                 let eff_cond = if subs_flags_consumer == idx {
                     used_subs_flags = true
                     subs_flags_consumer = INVALID_ID.to_u64()
@@ -23344,6 +24283,8 @@ priv fn emit_block(
                     let tbz_val: u32 = INVALID_ID
                     let tbz_bit: u8 = 0
                     let tbz_want_zero = (pred == ICmpPred.Eq) != invert
+                    let bt_lsr_mask: u32 = INVALID_ID
+                    let bt_lsr_shift: u32 = INVALID_ID
                     if pred == ICmpPred.Eq || pred == ICmpPred.Ne {
                         let and_id: u32 = INVALID_ID
                         if f.ops[rhs.to_u64()] == Op.Const && (f.consts[f.arg0[rhs.to_u64()].to_u64()] & sub_m) == 0 && alloc.fused_skip[lhs.to_u64()] && f.ops[lhs.to_u64()] == Op.And {
@@ -23354,7 +24295,20 @@ priv fn emit_block(
                         if and_id != INVALID_ID && (f.aux[and_id.to_u64()] == 0 || f.aux[and_id.to_u64()] == INVALID_ID) {
                             let ax0 = f.arg0[and_id.to_u64()]
                             let ax1 = f.arg1[and_id.to_u64()]
-                            if f.ops[ax1.to_u64()] == Op.Const && !alloc.fused_skip[ax0.to_u64()] {
+                            if !ty_is_subword(lty) && alloc.fused_skip[ax1.to_u64()] {
+                                if match_shl_one(f, ax1.to_u64(), lty) is .Some(s) {
+                                    bt_lsr_mask = ax0
+                                    bt_lsr_shift = s
+                                }
+                            } else if !ty_is_subword(lty) && alloc.fused_skip[ax0.to_u64()] {
+                                if match_shl_one(f, ax0.to_u64(), lty) is .Some(s) {
+                                    bt_lsr_mask = ax1
+                                    bt_lsr_shift = s
+                                }
+                            }
+                            if bt_lsr_mask != INVALID_ID {
+                                // Handled via `LSR + TBZ/TBNZ #0` below!
+                            } else if f.ops[ax1.to_u64()] == Op.Const && !alloc.fused_skip[ax0.to_u64()] {
                                 let mv = f.consts[f.arg0[ax1.to_u64()].to_u64()] & sub_m
                                 if mv != 0 && (mv & (mv - 1)) == 0 {
                                     tbz_val = ax0
@@ -23439,7 +24393,20 @@ priv fn emit_block(
                             }
                         }
                     }
-                    if tbz_val != INVALID_ID {
+                    if bt_lsr_mask != INVALID_ID {
+                        let lsf = lty == Ty.I64
+                        let sh_eff = peel_fused_shift_count(f, alloc, bt_lsr_shift, lty)
+                        let rm = get_gpr_or_xzr(mut ec, f, alloc, bt_lsr_mask, SCRATCH0)
+                        let rs = get_gpr_or_xzr(mut ec, f, alloc, sh_eff, if rm == SCRATCH0 { SCRATCH1 } else { SCRATCH0 })
+                        sc_inval_reg(mut ec, SCRATCH0)
+                        emit_lsrv(mut ec.cb, lsf, SCRATCH0, rm, rs)
+                        term_br_off = codebuf_len(ec.cb)
+                        if tbz_want_zero {
+                            emit_tbz_target(mut ec, SCRATCH0, 0, br_target)
+                        } else {
+                            emit_tbnz_target(mut ec, SCRATCH0, 0, br_target)
+                        }
+                    } else if tbz_val != INVALID_ID {
                         let ra = get_gpr_or_xzr(mut ec, f, alloc, tbz_val, SCRATCH0)
                         term_br_off = codebuf_len(ec.cb)
                         if tbz_want_zero {
@@ -24787,6 +25754,22 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
     }
 
+    let (defer_params_ok, defer_param_ids, defer_param_abi_locs, defer_param_home_locs, deferred_param_moves) =
+        compute_deferred_entry_param_moves(m, f, alloc)
+    if verify_alloc && defer_params_ok {
+        if verify_deferred_entry_param_moves(
+            m,
+            f,
+            mut alloc,
+            defer_param_ids.view_of(),
+            defer_param_abi_locs.view_of(),
+            defer_param_home_locs.view_of(),
+            deferred_param_moves.view_of(),
+        ) is .Err(msg) {
+            return .Err("Deferred entry-param verification failed in @${f.name}: ${msg}")
+        }
+    }
+
     if alloc.shrink_wrap_slow_blk == INVALID_ID {
         emit_prologue(mut ec.cb, alloc)
     }
@@ -24807,6 +25790,10 @@ priv fn emit_func_body_relaxed_sites_checked(
             rco_clear(mut ec)
             carry_in = false
             emit_prologue(mut ec.cb, alloc)
+            if defer_params_ok {
+                emit_parallel_moves(mut ec, f, alloc, deferred_param_moves.view_of())
+                rco_record_parallel_moves(mut ec, deferred_param_moves.view_of())
+            }
         }
         let spred = sink_entry_pred[blk.to_u64()]
         if spred != INVALID_ID {
@@ -24844,11 +25831,23 @@ priv fn emit_func_body_relaxed_sites_checked(
                 alloc.locs[v] = alloc.region_ovr_loc[ok]
             }
         }
+        let override_fast_params = defer_params_ok && alloc.shrink_wrap_fast[blk.to_u64()]
+        if override_fast_params {
+            for pk in 0..defer_param_ids.len() {
+                alloc.locs[defer_param_ids[pk].to_u64()] = defer_param_abi_locs[pk]
+            }
+        }
         carry_in = emit_block(
             mut ec, m, f, mut alloc, blk, next_blk, eff_next_arr[ri],
             cond_redir_from[ri], cond_redir_to[ri], ri, carry_in,
+            defer_params_ok,
             sink_entry_pred.view_of(), local_syms, tls_syms,
         )
+        if override_fast_params {
+            for pk in 0..defer_param_ids.len() {
+                alloc.locs[defer_param_ids[pk].to_u64()] = defer_param_home_locs[pk]
+            }
+        }
         if is_empty_ft[ri] {
             assert codebuf_len(ec.cb) == blk_start_off
         }
@@ -25282,7 +26281,7 @@ pub fn verify_scratch_cache_hit_range(
     allow_cond_br_at: [bool],
     init_tr: ScAddrTrack,
 ) -> Result<(), str> {
-    if hit.kind != SCRATCH_KIND_SPILL_VAL && hit.kind != SCRATCH_KIND_SP_ADDR {
+    if hit.kind != SCRATCH_KIND_SPILL_VAL && hit.kind != SCRATCH_KIND_SP_ADDR && hit.kind != SCRATCH_KIND_MINUS_ONE {
         return .Err("invalid ScratchCache kind=${hit.kind}")
     }
     if hit.reg != SCRATCH0 && hit.reg != SCRATCH1 {
@@ -25302,6 +26301,15 @@ pub fn verify_scratch_cache_hit_range(
         let fill_w = cc_read_u32_le(code, hit.fill_code_off - 4)
         if !a64_is_valid_sc_fill(fill_w, hit.reg, hit.sp_off) {
             return .Err("ScratchCache hit reg=x${hit.reg} val=${hit.val_id} sp=${hit.sp_off}: invalid fill insn w=${sc_hex_u64(fill_w.to_u64())} at +${sc_hex_u64(hit.fill_code_off - 4)}")
+        }
+    } else if hit.kind == SCRATCH_KIND_MINUS_ONE {
+        if hit.fill_start_off + 4 != hit.fill_code_off {
+            return .Err("invalid ScratchCache MINUS_ONE fill range [+${sc_hex_u64(hit.fill_start_off)}, +${sc_hex_u64(hit.fill_code_off)})")
+        }
+        let fill_w = cc_read_u32_le(code, hit.fill_start_off)
+        let want_w: u32 = (if hit.is64 { 0xAA3F_03E0u32 } else { 0x2A3F_03E0u32 }) | (hit.reg.to_u32() & 31)
+        if fill_w != want_w {
+            return .Err("ScratchCache MINUS_ONE hit reg=x${hit.reg}: invalid fill insn w=${sc_hex_u64(fill_w.to_u64())} != ${sc_hex_u64(want_w.to_u64())} at +${sc_hex_u64(hit.fill_start_off)}")
         }
     } else {
         if a64_verify_sp_addr_fill(code, hit.fill_start_off, hit.fill_code_off, hit.reg, hit.sp_off, is_branch_target) is .Err(msg) {
