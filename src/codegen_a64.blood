@@ -6803,7 +6803,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
 
         // Try coalescing hint registers first (weighted Phi-web votes, Phi out/in, copy src, ABI hint, dying srcs)
         let chosen: u8 = 255
-        let cold_std_only = iv.crosses_std_call && iv.hot_std_call_cnt < 2 && !has_returns_twice && iv.std_call_cross_weight <= 2
+        let true_cold_only = iv.crosses_std_call && !has_returns_twice && val_noncold_std_call_cross_weight[iid] == 0 && iv.std_call_cnt <= 16
+        let cold_std_only = true_cold_only || (iv.crosses_std_call && iv.hot_std_call_cnt < 2 && !has_returns_twice && iv.std_call_cross_weight <= 2)
         let cheap_remat = iv.remat_fallback && (iv.remat_cost <= 1 || max_loop_depth[iid] == 0)
         // Compute small lookahead hint-avoidance mask from immediately overlapping upcoming intervals
         // (including same-block Phis' top-voted incoming register so parallel Phis don't steal each other's CSR!).
@@ -6917,7 +6918,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             if hr >= 19 && hr <= 28 {
                                 !cold_std_only || (used_callee_gpr_mask & rbit) != 0
                             } else if cold_std_only && !cheap_remat && hr <= 15 {
-                                interval_reg_split_cost(iv, CLASS_GPR, hr) < 4
+                                (true_cold_only && (hr >= 9 || !iv.crosses_contract_call)) || interval_reg_split_cost(iv, CLASS_GPR, hr) < 4
                             } else {
                                 false
                             }
@@ -6983,7 +6984,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     } else if cold_std_only && !cheap_remat && hr <= 15 {
                         let hsc = interval_reg_split_cost(iv, CLASS_GPR, hr)
-                        if (ci == 3 && hsc <= 4) || hsc < 4 {
+                        if (true_cold_only && (hr >= 9 || !iv.crosses_contract_call)) || (ci == 3 && hsc <= 4) || hsc < 4 {
                             chosen = hr
                             break
                         }
@@ -7071,7 +7072,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     if iv.crosses_tls && r == 0 { continue }
                     let rbit = 1u32 << r.to_u32()
                     if (blocked_mask & rbit) != 0 { continue }
-                    if interval_reg_split_cost(iv, CLASS_GPR, r) < 4 {
+                    if (true_cold_only && (r >= 9 || !iv.crosses_contract_call)) || interval_reg_split_cost(iv, CLASS_GPR, r) < 4 {
                         chosen = r
                         break
                     }
@@ -7504,9 +7505,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let sc = interval_reg_split_cost(iv, CLASS_GPR, cur_r)
                 if sc == 0 { continue }
 
-                // Step A: Free callee-saved GPR (already-opened first; fresh CSR if high call cost)
+                // Step A: Free callee-saved GPR (already-opened first; fresh CSR only for non-cold call pressure!)
                 let free_cs: u8 = 255
-                let allow_fresh_cs = val_noncold_std_call_cross_weight[v] * 2 >= 6 || sc >= 8
+                let allow_fresh_cs = val_noncold_std_call_cross_weight[v] * 2 >= 6 || ((val_noncold_std_call_cross_weight[v] > 0 || iv.crosses_contract_call) && sc >= 8)
                 for pass_cs in 0u8..2 {
                     if pass_cs == 1 && !allow_fresh_cs { break }
                     for k in 0..n_gpr_callee {
@@ -12205,6 +12206,179 @@ priv fn emit_single_move(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, dst: ValLoc
     }
 }
 
+/// Check whether any narrow loop store in `alloc` overlaps `[lo, hi)`.
+priv fn alloc_has_any_narrow_loop_store(alloc: FuncAlloc, lo: i64, hi: i64) -> bool {
+    for i in 0..alloc.loop_narrow_st_lo.len() {
+        if alloc.loop_narrow_st_lo[i] < hi && lo < alloc.loop_narrow_st_hi[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract the source GPR for a `REG/ZERO -> SPILL` parallel move (`255` if not directly storable).
+priv fn pmove_gpr_store_src(f: Func, mv: CopyMove) -> u8 {
+    if mv.src.kind == LOC_REG {
+        if mv.src.reg != SCRATCH0 { mv.src.reg } else { 255 }
+    } else if mv.src.kind == LOC_REMAT {
+        let vid = mv.src.sp_off.to_u64()
+        if vid < f.ops.len() && f.ops[vid] == Op.Const && f.consts[f.arg0[vid].to_u64()] == 0 {
+            XZR
+        } else {
+            255
+        }
+    } else {
+        255
+    }
+}
+
+/// Emit a sorted batch of mutually-independent `REG/ZERO -> SPILL` GPR stores (ascending `sp_off`),
+/// pairing adjacent `(off, off+8)` slots into `STP` directly off `SP` (`<= 504`) or via a shared
+/// rebased `SCRATCH0 = SP + base` when `allow_s0_rebase` and `>= 2` contiguous pairs share a 504-byte window above `504`!
+priv fn emit_sorted_gpr_spill_stores(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, mut batch: Vec<CopyMove>, allow_s0_rebase: bool) {
+    // Insertion sort by ascending `dst.sp_off`
+    for i in 1..batch.len() {
+        let cur = batch[i]
+        let j = i
+        while j > 0 && batch[j - 1].dst.sp_off > cur.dst.sp_off {
+            batch[j] = batch[j - 1]
+            j -= 1
+        }
+        batch[j] = cur
+    }
+    let n = batch.len()
+    let rebase_valid = false
+    let rebase_base: i64 = 0
+    let k: u64 = 0
+    while k < n {
+        let m0 = batch[k]
+        let off0 = m0.dst.sp_off
+        if k + 1 < n && batch[k + 1].dst.sp_off == off0 + 8 {
+            let r0 = pmove_gpr_store_src(f, m0)
+            let r1 = pmove_gpr_store_src(f, batch[k + 1])
+            if off0 >= 0 && off0 <= 504 && (off0 & 7) == 0 {
+                emit_stp_off(mut ec.cb, r0, r1, SP, off0.to_i16())
+                k += 2
+                continue
+            }
+            if allow_s0_rebase && off0 > 504 && (off0 & 7) == 0 {
+                if rebase_valid && off0 >= rebase_base && (off0 - rebase_base) <= 504 {
+                    emit_stp_off(mut ec.cb, r0, r1, SCRATCH0, (off0 - rebase_base).to_i16())
+                    k += 2
+                    continue
+                }
+                // Check if >= 2 consecutive adjacent pairs fall in a 504-byte window starting at `cand_base`
+                // (or `off0 > 32760` where even STR needs rebasing!).
+                let cand_base: i64 = if (off0 & 0xfff) <= 504 && (off0 & ~0xfff) > 0 {
+                    // Prefer 4KB-aligned base when it still covers a second pair before any unpaired slot (single shifted ADD!)
+                    let aligned_b = off0 & ~0xfff
+                    let pk2 = k + 2
+                    let covered2 = false
+                    if pk2 + 1 < n {
+                        let po = batch[pk2].dst.sp_off
+                        if po - aligned_b <= 504 && batch[pk2 + 1].dst.sp_off == po + 8 {
+                            covered2 = true
+                        }
+                    }
+                    if covered2 { aligned_b } else { off0 }
+                } else {
+                    off0
+                }
+                let pair_cnt: u64 = 1
+                let pk = k + 2
+                while pk + 1 < n {
+                    let po = batch[pk].dst.sp_off
+                    if po - cand_base > 504 { break }
+                    if batch[pk + 1].dst.sp_off == po + 8 {
+                        pair_cnt += 1
+                        pk += 2
+                    } else {
+                        break
+                    }
+                }
+                let need_add = pair_cnt >= 2 || off0 > 32760
+                if need_add && sp_addr_mat_cost(cand_base) <= pair_cnt {
+                    emit_add_signed_imm(mut ec.cb, SCRATCH0, SP, cand_base, SCRATCH0)
+                    rebase_valid = true
+                    rebase_base = cand_base
+                    emit_stp_off(mut ec.cb, r0, r1, SCRATCH0, (off0 - rebase_base).to_i16())
+                    k += 2
+                    continue
+                }
+            }
+        }
+        emit_single_move(mut ec, f, alloc, m0.dst, m0.src, m0.ty)
+        rebase_valid = false
+        k += 1
+    }
+}
+
+/// Emit a sorted batch of mutually-independent `SPILL -> REG` GPR reloads (ascending `sp_off`),
+/// pairing adjacent `(off, off+8)` slots into `LDP` (respecting `Rt1 != Rt2` and M4 STLF safety!).
+priv fn emit_sorted_gpr_spill_loads(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, mut batch: Vec<CopyMove>, allow_s0_rebase: bool) {
+    for i in 1..batch.len() {
+        let cur = batch[i]
+        let j = i
+        while j > 0 && batch[j - 1].src.sp_off > cur.src.sp_off {
+            batch[j] = batch[j - 1]
+            j -= 1
+        }
+        batch[j] = cur
+    }
+    let n = batch.len()
+    let rebase_valid = false
+    let rebase_base: i64 = 0
+    let k: u64 = 0
+    while k < n {
+        let m0 = batch[k]
+        let off0 = m0.src.sp_off
+        if k + 1 < n && batch[k + 1].src.sp_off == off0 + 8 && m0.dst.reg != batch[k + 1].dst.reg
+            && off0 >= 0 && (off0 & 7) == 0 && !alloc_has_any_narrow_loop_store(alloc, off0, off0 + 16)
+        {
+            let d0 = m0.dst.reg
+            let d1 = batch[k + 1].dst.reg
+            if off0 <= 504 {
+                emit_ldp_off(mut ec.cb, d0, d1, SP, off0.to_i16())
+                k += 2
+                continue
+            }
+            if allow_s0_rebase {
+                if rebase_valid && off0 >= rebase_base && (off0 - rebase_base) <= 504 {
+                    emit_ldp_off(mut ec.cb, d0, d1, SCRATCH0, (off0 - rebase_base).to_i16())
+                    k += 2
+                    continue
+                }
+                let cand_base = off0
+                let pair_cnt: u64 = 1
+                let pk = k + 2
+                while pk + 1 < n {
+                    let po = batch[pk].src.sp_off
+                    if po - cand_base > 504 { break }
+                    if batch[pk + 1].src.sp_off == po + 8 && batch[pk].dst.reg != batch[pk + 1].dst.reg
+                        && !alloc_has_any_narrow_loop_store(alloc, po, po + 16)
+                    {
+                        pair_cnt += 1
+                        pk += 2
+                    } else {
+                        break
+                    }
+                }
+                if (pair_cnt >= 2 || off0 > 32760) && sp_addr_mat_cost(cand_base) <= pair_cnt {
+                    emit_add_signed_imm(mut ec.cb, SCRATCH0, SP, cand_base, SCRATCH0)
+                    rebase_valid = true
+                    rebase_base = cand_base
+                    emit_ldp_off(mut ec.cb, d0, d1, SCRATCH0, 0)
+                    k += 2
+                    continue
+                }
+            }
+        }
+        emit_single_move(mut ec, f, alloc, m0.dst, m0.src, m0.ty)
+        rebase_valid = false
+        k += 1
+    }
+}
+
 /// Emit a set of simultaneous parallel moves within ONE class (`cls`), breaking cycles with scratch.
 /// Scratch used for cycle breaking:
 /// - GPR: `SCRATCH1` (`X17`) normally (or `VSCRATCH0` via `LOC_FPTMP` if any >32KB spill->spill move exists!)
@@ -12213,8 +12387,12 @@ priv fn emit_single_move(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, dst: ValLoc
 priv fn emit_parallel_moves_class(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, moves_in: [CopyMove], cls: u8) {
     let pending: Vec<CopyMove> = []
     let has_huge_spill_to_spill = false
+    let has_s0_move = false
     for i in 0..moves_in.len() {
         let mv = moves_in[i]
+        if cls == CLASS_GPR && ((mv.dst.kind == LOC_REG && mv.dst.reg == SCRATCH0) || (mv.src.kind == LOC_REG && mv.src.reg == SCRATCH0)) {
+            has_s0_move = true
+        }
         if ty_class(mv.ty) == cls && mv.dst != mv.src && mv.dst.kind != LOC_NONE && mv.src.kind != LOC_NONE {
             if cls == CLASS_GPR && mv.dst.kind == LOC_SPILL && mv.src.kind == LOC_SPILL && mv.dst.sp_off > 32760 {
                 has_huge_spill_to_spill = true
@@ -12222,6 +12400,7 @@ priv fn emit_parallel_moves_class(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, mo
             pending.push(mv)
         }
     }
+    let allow_s0_rebase = !has_s0_move
     let tmp_loc = if cls == CLASS_GPR {
         if has_huge_spill_to_spill {
             ValLoc { kind: LOC_FPTMP, reg: VSCRATCH0, sp_off: 0 }
@@ -12232,6 +12411,47 @@ priv fn emit_parallel_moves_class(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, mo
         loc_reg(VSCRATCH0)
     }
     while !pending.is_empty() {
+        // Rung 13 Bet 6: Batch mutually-independent ready `REG/ZERO -> SPILL` stores (and trailing
+        // `SPILL -> REG` reloads) in `CLASS_GPR` sorted by ascending `sp_off` so adjacent slots pair
+        // directly into `STP`/`LDP`!
+        if cls == CLASS_GPR && allow_s0_rebase && pending.len() >= 2 {
+            let st_idxs: Vec<u64> = []
+            for i in 0..pending.len() {
+                let mv = pending[i]
+                if mv.dst.kind == LOC_SPILL && mv.dst.sp_off >= 0 && (mv.dst.sp_off & 7) == 0 && pmove_gpr_store_src(f, mv) != 255 {
+                    let d = mv.dst
+                    let clobbers = for j in 0..pending.len() {
+                        if i != j && pending[j].src == d {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !clobbers {
+                        st_idxs.push(i)
+                    }
+                }
+            }
+            if st_idxs.len() >= 2 {
+                let batch: Vec<CopyMove> = Vec.with_capacity(st_idxs.len())
+                for si in 0..st_idxs.len() {
+                    batch.push(pending[st_idxs[si]])
+                }
+                emit_sorted_gpr_spill_stores(mut ec, f, alloc, mut batch, allow_s0_rebase)
+                // Remove in descending index order so swap-remove never shifts earlier indices.
+                let ri = st_idxs.len()
+                while ri > 0 {
+                    ri -= 1
+                    let idx = st_idxs[ri]
+                    let last = pending.len() - 1
+                    if idx != last {
+                        pending[idx] = pending[last]
+                    }
+                    let _ = pending.pop() catch { NotFound => CopyMove { dst: loc_none(), src: loc_none(), ty: Ty.I64 } }
+                }
+                continue
+            }
+        }
         // Find a move whose dst is NOT any other pending move's src.
         let ready: u64 = pending.len()
         for i in 0..pending.len() {
@@ -12249,6 +12469,45 @@ priv fn emit_parallel_moves_class(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, mo
             }
         }
         if ready < pending.len() {
+            // If a ready `SPILL -> REG` reload exists, batch all mutually-independent ready
+            // `SPILL -> REG` reloads together for sorted `LDP` pairing!
+            if cls == CLASS_GPR && allow_s0_rebase && pending.len() >= 2 && pending[ready].src.kind == LOC_SPILL && pending[ready].dst.kind == LOC_REG {
+                let ld_idxs: Vec<u64> = []
+                for i in 0..pending.len() {
+                    let mv = pending[i]
+                    if mv.src.kind == LOC_SPILL && mv.dst.kind == LOC_REG && mv.dst.reg != SCRATCH0 && mv.src.sp_off >= 0 && (mv.src.sp_off & 7) == 0 {
+                        let d = mv.dst
+                        let clobbers = for j in 0..pending.len() {
+                            if i != j && pending[j].src == d {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !clobbers {
+                            ld_idxs.push(i)
+                        }
+                    }
+                }
+                if ld_idxs.len() >= 2 {
+                    let batch: Vec<CopyMove> = Vec.with_capacity(ld_idxs.len())
+                    for li in 0..ld_idxs.len() {
+                        batch.push(pending[ld_idxs[li]])
+                    }
+                    emit_sorted_gpr_spill_loads(mut ec, f, alloc, mut batch, allow_s0_rebase)
+                    let ri = ld_idxs.len()
+                    while ri > 0 {
+                        ri -= 1
+                        let idx = ld_idxs[ri]
+                        let last = pending.len() - 1
+                        if idx != last {
+                            pending[idx] = pending[last]
+                        }
+                        let _ = pending.pop() catch { NotFound => CopyMove { dst: loc_none(), src: loc_none(), ty: Ty.I64 } }
+                    }
+                    continue
+                }
+            }
             let mv = pending[ready]
             emit_single_move(mut ec, f, alloc, mv.dst, mv.src, mv.ty)
             // Swap-remove
@@ -13320,7 +13579,7 @@ priv fn get_fpr_with_tmp(mut cb: CodeBuf, f: Func, alloc: FuncAlloc, val: u32, s
     } else if loc.kind == LOC_REMAT {
         assert f.ops[val.to_u64()] == Op.VConst
         let vi = f.arg0[val.to_u64()].to_u64()
-        emit_load_vconst128(mut cb, scratch, f.vconsts[vi], f.vconsts[vi + 1])
+        emit_load_vconst128_with_tmp(mut cb, scratch, f.vconsts[vi], f.vconsts[vi + 1], gpr_tmp)
         scratch
     } else if loc.kind == LOC_SPILL {
         let mty = if f.tys[val.to_u64()] == Ty.V128 { Ty.V128 } else { Ty.F64 }
@@ -15987,7 +16246,7 @@ priv fn vconst128_is_movi(w0: u64, w1: u64) -> bool {
 }
 
 /// Emit a 128-bit constant (two 64-bit little-endian words) into vector register `vd`.
-priv fn emit_load_vconst128(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64) {
+priv fn emit_load_vconst128_with_tmp(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64, gpr_tmp: u8) {
     if w0 == w1 {
         if w0 == 0 {
             emit_movi_v2d_zero(mut cb, vd)
@@ -16025,14 +16284,18 @@ priv fn emit_load_vconst128(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64) {
             }
         }
         // Repeating 64-bit word (e.g. bitmask 0x8040_2010_0804_0201): load once + DUP.2D!
-        emit_mov_imm64_smart(mut cb, SCRATCH0, w0)
-        emit_dup_v2d(mut cb, vd, SCRATCH0)
+        emit_mov_imm64_smart(mut cb, gpr_tmp, w0)
+        emit_dup_v2d(mut cb, vd, gpr_tmp)
         return
     }
-    emit_mov_imm64_smart(mut cb, SCRATCH0, w0)
-    emit_ins_x_from_gpr(mut cb, vd, 0, SCRATCH0)
-    emit_mov_imm64_smart(mut cb, SCRATCH0, w1)
-    emit_ins_x_from_gpr(mut cb, vd, 1, SCRATCH0)
+    emit_mov_imm64_smart(mut cb, gpr_tmp, w0)
+    emit_ins_x_from_gpr(mut cb, vd, 0, gpr_tmp)
+    emit_mov_imm64_smart(mut cb, gpr_tmp, w1)
+    emit_ins_x_from_gpr(mut cb, vd, 1, gpr_tmp)
+}
+
+priv fn emit_load_vconst128(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64) {
+    emit_load_vconst128_with_tmp(mut cb, vd, w0, w1, SCRATCH0)
 }
 
 /// Emit one 128-bit vector comparison `(vn, vm) -> vd` with `elem_bits` and `pred`.
@@ -19436,6 +19699,21 @@ priv fn mem_pair_gpr_load_locs_ok(alloc: FuncAlloc, addr0: MemPairAddr, idx: u64
     false
 }
 
+/// Shared helper for high-offset `SP` paired stores: returns `(max_off, rebase_base)` for `(pcls, lo_off)`.
+priv fn mem_pair_sp_rebase_info(pcls: u8, lo_off: i64) -> (i64, i64) {
+    let max_off: i64 = match pcls {
+        PAIR_V128 => 1008
+        PAIR_GPR64 | PAIR_FPR64 => 504
+        _ => 252
+    }
+    let blk_sz: i64 = match pcls {
+        PAIR_V128 => 1024
+        PAIR_GPR64 | PAIR_FPR64 => 512
+        _ => 256
+    }
+    (max_off, (lo_off / blk_sz) * blk_sz)
+}
+
 /// Emit a paired `STP` (`PAIR_V128`, `PAIR_FPR64`, `PAIR_FPR32`, `PAIR_GPR64`, `PAIR_GPR32`)
 /// for `(v0_id @ addr0, v1_id @ addr1)`.
 priv fn emit_paired_store(
@@ -19448,21 +19726,46 @@ priv fn emit_paired_store(
     v0_id: u32,
     v1_id: u32,
 ) {
-    let lo_off = (if addr0.off < addr1.off { addr0.off } else { addr1.off }).to_i16()
+    let lo_off_i64 = if addr0.off < addr1.off { addr0.off } else { addr1.off }
     let first_lo = addr0.off < addr1.off
+    let (max_off, cand_base) = mem_pair_sp_rebase_info(pcls, lo_off_i64)
+    let use_sp_rebase = addr0.use_sp && lo_off_i64 > max_off
+    let sp_rebase_base: i64 = if use_sp_rebase { cand_base } else { 0 }
+    let rel_off = if use_sp_rebase { lo_off_i64 - sp_rebase_base } else { lo_off_i64 }
+    if use_sp_rebase {
+        assert rel_off >= 0 && rel_off <= max_off
+    }
+    let lo_off = rel_off.to_i16()
     if pcls == PAIR_V128 {
-        let rbase = if addr0.use_sp { SP } else { get_gpr(mut ec, f, alloc, addr0.base_id, SCRATCH0) }
+        // Materialize V128 operands FIRST (using VSCRATCH0/1 + SCRATCH1), then `rbase` LAST into
+        // SCRATCH0 so vector constant/spill materialization can never clobber `rbase`!
         let v0 = get_fpr_with_tmp(mut ec.cb, f, alloc, v0_id, VSCRATCH0, SCRATCH1)
         let v1 = get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1)
+        let rbase = if use_sp_rebase {
+            emit_sp_addr_cached(mut ec, SCRATCH0, sp_rebase_base)
+            SCRATCH0
+        } else if addr0.use_sp {
+            SP
+        } else {
+            get_gpr(mut ec, f, alloc, addr0.base_id, SCRATCH0)
+        }
         if first_lo {
             emit_stp_q_off(mut ec.cb, v0, v1, rbase, lo_off)
         } else {
             emit_stp_q_off(mut ec.cb, v1, v0, rbase, lo_off)
         }
     } else if pcls == PAIR_FPR64 || pcls == PAIR_FPR32 {
-        let rbase = if addr0.use_sp { SP } else { get_gpr(mut ec, f, alloc, addr0.base_id, SCRATCH0) }
+        // Materialize FPR operands FIRST, then `rbase` LAST so `rbase` in SCRATCH0 is never clobbered!
         let v0 = get_fpr_with_tmp(mut ec.cb, f, alloc, v0_id, VSCRATCH0, SCRATCH1)
         let v1 = get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1)
+        let rbase = if use_sp_rebase {
+            emit_sp_addr_cached(mut ec, SCRATCH0, sp_rebase_base)
+            SCRATCH0
+        } else if addr0.use_sp {
+            SP
+        } else {
+            get_gpr(mut ec, f, alloc, addr0.base_id, SCRATCH0)
+        }
         let vt1 = if first_lo { v0 } else { v1 }
         let vt2 = if first_lo { v1 } else { v0 }
         if pcls == PAIR_FPR64 {
@@ -19472,7 +19775,11 @@ priv fn emit_paired_store(
         }
     } else {
         let next_s: u8 = SCRATCH0
-        let rbase = if addr0.use_sp {
+        let rbase = if use_sp_rebase {
+            emit_sp_addr_cached(mut ec, SCRATCH0, sp_rebase_base)
+            next_s = SCRATCH1
+            SCRATCH0
+        } else if addr0.use_sp {
             SP
         } else if alloc.locs[addr0.base_id.to_u64()].kind == LOC_REG {
             alloc.locs[addr0.base_id.to_u64()].reg
@@ -19665,29 +19972,33 @@ priv fn try_find_mem_pair(
             if kop == Op.Store && !k_has_def
                 && mem_pair_class(f.tys[f.arg1[k].to_u64()]) == cls
                 && (f.flags[k] & (INST_ATOMIC | INST_VOLATILE)) == 0 {
-                let v0 = st_v0
-                let v1 = f.arg1[k]
-                let regs_ok = if !mem_pair_store_val_valid(f, alloc, v1, cls) {
-                    false
-                } else if cls == PAIR_GPR64 || cls == PAIR_GPR32 {
-                    if mem_pair_remat_needs_two_scratches(alloc, v0) || mem_pair_remat_needs_two_scratches(alloc, v1) {
-                        false
-                    } else {
-                        let base_s: u32 = if addr0.use_sp || alloc.locs[addr0.base_id.to_u64()].kind == LOC_REG { 0 } else { 1 }
-                        let v0_s: u32 = if mem_pair_is_gpr_zero_const(f, v0, cls) || alloc.locs[v0.to_u64()].kind == LOC_REG { 0 } else { 1 }
-                        let v1_s: u32 = if v1 == v0 || mem_pair_is_gpr_zero_const(f, v1, cls) || alloc.locs[v1.to_u64()].kind == LOC_REG { 0 } else { 1 }
-                        base_s + v0_s + v1_s <= 2
+                let addr1 = mem_pair_addr(f, alloc, k)
+                if addr1.ok && addr1.use_sp == addr0.use_sp && addr1.base_id == addr0.base_id {
+                    let is_adj = addr1.off == addr0.off + stride || addr0.off == addr1.off + stride
+                    let pair_off = if addr0.off < addr1.off { addr0.off } else { addr1.off }
+                    let direct_range = pair_off >= min_off && pair_off <= max_off
+                    let sp_rebase_ok = !direct_range && addr0.use_sp && pair_off > max_off && pair_off <= 65536 && (pair_off % stride) == 0 && {
+                        let (rmax, b) = mem_pair_sp_rebase_info(cls, pair_off)
+                        sp_addr_mat_cost(b) == 1 && (pair_off - b) <= rmax
                     }
-                } else {
-                    true
-                }
-                if regs_ok {
-                    let addr1 = mem_pair_addr(f, alloc, k)
-                    if addr1.ok && addr1.use_sp == addr0.use_sp && addr1.base_id == addr0.base_id {
-                        let is_adj = addr1.off == addr0.off + stride || addr0.off == addr1.off + stride
-                        let pair_off = if addr0.off < addr1.off { addr0.off } else { addr1.off }
-                        if is_adj && pair_off >= min_off && pair_off <= max_off && (pair_off % stride) == 0
-                            && mem_pair_safe_with_borrows(alloc, blk, idx, k, false, cls) {
+                    if is_adj && (direct_range || sp_rebase_ok) && (pair_off % stride) == 0 {
+                        let v0 = st_v0
+                        let v1 = f.arg1[k]
+                        let regs_ok = if !mem_pair_store_val_valid(f, alloc, v1, cls) {
+                            false
+                        } else if cls == PAIR_GPR64 || cls == PAIR_GPR32 {
+                            if mem_pair_remat_needs_two_scratches(alloc, v0) || mem_pair_remat_needs_two_scratches(alloc, v1) {
+                                false
+                            } else {
+                                let base_s: u32 = if sp_rebase_ok || (!addr0.use_sp && alloc.locs[addr0.base_id.to_u64()].kind != LOC_REG) { 1 } else { 0 }
+                                let v0_s: u32 = if mem_pair_is_gpr_zero_const(f, v0, cls) || alloc.locs[v0.to_u64()].kind == LOC_REG { 0 } else { 1 }
+                                let v1_s: u32 = if v1 == v0 || mem_pair_is_gpr_zero_const(f, v1, cls) || alloc.locs[v1.to_u64()].kind == LOC_REG { 0 } else { 1 }
+                                base_s + v0_s + v1_s <= 2
+                            }
+                        } else {
+                            true
+                        }
+                        if regs_ok && mem_pair_safe_with_borrows(alloc, blk, idx, k, false, cls) {
                             return .Some((k, addr0, addr1, is_non_adj))
                         }
                     }
@@ -22399,7 +22710,7 @@ priv fn emit_block(
                         let vv = if alloc.locs[a1.to_u64()].kind == LOC_REG {
                             alloc.locs[a1.to_u64()].reg
                         } else {
-                            if alloc.locs[a1.to_u64()].kind == LOC_SPILL && alloc.locs[a1.to_u64()].sp_off > 32760 && rbase == SCRATCH0 && ridx == SCRATCH1 {
+                            if ((alloc.locs[a1.to_u64()].kind == LOC_SPILL && alloc.locs[a1.to_u64()].sp_off > 32760) || alloc.locs[a1.to_u64()].kind == LOC_REMAT) && rbase == SCRATCH0 && ridx == SCRATCH1 {
                                 let sh: u8 = if !idx_scaled { 0 } else if vty == Ty.F32 { 2 } else if vty == Ty.F64 { 3 } else { 4 }
                                 emit_add_ext_reg(mut ec.cb, SCRATCH0, rbase, ridx, idx_ext, sh)
                                 let vv2 = get_fpr_with_tmp(mut ec.cb, f, alloc, a1, VSCRATCH0, SCRATCH1)
