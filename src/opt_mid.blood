@@ -8984,10 +8984,25 @@ priv fn opt_move_inline_profitable(
     } else {
         0
     }
-    // Wave G3 register-pressure guard: never MoveInline a multi-call callee (>= 2 non-TLS returning calls)
-    // into a non-trivial looped caller (`bsqlite::fill_range_buf2 -> resume_range_cursor` guard).
-    if non_tls_calls >= 2 && init_p_eff > 80 && caller_has_loops {
+    // Tail-call-only 2-way dispatchers (`non_tail_hot_calls == 0`) execute at most 1 call per
+    // invocation with zero cross-call live registers; price effective call-clobber pressure as 1.
+    let eff_clobber_calls: u32 = if c_cost.non_tail_hot_calls == 0 && non_tls_calls <= 2 {
+        if non_tls_calls > 0 { 1 } else { 0 }
+    } else {
+        non_tls_calls
+    }
+    // Non-looping 0-alloca helper with at most 1 non-tail hot call (`non_tls_calls <= 2`) in a
+    // modest caller (`<= 500`) has bounded call-clobber pressure even inside a loop.
+    let ok_single_nontail_small = !callee_has_loops && c_alloca == 0
+        && c_cost.non_tail_hot_calls <= 1 && non_tls_calls <= 2
+        && c_eff <= 300 && init_p_eff <= 500 && caller_cur_eff + c_eff <= 1500
+    // Wave G3 register-pressure guard: never MoveInline a multi-call callee (>= 2 effective non-TLS
+    // returning calls) into a non-trivial looped caller (`bsqlite::fill_range_buf2 -> resume_range_cursor` guard).
+    if eff_clobber_calls >= 2 && init_p_eff > 80 && caller_has_loops && !ok_single_nontail_small {
         return false
+    }
+    if ok_single_nontail_small {
+        return true
     }
     // 1. Small/medium single-caller helpers (e.g. `resume_on_owner`, `scan_physical_table`, `cmp_num_slice`).
     if c_eff <= 80 && c_alloca <= 256 && c_cost.hot_returning_calls <= 4 && caller_cur_eff + c_eff <= 4500 {
@@ -8999,10 +9014,10 @@ priv fn opt_move_inline_profitable(
     if c_eff <= 120 && c_cost.hot_returning_calls <= 1 && c_alloca <= 256 && !(caller_has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1) {
         return true
     }
-    // 2. Low-call-clobber (`non_tls_hot_calls <= 1`) LastCallToStaticBonus uncapping:
-    //    - `fse_emit_sequences_quad` (`alloca == 0`, `non_tls_hot_calls <= 1`, `<= 600` eff_ops into `<= 2500` combined)
+    // 2. Low-call-clobber (`eff_clobber_calls <= 1`) LastCallToStaticBonus uncapping:
+    //    - `fse_emit_sequences_quad` (`alloca == 0`, `eff_clobber_calls <= 1`, `<= 600` eff_ops into `<= 2500` combined)
     //      while blocking heavy multi-call kernels like `find_sequences_nodict_17` (12 calls) & `sort_perm_by_exprs` (5+ calls)!
-    if non_tls_calls <= 1 && c_alloca == 0 && c_eff <= 600 && caller_cur_eff + c_eff <= 2500 && init_p_eff < 1500 {
+    if eff_clobber_calls <= 1 && c_alloca == 0 && c_eff <= 600 && caller_cur_eff + c_eff <= 2500 && init_p_eff < 1500 {
         return true
     }
     // 3. Zero-call-clobber LastCallToStaticBonus uncapping (up to 1,100 eff_ops, alloca <= 512):
@@ -9489,9 +9504,9 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     elig = false
                 } else if caller_is_huge {
                     let ok_huge_loop_always = in_loop && is_always && (clink != Linkage.AvailableExternally || c_cost.hot_returning_calls == 0) && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls == 0) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                    let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                    let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 64
-                    if ok_huge_loop_always || ok_huge_loop_tiny_hint || ok_huge_loop_leaf_hint {
+                    let ok_huge_loop_tiny_wrap = in_loop && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && !caller_is_rec[cidx]
+                    let ok_huge_loop_pure_leaf = in_loop && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 64
+                    if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf {
                         elig = true
                         prio = 3
                         let p8 = (init_eff * 8) / 100
@@ -9533,9 +9548,23 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 } else {
                     let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
                         && eff_c <= (if in_loop { 110 } else { 65 })
-                    if ok_tail_fast {
+                    let non_tls_c: u32 = if c_cost.hot_returning_calls > c_cost.tls_lookups {
+                        c_cost.hot_returning_calls - c_cost.tls_lookups
+                    } else {
+                        0
+                    }
+                    let ok_small_tls_leaf = init_eff <= 300 && non_tls_c == 0 && c_cost.tls_lookups > 0
+                        && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 65
+                    let caller_prot_small = call_sites[fi] >= 2 && !wrapper_specialized[fi] && (init_eff <= 260 || fn_is_always[fi] != 0)
+                    let ok_small_nonloop_zero = !in_loop && init_eff > 40 && init_eff <= 300 && !caller_prot_small
+                        && c_cost.hot_returning_calls == 0 && c_cost.cold_calls >= 1
+                        && c_cost.alloca_bytes <= 64 && eff_c <= 120
+                    if ok_tail_fast || ok_small_tls_leaf {
                         elig = true
                         prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
+                    } else if ok_small_nonloop_zero {
+                        elig = true
+                        prio = if has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                     } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || eff_c > 35) && init_eff > 80 && m.funcs[fi].has_loops {
                         elig = false
                     } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && eff_c <= 35) {
@@ -9565,7 +9594,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 if !elig {
                     continue
                 }
-                if !is_spec && !exempt_g && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) {
+                if !is_spec && !exempt_g && !has_const_br_arg && (opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) || (!in_loop && eff_c > 65 && !is_always && !is_hint)) {
                     if !pair_counts_ready {
                         pair_counts_ready = true
                         for pidx in 0..cur_n {
@@ -9594,7 +9623,9 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         }
                     }
                     let pair_sites = pair_counts.lookup(cfi) ?? 0
-                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
+                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg)
+                        || (!in_loop && eff_c > 65 && !is_always && !is_hint && pair_sites > 1)
+                    {
                         continue
                     }
                 }
@@ -9645,7 +9676,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 let batch: Vec<OptInlineCand> = []
                 let est_raw = cur_n
                 for ci in 0..cands.len() {
-                    if batch.len() >= 128 {
+                    if batch.len() >= 384 || (batch.len() >= 128 && cands[ci].prio < 3) {
                         break
                     }
                     let c = cands[ci]
@@ -10216,7 +10247,7 @@ priv fn inline_module_with_hints_checked(
                     && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c <= 160)
                 let is_tier1_leaf = (c_cost.hot_returning_calls == 0 && c_eff <= 24 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                     || (c_cost.is_tiny_tls_accessor && c_cost.alloca_bytes == 0)
-                let is_tier1_tiny_wrap = !is_no_clone && c_eff <= 12 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && !(cidx < caller_is_recursive.len() && caller_is_recursive[cidx] != 0)
+                let is_tier1_tiny_wrap = !is_no_clone && c_eff <= 12 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && fn_is_rec[cidx] == 0
                 let is_tiny_always_fast = is_always && eff_c <= 16 && c_cost.hot_returning_calls <= 1
                 let is_zero_or_tls = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || is_tiny_always_fast
                 let leaf_or_always = is_zero_or_tls || is_always || is_hint || (in_loop && c_cost.non_tail_hot_calls == 0)
@@ -10351,9 +10382,9 @@ priv fn inline_module_with_hints_checked(
                         elig = false
                     } else if caller_is_huge {
                         let ok_huge_loop_always = in_loop && is_always && !is_no_clone && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls <= 1) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                        let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                        let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 64
-                        if ok_huge_loop_always || ok_huge_loop_tiny_hint || ok_huge_loop_leaf_hint {
+                        let ok_huge_loop_tiny_wrap = in_loop && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && fn_is_rec[cidx] == 0
+                        let ok_huge_loop_pure_leaf = in_loop && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 64
+                        if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf {
                             elig = true
                             prio = 3
                             let p8 = (init_eff * 8) / 100
@@ -10377,7 +10408,7 @@ priv fn inline_module_with_hints_checked(
                             }
                         }
                     } else if !is_no_clone {
-                        if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && !(cidx < caller_is_recursive.len() && caller_is_recursive[cidx] != 0)
+                        if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && fn_is_rec[cidx] == 0
                             && !(eff_c > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || caller_protect_multi))
                         {
                             elig = true
@@ -10396,9 +10427,22 @@ priv fn inline_module_with_hints_checked(
                         } else {
                             let ok_tail_fast = c_cost.non_tail_hot_calls == 0 && c_cost.hot_returning_calls <= 3
                                 && eff_c <= (if in_loop { 110 } else { 65 })
-                            if ok_tail_fast {
+                            let non_tls_c: u32 = if c_cost.hot_returning_calls > c_cost.tls_lookups {
+                                c_cost.hot_returning_calls - c_cost.tls_lookups
+                            } else {
+                                0
+                            }
+                            let ok_small_tls_leaf = init_eff <= 300 && non_tls_c == 0 && c_cost.tls_lookups > 0
+                                && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 65
+                            let ok_small_nonloop_zero = !in_loop && init_eff > 40 && init_eff <= 300 && !caller_protect_multi
+                                && c_cost.hot_returning_calls == 0 && c_cost.cold_calls >= 1
+                                && c_cost.alloca_bytes <= 64 && eff_c <= 120
+                            if ok_tail_fast || ok_small_tls_leaf {
                                 elig = true
                                 prio = if in_loop || has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
+                            } else if ok_small_nonloop_zero {
+                                elig = true
+                                prio = if has_const_br_arg || c_cost.has_sret || has_slot_arg { 2 } else { 1 }
                             } else if c_cost.hot_returning_calls >= 2 && (c_cost.hot_returning_calls > 2 || eff_c > 35) && init_eff > 80 && m.funcs[fi].has_loops {
                                 elig = false
                             } else if c_cost.hot_returning_calls <= 1 || (c_cost.hot_returning_calls == 2 && eff_c <= 35) {
@@ -10431,7 +10475,7 @@ priv fn inline_module_with_hints_checked(
                     continue
                 }
                 let guard_exempt = exempt_g && trans_ek == 0
-                if !is_spec && !guard_exempt && site_ek == 0 && !chosen_move && !has_const_br_arg && opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) {
+                if !is_spec && !guard_exempt && site_ek == 0 && !chosen_move && !has_const_br_arg && (opt_callee_could_multisite_bloat(c_cost, eff_c, m.funcs[cidx].has_loops, is_always) || (!in_loop && eff_c > 65 && !is_always && !is_hint)) {
                     if !pair_counts_ready {
                         pair_counts_ready = true
                         for pidx in 0..cur_n {
@@ -10460,7 +10504,9 @@ priv fn inline_module_with_hints_checked(
                         }
                     }
                     let pair_sites = pair_counts.lookup(cfi) ?? 0
-                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg) {
+                    if opt_is_same_caller_multisite_bloat(pair_sites, c_cost, eff_c, m.funcs[cidx].has_loops, is_always, has_const_br_arg)
+                        || (!in_loop && eff_c > 65 && !is_always && !is_hint && pair_sites > 1)
+                    {
                         continue
                     }
                 }
@@ -10511,7 +10557,7 @@ priv fn inline_module_with_hints_checked(
                 let batch: Vec<OptInlineCand> = []
                 let est_raw = cur_n
                 for ci in 0..cands.len() {
-                    if batch.len() >= 128 {
+                    if batch.len() >= 384 || (batch.len() >= 128 && cands[ci].prio < 3) {
                         break
                     }
                     let c = cands[ci]
