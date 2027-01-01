@@ -2168,15 +2168,26 @@ priv fn inst_clobbers_caller_regs_returning(m: Module, f: Func, blk: u32, idx: u
     true
 }
 
-/// True iff instruction `idx` is a direct call whose callee obeys a Wave I1 register-preservation contract
-/// (`CC_PRESERVE_MOST` or `CC_LEAF_NARROW`, preserving `X9..X15` and `Q16..Q27`).
-priv fn call_is_contracted(m: Module, f: Func, idx: u64) -> bool {
+/// True iff instruction `idx` is a direct call whose callee preserves `X9..X15`
+/// (`CC_PRESERVE_MOST`, `CC_LEAF_NARROW`, or `CC_PRESERVE_GPRS`).
+priv fn call_preserves_gpr_contract(m: Module, f: Func, idx: u64) -> bool {
     let op = f.ops[idx]
     if (op != Op.Call && op != Op.TailCall) || is_inline_llvm_call(m, f.arg0[idx]) {
         return false
     }
     let sid = f.arg0[idx].to_u64()
-    sid < m.sigs.len() && m.sigs[sid].cc_contract != CC_STANDARD
+    sid < m.sigs.len() && cc_preserves_gprs(m.sigs[sid].cc_contract)
+}
+
+/// True iff instruction `idx` is a direct call whose callee preserves full 128-bit `Q16..Q27`
+/// (`CC_PRESERVE_MOST` or `CC_LEAF_NARROW`, NOT `CC_PRESERVE_GPRS`).
+priv fn call_preserves_fpr_contract(m: Module, f: Func, idx: u64) -> bool {
+    let op = f.ops[idx]
+    if (op != Op.Call && op != Op.TailCall) || is_inline_llvm_call(m, f.arg0[idx]) {
+        return false
+    }
+    let sid = f.arg0[idx].to_u64()
+    sid < m.sigs.len() && cc_preserves_fprs(m.sigs[sid].cc_contract)
 }
 
 /// True iff instruction `idx` resolves a Darwin thread-local address via `_tlv_get_addr`.
@@ -2191,17 +2202,28 @@ priv fn inst_is_tls_addr(f: Func, idx: u64, tls_syms: Set<str>) -> bool {
     }
 }
 
-/// True iff instruction `idx` in `blk` is a returning clobbering call that clobbers the
-/// Wave I1 contract-preserved set (`X9..X15` and `Q16..Q27`) — i.e. any non-contracted returning call
-/// other than Darwin `_tlv_get_addr` (which preserves all of `X1..X15` and `Q0..Q31`).
-priv fn inst_clobbers_contract_regs_returning(m: Module, f: Func, blk: u32, idx: u64, tls_syms: Set<str>) -> bool {
+/// True iff instruction `idx` in `blk` is a returning call that clobbers contract-preserved
+/// GPRs `X9..X15` (i.e. any non-GPR-contracted returning call other than Darwin `_tlv_get_addr`).
+priv fn inst_clobbers_contract_gprs_returning(m: Module, f: Func, blk: u32, idx: u64, tls_syms: Set<str>) -> bool {
     if !inst_clobbers_caller_regs_returning(m, f, blk, idx, tls_syms) {
         return false
     }
     if inst_is_tls_addr(f, idx, tls_syms) {
         return false
     }
-    !call_is_contracted(m, f, idx)
+    !call_preserves_gpr_contract(m, f, idx)
+}
+
+/// True iff instruction `idx` in `blk` is a returning call that clobbers contract-preserved
+/// `Q16..Q27` (i.e. any non-FPR-contracted returning call other than Darwin `_tlv_get_addr`).
+priv fn inst_clobbers_contract_fprs_returning(m: Module, f: Func, blk: u32, idx: u64, tls_syms: Set<str>) -> bool {
+    if !inst_clobbers_caller_regs_returning(m, f, blk, idx, tls_syms) {
+        return false
+    }
+    if inst_is_tls_addr(f, idx, tls_syms) {
+        return false
+    }
+    !call_preserves_fpr_contract(m, f, idx)
 }
 
 /// True iff returning clobbering call `idx` in block `bi` is marked cold (block or callee).
@@ -2632,12 +2654,9 @@ priv fn is_real_sibling_tail_call(
     if caller_sig.is_vararg || callee_sig.is_vararg {
         return false
     }
-    // Wave I1: CC_LEAF_NARROW never emits sibling tail calls, and CC_PRESERVE_MOST
-    // never sibling-tail-calls an uncontracted/mismatched callee (which would clobber X9..X15/Q16..Q27!).
-    if f.cc_contract == CC_LEAF_NARROW {
-        return false
-    }
-    if f.cc_contract != CC_STANDARD && callee_sig.cc_contract != f.cc_contract {
+    // Wave I1 / Rung 13: CC_LEAF_NARROW never emits sibling tail calls, and contracted callers
+    // never sibling-tail-call a callee that fails to preserve their contract register set!
+    if !cc_tail_call_compatible(f.cc_contract, callee_sig.cc_contract) {
         return false
     }
     let cname = callee_sig.name
@@ -5950,7 +5969,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         }
                     }
                 } else {
-                    let is_cc = call_is_contracted(m, f, idx)
+                    let is_cc_gpr = call_preserves_gpr_contract(m, f, idx)
+                    let is_cc_fpr = call_preserves_fpr_contract(m, f, idx)
                     for sw in 0..nsum {
                         let sm = cur_nz[sw]
                         while sm != 0 {
@@ -5966,7 +5986,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     if val_all_call_cnt[v] < 65535 {
                                         val_all_call_cnt[v] += 1
                                     }
-                                    if is_cc {
+                                    let is_cc_v = if ty_class(f.tys[v]) == CLASS_GPR { is_cc_gpr } else { is_cc_fpr }
+                                    if is_cc_v {
                                         val_crosses_contract_call[v] = true
                                     } else {
                                         val_crosses_std_call[v] = true
@@ -8340,7 +8361,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     if target_r >= 19 && target_r <= 28 && rc_reg_ivs[target_r.to_u64()].is_empty() {
                         let open_c: u64 = if used_callee_gpr_mask == 0 && !has_calls { 8 } else { 4 }
                         gain_old += open_c
-                    } else if f.cc_contract != CC_STANDARD && target_r >= 9 && target_r <= 15 && rc_reg_ivs[target_r.to_u64()].is_empty() {
+                    } else if cc_preserves_gprs(f.cc_contract) && target_r >= 9 && target_r <= 15 && rc_reg_ivs[target_r.to_u64()].is_empty() {
                         gain_old += 4
                     }
                     if old_r >= 19 && old_r <= 28 && rc_reg_ivs[old_r.to_u64()].len() == 1 {
@@ -8557,7 +8578,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     }
                     if target_r >= 8 && target_r <= 15 && rc_freg_ivs[target_r.to_u64()].is_empty() {
                         gain_old += if used_callee_fpr_mask == 0 && used_callee_gpr_mask == 0 && !has_calls { 8 } else { 4 }
-                    } else if f.cc_contract != CC_STANDARD && target_r >= 16 && target_r <= 27 && rc_freg_ivs[target_r.to_u64()].is_empty() {
+                    } else if cc_preserves_fprs(f.cc_contract) && target_r >= 16 && target_r <= 27 && rc_freg_ivs[target_r.to_u64()].is_empty() {
                         gain_old += 4
                     }
                     if old_r >= 8 && old_r <= 15 && rc_freg_ivs[old_r.to_u64()].len() == 1 {
@@ -9025,7 +9046,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     }
                                 } else {
                                     let is_cold_c = is_cold_blk[bu] || ml_cold_blk[bu] || is_cold_call_site(m, f, bu, cidx)
-                                    let is_cc = call_is_contracted(m, f, cidx)
+                                    let is_cc_gpr = call_preserves_gpr_contract(m, f, cidx)
+                                    let is_cc_fpr = call_preserves_fpr_contract(m, f, cidx)
                                     for sw in 0..nsum {
                                         let sm = cur_nz[sw]
                                         while sm != 0 {
@@ -9036,6 +9058,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                                 let tz = bits.trailing_zeros()
                                                 let lv = (w << 6) + tz
                                                 if lv < n && val_mark[lv] == v_stamp {
+                                                    let is_cc = if ty_class(f.tys[lv]) == CLASS_GPR { is_cc_gpr } else { is_cc_fpr }
                                                     if is_cold_c {
                                                         if is_cc { in_loop_cold_contract_call[lv] = true } else { in_loop_cold_call[lv] = true }
                                                     } else {
@@ -9720,7 +9743,8 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let is_tls_call = inst_is_tls_addr(f, idx, tls_syms)
                 if !sib_tail_call[idx] && (is_tls_call || inst_clobbers_caller_regs_returning(m, f, bi.to_u32(), idx, tls_syms)) {
                     let is_tls = is_tls_call
-                    let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
+                    let is_cc_gpr = if is_tls { false } else { call_preserves_gpr_contract(m, f, idx) }
+                    let is_cc_fpr = if is_tls { false } else { call_preserves_fpr_contract(m, f, idx) }
                     let gmask: u32 = 0
                     let fmask: u32 = 0
                     let vmask: u32 = 0
@@ -9755,11 +9779,11 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                                 gmask = gmask | 1u32
                                             }
                                         } else if cls == CLASS_GPR && r <= 15 {
-                                            if !(is_cc && r >= 9 && r <= 15) {
+                                            if !(is_cc_gpr && r >= 9 && r <= 15) {
                                                 gmask = gmask | (1u32 << r.to_u32())
                                             }
                                         } else if cls == CLASS_FPR && (r < 8 || r >= 16) {
-                                            if !(is_cc && r >= 16 && r <= 27) {
+                                            if !(is_cc_fpr && r >= 16 && r <= 27) {
                                                 if ty == Ty.V128 {
                                                     vmask = vmask | (1u32 << r.to_u32())
                                                 } else {
@@ -10458,12 +10482,18 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         sp_cursor += 16
     }
 
-    // 8c. Wave I1 contract extra saves (`Q16..Q27` 16B full Q regs + `X9..X15` 8B GPRs)
+    // 8c. Wave I1 / Rung 13 contract extra saves (`Q16..Q27` 16B full Q regs + `X9..X15` 8B GPRs)
     //     followed by standard AAPCS64 callee-saved GPRs (`X19..X28`) and FPRs (`D8..D15`).
+    //     Tracks GPR (`X9..X15`) and FPR (`Q16..Q27`) clobbers independently so `CC_PRESERVE_GPRS`
+    //     NEVER emits 192B of `Q16..Q27` saves, and `CC_PRESERVE_MOST` saves ONLY written subsets
+    //     unless a returning call actually clobbers that register class!
     let extra_save_gpr_mask: u32 = 0
     let extra_save_q_mask: u32 = 0
     if f.cc_contract != CC_STANDARD {
-        let has_ret_std_call = false
+        let pres_g = cc_preserves_gprs(f.cc_contract)
+        let pres_f = cc_preserves_fprs(f.cc_contract)
+        let has_ret_gpr_clobber = false
+        let has_ret_fpr_clobber = false
         let has_indirect_call = false
         for ri in 0..rpo.len() {
             let bi = rpo[ri]
@@ -10475,25 +10505,34 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if f.ops[idx] == Op.IndirectCall {
                     has_indirect_call = true
                 }
-                if !sib_tail_call[idx] && inst_clobbers_contract_regs_returning(m, f, bi, idx, tls_syms) {
-                    has_ret_std_call = true
+                if !sib_tail_call[idx] {
+                    if pres_g && inst_clobbers_contract_gprs_returning(m, f, bi, idx, tls_syms) {
+                        has_ret_gpr_clobber = true
+                    }
+                    if pres_f && inst_clobbers_contract_fprs_returning(m, f, bi, idx, tls_syms) {
+                        has_ret_fpr_clobber = true
+                    }
                 }
             }
         }
-        if has_ret_std_call {
+        if pres_g && has_ret_gpr_clobber {
             extra_save_gpr_mask = CONTRACT_PRESERVED_GPR_MASK
+        } else if pres_g && has_indirect_call {
+            extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << 9u32)
+        }
+        if pres_f && has_ret_fpr_clobber {
             extra_save_q_mask = CONTRACT_PRESERVED_FPR_MASK
-        } else {
-            if has_indirect_call {
-                extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << 9u32)
-            }
+        }
+        let need_scan_g = pres_g && !has_ret_gpr_clobber
+        let need_scan_f = pres_f && !has_ret_fpr_clobber
+        if need_scan_g || need_scan_f {
             for v in 0..n {
                 if locs[v].kind == LOC_REG {
                     let cls = ty_class(f.tys[v])
                     let r = locs[v].reg
-                    if cls == CLASS_GPR && r >= 9 && r <= 15 {
+                    if need_scan_g && cls == CLASS_GPR && r >= 9 && r <= 15 {
                         extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << r.to_u32())
-                    } else if cls == CLASS_FPR && r >= 16 && r <= 27 {
+                    } else if need_scan_f && cls == CLASS_FPR && r >= 16 && r <= 27 {
                         extra_save_q_mask = extra_save_q_mask | (1u32 << r.to_u32())
                     }
                 }
@@ -10504,9 +10543,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let v = region_ovr_val[ok].to_u64()
                     let cls = ty_class(f.tys[v])
                     let r = oloc.reg
-                    if cls == CLASS_GPR && r >= 9 && r <= 15 {
+                    if need_scan_g && cls == CLASS_GPR && r >= 9 && r <= 15 {
                         extra_save_gpr_mask = extra_save_gpr_mask | (1u32 << r.to_u32())
-                    } else if cls == CLASS_FPR && r >= 16 && r <= 27 {
+                    } else if need_scan_f && cls == CLASS_FPR && r >= 16 && r <= 27 {
                         extra_save_q_mask = extra_save_q_mask | (1u32 << r.to_u32())
                     }
                 }
@@ -10888,10 +10927,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
 // ============================================================================
 
 /// Forbidden GPR bitmask inside a shrink-wrapped fast-path prefix `F` (all CSRs + FP/LR/SP,
-/// plus contract-preserved `X9..X15` for `CC_LEAF_NARROW` / `CC_PRESERVE_MOST`).
+/// plus contract-preserved `X9..X15` for `CC_LEAF_NARROW` / `CC_PRESERVE_MOST` / `CC_PRESERVE_GPRS`).
 priv fn sw_forbidden_gpr_mask(cc_contract: u8) -> u32 {
     let base: u32 = 0xFFF8_0000 // X19..X28, X29(FP), X30(LR), X31(SP)
-    if cc_contract != CC_STANDARD {
+    if cc_preserves_gprs(cc_contract) {
         base | CONTRACT_PRESERVED_GPR_MASK
     } else {
         base
@@ -10902,7 +10941,7 @@ priv fn sw_forbidden_gpr_mask(cc_contract: u8) -> u32 {
 /// plus contract-preserved `Q16..Q27` for `CC_LEAF_NARROW` / `CC_PRESERVE_MOST`).
 priv fn sw_forbidden_fpr_mask(cc_contract: u8) -> u32 {
     let base: u32 = 0x0000_FF00 // D8..D15
-    if cc_contract != CC_STANDARD {
+    if cc_preserves_fprs(cc_contract) {
         base | CONTRACT_PRESERVED_FPR_MASK
     } else {
         base
@@ -12579,6 +12618,9 @@ priv fn a64_store_overlaps_sp_slot(w: u32, sp_off: i64, tr: ScAddrTrack) -> bool
     // 3. Register Load/Store & LSE atomics
     if (w & 0x3A00_0000) == 0x3800_0000 {
         let is_fp = ((w >> 26) & 1) != 0
+        if !is_fp && (w & 0x3FFF_FC00) == 0x38BF_C000 {
+            return false // Armv8.3-A LDAPR/LDAPRB/LDAPRH is a pure load
+        }
         if !is_fp && (w & 0x3B20_0C00) == 0x3820_0000 {
             return true // LSE atomic modifies memory -> fail closed
         }
@@ -13924,6 +13966,8 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
         extra_saved_q_mask = extra_saved_q_mask | (1u32 << r.to_u32())
     }
     if f.cc_contract != CC_STANDARD {
+        let pres_g = cc_preserves_gprs(f.cc_contract)
+        let pres_f = cc_preserves_fprs(f.cc_contract)
         for ri in 0..alloc.rpo.len() {
             let bi = alloc.rpo[ri]
             let b = f.blocks[bi.to_u64()]
@@ -13936,15 +13980,19 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                         return .Err("CC_LEAF_NARROW function illegally emits sibling tail call at %v${idx}")
                     }
                     let sid = f.arg0[idx].to_u64()
-                    if sid >= m.sigs.len() || m.sigs[sid].cc_contract != f.cc_contract {
+                    if sid >= m.sigs.len() || !cc_tail_call_compatible(f.cc_contract, m.sigs[sid].cc_contract) {
                         return .Err("contracted function illegally sibling-tail-calls incompatible callee at %v${idx}")
                     }
-                } else if inst_clobbers_contract_regs_returning(m, f, bi, idx, tls_syms) {
-                    if (extra_saved_gpr_mask & CONTRACT_PRESERVED_GPR_MASK) != CONTRACT_PRESERVED_GPR_MASK {
-                        return .Err("contracted func with returning std call %v${idx} missing full X9..X15 extra_save_gprs")
+                } else {
+                    if pres_g && inst_clobbers_contract_gprs_returning(m, f, bi, idx, tls_syms) {
+                        if (extra_saved_gpr_mask & CONTRACT_PRESERVED_GPR_MASK) != CONTRACT_PRESERVED_GPR_MASK {
+                            return .Err("contracted func with returning GPR-clobbering call %v${idx} missing full X9..X15 extra_save_gprs")
+                        }
                     }
-                    if (extra_saved_q_mask & CONTRACT_PRESERVED_FPR_MASK) != CONTRACT_PRESERVED_FPR_MASK {
-                        return .Err("contracted func with returning std call %v${idx} missing full Q16..Q27 extra_save_qs")
+                    if pres_f && inst_clobbers_contract_fprs_returning(m, f, bi, idx, tls_syms) {
+                        if (extra_saved_q_mask & CONTRACT_PRESERVED_FPR_MASK) != CONTRACT_PRESERVED_FPR_MASK {
+                            return .Err("contracted func with returning FPR-clobbering call %v${idx} missing full Q16..Q27 extra_save_qs")
+                        }
                     }
                 }
             }
@@ -13972,11 +14020,11 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 }
             }
             if f.cc_contract != CC_STANDARD {
-                if cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
+                if cc_preserves_gprs(f.cc_contract) && cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
                     if (extra_saved_gpr_mask & (1u32 << loc.reg.to_u32())) == 0 {
                         return .Err("contracted global val %v${v} uses unsaved contract GPR x${loc.reg}")
                     }
-                } else if cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
+                } else if cc_preserves_fprs(f.cc_contract) && cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
                     if (extra_saved_q_mask & (1u32 << loc.reg.to_u32())) == 0 {
                         return .Err("contracted global val %v${v} uses unsaved contract Q reg q${loc.reg}")
                     }
@@ -14004,11 +14052,11 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 }
             }
             if f.cc_contract != CC_STANDARD {
-                if cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
+                if cc_preserves_gprs(f.cc_contract) && cls == CLASS_GPR && loc.reg >= 9 && loc.reg <= 15 {
                     if (extra_saved_gpr_mask & (1u32 << loc.reg.to_u32())) == 0 {
                         return .Err("contracted region override val %v${v} uses unsaved contract GPR x${loc.reg}")
                     }
-                } else if cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
+                } else if cc_preserves_fprs(f.cc_contract) && cls == CLASS_FPR && loc.reg >= 16 && loc.reg <= 27 {
                     if (extra_saved_q_mask & (1u32 << loc.reg.to_u32())) == 0 {
                         return .Err("contracted region override val %v${v} uses unsaved contract Q reg q${loc.reg}")
                     }
@@ -14298,7 +14346,8 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             // Run unconditionally on `inst_is_tls_addr` as well so TLS X0 checks are never skipped.
             let is_tls = inst_is_tls_addr(f, idx, tls_syms)
             if !alloc.sib_tail_call[idx] && (is_tls || inst_clobbers_caller_regs_returning(m, f, bi_u32, idx, tls_syms)) {
-                let is_cc = if is_tls { false } else { call_is_contracted(m, f, idx) }
+                let is_cc_gpr = if is_tls { false } else { call_preserves_gpr_contract(m, f, idx) }
+                let is_cc_fpr = if is_tls { false } else { call_preserves_fpr_contract(m, f, idx) }
                 let lay_g: u32 = 0
                 let lay_f: u32 = 0
                 let lay_v: u32 = 0
@@ -14374,7 +14423,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                         }
                     }
                     for r in 0u64..16 {
-                        if is_cc && r >= 9 && r <= 15 { continue }
+                        if is_cc_gpr && r >= 9 && r <= 15 { continue }
                         let lv = gpr_owner[r]
                         if lv != INVALID_ID && (gmask & (1u32 << r.to_u32())) == 0 {
                             return .Err("bb${bi_u32} call %v${idx}: live caller GPR x${r} (%v${lv}) missing from call_save_gpr_mask")
@@ -14383,7 +14432,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                     for r in 0u64..32 {
                         let lv = fpr_owner[r]
                         if lv == INVALID_ID { continue }
-                        if is_cc && r >= 16 && r <= 27 { continue }
+                        if is_cc_fpr && r >= 16 && r <= 27 { continue }
                         let rbit = 1u32 << r.to_u32()
                         if f.tys[lv.to_u64()] == Ty.V128 {
                             if (vmask & rbit) == 0 {
@@ -21914,7 +21963,11 @@ priv fn emit_block(
                                 emit_load_v256(mut ec.cb, VSCRATCH0, VSCRATCH1, rptr, base_off, SCRATCH0)
                             } else if is_atomic && ordering_to_u32(ord) >= ordering_to_u32(AtomicOrdering.Acquire) && ty != Ty.V128 {
                                 let asz = if ty == Ty.F32 { SIZE_W } else if ty == Ty.F64 { SIZE_X } else { ty_atomic_size(ty) }
-                                emit_ldar(mut ec.cb, asz, SCRATCH1, rptr)
+                                if ord == AtomicOrdering.Acquire {
+                                    emit_ldapr(mut ec.cb, asz, SCRATCH1, rptr)
+                                } else {
+                                    emit_ldar(mut ec.cb, asz, SCRATCH1, rptr)
+                                }
                             } else {
                                 let tr = if ty_class(ty) == CLASS_FPR { VSCRATCH0 } else { SCRATCH1 }
                                 emit_load_mem(mut ec.cb, ty, tr, rptr, base_off, SCRATCH0)
@@ -21950,7 +22003,12 @@ priv fn emit_block(
                         let vd = dst_fpr(alloc, id, VSCRATCH0)
                         if is_atomic && ordering_to_u32(ord) >= ordering_to_u32(AtomicOrdering.Acquire) && (ty == Ty.F32 || ty == Ty.F64) {
                             let is_f64 = ty == Ty.F64
-                            emit_ldar(mut ec.cb, if is_f64 { SIZE_X } else { SIZE_W }, SCRATCH1, rptr)
+                            let asz = if is_f64 { SIZE_X } else { SIZE_W }
+                            if ord == AtomicOrdering.Acquire {
+                                emit_ldapr(mut ec.cb, asz, SCRATCH1, rptr)
+                            } else {
+                                emit_ldar(mut ec.cb, asz, SCRATCH1, rptr)
+                            }
                             emit_fmov_gpr_to_fp(mut ec.cb, is_f64, vd, SCRATCH1)
                         } else if !is_atomic && !is_vol && !use_sp_base && base_off == 0
                             && try_find_post_index_ptradd(f, alloc, ec.er_emitted.view_of(), paired_skip.view_of(), deferred_store_pair.view_of(), blk, start, idx, end, base_id, false, vd, mut mem_wl) is .Some((pk, poff)) {
@@ -21972,7 +22030,11 @@ priv fn emit_block(
                     } else {
                         let rd = dst_gpr(alloc, id, SCRATCH1)
                         if is_atomic && ordering_to_u32(ord) >= ordering_to_u32(AtomicOrdering.Acquire) {
-                            emit_ldar(mut ec.cb, ty_atomic_size(ty), rd, rptr)
+                            if ord == AtomicOrdering.Acquire {
+                                emit_ldapr(mut ec.cb, ty_atomic_size(ty), rd, rptr)
+                            } else {
+                                emit_ldar(mut ec.cb, ty_atomic_size(ty), rd, rptr)
+                            }
                         } else if !is_atomic && !is_vol && !use_sp_base && base_off == 0
                             && try_find_post_index_ptradd(f, alloc, ec.er_emitted.view_of(), paired_skip.view_of(), deferred_store_pair.view_of(), blk, start, idx, end, base_id, true, rd, mut mem_wl) is .Some((pk, poff)) {
                             emit_load_mem_post(mut ec.cb, ty, rd, rptr, poff)
@@ -25682,6 +25744,11 @@ priv fn cc_decode_insn(insn: u32) -> (u32, u32, u8) {
             let opc = (insn >> 22) & 3
             let rt = insn & 31
             let rn = (insn >> 5) & 31
+            // Armv8.3-A LDAPR / LDAPRB / LDAPRH (`size | 111000 | 10 | 1 | 11111 | 1100 | 00 | Rn | Rt`)
+            if !is_fp && (insn & 0x3FFF_FC00) == 0x38BF_C000 {
+                let gmask: u32 = if rt < 31 { 1u32 << rt } else { 0 }
+                return (gmask, 0, 0)
+            }
             // LSE atomic (`LDADD`/`SWP`/etc.): bit24=0, bit21=1, bit11..10=00, !is_fp
             if !is_fp && (insn & 0x3B20_0C00) == 0x3820_0000 {
                 let gmask: u32 = if rt < 31 { 1u32 << rt } else { 0 }
@@ -26212,7 +26279,8 @@ pub fn verify_cc_contract_machine_code_with_ranges(
     //    - all RET and external B tail-call sites
     let written_gpr: u32 = 0
     let written_fpr: u32 = 0
-    let has_ret_std_call = false
+    let has_ret_gpr_clobber = false
+    let has_ret_fpr_clobber = false
     let exit_sites: Vec<u64> = [] // instruction indices of every RET and contracted tail-call B
     let internal_branches: Vec<(u64, u64)> = [] // (src_insn_idx, tgt_insn_idx)
     let tlv_interior_insns: Vec<u64> = [] // interior insn indices of recognized Darwin TLV sequences
@@ -26276,8 +26344,11 @@ pub fn verify_cc_contract_machine_code_with_ranges(
                     return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal returning BL to ${callee_sym}")
                 }
                 let callee_cc = sig_cc.lookup(callee_sym) ?? CC_STANDARD
-                if callee_cc == CC_STANDARD {
-                    has_ret_std_call = true
+                if !cc_preserves_gprs(callee_cc) {
+                    has_ret_gpr_clobber = true
+                }
+                if !cc_preserves_fprs(callee_cc) {
+                    has_ret_fpr_clobber = true
                 }
             }
         } else if kind == 3 {
@@ -26321,7 +26392,8 @@ pub fn verify_cc_contract_machine_code_with_ranges(
                     }
                 }
                 if !is_darwin_tlv {
-                    has_ret_std_call = true
+                    has_ret_gpr_clobber = true
+                    has_ret_fpr_clobber = true
                 }
             }
         } else if kind == 4 {
@@ -26336,8 +26408,8 @@ pub fn verify_cc_contract_machine_code_with_ranges(
                     return .Err("CC_LEAF_NARROW @${f.name} at +0x${off}: illegal external tail-call B to ${callee_sym}")
                 }
                 let callee_cc = sig_cc.lookup(callee_sym) ?? CC_STANDARD
-                if callee_cc != f.cc_contract {
-                    return .Err("CC_PRESERVE_MOST @${f.name} at +0x${off}: illegal tail-call B to incompatible callee ${callee_sym} (cc=${callee_cc})")
+                if !cc_tail_call_compatible(f.cc_contract, callee_cc) {
+                    return .Err("contract cc=${f.cc_contract} @${f.name} at +0x${off}: illegal tail-call B to incompatible callee ${callee_sym} (cc=${callee_cc})")
                 }
                 exit_sites.push(ii)
             }
@@ -26373,10 +26445,18 @@ pub fn verify_cc_contract_machine_code_with_ranges(
         }
     }
 
-    let req_gpr_mask: u32 = (written_gpr & CONTRACT_PRESERVED_GPR_MASK)
-        | (if has_ret_std_call { CONTRACT_PRESERVED_GPR_MASK } else { 0 })
-    let req_q_mask: u32 = (written_fpr & CONTRACT_PRESERVED_FPR_MASK)
-        | (if has_ret_std_call { CONTRACT_PRESERVED_FPR_MASK } else { 0 })
+    let req_gpr_mask: u32 = if cc_preserves_gprs(f.cc_contract) {
+        (written_gpr & CONTRACT_PRESERVED_GPR_MASK)
+            | (if has_ret_gpr_clobber { CONTRACT_PRESERVED_GPR_MASK } else { 0 })
+    } else {
+        0
+    }
+    let req_q_mask: u32 = if cc_preserves_fprs(f.cc_contract) {
+        (written_fpr & CONTRACT_PRESERVED_FPR_MASK)
+            | (if has_ret_fpr_clobber { CONTRACT_PRESERVED_FPR_MASK } else { 0 })
+    } else {
+        0
+    }
 
     // Validate all jump-table data ranges and precompute `is_branch_target` BEFORE step 2b and step 4
     // so step 2b never indexes an unvalidated jump-table target or overruns a branch target during prologue re-parse!
@@ -26873,7 +26953,10 @@ pub fn verify_cc_contract_machine_code(m: Module, f: Func, code: [u8], relocs: [
 /// Uses zero-overhead short branches on the fast path, proactively relaxing `TBZ`/`TBNZ` (>4k insts)
 /// or `B.cond`/`CBZ`/`CBNZ`/`ADR` (>120k insts), and automatically re-emitting on any unexpected overflow.
 priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str>, opts: CompileOpts) -> Result<(Vec<u8>, Vec<PendingReloc>), str> {
-    // Unconditional contract consistency check (even when `f.cc_contract == CC_STANDARD` or `!verify_alloc`):
+    // Unconditional contract range & consistency check (even when `f.cc_contract == CC_STANDARD` or `!verify_alloc`):
+    if f.cc_contract > CC_PRESERVE_GPRS {
+        return .Err("invalid cc_contract=${f.cc_contract} in @${f.name}")
+    }
     if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
         let sig_cc = m.sigs[f.sig_id.to_u64()].cc_contract
         if sig_cc != f.cc_contract {
