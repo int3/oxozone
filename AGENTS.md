@@ -2,7 +2,7 @@
 
 Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), targeting AArch64 macOS first and Blood's emitted LLVM IR subset as North Star #1.
 
-**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the latest rung report ([notes/rung11-report.md](notes/rung11-report.md)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
+**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the latest rung report ([notes/rung12-report.md](notes/rung12-report.md)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
 
 ## North Star & Scope
 
@@ -37,7 +37,7 @@ oxozone/
 ├── bench/                    # macro_bench.py (6 apps, 824 shards), holdout_bench.py (4 apps, 234 shards),
 │                             # ab_layout.py (5-seed --layout-seed A/B), render_charts.py (--update-readme / --check)
 ├── fuzz/                     # diff_fuzz.py (6-mode), op_type_matrix.py, z3_tv.py, metamorphic_test.py, cc_decode_crosscheck.py
-├── notes/                    # Chronological index (README.md), rung3..rung11-report.md, heuristic-registry.md, llvm-delta-map.md, future-work.md
+├── notes/                    # Chronological index (README.md), rung3..rung12-report.md, heuristic-registry.md, llvm-delta-map.md, future-work.md
 ├── runs/                     # Append-only index.jsonl, macro_index.jsonl, holdout_index.jsonl, audit_index.jsonl
 └── docs/                     # spec.md, linking-lto-spec.md, assets/ (logo.png & ThinLTO benchmark PNGs)
 ```
