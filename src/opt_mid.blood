@@ -31,6 +31,8 @@ pub struct OptStats {
     pub agg_proj_cons: u64
     pub agg_proj_sites: u64
     pub agg_bytes_saved: u64
+    pub join_loads_phi: u64
+    pub join_loads_pre: u64
 }
 
 pub fn opt_stats_new() -> OptStats {
@@ -53,6 +55,8 @@ pub fn opt_stats_new() -> OptStats {
         agg_proj_cons: 0
         agg_proj_sites: 0
         agg_bytes_saved: 0
+        join_loads_phi: 0
+        join_loads_pre: 0
     }
 }
 
@@ -1583,7 +1587,7 @@ priv fn noalias_roots_disjoint(f: Func, ua: u32, ub: u32, noalias_mask: u64, loc
                 if f.arg0[ubi].to_u64() != p {
                     return true
                 }
-            } else if op_b == Op.GlobalAddr || op_b == Op.SlotAddr {
+            } else if op_b == Op.GlobalAddr || op_b == Op.SlotAddr || op_b == Op.TlsAddr {
                 return true
             } else if op_b == Op.Load {
                 if (local_nocap_mask & (1u64 << p)) != 0 {
@@ -1600,7 +1604,7 @@ priv fn noalias_roots_disjoint(f: Func, ua: u32, ub: u32, noalias_mask: u64, loc
                 if f.arg0[uai].to_u64() != p {
                     return true
                 }
-            } else if op_a == Op.GlobalAddr || op_a == Op.SlotAddr {
+            } else if op_a == Op.GlobalAddr || op_a == Op.SlotAddr || op_a == Op.TlsAddr {
                 return true
             } else if op_a == Op.Load {
                 if (local_nocap_mask & (1u64 << p)) != 0 {
@@ -10942,6 +10946,7 @@ priv fn run_super_pass_cached(
     let last_changed = false
     let sroa_rerun_done = false
     let prev_lcf_ch = true
+    let prev_jlp_trigger = true
     for _round in 0..max_rounds {
         let changed = false
         if run_sccp_cached(m, mut f, mut stats, mut cache, verify_each)? {
@@ -10971,6 +10976,15 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
+        let jlp_ch = if prev_jlp_trigger {
+            run_join_load_pre_cached(m, mut f, mut stats, mut cache, verify_each)?
+        } else {
+            false
+        }
+        if jlp_ch {
+            changed = true
+        }
+        maybe_verify_pass(f, verify_each, "super:join_load_pre")?
         if run_narrow_bool_phis(mut f, mut stats) {
             changed = true
         }
@@ -10979,7 +10993,8 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:known_bits_bounds")?
-        if run_jump_threading_cached(mut f, mut stats, mut cache, verify_each)? {
+        let jt_ch = run_jump_threading_cached(mut f, mut stats, mut cache, verify_each)?
+        if jt_ch {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:jump_threading")?
@@ -11011,19 +11026,23 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dce")?
-        if run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)? {
+        let cfg_ch = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
+        if cfg_ch {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
+        let sroa_ch = false
         if !sroa_rerun_done && !f.slots.is_empty() && (mm_ch || lcf_ch || cso_ch) {
             sroa_rerun_done = true
             if run_mem2reg_and_sroa_cached(m, mut f, mut stats, mut cache, verify_each)? {
+                sroa_ch = true
                 changed = true
                 maybe_verify_pass(f, verify_each, "super:mem2reg_and_sroa")?
                 let _ = run_dce(m, mut f, mut stats)
                 maybe_verify_pass(f, verify_each, "super:post_sroa_dce")?
             }
         }
+        prev_jlp_trigger = jlp_ch || jt_ch || cfg_ch || mm_ch || lcf_ch || cso_ch || sroa_ch
         last_changed = changed
         if !changed {
             break
@@ -15053,7 +15072,7 @@ priv fn gvn_verify_structural_equiv(f: Func, cur_idx: u64, prev_idx: u64, val_fw
 }
 
 /// PRECONDITION for `noalias_mask != 0`: Callers MUST ONLY pass a non-zero `noalias_mask` when at
-/// least one of the two memory accesses is a write (currently only `run_dom_gvn_peephole_forward` on `Op.Store`).
+/// least one of the two memory accesses is a write (currently `Op.Store`-driven calls in GVN and JLP).
 priv fn mem_roots_disjoint_ex(f: Func, root_a: u32, off_a: i64, ty_a: Ty, reg_a: u16, scp_a: AliasScope, root_b: u32, off_b: i64, ty_b: Ty, reg_b: u16, scp_b: AliasScope, noalias_mask: u64, local_nocap_mask: u64) -> bool {
     if alias_disjoint(reg_a, scp_a, reg_b, scp_b) {
         return true
@@ -15340,6 +15359,27 @@ priv fn gvn_record_known_bool(
     }
 }
 
+/// Returns `true` iff underlying pointer object `obj` is provably NOT a local `StackSlot`
+/// (i.e. a global, function parameter, or thread-local global — never a `SlotAddr`, `Load`, `Phi`, or `Select`).
+priv fn opt_obj_is_proven_non_slot(f: Func, obj: u32) -> bool {
+    if obj == INVALID_ID || obj.to_u64() >= f.ops.len() {
+        return false
+    }
+    let op = f.ops[obj.to_u64()]
+    op == Op.GlobalAddr || op == Op.Param || op == Op.TlsAddr
+}
+
+priv fn opt_mem_entry_is_rodata_non_slot(f: Func, e: MemEntry) -> bool {
+    if e.reg != REGION_RODATA {
+        return false
+    }
+    let er_u = e.root.to_u64()
+    if er_u < f.ops.len() && f.ops[er_u] == Op.SlotAddr {
+        return false
+    }
+    opt_obj_is_proven_non_slot(f, ptr_underlying_obj(f, e.root))
+}
+
 /// Wave K2.3a: Selective GVN `mem_entries` clobber narrowing for allowlisted non-volatile
 /// `Op.Intr` instructions (`LifetimeStart`, `LifetimeEnd`, `Memcpy`, `Memmove`, `Memset`).
 /// All other intrinsics (atomics, volatile copies/memsets, `Trap`, `A64Isb`, unknown)
@@ -15446,7 +15486,10 @@ priv fn gvn_intr_clobber_mem_entries(
 
     for mi in 0..mem_entries.len() {
         let e = mem_entries[mi]
-        if !e.active || e.reg == REGION_RODATA {
+        if !e.active {
+            continue
+        }
+        if e.reg == REGION_RODATA && (mode == 2 || opt_mem_entry_is_rodata_non_slot(f, e)) {
             continue
         }
         let keep_local = false
@@ -15562,10 +15605,12 @@ priv fn gvn_decomp_ptr_on_demand(f: Func, val_fwd: [u32], ptr: u32) -> (u32, i64
     (cur, off)
 }
 
-/// Deactivate memory entries at a join block `b` (`pcnt >= 2`). When `b` is a bounded acyclic
-/// hammock from `d = cfg.idom[b]` (`<= 4` preds, `<= 6` side blocks, `<= 64` insts, not a loop
-/// header), preserve active entries from `d` that are provably NOT clobbered by any instruction
-/// in the hammock side blocks!
+/// Deactivate memory entries at a join block `b` (`pcnt >= 2`). When `b` has a bounded backward
+/// closure `hammock_blks` stopping at `d = cfg.idom[b]` (`<= 4` preds, `<= 8` blocks, `<= 80` insts;
+/// includes `b` itself when `b` lies on a cycle), preserve active entries from `d` that are provably
+/// NOT clobbered by any instruction in `hammock_blks`! When `hammock_blks` contains any cycle,
+/// scoped `!alias.scope`/`!noalias` metadata is dropped (since scopes hold only within one dynamic
+/// inlined call instance, not across loop iterations).
 priv fn gvn_join_clobber_mem_entries(
     m: Module,
     f: Func,
@@ -15589,7 +15634,7 @@ priv fn gvn_join_clobber_mem_entries(
     let nme = mem_entries.len()
     let has_cand = for mi in 0..nme {
         let e = mem_entries[mi]
-        if e.active && e.reg != REGION_RODATA && !e.sole_slot_store && !e.is_imm_param {
+        if e.active && !opt_mem_entry_is_rodata_non_slot(f, e) && !e.sole_slot_store && !e.is_imm_param {
             break true
         }
     } else {
@@ -15600,25 +15645,24 @@ priv fn gvn_join_clobber_mem_entries(
     }
 
     let hammock_ok = false
+    let hammock_has_cycle = f.blocks[b.to_u64()].is_loop_hdr
     hammock_blks.clear()
     let pcnt = p1 - p0
     let bi = b.to_u64()
-    if pcnt >= 2 && pcnt <= 4 && bi < cfg.idom.len() && !f.blocks[bi].is_loop_hdr {
+    if pcnt >= 2 && pcnt <= 4 && bi < cfg.idom.len() {
         let d = cfg.idom[bi]
+        let b_rpo = cfg.rpo_num[bi]
         if d != INVALID_ID && d != b {
-            let b_rpo = cfg.rpo_num[bi]
             work.clear()
             let ok = true
             for pi in p0..p1 {
                 let pr = cfg.pred_flat[pi]
-                let pru = pr.to_u64()
-                if pr == b || cfg.rpo_num[pru] >= b_rpo {
-                    ok = false
-                    break
+                if pr == b || cfg.rpo_num[pr.to_u64()] >= b_rpo {
+                    hammock_has_cycle = true
                 }
                 if pr != d {
                     if !hammock_blks.contains(pr) {
-                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 6 {
+                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 8 {
                             ok = false
                             break
                         }
@@ -15630,17 +15674,16 @@ priv fn gvn_join_clobber_mem_entries(
             while ok && !work.is_empty() {
                 let u = work.pop() catch { NotFound { .. } => 0 }
                 let uu = u.to_u64()
+                let u_rpo = cfg.rpo_num[uu]
                 let up0 = cfg.pred_off[uu].to_u64()
                 let up1 = cfg.pred_off[uu + 1].to_u64()
                 for pi in up0..up1 {
                     let pr = cfg.pred_flat[pi]
-                    let pru = pr.to_u64()
-                    if pr == b || cfg.rpo_num[pru] >= b_rpo {
-                        ok = false
-                        break
+                    if pr == u || pr == b || cfg.rpo_num[pr.to_u64()] >= u_rpo {
+                        hammock_has_cycle = true
                     }
                     if pr != d && !hammock_blks.contains(pr) {
-                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 6 {
+                        if pr == 0 || !cfg_dominates(cfg, d, pr) || hammock_blks.len() >= 8 {
                             ok = false
                             break
                         }
@@ -15650,11 +15693,14 @@ priv fn gvn_join_clobber_mem_entries(
                 }
             }
             if ok && !hammock_blks.is_empty() {
+                if hammock_blks.contains(b) {
+                    hammock_has_cycle = true
+                }
                 let total_insts: u64 = 0
                 for hi in 0..hammock_blks.len() {
                     total_insts += f.blocks[hammock_blks[hi].to_u64()].inst_len.to_u64()
                 }
-                if total_insts <= 64 {
+                if total_insts <= 80 {
                     hammock_ok = true
                 }
             }
@@ -15664,7 +15710,7 @@ priv fn gvn_join_clobber_mem_entries(
     if !hammock_ok {
         for mi in 0..nme {
             if mem_entries[mi].active
-                && mem_entries[mi].reg != REGION_RODATA
+                && !opt_mem_entry_is_rodata_non_slot(f, mem_entries[mi])
                 && !mem_entries[mi].sole_slot_store
                 && !mem_entries[mi].is_imm_param
             {
@@ -15731,10 +15777,16 @@ priv fn gvn_join_clobber_mem_entries(
                 for mi in 0..nme {
                     if keep[mi] == 0 { continue }
                     let e = mem_entries[mi]
-                    if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                    if !e.active || e.sole_slot_store || e.is_imm_param || opt_mem_entry_is_rodata_non_slot(f, e) {
                         continue
                     }
-                    let disj = mem_roots_disjoint_ex(f, s_root, s_off, svty, sreg, sscp, e.root, e.off, e.ty, e.reg, e.scope, noalias_mask, local_nocap_mask)
+                    if e.reg == REGION_RODATA {
+                        still_any = true
+                        continue
+                    }
+                    let eff_sscp = if hammock_has_cycle { alias_scope_empty() } else { sscp }
+                    let eff_escp = if hammock_has_cycle { alias_scope_empty() } else { e.scope }
+                    let disj = mem_roots_disjoint_ex(f, s_root, s_off, svty, sreg, eff_sscp, e.root, e.off, e.ty, e.reg, eff_escp, noalias_mask, local_nocap_mask)
                     if !disj {
                         let er_u = e.root.to_u64()
                         if er_u < n && f.ops[er_u] == Op.SlotAddr {
@@ -15779,7 +15831,11 @@ priv fn gvn_join_clobber_mem_entries(
                 for mi in 0..nme {
                     if keep[mi] == 0 { continue }
                     let e = mem_entries[mi]
-                    if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                    if !e.active || e.sole_slot_store || e.is_imm_param || opt_mem_entry_is_rodata_non_slot(f, e) {
+                        continue
+                    }
+                    if e.reg == REGION_RODATA {
+                        still_any = true
                         continue
                     }
                     let r_u = e.root.to_u64()
@@ -15840,7 +15896,7 @@ priv fn gvn_join_clobber_mem_entries(
                                 let sid = f.arg0[lt_obj.to_u64()].to_u64()
                                 if sid < ns {
                                     target_slot = sid
-                                    target_strict = sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0
+                                    target_strict = sid < slot_nocap.len() && slot_nocap[sid] != 0
                                 }
                             }
                         }
@@ -15852,7 +15908,7 @@ priv fn gvn_join_clobber_mem_entries(
                         for mi in 0..nme {
                             if keep[mi] == 0 { continue }
                             let e = mem_entries[mi]
-                            if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                            if !e.active || opt_mem_entry_is_rodata_non_slot(f, e) || e.sole_slot_store || e.is_imm_param {
                                 continue
                             }
                             let e_obj = if e.root.to_u64() < n && f.ops[e.root.to_u64()] == Op.SlotAddr { e.root } else { ptr_underlying_obj(f, e.root) }
@@ -15903,14 +15959,18 @@ priv fn gvn_join_clobber_mem_entries(
                             if sid < ns {
                                 dst_is_slot = true
                                 dst_slot = sid
-                                dst_strict = sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0
+                                dst_strict = sid < slot_nocap.len() && slot_nocap[sid] != 0
                             }
                         }
                         let still_any = false
                         for mi in 0..nme {
                             if keep[mi] == 0 { continue }
                             let e = mem_entries[mi]
-                            if !e.active || e.reg == REGION_RODATA || e.sole_slot_store || e.is_imm_param {
+                            if !e.active || e.sole_slot_store || e.is_imm_param || opt_mem_entry_is_rodata_non_slot(f, e) {
+                                continue
+                            }
+                            if e.reg == REGION_RODATA {
+                                still_any = true
                                 continue
                             }
                             let er_u = e.root.to_u64()
@@ -15932,7 +15992,7 @@ priv fn gvn_join_clobber_mem_entries(
                                 } else if dst_strict {
                                     keep_e = true
                                 }
-                            } else if e_is_slot && e_slot < slot_ro_non_esc.len() && slot_ro_non_esc[e_slot] != 0 {
+                            } else if e_is_slot && e_slot < slot_nocap.len() && slot_nocap[e_slot] != 0 {
                                 keep_e = true
                             }
                             if !keep_e {
@@ -15957,7 +16017,7 @@ priv fn gvn_join_clobber_mem_entries(
 
     for mi in 0..nme {
         if mem_entries[mi].active
-            && mem_entries[mi].reg != REGION_RODATA
+            && !opt_mem_entry_is_rodata_non_slot(f, mem_entries[mi])
             && !mem_entries[mi].sole_slot_store
             && !mem_entries[mi].is_imm_param
         {
@@ -17500,7 +17560,77 @@ priv fn run_dom_gvn_with_cfg(
             let eff = inst_effects(m, f, idx)
             if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 && !op_is_terminator(op) && op != Op.Param {
                 if op == Op.Intr {
+                    let intr_id = f.arg0[idx]
+                    let argc = f.arg1[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    let prop_dst_r: u32 = INVALID_ID
+                    let prop_dst_off: i64 = 0
+                    let prop_src_off: i64 = 0
+                    let prop_vals: Vec<MemEntry> = []
+                    if (intr_id == arch_intr_to_u32(ArchIntr.Memcpy) || intr_id == arch_intr_to_u32(ArchIntr.Memmove))
+                        && argc >= 3
+                        && f.aux[idx] != INVALID_ID
+                        && ax + argc <= f.aux_pool.len()
+                        && !opt_mem_intr_is_volatile(f, idx)
+                        && (f.flags[idx] & INST_ATOMIC) == 0
+                    {
+                        if opt_mem_intr_const_len(f, idx) is .Some(clen) {
+                            if clen > 0 && clen <= 1024 {
+                                let dst_id = f.aux_pool[ax]
+                                let src_id = f.aux_pool[ax + 1]
+                                let du = dst_id.to_u64()
+                                let su = src_id.to_u64()
+                                if du < pd_root.len() && su < pd_root.len() {
+                                    let dr = pd_root[du]
+                                    let doff = pd_off[du]
+                                    let sr = pd_root[su]
+                                    let soff = pd_off[su]
+                                    if doff >= -0x4000_0000 && doff <= 0x4000_0000 && soff >= -0x4000_0000 && soff <= 0x4000_0000 {
+                                        prop_dst_r = dr
+                                        prop_dst_off = doff
+                                        prop_src_off = soff
+                                        for mi in 0..mem_entries.len() {
+                                            let e = mem_entries[mi]
+                                            if e.active && e.root == sr && e.off >= soff && e.off <= soff + clen.to_i64() {
+                                                let esz = ty_size(e.ty).to_i64()
+                                                if esz > 0 && e.off + esz <= soff + clen.to_i64() {
+                                                    prop_vals.push(e)
+                                                    if prop_vals.len() >= 8 {
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     gvn_intr_clobber_mem_entries(f, idx, pd_root, pd_off, slot_ro.slot_nocap, mut mem_entries, mut mem_undo_idx, mut mem_undo_prev_active)
+                    if !prop_vals.is_empty() && prop_dst_r != INVALID_ID {
+                        let dst_id = f.aux_pool[ax]
+                        for pi in 0..prop_vals.len() {
+                            if mem_entries.len() >= 128 {
+                                break
+                            }
+                            let pe = prop_vals[pi]
+                            let delta = pe.off - prop_src_off
+                            let new_off = prop_dst_off + delta
+                            let new_ptr = if delta == 0 { dst_id } else { INVALID_ID }
+                            mem_entries.push(MemEntry {
+                                ptr: new_ptr
+                                root: prop_dst_r
+                                off: new_off
+                                ty: pe.ty
+                                reg: 0
+                                scope: alias_scope_empty()
+                                val: pe.val
+                                active: true
+                                sole_slot_store: false
+                                is_imm_param: false
+                            })
+                        }
+                    }
                     continue
                 }
                 let safe_p_mask = noalias_mask & local_nocap_mask
@@ -17800,6 +17930,1246 @@ priv fn run_dom_gvn_with_cfg(
     }
     let cfg_invalid = cfg_mutated || (changed && cfg.rpo.len() < nb)
     .Ok((changed, cfg_invalid))
+}
+
+// ============================================================================
+// Rung 13 Bet 3: Bounded Cross-Join Predecessor-Value Reconstruction (Phi)
+//                & 1-Predecessor Scalar Load PRE (LLVM GVN.cpp:2038, 2407)
+// ============================================================================
+
+/// Returns true ONLY for pure, guaranteed-to-transfer-control instructions (no traps,
+/// no memory access, no calls, no division/remainder, no synchronization, no terminators).
+/// Used to prove 100% fault-equivalence when hoisting a `Load` from join `J` into a
+/// non-critical predecessor `P_miss` ending in `Op.Br(J)`.
+priv fn opt_op_is_guaranteed_transfer_pure(op: Op) -> bool {
+    match op {
+        Op.Phi
+        | Op.Const
+        | Op.FConst
+        | Op.VConst
+        | Op.Param
+        | Op.SlotAddr
+        | Op.GlobalAddr
+        | Op.PtrAdd
+        | Op.Add
+        | Op.Sub
+        | Op.Mul
+        | Op.UMulHi
+        | Op.SMulHi
+        | Op.And
+        | Op.Or
+        | Op.Xor
+        | Op.Shl
+        | Op.LShr
+        | Op.AShr
+        | Op.ICmp
+        | Op.FCmp
+        | Op.Select
+        | Op.Trunc
+        | Op.ZExt
+        | Op.SExt
+        | Op.Bitcast
+        | Op.IntToPtr
+        | Op.PtrToInt
+        | Op.FAdd
+        | Op.FSub
+        | Op.FMul
+        | Op.FNeg
+        | Op.FPExt
+        | Op.FPTrunc
+        | Op.ExtractResult => true
+        _ => false
+    }
+}
+
+/// Fail-closed check: returns true if live instruction `idx` may clobber memory location
+/// `(p_root, p_off, ty, reg, scp)` (with optional `is_imm_p` for `noalias+readonly` param).
+priv fn jlp_inst_may_clobber(
+    m: Module,
+    f: Func,
+    idx: u64,
+    p_root: u32,
+    p_off: i64,
+    ty: Ty,
+    reg: u16,
+    scp: AliasScope,
+    drop_scopes: bool,
+    is_imm_p: bool,
+    pd_root: [u32],
+    pd_off: [i64],
+    val_fwd: [u32],
+    slot_ro_non_esc: [u8],
+    slot_nocap: [u8],
+    noalias_mask: u64,
+    local_nocap_mask: u64,
+    param_taint: [u64],
+) -> bool {
+    if (f.flags[idx] & INST_DEAD) != 0 {
+        return false
+    }
+    let op = f.ops[idx]
+    let flg = f.flags[idx]
+    if op == Op.Load {
+        return (flg & (INST_VOLATILE | INST_ATOMIC)) != 0
+    }
+    let n = f.ops.len()
+    let ns = f.slots.len()
+    if op == Op.Store {
+        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+            return true
+        }
+        if reg == REGION_RODATA || is_imm_p {
+            return false
+        }
+        let sptr = f.arg0[idx]
+        let sval = f.arg1[idx].to_u64()
+        let svty = f.tys[sval]
+        let sreg = f.regions[idx]
+        let sscp = if drop_scopes { alias_scope_empty() } else { f.scopes[idx] }
+        let eff_scp = if drop_scopes { alias_scope_empty() } else { scp }
+        let su = sptr.to_u64()
+        let (s_root, s_off) = if su < pd_root.len() && (su >= val_fwd.len() || val_fwd[su] == INVALID_ID) {
+            (pd_root[su], pd_off[su])
+        } else {
+            gvn_decomp_ptr_on_demand(f, val_fwd, sptr)
+        }
+        if mem_roots_disjoint_ex(f, s_root, s_off, svty, sreg, sscp, p_root, p_off, ty, reg, eff_scp, noalias_mask, local_nocap_mask) {
+            return false
+        }
+        let er_u = p_root.to_u64()
+        if er_u < n && f.ops[er_u] == Op.SlotAddr {
+            let esid = f.arg0[er_u].to_u64()
+            if esid < ns && esid < slot_nocap.len() && slot_nocap[esid] != 0 {
+                let sr_u = s_root.to_u64()
+                let s_obj = if sr_u < n && f.ops[sr_u] == Op.SlotAddr { s_root } else { ptr_underlying_obj(f, s_root) }
+                let so_u = s_obj.to_u64()
+                if s_obj != INVALID_ID && so_u < n {
+                    let sop = f.ops[so_u]
+                    if sop == Op.SlotAddr {
+                        if f.arg0[so_u].to_u64() != esid {
+                            return false
+                        }
+                    } else if sop == Op.Param || sop == Op.GlobalAddr || sop == Op.Load || sop == Op.TlsAddr {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    let eff = inst_effects(m, f, idx)
+    if (eff & (EFF_WRITES_MEM | EFF_IO_SYNC)) == 0 || op_is_terminator(op) || op == Op.Param {
+        return false
+    }
+    if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
+        if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+            return true
+        }
+        if reg == REGION_RODATA || is_imm_p {
+            return false
+        }
+        let r_u = p_root.to_u64()
+        if r_u < n && f.ops[r_u] == Op.SlotAddr {
+            let sid = f.arg0[r_u].to_u64()
+            if sid < ns && (!f.slots[sid].escaped
+                || (sid < slot_ro_non_esc.len() && slot_ro_non_esc[sid] != 0)
+                || (sid < slot_nocap.len() && slot_nocap[sid] != 0 && !opt_slot_call_clobbers(m, f, idx, pd_root, val_fwd, sid)))
+            {
+                return false
+            }
+            return true
+        }
+        let safe_p_mask = noalias_mask & local_nocap_mask
+        if op == Op.Call && safe_p_mask != 0 && !param_taint.is_empty() {
+            let uobj = ptr_underlying_obj(f, p_root)
+            if uobj != INVALID_ID && uobj.to_u64() < n && f.ops[uobj.to_u64()] == Op.Param {
+                let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                if p_ord < 64 && (safe_p_mask & (1u64 << p_ord)) != 0 {
+                    let (_, call_pmask) = inst_call_clobbers_param_mask(m, f, idx, param_taint)
+                    if (call_pmask & (1u64 << p_ord)) == 0 {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if op == Op.Intr {
+        let intr_id = f.arg0[idx]
+        let argc = f.arg1[idx].to_u64()
+        let ax = f.aux[idx].to_u64()
+        if intr_id > ARCH_INTR_MAX || f.aux[idx] == INVALID_ID || ax + argc > f.aux_pool.len() {
+            return true
+        }
+        let intr = arch_intr_from_u32(intr_id)
+        if intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd {
+            // Check proven non-slot ownership BEFORE `REGION_RODATA`/`is_imm_p` shortcut: a reused slot
+            // begins a brand-new object at `LifetimeStart`, so an `INST_INVARIANT` load whose pointer
+            // is a `SlotAddr` OR may alias an escaped slot (e.g. `Op.Load`/`Phi`/`Select`) MUST NOT
+            // cross a lifetime boundary unless `target_slot` is proven non-capturing (`slot_nocap`).
+            let er_u = p_root.to_u64()
+            let e_obj = if er_u < n && f.ops[er_u] == Op.SlotAddr { p_root } else { ptr_underlying_obj(f, p_root) }
+            let e_is_slot = e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr
+            if is_imm_p || (reg == REGION_RODATA && opt_obj_is_proven_non_slot(f, e_obj)) {
+                return false
+            }
+            let lt_ptr: u32 = INVALID_ID
+            let ptr_cnt: u64 = 0
+            for j in 0..argc {
+                let u = f.aux_pool[ax + j]
+                let uu = u.to_u64()
+                if uu < f.tys.len() && f.tys[uu] == Ty.Ptr {
+                    lt_ptr = u
+                    ptr_cnt += 1
+                }
+            }
+            if ptr_cnt != 1 || lt_ptr == INVALID_ID {
+                return true
+            }
+            let (lt_r, _) = gvn_decomp_ptr_on_demand(f, val_fwd, lt_ptr)
+            let lt_obj = ptr_underlying_obj(f, lt_r)
+            if lt_obj == INVALID_ID || lt_obj.to_u64() >= n || f.ops[lt_obj.to_u64()] != Op.SlotAddr {
+                return true
+            }
+            let target_slot = f.arg0[lt_obj.to_u64()].to_u64()
+            if target_slot >= ns {
+                return true
+            }
+            if e_is_slot {
+                return f.arg0[e_obj.to_u64()].to_u64() == target_slot
+            }
+            return !(target_slot < slot_nocap.len() && slot_nocap[target_slot] != 0)
+        }
+        if (intr == ArchIntr.Memcpy || intr == ArchIntr.Memmove || intr == ArchIntr.Memset)
+            && argc >= 3
+            && !opt_mem_intr_is_volatile(f, idx)
+            && (flg & INST_ATOMIC) == 0
+        {
+            if reg == REGION_RODATA || is_imm_p {
+                return false
+            }
+            let has_clen = false
+            let clen: u64 = 0
+            if opt_mem_intr_const_len(f, idx) is .Some(v) {
+                if v == 0 {
+                    return false
+                }
+                has_clen = true
+                clen = v
+            }
+            let dst_id = f.aux_pool[ax]
+            let du = dst_id.to_u64()
+            let (dst_r, dst_off) = if du < pd_root.len() && (du >= val_fwd.len() || val_fwd[du] == INVALID_ID) {
+                (pd_root[du], pd_off[du])
+            } else {
+                gvn_decomp_ptr_on_demand(f, val_fwd, dst_id)
+            }
+            let dr_u = dst_r.to_u64()
+            let dst_const_slot = dr_u < n && f.ops[dr_u] == Op.SlotAddr
+            let dst_obj = if dst_const_slot { dst_r } else { ptr_underlying_obj(f, dst_r) }
+            let dst_is_slot = dst_obj != INVALID_ID && dst_obj.to_u64() < n && f.ops[dst_obj.to_u64()] == Op.SlotAddr && f.arg0[dst_obj.to_u64()].to_u64() < ns
+            let dst_slot: u64 = if dst_is_slot { f.arg0[dst_obj.to_u64()].to_u64() } else { std.u64.MAX }
+
+            let er_u = p_root.to_u64()
+            let e_const_slot = er_u < n && f.ops[er_u] == Op.SlotAddr
+            let e_obj = if e_const_slot { p_root } else { ptr_underlying_obj(f, p_root) }
+            let e_is_slot = e_obj != INVALID_ID && e_obj.to_u64() < n && f.ops[e_obj.to_u64()] == Op.SlotAddr && f.arg0[e_obj.to_u64()].to_u64() < ns
+            let e_slot: u64 = if e_is_slot { f.arg0[e_obj.to_u64()].to_u64() } else { std.u64.MAX }
+
+            if dst_is_slot {
+                if e_is_slot {
+                    if e_slot != dst_slot {
+                        return false
+                    }
+                    if dst_const_slot && e_const_slot && has_clen {
+                        let e_bytes = ty_size(ty).to_u64()
+                        if e_bytes > 0 && const_ranges_disjoint(dst_off, clen, p_off, e_bytes) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                if dst_slot < slot_nocap.len() && slot_nocap[dst_slot] != 0 {
+                    return false
+                }
+                return true
+            }
+            if e_is_slot && e_slot < slot_nocap.len() && slot_nocap[e_slot] != 0 {
+                return false
+            }
+            if noalias_mask != 0 && noalias_roots_disjoint(f, dst_obj, e_obj, noalias_mask, local_nocap_mask) {
+                return false
+            }
+            return true
+        }
+        return true
+    }
+    true
+}
+
+/// Find an unclobbered value of exact type `ty` available at the exit of predecessor `pred_blk`
+/// for location `(ptr, p_root, p_off, ty, reg, scp)`.
+/// Returns `(kind, val)`:
+/// - `(0, INVALID_ID)`: unavailable / clobbered
+/// - `(1, ssa_id)`: exact SSA value `ssa_id` (`f.tys[ssa_id] == ty`, dominates `pred_blk`)
+/// - `(2, fill_byte)`: constant integer fill from non-volatile `Memset` (0 for any int scalar, or byte for I8)
+priv fn jlp_find_avail_in_pred(
+    m: Module,
+    f: Func,
+    cfg: CfgInfo,
+    pred_blk: u32,
+    ptr: u32,
+    p_root: u32,
+    p_off: i64,
+    ty: Ty,
+    reg: u16,
+    scp: AliasScope,
+    is_imm_p: bool,
+    pd_root: [u32],
+    pd_off: [i64],
+    mut val_fwd: Vec<u32>,
+    slot_ro_non_esc: [u8],
+    slot_nocap: [u8],
+    noalias_mask: u64,
+    local_nocap_mask: u64,
+    param_taint: [u64],
+    mut bfs_blks: Vec<u32>,
+    mut bfs_work: Vec<u32>,
+) -> (u8, u32) {
+    let n = f.ops.len()
+    let lsz = ty_size(ty).to_i64()
+    let cur = pred_blk
+    let drop_scopes = false
+    let p_root_blk = if p_root.to_u64() < n { f.inst_block[p_root.to_u64()] } else { INVALID_ID }
+    let ms_id = arch_intr_to_u32(ArchIntr.Memset)
+
+    for _step in 0..6 {
+        let cu = cur.to_u64()
+        let blk = f.blocks[cu]
+        let bs = blk.inst_start.to_u64()
+        let be = bs + blk.inst_len.to_u64()
+        let idx = be
+        while idx > bs {
+            idx -= 1
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            let flg = f.flags[idx]
+            if op == Op.Store {
+                if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    return (0, INVALID_ID)
+                }
+                let sptr = resolve_fwd(mut val_fwd, f.arg0[idx])
+                let sval = resolve_fwd(mut val_fwd, f.arg1[idx])
+                let svu = sval.to_u64()
+                let su = sptr.to_u64()
+                let (sr, soff) = if su < pd_root.len() && (su >= val_fwd.len() || val_fwd[su] == INVALID_ID) {
+                    (pd_root[su], pd_off[su])
+                } else {
+                    gvn_decomp_ptr_on_demand(f, val_fwd.view_of(), sptr)
+                }
+                if svu < n && f.tys[svu] == ty && (sptr == ptr || (sr == p_root && soff == p_off)) {
+                    if (f.flags[svu] & INST_DEAD) == 0 && cfg_dominates(cfg, f.inst_block[svu], pred_blk) {
+                        return (1, sval)
+                    }
+                    return (0, INVALID_ID)
+                }
+                if jlp_inst_may_clobber(m, f, idx, p_root, p_off, ty, reg, scp, drop_scopes, is_imm_p, pd_root, pd_off, val_fwd.view_of(), slot_ro_non_esc, slot_nocap, noalias_mask, local_nocap_mask, param_taint) {
+                    return (0, INVALID_ID)
+                }
+                continue
+            }
+            if op == Op.Load {
+                if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                    return (0, INVALID_ID)
+                }
+                let lptr = resolve_fwd(mut val_fwd, f.arg0[idx])
+                let lu = lptr.to_u64()
+                let (lr, loff) = if lu < pd_root.len() && (lu >= val_fwd.len() || val_fwd[lu] == INVALID_ID) {
+                    (pd_root[lu], pd_off[lu])
+                } else {
+                    gvn_decomp_ptr_on_demand(f, val_fwd.view_of(), lptr)
+                }
+                if f.tys[idx] == ty && (lptr == ptr || (lr == p_root && loff == p_off)) {
+                    if cfg_dominates(cfg, f.inst_block[idx], pred_blk) {
+                        return (1, idx.to_u32())
+                    }
+                    return (0, INVALID_ID)
+                }
+                continue
+            }
+            if op == Op.Intr && f.arg0[idx] == ms_id && f.arg1[idx] >= 3 && !opt_mem_intr_is_volatile(f, idx) && (flg & INST_ATOMIC) == 0 {
+                let ax = f.aux[idx].to_u64()
+                if f.aux[idx] != INVALID_ID && ax + 3 <= f.aux_pool.len() && ty_is_int_scalar(ty) && lsz > 0 {
+                    let dst_id = resolve_fwd(mut val_fwd, f.aux_pool[ax])
+                    let val_id = resolve_fwd(mut val_fwd, f.aux_pool[ax + 1])
+                    let vu = val_id.to_u64()
+                    if vu < n && f.ops[vu] == Op.Const {
+                        let cidx = f.arg0[vu].to_u64()
+                        if cidx < f.consts.len() {
+                            let fill_b = mask_val(f.consts[cidx], Ty.I8)
+                            if fill_b == 0 || ty == Ty.I8 {
+                                if opt_mem_intr_const_len(f, idx) is .Some(clen) {
+                                    if clen > 0 && clen <= 0x4000_0000 {
+                                        let du = dst_id.to_u64()
+                                        let (dr, doff) = if du < pd_root.len() && (du >= val_fwd.len() || val_fwd[du] == INVALID_ID) {
+                                            (pd_root[du], pd_off[du])
+                                        } else {
+                                            gvn_decomp_ptr_on_demand(f, val_fwd.view_of(), dst_id)
+                                        }
+                                        if dr == p_root
+                                            && doff >= -0x4000_0000
+                                            && doff <= 0x4000_0000
+                                            && p_off >= -0x4000_0000
+                                            && p_off <= 0x4000_0000
+                                            && p_off >= doff
+                                            && p_off + lsz <= doff + clen.to_i64()
+                                        {
+                                            return (2, fill_b.to_u32())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if jlp_inst_may_clobber(m, f, idx, p_root, p_off, ty, reg, scp, drop_scopes, is_imm_p, pd_root, pd_off, val_fwd.view_of(), slot_ro_non_esc, slot_nocap, noalias_mask, local_nocap_mask, param_taint) {
+                return (0, INVALID_ID)
+            }
+        }
+
+        // Reached entry of `cur` without def or clobber; step upward if `p_root` still dominates next block.
+        if cur == 0 || p_root_blk == INVALID_ID {
+            return (0, INVALID_ID)
+        }
+        let cp0 = cfg.pred_off[cu].to_u64()
+        let cp1 = cfg.pred_off[cu + 1].to_u64()
+        let reach_cnt: u64 = 0
+        let sole_p: u32 = INVALID_ID
+        for pi in cp0..cp1 {
+            let pr = cfg.pred_flat[pi]
+            if cfg.rpo_num[pr.to_u64()] != INVALID_ID {
+                reach_cnt += 1
+                sole_p = pr
+            }
+        }
+        if reach_cnt == 1 && sole_p != cur && cfg.rpo_num[sole_p.to_u64()] < cfg.rpo_num[cu] {
+            if !cfg_dominates(cfg, p_root_blk, sole_p) {
+                return (0, INVALID_ID)
+            }
+            cur = sole_p
+            continue
+        }
+        // Bounded multi-pred hammock/inner-loop skip to `d = idom(cur)` if EVERY block on all paths
+        // from `d` to `cur` is strictly dominated by `d` and contains zero clobbers of `p_root`!
+        let d = cfg.idom[cu]
+        if d == INVALID_ID || d == cur || !cfg_dominates(cfg, p_root_blk, d) {
+            return (0, INVALID_ID)
+        }
+        bfs_blks.clear()
+        bfs_work.clear()
+        let ok = true
+        let cycle_seen = f.blocks[cu].is_loop_hdr
+        let cur_rpo = cfg.rpo_num[cu]
+        for pi in cp0..cp1 {
+            let pr = cfg.pred_flat[pi]
+            let pr_rpo = cfg.rpo_num[pr.to_u64()]
+            if pr_rpo == INVALID_ID {
+                continue
+            }
+            if pr == cur || pr_rpo >= cur_rpo {
+                cycle_seen = true
+            }
+            if pr != d && !bfs_blks.contains(pr) {
+                if pr == 0 || !cfg_dominates(cfg, d, pr) || bfs_blks.len() >= 10 {
+                    ok = false
+                    break
+                }
+                bfs_blks.push(pr)
+                bfs_work.push(pr)
+            }
+        }
+        while ok && !bfs_work.is_empty() {
+            let u = bfs_work.pop() catch { NotFound { .. } => 0 }
+            let uu = u.to_u64()
+            let u_rpo = cfg.rpo_num[uu]
+            let up0 = cfg.pred_off[uu].to_u64()
+            let up1 = cfg.pred_off[uu + 1].to_u64()
+            for pi in up0..up1 {
+                let pr = cfg.pred_flat[pi]
+                let pr_rpo = cfg.rpo_num[pr.to_u64()]
+                if pr_rpo == INVALID_ID {
+                    continue
+                }
+                if pr == u || pr == cur || pr_rpo >= u_rpo {
+                    cycle_seen = true
+                }
+                if pr != d && !bfs_blks.contains(pr) {
+                    if pr == 0 || !cfg_dominates(cfg, d, pr) || bfs_blks.len() >= 10 {
+                        ok = false
+                        break
+                    }
+                    bfs_blks.push(pr)
+                    bfs_work.push(pr)
+                }
+            }
+        }
+        if !ok {
+            return (0, INVALID_ID)
+        }
+        if cycle_seen || bfs_blks.contains(cur) {
+            drop_scopes = true
+        }
+        let tot_insts: u64 = 0
+        for bi_i in 0..bfs_blks.len() {
+            tot_insts += f.blocks[bfs_blks[bi_i].to_u64()].inst_len.to_u64()
+        }
+        if tot_insts > 80 {
+            return (0, INVALID_ID)
+        }
+        for bi_i in 0..bfs_blks.len() {
+            let hb = f.blocks[bfs_blks[bi_i].to_u64()]
+            let hs = hb.inst_start.to_u64()
+            let he = hs + hb.inst_len.to_u64()
+            for hi in hs..he {
+                if jlp_inst_may_clobber(m, f, hi, p_root, p_off, ty, reg, scp, drop_scopes, is_imm_p, pd_root, pd_off, val_fwd.view_of(), slot_ro_non_esc, slot_nocap, noalias_mask, local_nocap_mask, param_taint) {
+                    return (0, INVALID_ID)
+                }
+            }
+        }
+        cur = d
+    }
+    (0, INVALID_ID)
+}
+
+priv fn run_join_load_pre(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    let cache = opt_cache_new()
+    match run_join_load_pre_cached(m, mut f, mut stats, mut cache, false) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn run_join_load_pre_cached(
+    m: Module,
+    mut f: Func,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    if f.is_cold || f.blocks.len() < 3 || f.ops.is_empty() {
+        return .Ok(false)
+    }
+    if opt_func_has_returns_twice(m, f) {
+        return .Ok(false)
+    }
+    opt_cache_ensure_dom(f, mut cache, verify_each, "join_load_pre")?
+    let (changed, cfg_invalid) = run_join_load_pre_with_cfg(m, mut f, cache.cfg, mut stats)
+    if cfg_invalid {
+        opt_cache_invalidate(mut cache)
+    }
+    .Ok(changed)
+}
+
+priv fn run_join_load_pre_with_cfg(
+    m: Module,
+    mut f: Func,
+    cfg: CfgInfo,
+    mut stats: OptStats,
+) -> (bool, bool) {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+
+    // 1. O(1)-budget fast scan for candidate acyclic join blocks with leading non-volatile Loads.
+    let cand_joins: Vec<u32> = []
+    for ri in 1..cfg.rpo.len() {
+        let b = cfg.rpo[ri]
+        let bi = b.to_u64()
+        let blk = f.blocks[bi]
+        if blk.is_cold || blk.is_loop_hdr || blk.inst_len < 2 {
+            continue
+        }
+        let p0 = cfg.pred_off[bi].to_u64()
+        let p1 = cfg.pred_off[bi + 1].to_u64()
+        let b_rpo = cfg.rpo_num[bi]
+        let r_cnt: u64 = 0
+        let preds_ok = true
+        let p_seen0: u32 = INVALID_ID
+        let p_seen1: u32 = INVALID_ID
+        let p_seen2: u32 = INVALID_ID
+        for pi in p0..p1 {
+            let pr = cfg.pred_flat[pi]
+            let pru = pr.to_u64()
+            let pr_rpo = cfg.rpo_num[pru]
+            if pr_rpo == INVALID_ID {
+                continue
+            }
+            if pr == b || pr_rpo >= b_rpo {
+                preds_ok = false
+                break
+            }
+            // Reject duplicate predecessor edges (e.g. Switch with 2 cases to same join)
+            if pr == p_seen0 || pr == p_seen1 || pr == p_seen2 {
+                preds_ok = false
+                break
+            }
+            if r_cnt == 0 {
+                p_seen0 = pr
+            } else if r_cnt == 1 {
+                p_seen1 = pr
+            } else if r_cnt == 2 {
+                p_seen2 = pr
+            }
+            r_cnt += 1
+            if r_cnt > 4 {
+                preds_ok = false
+                break
+            }
+        }
+        if !preds_ok || r_cnt < 2 {
+            continue
+        }
+        let bs = blk.inst_start.to_u64()
+        let be = bs + blk.inst_len.to_u64()
+        let non_phi: u64 = 0
+        let has_ld = false
+        for idx in bs..be {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            if op == Op.Phi {
+                continue
+            }
+            if op == Op.Load && (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) == 0 && ty_is_promotable_mem(f.tys[idx]) {
+                has_ld = true
+                break
+            }
+            non_phi += 1
+            if non_phi >= 24 {
+                break
+            }
+        }
+        if has_ld {
+            cand_joins.push(b)
+            if cand_joins.len() >= 64 {
+                break
+            }
+        }
+    }
+    if cand_joins.is_empty() {
+        return (false, false)
+    }
+
+    // 2. Lazy alias, slot, pointer-decomposition, and TLS-derivation analyses.
+    let pd = build_ptr_decomp(f)
+    let slot_ro = compute_slot_call_ro_info(m, f)
+    let noalias_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].arg_noalias_mask
+    } else {
+        0
+    }
+    let readonly_mask: u64 = if f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+        m.sigs[f.sig_id.to_u64()].arg_readonly_mask
+    } else {
+        0
+    }
+    let imm_param_mask: u64 = noalias_mask & readonly_mask
+    let mut_noalias_mask: u64 = noalias_mask & (imm_param_mask ^ std.u64.MAX)
+    let local_nocap_mask: u64 = 0
+    let param_taint: Vec<u64> = []
+    if noalias_mask != 0 {
+        let has_ptr_load = false
+        let has_store = false
+        let has_writing_call = false
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 { continue }
+            let op = f.ops[i]
+            if op == Op.Call && mut_noalias_mask != 0 && !has_writing_call {
+                if (inst_effects(m, f, i) & (EFF_WRITES_MEM | EFF_IO_SYNC)) != 0 {
+                    has_writing_call = true
+                    break
+                }
+            } else if op == Op.Store {
+                has_store = true
+                if has_ptr_load { break }
+            } else if op == Op.Load && f.tys[i] == Ty.Ptr {
+                has_ptr_load = true
+                if has_store { break }
+            }
+        }
+        if has_writing_call || (has_ptr_load && has_store) {
+            let (nc_m, pt) = opt_compute_local_nocap_and_taint(m, f)
+            local_nocap_mask = nc_m
+            param_taint = pt
+        }
+    }
+
+    // Exact conservative TLS derivation map (only built if function has any TlsAddr).
+    let has_any_tls = for i in 0..n {
+        if (f.flags[i] & INST_DEAD) == 0 {
+            let op = f.ops[i]
+            if op == Op.TlsAddr || (op == Op.Intr && f.arg0[i] <= ARCH_INTR_MAX && arch_intr_from_u32(f.arg0[i]) == ArchIntr.TlsAddr) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let val_is_tls: Vec<u8> = if has_any_tls {
+        let vt = Vec.filled<u8>(n + 64, 0)
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) == 0 {
+                let op = f.ops[i]
+                if op == Op.TlsAddr || (op == Op.Intr && f.arg0[i] <= ARCH_INTR_MAX && arch_intr_from_u32(f.arg0[i]) == ArchIntr.TlsAddr) {
+                    vt[i] = 1
+                }
+            }
+        }
+        // Full monotone fixed-point propagation over ALL non-memory value-producing ops
+        let prop_ch = true
+        while prop_ch {
+            prop_ch = false
+            for i in 0..n {
+                if vt[i] != 0 || (f.flags[i] & INST_DEAD) != 0 {
+                    continue
+                }
+                let op = f.ops[i]
+                let tainted = match op {
+                    Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.ExtractResult => {
+                        let a0 = f.arg0[i].to_u64()
+                        a0 < n && vt[a0] != 0
+                    }
+                    Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.ICmp | Op.FCmp | Op.PtrAdd | Op.VExtract | Op.VShuffle => {
+                        let a0 = f.arg0[i].to_u64()
+                        let a1 = f.arg1[i].to_u64()
+                        (a0 < n && vt[a0] != 0) || (a1 < n && vt[a1] != 0)
+                    }
+                    Op.Select => {
+                        let a1 = f.arg1[i].to_u64()
+                        let ax = f.aux[i].to_u64()
+                        (a1 < n && vt[a1] != 0) || (ax < n && vt[ax] != 0)
+                    }
+                    Op.VInsert => {
+                        let a0 = f.arg0[i].to_u64()
+                        let a1 = f.arg1[i].to_u64()
+                        let ax = f.aux[i].to_u64()
+                        let a2 = if f.aux[i] != INVALID_ID && ax < f.aux_pool.len() { f.aux_pool[ax].to_u64() } else { n }
+                        (a0 < n && vt[a0] != 0) || (a1 < n && vt[a1] != 0) || (a2 < n && vt[a2] != 0)
+                    }
+                    Op.Phi => {
+                        let np = f.arg0[i].to_u64()
+                        let ax = f.aux[i].to_u64()
+                        let hit = false
+                        for k in 0..np {
+                            let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                            if pv < n && vt[pv] != 0 {
+                                hit = true
+                                break
+                            }
+                        }
+                        hit
+                    }
+                    Op.Intr => {
+                        let argc = f.arg1[i].to_u64()
+                        let ax = f.aux[i].to_u64()
+                        let hit = false
+                        if f.aux[i] != INVALID_ID && ax + argc <= f.aux_pool.len() {
+                            for k in 0..argc {
+                                let pv = f.aux_pool[ax + k].to_u64()
+                                if pv < n && vt[pv] != 0 {
+                                    hit = true
+                                    break
+                                }
+                            }
+                        }
+                        hit
+                    }
+                    _ => false
+                }
+                if tainted {
+                    vt[i] = 1
+                    prop_ch = true
+                }
+            }
+        }
+        vt
+    } else {
+        []
+    }
+
+    let val_fwd = Vec.filled<u32>(n + 128, INVALID_ID)
+    let extra_b0_consts: Vec<u32> = []
+    let phi_blks: Vec<u32> = []
+    let phi_ids: Vec<u32> = []
+    let hoist_blks: Vec<u32> = []
+    let hoist_ids: Vec<u32> = []
+
+    let bfs_blks: Vec<u32> = []
+    let bfs_work: Vec<u32> = []
+
+    let patA_in_fn: u64 = 0
+    let patB_in_fn: u64 = 0
+    let changed = false
+
+    for ci in 0..cand_joins.len() {
+        let j_blk = cand_joins[ci]
+        let ji = j_blk.to_u64()
+        let jblk = f.blocks[ji]
+        let js = jblk.inst_start.to_u64()
+        let je = js + jblk.inst_len.to_u64()
+
+        // Collect reachable distinct predecessors of `j_blk`
+        let p0 = cfg.pred_off[ji].to_u64()
+        let p1 = cfg.pred_off[ji + 1].to_u64()
+        let preds: Vec<u32> = []
+        for pi in p0..p1 {
+            let pr = cfg.pred_flat[pi]
+            if cfg.rpo_num[pr.to_u64()] != INVALID_ID {
+                preds.push(pr)
+            }
+        }
+        let pcnt = preds.len()
+        if pcnt < 2 || pcnt > 4 {
+            continue
+        }
+
+        let patA_in_j: u64 = 0
+        let patB_in_j: u64 = 0
+        let non_phi_seen: u64 = 0
+
+        for idx in js..je {
+            if (f.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[idx]
+            if op == Op.Phi {
+                continue
+            }
+            non_phi_seen += 1
+            if non_phi_seen > 24 {
+                break
+            }
+            if op != Op.Load {
+                continue
+            }
+            let flg = f.flags[idx]
+            if (flg & (INST_VOLATILE | INST_ATOMIC)) != 0 {
+                continue
+            }
+            let ty = f.tys[idx]
+            if !ty_is_promotable_mem(ty) {
+                continue
+            }
+            let ptr = resolve_fwd(mut val_fwd, f.arg0[idx])
+            let pu = ptr.to_u64()
+            let (p_root, p_off) = if pu < pd.root.len() && (pu >= val_fwd.len() || val_fwd[pu] == INVALID_ID) {
+                (pd.root[pu], pd.off[pu])
+            } else {
+                gvn_decomp_ptr_on_demand(f, val_fwd.view_of(), ptr)
+            }
+            let reg = if (flg & INST_INVARIANT) != 0 { REGION_RODATA } else { f.regions[idx] }
+            let scp = f.scopes[idx]
+            let is_imm_p = false
+            if imm_param_mask != 0 && reg != REGION_RODATA {
+                let uobj = ptr_underlying_obj(f, p_root)
+                if uobj != INVALID_ID && uobj.to_u64() < n && f.ops[uobj.to_u64()] == Op.Param && f.tys[uobj.to_u64()] == Ty.Ptr {
+                    let p_ord = f.arg0[uobj.to_u64()].to_u64()
+                    if p_ord < 64 && (imm_param_mask & (1u64 << p_ord)) != 0 {
+                        is_imm_p = true
+                    }
+                }
+            }
+
+            // Step A: Verify zero clobbers between `j_blk` entry and `idx`, and check ICF for Pattern B.
+            let clobbered_in_j = false
+            let has_icf_before_ld = false
+            for pre_i in js..idx {
+                if (f.flags[pre_i] & INST_DEAD) != 0 {
+                    continue
+                }
+                if jlp_inst_may_clobber(m, f, pre_i, p_root, p_off, ty, reg, scp, false, is_imm_p, pd.root.view_of(), pd.off.view_of(), val_fwd.view_of(), slot_ro.call_ro_non_esc.view_of(), slot_ro.slot_nocap.view_of(), noalias_mask, local_nocap_mask, param_taint.view_of()) {
+                    clobbered_in_j = true
+                    break
+                }
+                if !opt_op_is_guaranteed_transfer_pure(f.ops[pre_i]) {
+                    has_icf_before_ld = true
+                }
+            }
+            if clobbered_in_j {
+                continue
+            }
+
+            // Step B: Query availability in every reachable predecessor of `j_blk`.
+            let kinds: Vec<u8> = []
+            let vals: Vec<u32> = []
+            let n_avail: u64 = 0
+            let miss_i: u64 = 0
+            let tls_phi_unsafe = false
+            for k in 0..pcnt {
+                let (ak, av) = jlp_find_avail_in_pred(
+                    m,
+                    f,
+                    cfg,
+                    preds[k],
+                    ptr,
+                    p_root,
+                    p_off,
+                    ty,
+                    reg,
+                    scp,
+                    is_imm_p,
+                    pd.root.view_of(),
+                    pd.off.view_of(),
+                    mut val_fwd,
+                    slot_ro.call_ro_non_esc.view_of(),
+                    slot_ro.slot_nocap.view_of(),
+                    noalias_mask,
+                    local_nocap_mask,
+                    param_taint.view_of(),
+                    mut bfs_blks,
+                    mut bfs_work,
+                )
+                if ak == 1 && has_any_tls && av.to_u64() < val_is_tls.len() && val_is_tls[av.to_u64()] != 0 {
+                    tls_phi_unsafe = true
+                    break
+                }
+                kinds.push(ak)
+                vals.push(av)
+                if ak != 0 {
+                    n_avail += 1
+                } else {
+                    miss_i = k
+                }
+            }
+            if tls_phi_unsafe {
+                continue
+            }
+
+            // Pattern A: Full Availability across ALL predecessors -> direct value or Op.Phi in J!
+            if n_avail == pcnt {
+                if patA_in_j >= 12 || patA_in_fn >= 48 {
+                    continue
+                }
+                // Materialize any Memset constant fills in bb0, and reconcile `INST_NONNULL` on reused Loads
+                let final_vals: Vec<u32> = []
+                for k in 0..pcnt {
+                    if kinds[k] == 1 {
+                        let vu = vals[k].to_u64()
+                        if (flg & INST_NONNULL) == 0 && vu < f.ops.len() && f.ops[vu] == Op.Load {
+                            f.flags[vu] = f.flags[vu] & (INST_NONNULL ^ 0xffff)
+                        }
+                        final_vals.push(vals[k])
+                    } else {
+                        let fill_b = vals[k].to_u64() & 0xff
+                        let cv: u64 = if fill_b == 0 { 0 } else { fill_b }
+                        let cid = emit_b0_const(mut f, ty, cv, mut val_fwd, mut extra_b0_consts)
+                        if has_any_tls {
+                            while val_is_tls.len() <= cid.to_u64() { val_is_tls.push(0) }
+                        }
+                        final_vals.push(cid)
+                    }
+                }
+                // Check if all incoming values are identical and dominate `j_blk`
+                let v0 = final_vals[0]
+                let all_same = for k in 1..pcnt {
+                    if final_vals[k] != v0 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_same && cfg_dominates(cfg, f.inst_block[v0.to_u64()], j_blk) {
+                    val_fwd[idx] = v0
+                    f.flags[idx] = f.flags[idx] | INST_DEAD
+                    stats.join_loads_phi += 1
+                    stats.loads_forwarded += 1
+                    patA_in_j += 1
+                    patA_in_fn += 1
+                    changed = true
+                    continue
+                }
+                let ax = f.aux_pool.len().to_u32()
+                for k in 0..pcnt {
+                    f.aux_pool.push(preds[k])
+                    f.aux_pool.push(final_vals[k])
+                }
+                let pid = raw_emit(mut f, j_blk, Op.Phi, ty, pcnt.to_u32(), INVALID_ID, ax)
+                while val_fwd.len() <= pid.to_u64() { val_fwd.push(INVALID_ID) }
+                if has_any_tls {
+                    while val_is_tls.len() <= pid.to_u64() { val_is_tls.push(0) }
+                }
+                phi_blks.push(j_blk)
+                phi_ids.push(pid)
+                val_fwd[idx] = pid
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                stats.join_loads_phi += 1
+                stats.loads_forwarded += 1
+                patA_in_j += 1
+                patA_in_fn += 1
+                changed = true
+                continue
+            }
+
+            // Pattern B: Bounded 1-Predecessor Scalar Load PRE (non-critical edge P_miss -> Br(J))!
+            if n_avail == pcnt - 1 && patB_in_j < 6 && patB_in_fn < 16 && ty_is_scalar_mem(ty) {
+                let p_miss = preds[miss_i]
+                let pmu = p_miss.to_u64()
+                let pm_blk = f.blocks[pmu]
+                if pm_blk.inst_len == 0 || pm_blk.loop_depth > jblk.loop_depth {
+                    continue
+                }
+                let pterm = (pm_blk.inst_start + pm_blk.inst_len - 1).to_u64()
+                if f.ops[pterm] != Op.Br || f.arg0[pterm] != j_blk {
+                    continue
+                }
+                // Fault-equivalence guard: either zero ICF before `idx` in `j_blk`, OR
+                // `ptr` is a verified in-bounds StackSlot with no LifetimeEnd on that slot in `p_miss`.
+                let fault_safe = !has_icf_before_ld
+                if !fault_safe {
+                    let ru = p_root.to_u64()
+                    let lbytes = ty_size(ty).to_u64()
+                    if ru < n && f.ops[ru] == Op.SlotAddr && lbytes > 0 && p_off >= 0 {
+                        let sid = f.arg0[ru].to_u64()
+                        if sid < f.slots.len() && p_off.to_u64() + lbytes <= f.slots[sid].size.to_u64() {
+                            let lt_end_id = arch_intr_to_u32(ArchIntr.LifetimeEnd)
+                            let pms = pm_blk.inst_start.to_u64()
+                            let pme = pms + pm_blk.inst_len.to_u64()
+                            let has_lt_end = for mi in pms..pme {
+                                if (f.flags[mi] & INST_DEAD) == 0 && f.ops[mi] == Op.Intr && f.arg0[mi] == lt_end_id {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !has_lt_end {
+                                fault_safe = true
+                            }
+                        }
+                    }
+                }
+                if !fault_safe {
+                    continue
+                }
+
+                // Check pointer availability / cloneable PtrAdd(dom_base, dom_const) in `p_miss`.
+                let hoist_ptr: u32 = INVALID_ID
+                let clone_pa = false
+                let clone_base: u32 = INVALID_ID
+                let clone_off: u32 = INVALID_ID
+                if pu < f.ops.len() && cfg_dominates(cfg, f.inst_block[pu], p_miss) {
+                    hoist_ptr = ptr
+                } else if pu < f.ops.len() && f.ops[pu] == Op.PtrAdd && f.inst_block[pu] == j_blk {
+                    let pb = resolve_fwd(mut val_fwd, f.arg0[pu])
+                    let po = resolve_fwd(mut val_fwd, f.arg1[pu])
+                    let pbu = pb.to_u64()
+                    let pou = po.to_u64()
+                    if pbu < f.ops.len()
+                        && pou < f.ops.len()
+                        && f.ops[pou] == Op.Const
+                        && cfg_dominates(cfg, f.inst_block[pbu], p_miss)
+                        && cfg_dominates(cfg, f.inst_block[pou], p_miss)
+                    {
+                        clone_pa = true
+                        clone_base = pb
+                        clone_off = po
+                    }
+                }
+                if hoist_ptr == INVALID_ID && !clone_pa {
+                    continue
+                }
+
+                // TLS migration safety: if pointer is TLS-derived, never hoist into a block containing
+                // any instruction that may not preserve TLS cache (e.g. any returning call).
+                let ptr_is_tls = has_any_tls && (
+                    (hoist_ptr != INVALID_ID && hoist_ptr.to_u64() < val_is_tls.len() && val_is_tls[hoist_ptr.to_u64()] != 0)
+                    || (clone_pa && clone_base.to_u64() < val_is_tls.len() && val_is_tls[clone_base.to_u64()] != 0)
+                )
+                if ptr_is_tls {
+                    let pms = pm_blk.inst_start.to_u64()
+                    let pme = pms + pm_blk.inst_len.to_u64()
+                    let pm_tls_ok = for mi in pms..pme {
+                        if (f.flags[mi] & INST_DEAD) == 0 && !op_is_terminator(f.ops[mi]) && !tls_cse_op_preserves_cache(f, mi) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if !pm_tls_ok {
+                        continue
+                    }
+                }
+
+                // Commit Pattern B: emit optional cloned PtrAdd + hoisted Load in `p_miss`, then Phi in `j_blk`!
+                let eff_ptr = if clone_pa {
+                    let pa_id = raw_emit(mut f, p_miss, Op.PtrAdd, Ty.Ptr, clone_base, clone_off, f.aux[pu])
+                    while val_fwd.len() <= pa_id.to_u64() { val_fwd.push(INVALID_ID) }
+                    if has_any_tls {
+                        while val_is_tls.len() <= pa_id.to_u64() { val_is_tls.push(0) }
+                        if ptr_is_tls {
+                            val_is_tls[pa_id.to_u64()] = 1
+                        }
+                    }
+                    hoist_blks.push(p_miss)
+                    hoist_ids.push(pa_id)
+                    pa_id
+                } else {
+                    hoist_ptr
+                }
+                let ld_align: u32 = if has_icf_before_ld { 1 } else { f.arg1[idx] }
+                let ld_id = raw_emit(mut f, p_miss, Op.Load, ty, eff_ptr, ld_align, f.aux[idx])
+                f.regions[ld_id.to_u64()] = f.regions[idx]
+                f.scopes[ld_id.to_u64()] = if has_icf_before_ld { alias_scope_empty() } else { f.scopes[idx] }
+                let keep_flg: u16 = if has_icf_before_ld { 0 } else { INST_NONNULL | INST_INVARIANT | INST_SAFE_DCE_LOAD }
+                f.flags[ld_id.to_u64()] = flg & keep_flg
+                while val_fwd.len() <= ld_id.to_u64() { val_fwd.push(INVALID_ID) }
+                if has_any_tls {
+                    while val_is_tls.len() <= ld_id.to_u64() { val_is_tls.push(0) }
+                }
+                hoist_blks.push(p_miss)
+                hoist_ids.push(ld_id)
+
+                let final_vals: Vec<u32> = []
+                for k in 0..pcnt {
+                    if k == miss_i {
+                        final_vals.push(ld_id)
+                    } else if kinds[k] == 1 {
+                        let vu = vals[k].to_u64()
+                        if (flg & INST_NONNULL) == 0 && vu < f.ops.len() && f.ops[vu] == Op.Load {
+                            f.flags[vu] = f.flags[vu] & (INST_NONNULL ^ 0xffff)
+                        }
+                        final_vals.push(vals[k])
+                    } else {
+                        let fill_b = vals[k].to_u64() & 0xff
+                        let cv: u64 = if fill_b == 0 { 0 } else { fill_b }
+                        let cid = emit_b0_const(mut f, ty, cv, mut val_fwd, mut extra_b0_consts)
+                        if has_any_tls {
+                            while val_is_tls.len() <= cid.to_u64() { val_is_tls.push(0) }
+                        }
+                        final_vals.push(cid)
+                    }
+                }
+                let ax = f.aux_pool.len().to_u32()
+                for k in 0..pcnt {
+                    f.aux_pool.push(preds[k])
+                    f.aux_pool.push(final_vals[k])
+                }
+                let pid = raw_emit(mut f, j_blk, Op.Phi, ty, pcnt.to_u32(), INVALID_ID, ax)
+                while val_fwd.len() <= pid.to_u64() { val_fwd.push(INVALID_ID) }
+                if has_any_tls {
+                    while val_is_tls.len() <= pid.to_u64() { val_is_tls.push(0) }
+                }
+                phi_blks.push(j_blk)
+                phi_ids.push(pid)
+                val_fwd[idx] = pid
+                f.flags[idx] = f.flags[idx] | INST_DEAD
+                stats.join_loads_pre += 1
+                stats.loads_forwarded += 1
+                patB_in_j += 1
+                patB_in_fn += 1
+                changed = true
+            }
+        }
+    }
+
+    if !changed {
+        return (false, false)
+    }
+
+    let blk_keep = if cfg.rpo.len() == nb {
+        []
+    } else {
+        let bk = Vec.filled<u8>(nb, 0)
+        for ri in 0..cfg.rpo.len() {
+            bk[cfg.rpo[ri].to_u64()] = 1
+        }
+        bk
+    }
+
+    if extra_b0_consts.is_empty() && phi_ids.is_empty() && hoist_ids.is_empty() {
+        compact_func_direct(mut f, blk_keep, mut val_fwd)
+    } else {
+        let mod_blk_idx = Vec.filled<u32>(nb, INVALID_ID)
+        let mod_lists: Vec<Vec<u32>> = []
+        if !extra_b0_consts.is_empty() {
+            let mslot = sparse_ensure_blk(f, 0, mut mod_blk_idx, mut mod_lists)
+            let old_b0 = mod_lists[mslot]
+            let new_b0: Vec<u32> = Vec.with_capacity<u32>(old_b0.len() + extra_b0_consts.len())
+            let k: u64 = 0
+            while k < old_b0.len() && f.ops[old_b0[k].to_u64()] == Op.Param {
+                new_b0.push(old_b0[k])
+                k += 1
+            }
+            for ci in 0..extra_b0_consts.len() {
+                new_b0.push(extra_b0_consts[ci])
+            }
+            while k < old_b0.len() {
+                new_b0.push(old_b0[k])
+                k += 1
+            }
+            mod_lists[mslot] = new_b0
+        }
+        if !phi_ids.is_empty() {
+            let touched_j: Vec<u32> = []
+            for k in 0..phi_blks.len() {
+                let jb = phi_blks[k]
+                if !touched_j.contains(jb) {
+                    touched_j.push(jb)
+                }
+            }
+            for ti in 0..touched_j.len() {
+                let jb = touched_j[ti]
+                let mslot = sparse_ensure_blk(f, jb.to_u64(), mut mod_blk_idx, mut mod_lists)
+                let old_list = mod_lists[mslot]
+                let new_list: Vec<u32> = Vec.with_capacity<u32>(old_list.len() + 4)
+                let k: u64 = 0
+                while k < old_list.len() && f.ops[old_list[k].to_u64()] == Op.Phi {
+                    new_list.push(old_list[k])
+                    k += 1
+                }
+                for pi in 0..phi_ids.len() {
+                    if phi_blks[pi] == jb {
+                        new_list.push(phi_ids[pi])
+                    }
+                }
+                while k < old_list.len() {
+                    new_list.push(old_list[k])
+                    k += 1
+                }
+                mod_lists[mslot] = new_list
+            }
+        }
+        if !hoist_ids.is_empty() {
+            let touched_p: Vec<u32> = []
+            for k in 0..hoist_blks.len() {
+                let pb = hoist_blks[k]
+                if !touched_p.contains(pb) {
+                    touched_p.push(pb)
+                }
+            }
+            for ti in 0..touched_p.len() {
+                let pb = touched_p[ti]
+                let mslot = sparse_ensure_blk(f, pb.to_u64(), mut mod_blk_idx, mut mod_lists)
+                let old_list = mod_lists[mslot]
+                let new_list: Vec<u32> = Vec.with_capacity<u32>(old_list.len() + 4)
+                let term_pos = old_list.len() - 1
+                for k in 0..term_pos {
+                    new_list.push(old_list[k])
+                }
+                for hi in 0..hoist_ids.len() {
+                    if hoist_blks[hi] == pb {
+                        new_list.push(hoist_ids[hi])
+                    }
+                }
+                new_list.push(old_list[term_pos])
+                mod_lists[mslot] = new_list
+            }
+        }
+        compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, blk_keep, mut val_fwd)
+    }
+    (true, cfg.rpo.len() < nb)
 }
 
 /// Fast O(N) check for whether a cold function contains any vector CSE ops (`VInsert`/`VShuffle`/`VExtract`).

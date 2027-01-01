@@ -13434,12 +13434,15 @@ entry:
     let m_a = parse_llvm_ir(ll) catch { ParseError { .. } => { assert false; module_new() } }
     assert optimize_module_checked(mut m_a, 3, true) is .Ok(_)
 
-    // 1. noalias-only across join: both loads survive, and interpreter returns 10 + 777 = 787 when c=1!
-    assert count_op(m_a.funcs[0], Op.Load) == 2
+    // 1. noalias-only across join: Rung 13 Bet 3 Pattern A reconstructs Phi([entry: %v0], [w: 777]),
+    // eliminating the join load soundly while preserving 10 + 777 = 787 when c=1 and 10 + 10 = 20 when c=0!
+    assert count_op(m_a.funcs[0], Op.Load) == 1
     let mem0 = Vec.filled<u8>(16, 0)
     mem_write_le(mut mem0, 0, 10, 8)
     assert_equiv(m_b, m_a, 0, [0, 1], mem0)
+    assert_equiv(m_b, m_a, 0, [0, 0], mem0)
     assert run_interp(m_a, 0, [0, 1], mem0).ret_vals[0] == 787
+    assert run_interp(m_a, 0, [0, 0], mem0).ret_vals[0] == 20
 
     // 2. readonly-only with aliased store: both loads survive, interpreter with p==q returns 10 + 888 = 898!
     assert count_op(m_a.funcs[1], Op.Load) == 2
@@ -17047,11 +17050,11 @@ join:
     }
     assert lt_loads >= 1
 
-    // 4. Negative 3: deep multi-hop side path (> 6 side blocks) MUST conservatively kill entry!
+    // 4. Negative 3: deep multi-hop side path (> 8 side blocks) MUST conservatively kill entry in dom-GVN!
     let ir_neg_deep = """
 declare void @obs3(ptr)
 
-define i64 @neg_deep_hammock(i1 %c0, i1 %c1, i1 %c2, i64 %a, ptr noalias %out) {
+define i64 @neg_deep_hammock(i1 %c0, i1 %c1, i1 %c2, i1 %c3, i64 %a, ptr noalias %out) {
 entry:
   %slot = alloca i64, align 8
   store i64 %a, ptr %slot, align 8
@@ -17064,7 +17067,7 @@ s2:
   br i1 %c2, label %s5, label %s6
 s3:
   store i64 3, ptr %out, align 8
-  br label %s7
+  br i1 %c3, label %s9, label %s10
 s4:
   store i64 4, ptr %out, align 8
   br label %s7
@@ -17074,6 +17077,12 @@ s5:
 s6:
   store i64 6, ptr %out, align 8
   br label %s8
+s9:
+  store i64 9, ptr %out, align 8
+  br label %s7
+s10:
+  store i64 10, ptr %out, align 8
+  br label %s7
 s7:
   store i64 7, ptr %out, align 8
   br label %join
@@ -17087,8 +17096,9 @@ join:
 }
 """
     let m_dp = parse_llvm_ir(ir_neg_deep) catch { ParseError { .. } => { assert false; module_new() } }
-    assert optimize_module_checked(mut m_dp, 3, true) is .Ok(_)
     let f_dp = m_dp.funcs[0]
+    let st_dp = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m_dp, mut f_dp, mut st_dp)
     let dp_loads: u64 = 0
     for idx in 0..f_dp.ops.len() {
         if f_dp.ops[idx] == Op.Load { dp_loads += 1 }
@@ -21120,6 +21130,646 @@ fail:
         let clang_out = std.sys.Process.run_status(std.sys.command(clang_bin))?
         assert clang_out.status is .Code(42)
     }
+}
+
+test "opt_mid_r13_bet3_join_load_phi_pre_and_negatives" {
+    // 1. Pattern A: 2-pred and 3-pred diamond joins with different stores/loads -> Phi, 0 join loads!
+    let ir_pat_a = """
+declare void @sink_ptr(ptr nocapture readonly)
+
+define i64 @pat_a_diamond_2pred(i1 %c, ptr %p, i64 %x, i64 %y) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  store i64 %x, ptr %p, align 8
+  br label %join
+right:
+  store i64 %y, ptr %p, align 8
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define i64 @pat_a_diamond_3pred(i8 %tag, ptr %p, i64 %x, i64 %y) {
+entry:
+  switch i8 %tag, label %arm2 [
+    i8 0, label %arm0
+    i8 1, label %arm1
+  ]
+arm0:
+  store i64 %x, ptr %p, align 8
+  br label %join
+arm1:
+  store i64 %y, ptr %p, align 8
+  br label %join
+arm2:
+  %z = load i64, ptr %p, align 8
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+; Pattern A enum-tag Phi(0, 1) -> unlocks Jump Threading + dead drop elimination!
+declare void @fake_drop(ptr nocapture)
+
+define i64 @pat_a_enum_tag_dead_drop(i1 %c, i64 %v) {
+entry:
+  %s = alloca [16 x i8], align 8
+  br i1 %c, label %a0, label %a1
+a0:
+  store i8 0, ptr %s, align 1
+  br label %join
+a1:
+  store i8 1, ptr %s, align 1
+  br label %join
+join:
+  %tag = load i8, ptr %s, align 1
+  %need_drop = icmp eq i8 %tag, 3
+  br i1 %need_drop, label %do_drop, label %done
+do_drop:
+  call void @fake_drop(ptr %s)
+  br label %done
+done:
+  %t64 = zext i8 %tag to i64
+  %res = add i64 %v, %t64
+  ret i64 %res
+}
+
+; Pattern A + GVN loop-hammock + memcpy propagation (finish_windows pattern!):
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @fake_retain(ptr nocapture)
+
+define i64 @pat_c_finish_windows_tag_drop(i64 %n, ptr noalias %dst) {
+entry:
+  %s = alloca [32 x i8], align 8
+  store i8 0, ptr %s, align 1
+  %is_z = icmp eq i64 %n, 0
+  br i1 %is_z, label %empty, label %loop
+empty:
+  br label %after
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop_next ]
+  %off = shl i64 %i, 5
+  %dp = getelementptr i8, ptr %dst, i64 %off
+  call void @llvm.memcpy.p0.p0.i64(ptr %dp, ptr %s, i64 32, i1 false)
+  %dtag = load i8, ptr %dp, align 1
+  %need_ret = icmp eq i8 %dtag, 3
+  br i1 %need_ret, label %do_ret, label %loop_next
+do_ret:
+  call void @fake_retain(ptr %dp)
+  br label %loop_next
+loop_next:
+  %ni = add i64 %i, 1
+  %done = icmp eq i64 %ni, %n
+  br i1 %done, label %after, label %loop
+after:
+  %stag = load i8, ptr %s, align 1
+  %need_drop = icmp eq i8 %stag, 3
+  br i1 %need_drop, label %do_drop, label %exit
+do_drop:
+  call void @fake_drop(ptr %s)
+  br label %exit
+exit:
+  ret i64 %n
+}
+"""
+    let ma_b = parse_llvm_ir(ir_pat_a) catch { ParseError { .. } => { assert false; module_new() } }
+    let ma_a = parse_llvm_ir(ir_pat_a) catch { ParseError { .. } => { assert false; module_new() } }
+    let st_a = match optimize_module_checked(mut ma_a, 3, true) {
+        .Ok(s) => s
+        .Err(_) => { assert false; opt_stats_new() }
+    }
+    assert st_a.join_loads_phi >= 2
+    // 2-pred diamond: 0 loads!
+    assert count_op(ma_a.funcs[0], Op.Load) == 0
+    // 3-pred diamond: only the 1 load in arm2 remains (join load eliminated)!
+    assert count_op(ma_a.funcs[1], Op.Load) == 1
+    // enum tag: dead drop call & load BOTH eliminated!
+    assert count_op(ma_a.funcs[2], Op.Load) == 0
+    assert count_op(ma_a.funcs[2], Op.Call) == 0
+    // finish_windows pattern: BOTH @fake_retain (in loop) and @fake_drop (after join) eliminated!
+    assert count_op(ma_a.funcs[3], Op.Call) == 0
+    assert count_op(ma_a.funcs[3], Op.Load) == 0
+
+    let mem = Vec.filled<u8>(64, 0)
+    mem_write_le(mut mem, 0, 99, 8)
+    assert_equiv(ma_b, ma_a, 0, [1, 0, 11, 22], mem)
+    assert_equiv(ma_b, ma_a, 0, [0, 0, 11, 22], mem)
+    assert_equiv(ma_b, ma_a, 1, [0, 0, 11, 22], mem)
+    assert_equiv(ma_b, ma_a, 1, [1, 0, 11, 22], mem)
+    assert_equiv(ma_b, ma_a, 1, [2, 0, 11, 22], mem)
+    assert_equiv(ma_b, ma_a, 2, [1, 100], mem)
+    assert_equiv(ma_b, ma_a, 2, [0, 100], mem)
+
+    // 2. Pattern B: 2-pred Load PRE (positive + negative guards!)
+    let ir_pat_b = """
+declare void @ext_clobber()
+declare i32 @_setjmp(ptr) returns_twice
+
+; Positive: P_avail stores %x, P_miss clobbers via call and ends in Br(join) -> hoist load to P_miss + Phi in join!
+define i64 @pat_b_load_pre_pos(i1 %c, ptr %p, i64 %x) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  %r = add i64 %v, 1
+  ret i64 %r
+}
+
+; Negative 1: P_miss ends in CondBr (critical edge!) -> MUST NOT hoist!
+define i64 @pat_b_neg_crit_edge(i1 %c, i1 %c2, ptr %p, i64 %x) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br i1 %c2, label %join, label %other
+other:
+  ret i64 0
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+; Negative 2: Intervening potentially-trapping sdiv in join before load -> MUST NOT hoist!
+define i64 @pat_b_neg_trapping_sdiv(i1 %c, ptr %p, i64 %x, i64 %a, i64 %d) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br label %join
+join:
+  %q = sdiv i64 %a, %d
+  %v = load i64, ptr %p, align 8
+  %r = add i64 %q, %v
+  ret i64 %r
+}
+
+; Negative 3: Intervening aliasing store in P_avail -> MUST NOT forward!
+define i64 @pat_b_neg_alias_clobber(i1 %c, ptr %p, ptr %q, i64 %x) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  store i64 999, ptr %q, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+; Negative 4: Volatile load -> MUST NOT touch!
+define i64 @pat_b_neg_volatile(i1 %c, ptr %p, i64 %x) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br label %join
+join:
+  %v = load volatile i64, ptr %p, align 8
+  ret i64 %v
+}
+
+; Negative 5: Atomic load -> MUST NOT touch!
+define i64 @pat_b_neg_atomic(i1 %c, ptr %p, i64 %x) {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @ext_clobber()
+  br label %join
+join:
+  %v = load atomic i64, ptr %p acquire, align 8
+  ret i64 %v
+}
+
+; Negative 6: returns_twice (_setjmp) -> MUST NOT touch!
+define i64 @pat_b_neg_setjmp(i1 %c, ptr %p, ptr %jb, i64 %x, i64 %y) {
+entry:
+  %sr = call i32 @_setjmp(ptr %jb)
+  br i1 %c, label %left, label %right
+left:
+  store i64 %x, ptr %p, align 8
+  br label %join
+right:
+  store i64 %y, ptr %p, align 8
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  %s64 = sext i32 %sr to i64
+  %r = add i64 %v, %s64
+  ret i64 %r
+}
+"""
+    let mb = parse_llvm_ir(ir_pat_b) catch { ParseError { .. } => { assert false; module_new() } }
+    // Positive: direct pass test -> join_loads_pre == 1, load moved to p_miss and Phi created in join!
+    let f_pos = mb.funcs[0]
+    let st_pos = opt_stats_new()
+    assert run_join_load_pre(mb, mut f_pos, mut st_pos)
+    assert st_pos.join_loads_pre == 1
+    assert count_op(f_pos, Op.Phi) == 1
+    assert func_verify_pass_invariants(f_pos) == ""
+
+    // All 6 negatives MUST NOT fire join_loads_phi or join_loads_pre!
+    for ni in 1..7 {
+        let fn_neg = mb.funcs[ni]
+        let st_neg = opt_stats_new()
+        assert !run_join_load_pre(mb, mut fn_neg, mut st_neg)
+        assert st_neg.join_loads_phi == 0
+        assert st_neg.join_loads_pre == 0
+        assert count_op(fn_neg, Op.Load) == 1
+    }
+}
+
+test "opt_mid_r13_bet3_native_clang_diff" {
+    let ir_diff = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+
+define void @clobber_ptr(ptr %p, i64 %v) noinline {
+entry:
+  store i64 %v, ptr %p, align 8
+  ret void
+}
+
+define i64 @test_pat_a_3pred(i8 %tag, ptr %p, i64 %x, i64 %y) noinline {
+entry:
+  switch i8 %tag, label %arm2 [
+    i8 0, label %arm0
+    i8 1, label %arm1
+  ]
+arm0:
+  store i64 %x, ptr %p, align 8
+  br label %join
+arm1:
+  store i64 %y, ptr %p, align 8
+  br label %join
+arm2:
+  %z = load i64, ptr %p, align 8
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define i64 @test_pat_a_memset_phi(i1 %c, ptr %p, i64 %x) noinline {
+entry:
+  br i1 %c, label %zero, label %val
+zero:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 8, i1 false)
+  br label %join
+val:
+  store i64 %x, ptr %p, align 8
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define i64 @test_pat_b_load_pre(i1 %c, ptr %p, i64 %x, i64 %y) noinline {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  br label %join
+p_miss:
+  call void @clobber_ptr(ptr %p, i64 %y)
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  %r = add i64 %v, 3
+  ret i64 %r
+}
+
+define i64 @test_pat_b_neg_alias(i1 %c, ptr %p, ptr %q, i64 %x) noinline {
+entry:
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store i64 %x, ptr %p, align 8
+  store i64 77, ptr %q, align 8
+  br label %join
+p_miss:
+  call void @clobber_ptr(ptr %p, i64 55)
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8
+  ret i64 %v
+}
+
+define i32 @main() {
+entry:
+  %buf = alloca i64, align 8
+  store i64 13, ptr %buf, align 8
+  %a0 = call i64 @test_pat_a_3pred(i8 0, ptr %buf, i64 10, i64 20)
+  %a1 = call i64 @test_pat_a_3pred(i8 1, ptr %buf, i64 10, i64 20)
+  store i64 13, ptr %buf, align 8
+  %a2 = call i64 @test_pat_a_3pred(i8 2, ptr %buf, i64 10, i64 20)
+  %m0 = call i64 @test_pat_a_memset_phi(i1 true, ptr %buf, i64 17)
+  %m1 = call i64 @test_pat_a_memset_phi(i1 false, ptr %buf, i64 17)
+  %b0 = call i64 @test_pat_b_load_pre(i1 true, ptr %buf, i64 5, i64 9)
+  %b1 = call i64 @test_pat_b_load_pre(i1 false, ptr %buf, i64 5, i64 9)
+  ; Alias check: %p == %q -> must return 77 (not 100)!
+  %n0 = call i64 @test_pat_b_neg_alias(i1 true, ptr %buf, ptr %buf, i64 100)
+  %n1 = call i64 @test_pat_b_neg_alias(i1 false, ptr %buf, ptr %buf, i64 100)
+  ; Expected: 10+20+13 + 0+17 + 8+12 + 77+55 = 212
+  %s0 = add i64 %a0, %a1
+  %s1 = add i64 %s0, %a2
+  %s2 = add i64 %s1, %m0
+  %s3 = add i64 %s2, %m1
+  %s4 = add i64 %s3, %b0
+  %s5 = add i64 %s4, %b1
+  %s6 = add i64 %s5, %n0
+  %s7 = add i64 %s6, %n1
+  %ok = icmp eq i64 %s7, 212
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i32 42
+fail:
+  %bad = trunc i64 %s7 to i32
+  ret i32 %bad
+}
+"""
+    let m = parse_llvm_ir(ir_diff) catch { ParseError { .. } => { assert false; module_new() } }
+    let st = match optimize_module_checked(mut m, 3, true) {
+        .Ok(s) => s
+        .Err(_) => { assert false; opt_stats_new() }
+    }
+    assert st.join_loads_phi >= 2
+    assert st.join_loads_pre >= 1
+
+    let u = compile_module_to_compiled_unit(m, 0, "r13b3_diff")
+    let units: Vec<CompiledUnit> = []
+    units.push(move u)
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oxo-r13b3-diff")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let oxo_bin = dir.join("r13b3_oxo")?
+        let res = link_compiled_units_to_macho_exe(units.view_of(), oxo_bin, "15.0.0", true)
+        assert res is DirectLinkResult.Ok(_)
+        let oxo_out = std.sys.Process.run_status(std.sys.command(oxo_bin))?
+        assert oxo_out.status is .Code(42)
+
+        let ll_path = dir.join("r13b3.ll")?
+        let clang_bin = dir.join("r13b3_clang")?
+        std.sys.write_text(ll_path, ir_diff)?
+        let cc = std.sys.command("clang")
+        cc.args.push("-O0")
+        cc.args.push("-Wno-override-module")
+        cc.args.push(ll_path)
+        cc.args.push("-o")
+        cc.args.push(clang_bin.clone())
+        let cc_res = std.sys.Process.run_status(cc)?
+        assert cc_res.status is .Code(0)
+        let clang_out = std.sys.Process.run_status(std.sys.command(clang_bin))?
+        assert clang_out.status is .Code(42)
+    }
+}
+
+test "opt_mid_r13_bet3_opus_audit_negatives" {
+    let ir_opus = """
+target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+target triple = "arm64-apple-macosx15.0.0"
+
+declare void @ext_clobber()
+declare void @stash_ptr(ptr, ptr)
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
+@tls_var = thread_local global i64 0, align 8
+
+; 1. Cyclic hammock alias-scope drop in BOTH GVN join clobber and JLP:
+;    Store in loop body carries !alias.scope !1 / !noalias !2 while load in join carries
+;    !alias.scope !2 / !noalias !1. Across loop iterations these scopes do NOT prove disjointness!
+define i64 @neg_cyclic_alias_scope(ptr %a, ptr %p, i1 %c1, i1 %c2, i64 %n) {
+entry:
+  store i64 0, ptr %p, align 8
+  br label %hdr
+hdr:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %acc2, %latch ]
+  br i1 %c1, label %st_blk, label %rd_entry
+st_blk:
+  store i64 42, ptr %a, align 8, !alias.scope !1, !noalias !2
+  br label %latch
+rd_entry:
+  br i1 %c2, label %p1, label %p2
+p1:
+  br label %join
+p2:
+  br label %join
+join:
+  %v = load i64, ptr %p, align 8, !alias.scope !2, !noalias !1
+  %sum = add i64 %acc, %v
+  br label %latch
+latch:
+  %acc2 = phi i64 [ %acc, %st_blk ], [ %sum, %join ]
+  %next = add i64 %i, 1
+  %cont = icmp slt i64 %next, %n
+  br i1 %cont, label %hdr, label %exit
+exit:
+  ret i64 %acc2
+}
+
+; 2a. INST_NONNULL reconciliation: dominating !nonnull load reused for non-!nonnull join load
+;     MUST strip INST_NONNULL from the dominating load so null-check does not fold!
+define i1 @neg_nonnull_reuse_strips(ptr noalias %s, ptr noalias %q, i1 %c) {
+entry:
+  %a = load ptr, ptr %s, align 8, !nonnull !3
+  store ptr %a, ptr %q, align 8
+  br i1 %c, label %p1, label %p2
+p1:
+  br label %join
+p2:
+  br label %join
+join:
+  %b = load ptr, ptr %s, align 8
+  %z = icmp eq ptr %b, null
+  ret i1 %z
+}
+
+; 2b. INST_NONNULL NOT copied to Pattern B hoisted load across ICF (call before load in join):
+define ptr @neg_nonnull_pre_across_icf(i1 %c, ptr %v1) {
+entry:
+  %s = alloca ptr, align 8
+  store ptr null, ptr %s, align 8
+  br i1 %c, label %p_avail, label %p_miss
+p_avail:
+  store ptr %v1, ptr %s, align 8
+  br label %join
+p_miss:
+  call void @llvm.memset.p0.i64(ptr %s, i8 1, i64 8, i1 false)
+  br label %join
+join:
+  call void @ext_clobber()
+  %r = load ptr, ptr %s, align 8, !nonnull !3
+  ret ptr %r
+}
+
+; 3. INST_INVARIANT load on a reused StackSlot MUST NOT skip LifetimeStart!
+define i64 @neg_invariant_across_lifetime(i1 %c, ptr %src) {
+entry:
+  %s = alloca i64, align 8
+  store i64 7, ptr %s, align 8
+  call void @llvm.lifetime.end.p0(i64 8, ptr %s)
+  br i1 %c, label %p1, label %p2
+p1:
+  br label %join
+p2:
+  br label %join
+join:
+  call void @llvm.lifetime.start.p0(i64 8, ptr %s)
+  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %src, i64 8, i1 false)
+  %v = load i64, ptr %s, align 8, !invariant.load !3
+  ret i64 %v
+}
+
+; 3b. INST_INVARIANT load through an escaped-slot Op.Load pointer MUST NOT cross LifetimeEnd/LifetimeStart!
+define i64 @neg_invariant_indirect_slot_lifetime(i1 %c, ptr %p) {
+entry:
+  %s = alloca i64, align 8
+  call void @llvm.lifetime.start.p0(i64 8, ptr %s)
+  store i64 1, ptr %s, align 8
+  call void @stash_ptr(ptr %s, ptr %p)
+  %r = load ptr, ptr %p, align 8
+  %v1 = load i64, ptr %r, align 8, !invariant.load !3
+  br i1 %c, label %p1, label %p2
+p1:
+  call void @llvm.lifetime.end.p0(i64 8, ptr %s)
+  call void @llvm.lifetime.start.p0(i64 8, ptr %s)
+  store i64 2, ptr %s, align 8
+  br label %join
+p2:
+  call void @llvm.lifetime.end.p0(i64 8, ptr %s)
+  call void @llvm.lifetime.start.p0(i64 8, ptr %s)
+  store i64 2, ptr %s, align 8
+  br label %join
+join:
+  %v2 = load i64, ptr %r, align 8, !invariant.load !3
+  %sum = add i64 %v1, %v2
+  ret i64 %sum
+}
+
+; 4. Deep (3-hop reversed) TLS Phi chain MUST be detected as TLS-derived and rejected by tls_phi_unsafe!
+define ptr @neg_deep_tls_phi_chain(ptr %slot, ptr %fallback, i1 %c1, i1 %c2, i1 %c3) {
+entry:
+  br label %hdr
+hdr:
+  %p3 = phi ptr [ %fallback, %entry ], [ %p2, %latch ]
+  %p2 = phi ptr [ %fallback, %entry ], [ %p1, %latch ]
+  %p1 = phi ptr [ %fallback, %entry ], [ %t, %latch ]
+  br i1 %c1, label %latch, label %after
+latch:
+  %t = call ptr @llvm.threadlocal.address.p0(ptr @tls_var)
+  br label %hdr
+after:
+  br i1 %c2, label %left, label %right
+left:
+  store ptr %p3, ptr %slot, align 8
+  br label %join
+right:
+  store ptr %fallback, ptr %slot, align 8
+  br label %join
+join:
+  %v = load ptr, ptr %slot, align 8
+  ret ptr %v
+}
+
+declare ptr @llvm.threadlocal.address.p0(ptr)
+
+!0 = distinct !{!0, !"dom"}
+!1 = !{!4}
+!2 = !{!5}
+!3 = !{}
+!4 = distinct !{!4, !0, !"sA"}
+!5 = distinct !{!5, !0, !"sP"}
+"""
+    let m = parse_llvm_ir(ir_opus) catch { ParseError { .. } => { assert false; module_new() } }
+
+    // 1. Cyclic alias-scope: neither GVN nor JLP may eliminate the load in %join!
+    let f_cyc = m.funcs[0]
+    let st_cyc = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f_cyc, mut st_cyc)
+    let _ = run_join_load_pre(m, mut f_cyc, mut st_cyc)
+    assert count_op(f_cyc, Op.Load) == 1
+    assert st_cyc.join_loads_phi == 0
+    assert st_cyc.join_loads_pre == 0
+    assert func_verify_pass_invariants(f_cyc) == ""
+
+    // 2a. INST_NONNULL reuse strips INST_NONNULL from the dominating load so null-check stays live!
+    let f_nn = m.funcs[1]
+    let st_nn = opt_stats_new()
+    assert run_join_load_pre(m, mut f_nn, mut st_nn)
+    assert st_nn.join_loads_phi == 1
+    assert func_verify_pass_invariants(f_nn) == ""
+    for i in 0..f_nn.ops.len() {
+        if (f_nn.flags[i] & INST_DEAD) == 0 && f_nn.ops[i] == Op.Load {
+            assert (f_nn.flags[i] & INST_NONNULL) == 0
+        }
+    }
+
+    // 2b. INST_NONNULL NOT copied onto Pattern B hoisted load across ICF!
+    let f_icf = m.funcs[2]
+    let st_icf = opt_stats_new()
+    assert run_join_load_pre(m, mut f_icf, mut st_icf)
+    assert st_icf.join_loads_pre == 1
+    assert func_verify_pass_invariants(f_icf) == ""
+    for i in 0..f_icf.ops.len() {
+        if (f_icf.flags[i] & INST_DEAD) == 0 && f_icf.ops[i] == Op.Load {
+            assert (f_icf.flags[i] & INST_NONNULL) == 0
+        }
+    }
+
+    // 3. INST_INVARIANT across LifetimeStart MUST NOT fold to 7!
+    let f_lt = m.funcs[3]
+    let st_lt = opt_stats_new()
+    assert !run_join_load_pre(m, mut f_lt, mut st_lt)
+    assert st_lt.join_loads_phi == 0
+    assert st_lt.join_loads_pre == 0
+    assert count_op(f_lt, Op.Load) == 1
+
+    // 3b. INST_INVARIANT load via Op.Load pointing to escaped slot MUST NOT cross LifetimeEnd/Start
+    //     in either GVN or JLP!
+    let f_lt2 = m.funcs[4]
+    let st_lt2 = opt_stats_new()
+    let _ = run_dom_gvn_peephole_forward(m, mut f_lt2, mut st_lt2)
+    let _ = run_join_load_pre(m, mut f_lt2, mut st_lt2)
+    assert st_lt2.join_loads_phi == 0
+    assert st_lt2.join_loads_pre == 0
+    assert count_op(f_lt2, Op.Load) == 3
+    assert func_verify_pass_invariants(f_lt2) == ""
+
+    // 4. Deep 3-hop TLS Phi chain MUST NOT form a TLS Phi in %join!
+    let f_tls = m.funcs[5]
+    let st_tls = opt_stats_new()
+    assert !run_join_load_pre(m, mut f_tls, mut st_tls)
+    assert st_tls.join_loads_phi == 0
+    assert st_tls.join_loads_pre == 0
+    assert count_op(f_tls, Op.Load) == 1
 }
 
 
