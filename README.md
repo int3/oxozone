@@ -31,8 +31,8 @@ Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blo
 <!-- BENCH:MACRO:START -->
 ![Real-World Blood Applications Benchmark](docs/assets/macro_bench.png)
 
-*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting; recorded `rung13-final` @ `7a08c74`).*
-*`oxo --batch --lto thin --direct-exe` compiles and directly links all 824 shards in **`3.97 s`** vs **`34.63 s`** (`clang -flto=thin` + `ld`, **`8.77×`** geomean speedup), at **`1.05×`** runtime geomean vs `clang -flto=thin` (beating it on **`bgrep 0.95×`**).*
+*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting; recorded `rung14-final` @ `f2b0aa0`).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 824 shards in **`3.62 s`** vs **`34.63 s`** (`clang -flto=thin` + `ld`, **`9.58×`** geomean speedup), at **`1.03×`** runtime geomean vs `clang -flto=thin` (beating it on **`bgrep 0.94×`**).*
 <!-- BENCH:MACRO:END -->
 
 ### 2. Untouched Holdout Blood Applications (`bench/holdout_bench.py`)
@@ -40,8 +40,8 @@ Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blo
 <!-- BENCH:HOLDOUT:START -->
 ![Untouched Holdout Blood Applications Benchmark](docs/assets/holdout_bench.png)
 
-*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity; recorded `rung13-final` @ `7a08c74`).*
-*`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.87 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`9.95×`** geomean speedup), at **`1.17×`** runtime geomean vs `clang -flto=thin`.*
+*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity; recorded `rung14-final` @ `f2b0aa0`).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.82 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`10.53×`** geomean speedup), at **`1.16×`** runtime geomean vs `clang -flto=thin`.*
 <!-- BENCH:HOLDOUT:END -->
 
 ---
@@ -74,8 +74,8 @@ Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a 5-stage pipeli
    - **Target-specific AArch64 fusion:** Positive SP-relative spill slots, `UBFX`, masked shift fusion, `adds; b.hs` overflow-branch fusion, `CCMP`/`CINC`/`BIC`/`TST`/`EXTR`/`BSL`/`UXTL`/`XTN`/`MOVI`/`UZP`/`LDP Q`, dense O(1) jump tables, and sibling tail calls.
 
 5. **Correctness & Verification Stack (`fuzz/`, `src/*_tests.blood`)**
-   - **408 / 408 native unit, `FileCheck`-style codegen, and clang-differential tests**, plus a **1,074-case op×type differential matrix (`fuzz/op_type_matrix.py`)** verifying fail-closed or bit-exact parity across scalar, odd-width, vector, and composed-cast types under dual `0x55`/`0xAA` poisoning.
-   - **Symbolic Allocator, Pass-Boundary & Machine-Code Contract Verifiers (`--verify-each`, `--verify-alloc`, `--stress-regs 4..26`, `--inline-fuzz-seed`):** Independent liveness, frame-area disjointness, edge-move simulation, ThinLTO legality stress fuzzing, and an independent `llvm-objdump` decoder cross-check (`fuzz/cc_decode_crosscheck.py`, 512,148 AArch64 words / 267 mnemonics).
+   - **427 / 427 native unit, `FileCheck`-style codegen, and clang-differential tests**, plus a **1,074-case op×type differential matrix (`fuzz/op_type_matrix.py`)** verifying fail-closed or bit-exact parity across scalar, odd-width, vector, and composed-cast types under dual `0x55`/`0xAA` poisoning.
+   - **Symbolic Allocator, Pass-Boundary & Machine-Code Contract Verifiers (`--verify-each`, `--verify-alloc`, `--stress-regs 4..26`, `--inline-fuzz-seed`):** Independent liveness, frame-area disjointness, edge-move simulation, ThinLTO legality stress fuzzing, and an independent `llvm-objdump` decoder cross-check (`fuzz/cc_decode_crosscheck.py`, 511,363 AArch64 words / 268 mnemonics).
    - **6-Mode Dual-Poisoned Differential Fuzzer (`fuzz/diff_fuzz.py`) & Metamorphic Macro-Shard Harness (`fuzz/metamorphic_test.py`):** Tests `c99`, `ir`, `lto`, `vector`, `memframe`, and `structural` CFG generators under dual `0x55`/`0xAA` poisoning + `--verify-alloc` + `--stress-regs 6`, plus block-reordering, manifest-permutation, and symbol-collision metamorphic tests on real Blood shards.
    - **Alive2-Style Z3 SMT Translation Validator (`fuzz/z3_tv.py`):** Proves scalar, observable-trap relational bounds, lane-aware `V128` vector, and bounded-unrolled loop equivalence (`173/181` `UNSAT`, 0 counterexamples) with `31/31` negative mutation self-tests.
    - **3-Stage Bit-Exact Signed Self-Hosting:** `Stage 1 == Stage 2 == Stage 3` identical ARM64 executable (`codesign --verify --strict` OK).
@@ -86,7 +86,7 @@ Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a 5-stage pipeli
 
 Beyond implementing classic compiler techniques with fewer abstractions, Oxozone explores four vertical-integration bets that separate-compilation toolchains struggle to do cleanly:
 
-- **Zero-Bitcode ThinLTO fused with a closed-world direct `MH_EXECUTE` linker:** Flat in-memory atoms from parse to signed executable — turning 824-shard macro builds from `34.6 s` (`clang -flto=thin` + `ld`) into **`3.97 s`** (`8.77×` geomean), and 234-shard holdout builds from `8.70 s` into **`0.87 s`** (`9.95×` geomean).
+- **Zero-Bitcode ThinLTO fused with a closed-world direct `MH_EXECUTE` linker:** Flat in-memory atoms from parse to signed executable — turning 824-shard macro builds from `34.6 s` (`clang -flto=thin` + `ld`) into **`3.62 s`** (`9.58×` geomean), and 234-shard holdout builds from `8.70 s` into **`0.82 s`** (`10.53×` geomean).
 - **Contract-first closed-world calling conventions ("ABI as a link-time output"):** Assigning `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` register contracts (`X9..X15` + `Q16..Q27`) *before* parallel codegen — avoiding bottom-up IPRA serialization — verified mechanically by decoding the emitted AArch64 instructions.
 - **Consumer-driven whole-program aggregate specialization:** Propagating byte-demand summaries backward across shards to shrink large `sret` structs into 2-register returns *without* inlining either function.
 - **Deterministic pure-integer neural heuristics embedded directly in a self-hosting compiler:** Training a 2.9 KB Q10 fixed-point MLP on 1.27B real dynamic branch executions via Oxozone's own fast instrumentation builds, validated with 6-fold leave-one-app-out cross-validation while preserving 3-stage bit-exact self-hosting.
