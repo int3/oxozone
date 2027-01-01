@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical macro-benchmark harness for Oxozone vs clang (-O3 & -O3 -flto=thin).
+"""Canonical macro-benchmark harness for Oxozone vs clang (-O3 -flto=thin by default; --include-o3 adds -O3 & --lto off).
 
 Measures BOTH:
   1. Compiled-Program Runtime Quality (adaptive warmup + N timed runs, median ms, 100% exact parity)
@@ -65,7 +65,9 @@ CLANG_THIN_COMPILE_FLAGS = [
 CLANG_O3_LINK_FLAGS = [TARGET_FLAG]
 CLANG_THIN_LINK_FLAGS = ["-flto=thin", "-mcpu=apple-m1", TARGET_FLAG]
 
-MODES = ("clang_o3", "clang_thin", "oxo_off", "oxo_thin")
+THIN_MODES = ("clang_thin", "oxo_thin")
+ALL_MODES = ("clang_o3", "clang_thin", "oxo_off", "oxo_thin")
+MODES = ALL_MODES
 APP_ORDER = ("bsqlite", "bgrep", "bjq", "bawk2", "oxozone", "compress")
 
 CORPUS_VERSION = "blood-cli-corpus-v1"
@@ -1086,7 +1088,7 @@ def run_app_runtime_interleaved(
     raise ValueError(f"Unknown app: {app}")
 
 
-def compute_app_metrics(app_res: AppResult) -> None:
+def compute_app_metrics(app_res: AppResult, modes: tuple[str, ...] = THIN_MODES) -> None:
     # Build speedups
     b_co3 = app_res.builds.get("clang_o3")
     b_cthin = app_res.builds.get("clang_thin")
@@ -1099,9 +1101,9 @@ def compute_app_metrics(app_res: AppResult) -> None:
     if b_cthin and b_cthin.ok and b_othin and b_othin.ok and b_othin.total_wall_ms > 0:
         app_res.speedup_oxo_thin_vs_clang_thin = b_cthin.total_wall_ms / b_othin.total_wall_ms
 
-    # Parity verification across all 4 modes vs clang_o3
+    # Parity verification across active modes vs clang_o3 (if present) or clang_thin
     errors: list[str] = []
-    for m in MODES:
+    for m in modes:
         b = app_res.builds.get(m)
         if not b or not b.ok:
             errors.append(f"{m} build failed: {b.error if b else 'missing'}")
@@ -1110,13 +1112,16 @@ def compute_app_metrics(app_res: AppResult) -> None:
         if not r or not r.ok:
             errors.append(f"{m} runtime failed: {r.error if r else 'missing'}")
 
-    r_co3 = app_res.runs.get("clang_o3")
-    if r_co3 and r_co3.ok:
-        for m in ("clang_thin", "oxo_off", "oxo_thin"):
+    baseline_mode = "clang_o3" if "clang_o3" in modes else "clang_thin"
+    r_base = app_res.runs.get(baseline_mode)
+    if r_base and r_base.ok:
+        for m in modes:
+            if m == baseline_mode:
+                continue
             rm = app_res.runs.get(m)
-            if rm and rm.ok and rm.parity_signature != r_co3.parity_signature:
+            if rm and rm.ok and rm.parity_signature != r_base.parity_signature:
                 errors.append(
-                    f"PARITY MISMATCH {m} vs clang_o3: {rm.parity_signature!r} != {r_co3.parity_signature!r}"
+                    f"PARITY MISMATCH {m} vs {baseline_mode}: {rm.parity_signature!r} != {r_base.parity_signature!r}"
                 )
 
     app_res.parity_errors = errors
@@ -1149,8 +1154,10 @@ def compute_app_metrics(app_res: AppResult) -> None:
             return num.primary_ms / den.primary_ms
         return 0.0
 
-    for m in MODES:
-        app_res.ratios_vs_clang_o3[m] = _ratio_between(app_res.runs.get(m), r_co3)
+    r_co3 = app_res.runs.get("clang_o3")
+    if "clang_o3" in modes:
+        for m in modes:
+            app_res.ratios_vs_clang_o3[m] = _ratio_between(app_res.runs.get(m), r_co3)
     app_res.ratio_oxo_thin_vs_clang_thin = _ratio_between(
         app_res.runs.get("oxo_thin"), app_res.runs.get("clang_thin")
     )
@@ -1168,6 +1175,7 @@ def benchmark_app(
     refresh_selfhost: bool,
     corpus_dir: Path,
     blood_bench_manifest: Path,
+    modes: tuple[str, ...] = THIN_MODES,
 ) -> AppResult:
     app_res = AppResult(name=app)
     try:
@@ -1186,7 +1194,7 @@ def benchmark_app(
     manifest_hash = sha256_file(manifest_path)
 
     print(f"\n=== [{app}] ({len(shards)} shards) ===", flush=True)
-    for mode in MODES:
+    for mode in modes:
         if mode in ("clang_o3", "clang_thin"):
             b = build_clang_mode(
                 app,
@@ -1220,7 +1228,7 @@ def benchmark_app(
             print(f"  build {mode:<10}: FAIL ({b.error})", flush=True)
 
     runnable_exes: dict[str, Path] = {}
-    for mode in MODES:
+    for mode in modes:
         b = app_res.builds[mode]
         if not b.ok or b.exe_path is None:
             app_res.runs[mode] = ModeRunOutcome(mode=mode, ok=False, error="build failed")
@@ -1234,7 +1242,7 @@ def benchmark_app(
         blood_bench_manifest=blood_bench_manifest,
         runs=runs,
     )
-    for mode in MODES:
+    for mode in modes:
         if mode not in run_outcomes:
             continue
         r = run_outcomes[mode]
@@ -1244,7 +1252,7 @@ def benchmark_app(
         else:
             print(f"  run   {mode:<10}: FAIL ({r.error})", flush=True)
 
-    compute_app_metrics(app_res)
+    compute_app_metrics(app_res, modes)
     print(f"  parity          : {app_res.parity_msg}", flush=True)
     if app_res.parity_errors:
         for e in app_res.parity_errors:
@@ -1264,15 +1272,27 @@ def fmt_x(v: float) -> str:
     return f"{v:.2f}×"
 
 
-def print_report(results: list[AppResult], jobs: int, runs: int) -> None:
+def print_report(
+    results: list[AppResult],
+    jobs: int,
+    runs: int,
+    modes: tuple[str, ...] = THIN_MODES,
+) -> None:
+    include_o3 = "clang_o3" in modes
+    base_mode = "clang_o3" if include_o3 else "clang_thin"
+
     print()
     print(f"## Table 1: Compiled-Program Runtime Quality (median of {runs} runs after adaptive warmup; lower is better; 1.00× = parity)")
     print()
-    print(
-        "| App | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) "
-        "| oxo --lto thin (ms, vs O3, vs thin) | Parity |"
-    )
-    print("|---|---:|---:|---:|---:|:---:|")
+    if include_o3:
+        print(
+            "| App | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) "
+            "| oxo --lto thin (ms, vs O3, vs thin) | Parity |"
+        )
+        print("|---|---:|---:|---:|---:|:---:|")
+    else:
+        print("| App | clang -flto=thin (ms) | oxo --lto thin (ms, vs thin) | Parity |")
+        print("|---|---:|---:|:---:|")
 
     for r in results:
         r_co3 = r.runs.get("clang_o3")
@@ -1280,38 +1300,54 @@ def print_report(results: list[AppResult], jobs: int, runs: int) -> None:
         r_oo = r.runs.get("oxo_off")
         r_ot = r.runs.get("oxo_thin")
 
-        co3_s = fmt_ms(r_co3.primary_ms) if (r_co3 and r_co3.ok) else "FAIL"
-        ct_ratio = r.ratios_vs_clang_o3.get("clang_thin", 0.0)
-        ct_s = (
-            f"{fmt_ms(r_ct.primary_ms)} ({fmt_x(ct_ratio)})"
-            if (r_ct and r_ct.ok)
-            else "FAIL"
-        )
-        oo_ratio = r.ratios_vs_clang_o3.get("oxo_off", 0.0)
-        oo_s = (
-            f"{fmt_ms(r_oo.primary_ms)} ({fmt_x(oo_ratio)})"
-            if (r_oo and r_oo.ok)
-            else "FAIL"
-        )
-        ot_o3 = r.ratios_vs_clang_o3.get("oxo_thin", 0.0)
-        ot_ct = r.ratio_oxo_thin_vs_clang_thin
-        ot_s = (
-            f"{fmt_ms(r_ot.primary_ms)} ({fmt_x(ot_o3)} vs O3, {fmt_x(ot_ct)} vs thin)"
-            if (r_ot and r_ot.ok)
-            else "FAIL"
-        )
-        print(f"| {r.name} | {co3_s} | {ct_s} | {oo_s} | {ot_s} | {r.parity_msg} |")
+        if include_o3:
+            co3_s = fmt_ms(r_co3.primary_ms) if (r_co3 and r_co3.ok) else "FAIL"
+            ct_ratio = r.ratios_vs_clang_o3.get("clang_thin", 0.0)
+            ct_s = (
+                f"{fmt_ms(r_ct.primary_ms)} ({fmt_x(ct_ratio)})"
+                if (r_ct and r_ct.ok)
+                else "FAIL"
+            )
+            oo_ratio = r.ratios_vs_clang_o3.get("oxo_off", 0.0)
+            oo_s = (
+                f"{fmt_ms(r_oo.primary_ms)} ({fmt_x(oo_ratio)})"
+                if (r_oo and r_oo.ok)
+                else "FAIL"
+            )
+            ot_o3 = r.ratios_vs_clang_o3.get("oxo_thin", 0.0)
+            ot_ct = r.ratio_oxo_thin_vs_clang_thin
+            ot_s = (
+                f"{fmt_ms(r_ot.primary_ms)} ({fmt_x(ot_o3)} vs O3, {fmt_x(ot_ct)} vs thin)"
+                if (r_ot and r_ot.ok)
+                else "FAIL"
+            )
+            print(f"| {r.name} | {co3_s} | {ct_s} | {oo_s} | {ot_s} | {r.parity_msg} |")
+        else:
+            ct_s = fmt_ms(r_ct.primary_ms) if (r_ct and r_ct.ok) else "FAIL"
+            ot_ct = r.ratio_oxo_thin_vs_clang_thin
+            ot_s = (
+                f"{fmt_ms(r_ot.primary_ms)} ({fmt_x(ot_ct)})"
+                if (r_ot and r_ot.ok)
+                else "FAIL"
+            )
+            print(f"| {r.name} | {ct_s} | {ot_s} | {r.parity_msg} |")
 
     ok_apps = [r for r in results if r.parity_ok]
     if ok_apps:
-        gm_ct = geomean([r.ratios_vs_clang_o3["clang_thin"] for r in ok_apps])
-        gm_oo = geomean([r.ratios_vs_clang_o3["oxo_off"] for r in ok_apps])
-        gm_ot_o3 = geomean([r.ratios_vs_clang_o3["oxo_thin"] for r in ok_apps])
         gm_ot_ct = geomean([r.ratio_oxo_thin_vs_clang_thin for r in ok_apps])
-        print(
-            f"| **{len(ok_apps)}-app geomean** | **1.00×** | **{fmt_x(gm_ct)}** "
-            f"| **{fmt_x(gm_oo)}** | **{fmt_x(gm_ot_o3)} vs O3, {fmt_x(gm_ot_ct)} vs thin** | **{len(ok_apps)}/{len(results)}** |"
-        )
+        if include_o3:
+            gm_ct = geomean([r.ratios_vs_clang_o3.get("clang_thin", 0.0) for r in ok_apps])
+            gm_oo = geomean([r.ratios_vs_clang_o3.get("oxo_off", 0.0) for r in ok_apps])
+            gm_ot_o3 = geomean([r.ratios_vs_clang_o3.get("oxo_thin", 0.0) for r in ok_apps])
+            print(
+                f"| **{len(ok_apps)}-app geomean** | **1.00×** | **{fmt_x(gm_ct)}** "
+                f"| **{fmt_x(gm_oo)}** | **{fmt_x(gm_ot_o3)} vs O3, {fmt_x(gm_ot_ct)} vs thin** | **{len(ok_apps)}/{len(results)}** |"
+            )
+        else:
+            print(
+                f"| **{len(ok_apps)}-app geomean** | **1.00×** "
+                f"| **{fmt_x(gm_ot_ct)}** | **{len(ok_apps)}/{len(results)}** |"
+            )
     print()
     print(
         "_Notes: For multi-workload apps (`bgrep`, `bjq`, `bawk2`), ms shows the sum of sub-workload medians "
@@ -1322,11 +1358,15 @@ def print_report(results: list[AppResult], jobs: int, runs: int) -> None:
     print()
     print(f"## Table 2: Compile + Link Wall Time ({jobs} workers; higher speedup is better)")
     print()
-    print(
-        "| App | Shards | clang -O3 (ms) | clang -flto=thin (ms) "
-        "| oxo --lto off (ms, speedup) | oxo --lto thin (ms, vs O3, vs thin) |"
-    )
-    print("|---|---:|---:|---:|---:|---:|")
+    if include_o3:
+        print(
+            "| App | Shards | clang -O3 (ms) | clang -flto=thin (ms) "
+            "| oxo --lto off (ms, speedup) | oxo --lto thin (ms, vs O3, vs thin) |"
+        )
+        print("|---|---:|---:|---:|---:|---:|")
+    else:
+        print("| App | Shards | clang -flto=thin (ms) | oxo --lto thin (ms, speedup) |")
+        print("|---|---:|---:|---:|")
 
     total_shards = 0
     for r in results:
@@ -1341,107 +1381,164 @@ def print_report(results: list[AppResult], jobs: int, runs: int) -> None:
                 return "FAIL"
             return f"{fmt_ms(b.total_wall_ms)}{'*' if b.cached else ''}"
 
-        co3_s = _b_ms(b_co3)
         ct_s = _b_ms(b_ct)
-        oo_s = (
-            f"{fmt_ms(b_oo.total_wall_ms)} ({fmt_x(r.speedup_oxo_off_vs_clang_o3)})"
-            if (b_oo and b_oo.ok)
-            else "FAIL"
-        )
-        ot_s = (
-            f"{fmt_ms(b_ot.total_wall_ms)} ({fmt_x(r.speedup_oxo_thin_vs_clang_o3)} vs O3, "
-            f"{fmt_x(r.speedup_oxo_thin_vs_clang_thin)} vs thin)"
-            if (b_ot and b_ot.ok)
-            else "FAIL"
-        )
-        print(f"| {r.name} | {r.shard_count} | {co3_s} | {ct_s} | {oo_s} | {ot_s} |")
+        if include_o3:
+            co3_s = _b_ms(b_co3)
+            oo_s = (
+                f"{fmt_ms(b_oo.total_wall_ms)} ({fmt_x(r.speedup_oxo_off_vs_clang_o3)})"
+                if (b_oo and b_oo.ok)
+                else "FAIL"
+            )
+            ot_s = (
+                f"{fmt_ms(b_ot.total_wall_ms)} ({fmt_x(r.speedup_oxo_thin_vs_clang_o3)} vs O3, "
+                f"{fmt_x(r.speedup_oxo_thin_vs_clang_thin)} vs thin)"
+                if (b_ot and b_ot.ok)
+                else "FAIL"
+            )
+            print(f"| {r.name} | {r.shard_count} | {co3_s} | {ct_s} | {oo_s} | {ot_s} |")
+        else:
+            ot_s = (
+                f"{fmt_ms(b_ot.total_wall_ms)} ({fmt_x(r.speedup_oxo_thin_vs_clang_thin)})"
+                if (b_ot and b_ot.ok)
+                else "FAIL"
+            )
+            print(f"| {r.name} | {r.shard_count} | {ct_s} | {ot_s} |")
 
     build_ok = [
-        r for r in results if all(r.builds.get(m) and r.builds[m].ok for m in MODES)
+        r for r in results if all(r.builds.get(m) and r.builds[m].ok for m in modes)
     ]
     if build_ok:
-        sum_co3 = sum(r.builds["clang_o3"].total_wall_ms for r in build_ok)
         sum_ct = sum(r.builds["clang_thin"].total_wall_ms for r in build_ok)
-        sum_oo = sum(r.builds["oxo_off"].total_wall_ms for r in build_ok)
         sum_ot = sum(r.builds["oxo_thin"].total_wall_ms for r in build_ok)
-        gm_oo_sp = geomean([r.speedup_oxo_off_vs_clang_o3 for r in build_ok])
-        gm_ot_o3_sp = geomean([r.speedup_oxo_thin_vs_clang_o3 for r in build_ok])
         gm_ot_ct_sp = geomean([r.speedup_oxo_thin_vs_clang_thin for r in build_ok])
-        print(
-            f"| **Total / {len(build_ok)}-app geomean** | **{total_shards}** "
-            f"| **{fmt_ms(sum_co3)}** | **{fmt_ms(sum_ct)}** "
-            f"| **{fmt_ms(sum_oo)} ({fmt_x(gm_oo_sp)} gm)** "
-            f"| **{fmt_ms(sum_ot)} ({fmt_x(gm_ot_o3_sp)} vs O3, {fmt_x(gm_ot_ct_sp)} vs thin gm)** |"
-        )
+        if include_o3:
+            sum_co3 = sum(r.builds["clang_o3"].total_wall_ms for r in build_ok)
+            sum_oo = sum(r.builds["oxo_off"].total_wall_ms for r in build_ok)
+            gm_oo_sp = geomean([r.speedup_oxo_off_vs_clang_o3 for r in build_ok])
+            gm_ot_o3_sp = geomean([r.speedup_oxo_thin_vs_clang_o3 for r in build_ok])
+            print(
+                f"| **Total / {len(build_ok)}-app geomean** | **{total_shards}** "
+                f"| **{fmt_ms(sum_co3)}** | **{fmt_ms(sum_ct)}** "
+                f"| **{fmt_ms(sum_oo)} ({fmt_x(gm_oo_sp)} gm)** "
+                f"| **{fmt_ms(sum_ot)} ({fmt_x(gm_ot_o3_sp)} vs O3, {fmt_x(gm_ot_ct_sp)} vs thin gm)** |"
+            )
+        else:
+            print(
+                f"| **Total / {len(build_ok)}-app geomean** | **{total_shards}** "
+                f"| **{fmt_ms(sum_ct)}** "
+                f"| **{fmt_ms(sum_ot)} ({fmt_x(gm_ot_ct_sp)} gm)** |"
+            )
 
     # Sub-workload & per-row breakdowns
-    cli_multi = [r for r in results if r.name in ("bgrep", "bjq", "bawk2") and r.runs.get("clang_o3")]
+    cli_multi = [
+        r
+        for r in results
+        if r.name in ("bgrep", "bjq", "bawk2")
+        and r.runs.get(base_mode)
+        and r.runs[base_mode].ok
+    ]
     if cli_multi:
         print()
         print("### Sub-Workload Breakdown (`bgrep`, `bjq`, `bawk2`)")
         print()
-        print("| Sub-Workload | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
-        print("|---|---:|---:|---:|---:|")
+        if include_o3:
+            print("| Sub-Workload | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
+            print("|---|---:|---:|---:|---:|")
+        else:
+            print("| Sub-Workload | clang -flto=thin (ms) | oxo --lto thin (ms, vs thin) |")
+            print("|---|---:|---:|")
         for r in cli_multi:
-            r_co3 = r.runs.get("clang_o3")
-            if not r_co3 or not r_co3.ok:
-                continue
-            for sw_name in r_co3.sub_workloads:
-                v_co3 = r_co3.sub_workloads[sw_name].median_ms
-                sw_ct = r.runs["clang_thin"].sub_workloads.get(sw_name) if r.runs["clang_thin"].ok else None
-                sw_oo = r.runs["oxo_off"].sub_workloads.get(sw_name) if r.runs["oxo_off"].ok else None
-                sw_ot = r.runs["oxo_thin"].sub_workloads.get(sw_name) if r.runs["oxo_thin"].ok else None
-                ct_s = f"{sw_ct.median_ms:.1f} ({sw_ct.median_ms / v_co3:.2f}×)" if sw_ct else "FAIL"
-                oo_s = f"{sw_oo.median_ms:.1f} ({sw_oo.median_ms / v_co3:.2f}×)" if sw_oo else "FAIL"
-                ot_s = (
-                    f"{sw_ot.median_ms:.1f} ({sw_ot.median_ms / v_co3:.2f}× vs O3, "
-                    f"{sw_ot.median_ms / sw_ct.median_ms:.2f}× vs thin)"
-                    if (sw_ot and sw_ct)
-                    else "FAIL"
-                )
-                print(f"| {sw_name} | {v_co3:.1f} | {ct_s} | {oo_s} | {ot_s} |")
+            r_base = r.runs[base_mode]
+            r_ct = r.runs.get("clang_thin")
+            r_oo = r.runs.get("oxo_off")
+            r_ot = r.runs.get("oxo_thin")
+            for sw_name in r_base.sub_workloads:
+                sw_ct = r_ct.sub_workloads.get(sw_name) if (r_ct and r_ct.ok) else None
+                sw_ot = r_ot.sub_workloads.get(sw_name) if (r_ot and r_ot.ok) else None
+                if include_o3:
+                    v_co3 = r_base.sub_workloads[sw_name].median_ms
+                    sw_oo = r_oo.sub_workloads.get(sw_name) if (r_oo and r_oo.ok) else None
+                    ct_s = f"{sw_ct.median_ms:.1f} ({sw_ct.median_ms / v_co3:.2f}×)" if (sw_ct and v_co3 > 0) else "FAIL"
+                    oo_s = f"{sw_oo.median_ms:.1f} ({sw_oo.median_ms / v_co3:.2f}×)" if (sw_oo and v_co3 > 0) else "FAIL"
+                    ot_s = (
+                        f"{sw_ot.median_ms:.1f} ({sw_ot.median_ms / v_co3:.2f}× vs O3, "
+                        f"{sw_ot.median_ms / sw_ct.median_ms:.2f}× vs thin)"
+                        if (sw_ot and sw_ct and v_co3 > 0 and sw_ct.median_ms > 0)
+                        else "FAIL"
+                    )
+                    print(f"| {sw_name} | {v_co3:.1f} | {ct_s} | {oo_s} | {ot_s} |")
+                else:
+                    v_ct = sw_ct.median_ms if sw_ct else 0.0
+                    ot_s = (
+                        f"{sw_ot.median_ms:.1f} ({sw_ot.median_ms / v_ct:.2f}×)"
+                        if (sw_ot and v_ct > 0)
+                        else "FAIL"
+                    )
+                    print(f"| {sw_name} | {v_ct:.1f} | {ot_s} |")
 
     for r in results:
-        if r.name == "bsqlite" and r.runs.get("clang_o3") and r.runs["clang_o3"].ok:
+        if r.name == "bsqlite" and r.runs.get(base_mode) and r.runs[base_mode].ok:
             print()
             print("### `bsqlite` Per-Query Breakdown (in-process `total_ns` in ms, 30 iters)")
             print()
-            print("| Query | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
-            print("|---|---:|---:|---:|---:|")
+            if include_o3:
+                print("| Query | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
+                print("|---|---:|---:|---:|---:|")
+            else:
+                print("| Query | clang -flto=thin (ms) | oxo --lto thin (ms, vs thin) |")
+                print("|---|---:|---:|")
+            r_ct = r.runs.get("clang_thin")
+            r_oo = r.runs.get("oxo_off")
+            r_ot = r.runs.get("oxo_thin")
             for q in list(BSQLITE_QUERIES) + ["sum_query_ms"]:
-                v_co3 = r.runs["clang_o3"].breakdown_ms.get(q, 0.0)
-                v_ct = r.runs["clang_thin"].breakdown_ms.get(q, 0.0) if r.runs["clang_thin"].ok else 0.0
-                v_oo = r.runs["oxo_off"].breakdown_ms.get(q, 0.0) if r.runs["oxo_off"].ok else 0.0
-                v_ot = r.runs["oxo_thin"].breakdown_ms.get(q, 0.0) if r.runs["oxo_thin"].ok else 0.0
+                v_ct = r_ct.breakdown_ms.get(q, 0.0) if (r_ct and r_ct.ok) else 0.0
+                v_ot = r_ot.breakdown_ms.get(q, 0.0) if (r_ot and r_ot.ok) else 0.0
                 label = "**sum_query_ms**" if q == "sum_query_ms" else q
-                ct_s = f"{v_ct:.2f} ({v_ct / v_co3:.2f}×)" if (v_ct > 0 and v_co3 > 0) else "—"
-                oo_s = f"{v_oo:.2f} ({v_oo / v_co3:.2f}×)" if (v_oo > 0 and v_co3 > 0) else "—"
-                ot_s = (
-                    f"{v_ot:.2f} ({v_ot / v_co3:.2f}× vs O3, {v_ot / v_ct:.2f}× vs thin)"
-                    if (v_ot > 0 and v_co3 > 0 and v_ct > 0)
-                    else "—"
-                )
-                print(f"| {label} | {v_co3:.2f} | {ct_s} | {oo_s} | {ot_s} |")
+                if include_o3:
+                    v_co3 = r.runs["clang_o3"].breakdown_ms.get(q, 0.0)
+                    v_oo = r_oo.breakdown_ms.get(q, 0.0) if (r_oo and r_oo.ok) else 0.0
+                    ct_s = f"{v_ct:.2f} ({v_ct / v_co3:.2f}×)" if (v_ct > 0 and v_co3 > 0) else "—"
+                    oo_s = f"{v_oo:.2f} ({v_oo / v_co3:.2f}×)" if (v_oo > 0 and v_co3 > 0) else "—"
+                    ot_s = (
+                        f"{v_ot:.2f} ({v_ot / v_co3:.2f}× vs O3, {v_ot / v_ct:.2f}× vs thin)"
+                        if (v_ot > 0 and v_co3 > 0 and v_ct > 0)
+                        else "—"
+                    )
+                    print(f"| {label} | {v_co3:.2f} | {ct_s} | {oo_s} | {ot_s} |")
+                else:
+                    ot_s = f"{v_ot:.2f} ({v_ot / v_ct:.2f}×)" if (v_ot > 0 and v_ct > 0) else "—"
+                    print(f"| {label} | {v_ct:.2f} | {ot_s} |")
 
-        if r.name == "compress" and r.runs.get("clang_o3") and r.runs["clang_o3"].ok:
+        if r.name == "compress" and r.runs.get(base_mode) and r.runs[base_mode].ok:
             print()
             print("### `compress` Per-Codec Breakdown (in-process `ns` in ms)")
             print()
-            print("| Codec Row | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
-            print("|---|---:|---:|---:|---:|")
+            if include_o3:
+                print("| Codec Row | clang -O3 (ms) | clang -flto=thin (ms) | oxo --lto off (ms, vs O3) | oxo --lto thin (ms, vs O3, vs thin) |")
+                print("|---|---:|---:|---:|---:|")
+            else:
+                print("| Codec Row | clang -flto=thin (ms) | oxo --lto thin (ms, vs thin) |")
+                print("|---|---:|---:|")
+            r_ct = r.runs.get("clang_thin")
+            r_oo = r.runs.get("oxo_off")
+            r_ot = r.runs.get("oxo_thin")
             for row in COMPRESS_ROWS:
-                v_co3 = r.runs["clang_o3"].breakdown_ms.get(row, 0.0)
-                v_ct = r.runs["clang_thin"].breakdown_ms.get(row, 0.0) if r.runs["clang_thin"].ok else 0.0
-                v_oo = r.runs["oxo_off"].breakdown_ms.get(row, 0.0) if r.runs["oxo_off"].ok else 0.0
-                v_ot = r.runs["oxo_thin"].breakdown_ms.get(row, 0.0) if r.runs["oxo_thin"].ok else 0.0
-                ct_s = f"{v_ct:.3f} ({v_ct / v_co3:.2f}×)" if (v_ct > 0 and v_co3 > 0) else "—"
-                oo_s = f"{v_oo:.3f} ({v_oo / v_co3:.2f}×)" if (v_oo > 0 and v_co3 > 0) else "—"
-                ot_s = (
-                    f"{v_ot:.3f} ({v_ot / v_co3:.2f}× vs O3, {v_ot / v_ct:.2f}× vs thin)"
-                    if (v_ot > 0 and v_co3 > 0 and v_ct > 0)
-                    else "—"
-                )
-                print(f"| {row} | {v_co3:.3f} | {ct_s} | {oo_s} | {ot_s} |")
+                v_ct = r_ct.breakdown_ms.get(row, 0.0) if (r_ct and r_ct.ok) else 0.0
+                v_ot = r_ot.breakdown_ms.get(row, 0.0) if (r_ot and r_ot.ok) else 0.0
+                if include_o3:
+                    v_co3 = r.runs["clang_o3"].breakdown_ms.get(row, 0.0)
+                    v_oo = r_oo.breakdown_ms.get(row, 0.0) if (r_oo and r_oo.ok) else 0.0
+                    ct_s = f"{v_ct:.3f} ({v_ct / v_co3:.2f}×)" if (v_ct > 0 and v_co3 > 0) else "—"
+                    oo_s = f"{v_oo:.3f} ({v_oo / v_co3:.2f}×)" if (v_oo > 0 and v_co3 > 0) else "—"
+                    ot_s = (
+                        f"{v_ot:.3f} ({v_ot / v_co3:.2f}× vs O3, {v_ot / v_ct:.2f}× vs thin)"
+                        if (v_ot > 0 and v_co3 > 0 and v_ct > 0)
+                        else "—"
+                    )
+                    print(f"| {row} | {v_co3:.3f} | {ct_s} | {oo_s} | {ot_s} |")
+                else:
+                    ot_s = f"{v_ot:.3f} ({v_ot / v_ct:.2f}×)" if (v_ot > 0 and v_ct > 0) else "—"
+                    print(f"| {row} | {v_ct:.3f} | {ot_s} |")
 
     failures = [r for r in results if not r.parity_ok]
     if failures:
@@ -1462,18 +1559,20 @@ def record_results(
     runs: int,
     label: str,
     skip_clang_build: bool,
+    modes: tuple[str, ...] = THIN_MODES,
 ) -> None:
+    include_o3 = "clang_o3" in modes
     sha, dirty = git_info()
     now = datetime.now(timezone.utc)
     ok_apps = [r for r in results if r.parity_ok]
     build_ok = [
-        r for r in results if all(r.builds.get(m) and r.builds[m].ok for m in MODES)
+        r for r in results if all(r.builds.get(m) and r.builds[m].ok for m in modes)
     ]
 
     apps_json: dict[str, Any] = {}
     for r in results:
         builds_j: dict[str, Any] = {}
-        for m in MODES:
+        for m in modes:
             b = r.builds.get(m)
             if not b:
                 continue
@@ -1489,7 +1588,7 @@ def record_results(
                 builds_j[m]["error"] = b.error
 
         runs_j: dict[str, Any] = {}
-        for m in MODES:
+        for m in modes:
             rm = r.runs.get(m)
             if not rm:
                 continue
@@ -1515,21 +1614,49 @@ def record_results(
                 entry["error"] = rm.error
             runs_j[m] = entry
 
-        apps_json[r.name] = {
+        app_entry: dict[str, Any] = {
             "shards": r.shard_count,
             "parity_ok": r.parity_ok,
             "parity_msg": r.parity_msg,
             "parity_errors": r.parity_errors,
-            "ratios_vs_clang_o3": {
-                k: round(v, 4) for k, v in r.ratios_vs_clang_o3.items()
-            },
-            "ratio_oxo_thin_vs_clang_thin": round(r.ratio_oxo_thin_vs_clang_thin, 4),
-            "speedup_oxo_off_vs_clang_o3": round(r.speedup_oxo_off_vs_clang_o3, 3),
-            "speedup_oxo_thin_vs_clang_o3": round(r.speedup_oxo_thin_vs_clang_o3, 3),
-            "speedup_oxo_thin_vs_clang_thin": round(r.speedup_oxo_thin_vs_clang_thin, 3),
-            "builds": builds_j,
-            "runs": runs_j,
         }
+        if include_o3:
+            app_entry["ratios_vs_clang_o3"] = {
+                k: round(v, 4) for k, v in r.ratios_vs_clang_o3.items()
+            }
+        app_entry["ratio_oxo_thin_vs_clang_thin"] = round(r.ratio_oxo_thin_vs_clang_thin, 4)
+        if include_o3:
+            app_entry["speedup_oxo_off_vs_clang_o3"] = round(r.speedup_oxo_off_vs_clang_o3, 3)
+            app_entry["speedup_oxo_thin_vs_clang_o3"] = round(r.speedup_oxo_thin_vs_clang_o3, 3)
+        app_entry["speedup_oxo_thin_vs_clang_thin"] = round(r.speedup_oxo_thin_vs_clang_thin, 3)
+        app_entry["builds"] = builds_j
+        app_entry["runs"] = runs_j
+        apps_json[r.name] = app_entry
+
+    geomean_json: dict[str, Any] = {}
+    if include_o3:
+        geomean_json["runtime_clang_thin_vs_clang_o3"] = round(
+            geomean([r.ratios_vs_clang_o3.get("clang_thin", 0.0) for r in ok_apps]), 4
+        )
+        geomean_json["runtime_oxo_off_vs_clang_o3"] = round(
+            geomean([r.ratios_vs_clang_o3.get("oxo_off", 0.0) for r in ok_apps]), 4
+        )
+        geomean_json["runtime_oxo_thin_vs_clang_o3"] = round(
+            geomean([r.ratios_vs_clang_o3.get("oxo_thin", 0.0) for r in ok_apps]), 4
+        )
+    geomean_json["runtime_oxo_thin_vs_clang_thin"] = round(
+        geomean([r.ratio_oxo_thin_vs_clang_thin for r in ok_apps]), 4
+    )
+    if include_o3:
+        geomean_json["compile_speedup_oxo_off_vs_clang_o3"] = round(
+            geomean([r.speedup_oxo_off_vs_clang_o3 for r in build_ok]), 3
+        )
+        geomean_json["compile_speedup_oxo_thin_vs_clang_o3"] = round(
+            geomean([r.speedup_oxo_thin_vs_clang_o3 for r in build_ok]), 3
+        )
+    geomean_json["compile_speedup_oxo_thin_vs_clang_thin"] = round(
+        geomean([r.speedup_oxo_thin_vs_clang_thin for r in build_ok]), 3
+    )
 
     record: dict[str, Any] = {
         "run_id": f"macro-{now.strftime('%Y%m%d-%H%M%S')}-{sha}",
@@ -1537,6 +1664,7 @@ def record_results(
         "date": now.strftime("%Y-%m-%d"),
         "timestamp": now.isoformat(),
         "git_sha": f"{sha}{'-dirty' if dirty else ''}",
+        "modes": list(modes),
         "oxozone_bin": oxozone_bin,
         "clang_bin": clang_bin,
         "clang_version": clang_ver,
@@ -1544,29 +1672,7 @@ def record_results(
         "runs": runs,
         "skip_clang_build": skip_clang_build,
         "all_passed": all(r.parity_ok for r in results),
-        "geomean": {
-            "runtime_clang_thin_vs_clang_o3": round(
-                geomean([r.ratios_vs_clang_o3["clang_thin"] for r in ok_apps]), 4
-            ),
-            "runtime_oxo_off_vs_clang_o3": round(
-                geomean([r.ratios_vs_clang_o3["oxo_off"] for r in ok_apps]), 4
-            ),
-            "runtime_oxo_thin_vs_clang_o3": round(
-                geomean([r.ratios_vs_clang_o3["oxo_thin"] for r in ok_apps]), 4
-            ),
-            "runtime_oxo_thin_vs_clang_thin": round(
-                geomean([r.ratio_oxo_thin_vs_clang_thin for r in ok_apps]), 4
-            ),
-            "compile_speedup_oxo_off_vs_clang_o3": round(
-                geomean([r.speedup_oxo_off_vs_clang_o3 for r in build_ok]), 3
-            ),
-            "compile_speedup_oxo_thin_vs_clang_o3": round(
-                geomean([r.speedup_oxo_thin_vs_clang_o3 for r in build_ok]), 3
-            ),
-            "compile_speedup_oxo_thin_vs_clang_thin": round(
-                geomean([r.speedup_oxo_thin_vs_clang_thin for r in build_ok]), 3
-            ),
-        },
+        "geomean": geomean_json,
         "apps": apps_json,
     }
 
@@ -1606,7 +1712,10 @@ def refresh_charts_and_readme() -> None:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Canonical 6-app macro-benchmark harness for Oxozone vs clang (-O3 & -flto=thin)."
+        description=(
+            "Canonical 6-app macro-benchmark harness for Oxozone vs clang "
+            "(ThinLTO-only by default; pass --include-o3 to also run clang -O3 & oxo --lto off)."
+        )
     )
     p.add_argument(
         "--oxo",
@@ -1638,9 +1747,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Comma-separated list of apps to run (choices: bsqlite,bgrep,bjq,bawk2,oxozone,compress)",
     )
     p.add_argument(
+        "--include-o3",
+        action="store_true",
+        help="Also build and benchmark non-LTO modes (clang -O3 and oxo --lto off); default is ThinLTO-only (clang_thin vs oxo_thin)",
+    )
+    p.add_argument(
         "--skip-clang-build",
         action="store_true",
-        help="Reuse cached clang_o3 / clang_thin binaries if manifest hash matches; always rebuild oxozone",
+        help="Reuse cached clang binaries (clang_thin, and clang_o3 with --include-o3) if manifest hash matches; always rebuild oxozone",
     )
     p.add_argument(
         "--refresh-selfhost",
@@ -1686,8 +1800,12 @@ def main(argv: list[str]) -> int:
     else:
         selected_apps = list(APP_ORDER)
 
+    modes = ALL_MODES if args.include_o3 else THIN_MODES
     clang_ver = clang_version_string(args.clang)
-    print(f"Oxozone macro-benchmark harness | apps={','.join(selected_apps)} | jobs={args.jobs} | runs={args.runs}")
+    print(
+        f"Oxozone macro-benchmark harness | apps={','.join(selected_apps)} "
+        f"| modes={','.join(modes)} | jobs={args.jobs} | runs={args.runs}"
+    )
     print(f"  oxo    : {args.oxo}")
     print(f"  clang  : {args.clang} ({clang_ver})", flush=True)
 
@@ -1714,10 +1832,11 @@ def main(argv: list[str]) -> int:
             refresh_selfhost=args.refresh_selfhost,
             corpus_dir=corpus_dir,
             blood_bench_manifest=blood_bench_manifest,
+            modes=modes,
         )
         results.append(res)
 
-    print_report(results, jobs=args.jobs, runs=args.runs)
+    print_report(results, jobs=args.jobs, runs=args.runs, modes=modes)
 
     if args.record:
         record_results(
@@ -1729,6 +1848,7 @@ def main(argv: list[str]) -> int:
             runs=args.runs,
             label=args.label,
             skip_clang_build=args.skip_clang_build,
+            modes=modes,
         )
         if not args.no_render:
             try:
