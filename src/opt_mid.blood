@@ -33,6 +33,8 @@ pub struct OptStats {
     pub agg_bytes_saved: u64
     pub join_loads_phi: u64
     pub join_loads_pre: u64
+    pub devirt_calls: u64
+    pub single_move_inlines: u64
 }
 
 pub fn opt_stats_new() -> OptStats {
@@ -57,6 +59,8 @@ pub fn opt_stats_new() -> OptStats {
         agg_bytes_saved: 0
         join_loads_phi: 0
         join_loads_pre: 0
+        devirt_calls: 0
+        single_move_inlines: 0
     }
 }
 
@@ -209,6 +213,17 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
                 if maybe_verify_pass(f, true, "phase1:cfg_cleanup") is .Err(e) {
                     m.funcs[fi] = f
                     return .Err(e)
+                }
+            }
+            if opt_func_has_indirect_call(f) {
+                if opt_devirtualize_func_indirect_calls(m, mut f, mut stats) {
+                    cache.gvn_ctx_valid = false
+                    if verify_each {
+                        if maybe_verify_pass(f, true, "phase1:devirt_indirect_calls") is .Err(e) {
+                            m.funcs[fi] = f
+                            return .Err(e)
+                        }
+                    }
                 }
             }
             let _ = run_dce(m, mut f, mut stats)
@@ -465,8 +480,10 @@ priv fn run_terminal_const_cleanup_cached(
 }
 
 /// Phase 1.5b post-inline cleanup sharing a single `OptAnalysisCache` across passes
-/// (100% bit-exact equivalent of calling the individual cleanup passes sequentially).
-pub fn opt_phase15b_cleanup(m: Module, mut f: Func, had_const_arg: bool) {
+/// (runs call-slot/copy/SROA/mem2reg, SCCP + indirect-call devirtualization when const args or
+/// indirect calls are present, CFG cleanup, DCE, slot compaction, and loop refresh).
+/// Returns the number of `Op.IndirectCall(GlobalAddr) -> Op.Call` devirtualizations performed.
+pub fn opt_phase15b_cleanup(m: Module, mut f: Func, had_const_arg: bool) -> u64 {
     let cstats = opt_stats_new()
     let cache = opt_cache_new()
     if !f.slots.is_empty() {
@@ -476,8 +493,14 @@ pub fn opt_phase15b_cleanup(m: Module, mut f: Func, had_const_arg: bool) {
         }
         let _ = run_mem2reg_and_sroa_cached(m, mut f, mut cstats, mut cache, false)
     }
-    if had_const_arg {
+    let has_ind = opt_func_has_indirect_call(f)
+    if had_const_arg || has_ind {
         let _ = run_sccp_cached(m, mut f, mut cstats, mut cache, false)
+    }
+    if has_ind {
+        if opt_devirtualize_func_indirect_calls(m, mut f, mut cstats) {
+            cache.gvn_ctx_valid = false
+        }
     }
     let _ = run_cfg_cleanup_cached(mut f, true, mut cstats, mut cache, false)
     let _ = run_dce(m, mut f, mut cstats)
@@ -485,6 +508,7 @@ pub fn opt_phase15b_cleanup(m: Module, mut f: Func, had_const_arg: bool) {
         let _ = compact_slots(mut f)
     }
     func_recompute_has_loops(mut f)
+    cstats.devirt_calls
 }
 
 /// Lightweight pre-optimization for ThinLTO Phase 1.5 candidate export helpers:
@@ -517,6 +541,12 @@ pub fn opt_preopt_func_light_checked(m: Module, mut f: Func, verify_each: bool) 
     }
     let _ = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
     maybe_verify_pass(f, verify_each, "preopt:cfg_cleanup")?
+    if opt_func_has_indirect_call(f) {
+        if opt_devirtualize_func_indirect_calls(m, mut f, mut stats) {
+            cache.gvn_ctx_valid = false
+            maybe_verify_pass(f, verify_each, "preopt:devirt_indirect_calls")?
+        }
+    }
     let _ = run_dce(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "preopt:dce")?
     let _ = run_super_pass_cached(m, mut f, 1, mut stats, mut cache, verify_each)?
@@ -657,6 +687,17 @@ pub fn optimize_module_thin_lto_checked(
                 if maybe_verify_pass(f, true, "thinlto:phase1:cfg_cleanup") is .Err(e) {
                     m.funcs[fi] = f
                     return .Err(e)
+                }
+            }
+            if opt_func_has_indirect_call(f) {
+                if opt_devirtualize_func_indirect_calls(m, mut f, mut stats) {
+                    cache.gvn_ctx_valid = false
+                    if verify_each {
+                        if maybe_verify_pass(f, true, "thinlto:phase1:devirt_indirect_calls") is .Err(e) {
+                            m.funcs[fi] = f
+                            return .Err(e)
+                        }
+                    }
                 }
             }
             let _ = run_dce(m, mut f, mut stats)
@@ -8607,28 +8648,362 @@ priv fn populate_loop_depths_cached(mut f: Func, mut cache: OptAnalysisCache, ve
     .Ok(())
 }
 
+/// Run mark-sweep DCE + compaction on a single function (e.g. after ThinLTO devirtualization).
+pub fn opt_dce_func(m: Module, mut f: Func) -> bool {
+    let st = opt_stats_new()
+    run_dce(m, mut f, mut st)
+}
+
+/// Rung 14 Bet 1 — Sound `Op.IndirectCall(GlobalAddr) -> Op.Call` devirtualization.
+///
+/// Fast O(N) pre-check so the 99% of functions with zero indirect calls pay zero overhead.
+pub fn opt_func_has_indirect_call(f: Func) -> bool {
+    for idx in 0..f.ops.len() {
+        if f.ops[idx] == Op.IndirectCall && (f.flags[idx] & INST_DEAD) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_trace_const_fn_sym_rec(f: Func, inst_id: u32, depth: u32, mut budget: u32) -> Option<str> {
+    if depth > 8 || budget == 0 || inst_id == INVALID_ID || inst_id.to_u64() >= f.ops.len() {
+        return .None
+    }
+    budget -= 1
+    let idx = inst_id.to_u64()
+    if (f.flags[idx] & INST_DEAD) != 0 {
+        return .None
+    }
+    match f.ops[idx] {
+        Op.GlobalAddr => {
+            let sym_i = f.arg0[idx].to_u64()
+            if sym_i < f.sym_names.len() && !f.sym_names[sym_i].is_empty() {
+                .Some(f.sym_names[sym_i].clone())
+            } else {
+                .None
+            }
+        }
+        Op.Bitcast => {
+            if f.tys[idx] != Ty.Ptr {
+                return .None
+            }
+            let src = f.arg0[idx]
+            if src.to_u64() < f.ops.len() && f.tys[src.to_u64()] == Ty.Ptr {
+                opt_trace_const_fn_sym_rec(f, src, depth + 1, mut budget)
+            } else {
+                .None
+            }
+        }
+        Op.Select => {
+            if f.tys[idx] != Ty.Ptr {
+                return .None
+            }
+            let tv = f.arg1[idx]
+            let fv = f.aux[idx]
+            if opt_trace_const_fn_sym_rec(f, tv, depth + 1, mut budget) is .Some(st) {
+                if opt_trace_const_fn_sym_rec(f, fv, depth + 1, mut budget) is .Some(sf) {
+                    if st == sf {
+                        return .Some(st)
+                    }
+                }
+            }
+            .None
+        }
+        Op.Phi => {
+            if f.tys[idx] != Ty.Ptr {
+                return .None
+            }
+            let n_in = f.arg0[idx].to_u64()
+            let ax = f.aux[idx]
+            if n_in == 0 || ax == INVALID_ID || ax.to_u64() + n_in * 2 > f.aux_pool.len() {
+                return .None
+            }
+            let found = ""
+            let has_found = false
+            for k in 0..n_in {
+                let pv = f.aux_pool[ax.to_u64() + k * 2 + 1]
+                if pv == inst_id {
+                    continue
+                }
+                if opt_trace_const_fn_sym_rec(f, pv, depth + 1, mut budget) is .Some(ps) {
+                    if !has_found {
+                        found = ps
+                        has_found = true
+                    } else if ps != found {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+            if has_found { .Some(found) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Trace an indirect-call callee pointer SSA value to a unique constant function symbol
+/// through `Op.GlobalAddr`, pointer `Op.Bitcast`, identical-target `Op.Select`, and
+/// identical-target `Op.Phi` (ignoring self-referential backedges), bounded by a visit budget.
+pub fn opt_trace_const_fn_sym(f: Func, inst_id: u32, depth: u32) -> Option<str> {
+    let budget: u32 = 64
+    opt_trace_const_fn_sym_rec(f, inst_id, depth, mut budget)
+}
+
+priv fn opt_cc_contract_known(cc: u8) -> bool {
+    cc == CC_STANDARD || cc == CC_PRESERVE_MOST || cc == CC_LEAF_NARROW || cc == CC_PRESERVE_GPRS
+}
+
+/// Fail-closed ABI compatibility check between an indirect call's `Sig` and a resolved
+/// target function's `Sig` before rewriting `Op.IndirectCall -> Op.Call / Op.TailCall`.
+pub fn opt_devirt_sig_abi_compatible(
+    ind_sig: Sig,
+    tgt_sig: Sig,
+    argc: u32,
+    call_ret_ty: Ty,
+    max_er: u32,
+    caller_cc: u8,
+    is_musttail: bool,
+) -> bool {
+    if ind_sig.is_vararg || tgt_sig.is_vararg {
+        return false
+    }
+    if ind_sig.is_returns_twice || tgt_sig.is_returns_twice {
+        return false
+    }
+    if ind_sig.is_nobuiltin && !tgt_sig.is_nobuiltin {
+        return false
+    }
+    if ind_sig.is_fastcc != tgt_sig.is_fastcc {
+        return false
+    }
+    if ind_sig.sret_size != tgt_sig.sret_size {
+        return false
+    }
+    if ind_sig.sret_size > 0 && ind_sig.sret_align != tgt_sig.sret_align {
+        return false
+    }
+    if ind_sig.ret_ext != tgt_sig.ret_ext {
+        return false
+    }
+    if ind_sig.ret_tys.len() != tgt_sig.ret_tys.len() {
+        return false
+    }
+    for ri in 0..ind_sig.ret_tys.len() {
+        if ind_sig.ret_tys[ri] != tgt_sig.ret_tys[ri] {
+            return false
+        }
+    }
+    let expected_first = if tgt_sig.ret_tys.is_empty() { Ty.Void } else { tgt_sig.ret_tys[0] }
+    if call_ret_ty != expected_first {
+        return false
+    }
+    let need_arity: u32 = if call_ret_ty == Ty.Void && max_er == 0 { 0 } else { max_er + 1 }
+    if need_arity > tgt_sig.ret_tys.len().to_u32() {
+        return false
+    }
+    if ind_sig.param_tys.len() != tgt_sig.param_tys.len() {
+        return false
+    }
+    if argc.to_u64() != tgt_sig.param_tys.len() {
+        return false
+    }
+    for pi in 0..ind_sig.param_tys.len() {
+        if ind_sig.param_tys[pi] != tgt_sig.param_tys[pi] {
+            return false
+        }
+        let ie = if pi < ind_sig.param_ext.len() { ind_sig.param_ext[pi] } else { EXT_NONE }
+        let te = if pi < tgt_sig.param_ext.len() { tgt_sig.param_ext[pi] } else { EXT_NONE }
+        if ie != te {
+            return false
+        }
+    }
+    if ind_sig.cc_contract != CC_STANDARD || !opt_cc_contract_known(tgt_sig.cc_contract) || !opt_cc_contract_known(caller_cc) || caller_cc == CC_LEAF_NARROW {
+        return false
+    }
+    if is_musttail && !cc_tail_call_compatible(caller_cc, tgt_sig.cc_contract) {
+        return false
+    }
+    true
+}
+
+/// Devirtualize `Op.IndirectCall(GlobalAddr(sym)) -> Op.Call / Op.TailCall(direct_sid)` within `f`
+/// when `sym` resolves to a known function in `m` (`m.funcs` or non-global `m.sigs`) with an
+/// exact ABI-compatible signature. Returns true iff at least one call was devirtualized.
+pub fn opt_devirtualize_func_indirect_calls(m: Module, mut f: Func, mut stats: OptStats) -> bool {
+    if !opt_func_has_indirect_call(f) {
+        return false
+    }
+    let nsigs = m.sigs.len()
+    let nf = m.funcs.len()
+    let lookup_built = false
+    let glob_names: Set<str> = Set.new()
+    let fn_sig_map: Map<str, (u32, u32)> = Map.new()
+    let decl_sig_map: Map<str, u32> = Map.new()
+    let changed = false
+    let n = f.ops.len()
+    for idx in 0..n {
+        if f.ops[idx] != Op.IndirectCall || (f.flags[idx] & INST_DEAD) != 0 {
+            continue
+        }
+        let callee_ptr = f.arg0[idx]
+        let sym = match opt_trace_const_fn_sym(f, callee_ptr, 0) {
+            .Some(s) => s
+            .None => continue
+        }
+        if sym.is_empty() || sym.starts_with("__indirect_") || sym.starts_with("llvm.") {
+            continue
+        }
+        if !lookup_built {
+            lookup_built = true
+            for gi in 0..m.globals.len() {
+                let _ = glob_names.insert(m.globals[gi].name.clone())
+            }
+            for fi in 0..nf {
+                let dsid = m.funcs[fi].sig_id
+                if dsid != INVALID_ID && dsid.to_u64() < nsigs && !fn_sig_map.contains(m.funcs[fi].name) {
+                    fn_sig_map.insert(m.funcs[fi].name.clone(), (dsid, fi.to_u32()))
+                }
+            }
+            for si in 0..nsigs {
+                if !m.sigs[si].name.is_empty() && !decl_sig_map.contains(m.sigs[si].name) {
+                    decl_sig_map.insert(m.sigs[si].name.clone(), si.to_u32())
+                }
+            }
+        }
+        if glob_names.contains(sym) {
+            continue
+        }
+        let ax = f.aux[idx]
+        let argc = f.arg1[idx]
+        if ax == INVALID_ID || ax.to_u64() + 1 + argc.to_u64() > f.aux_pool.len() {
+            continue
+        }
+        let ind_sid = f.aux_pool[ax.to_u64()].to_u64()
+        if ind_sid >= nsigs {
+            continue
+        }
+        // Prefer a defined function's own `sig_id`, then fall back to an existing declared `Sig` in `m.sigs`.
+        let direct_sid: u32 = INVALID_ID
+        let def_fi: u32 = INVALID_ID
+        if fn_sig_map.lookup(sym) is .Some(pair) {
+            let (dsid, fi_u32) = pair
+            direct_sid = dsid
+            def_fi = fi_u32
+        } else if decl_sig_map.lookup(sym) is .Some(dsid) {
+            direct_sid = dsid
+        }
+        if direct_sid == INVALID_ID {
+            continue
+        }
+        let dsu = direct_sid.to_u64()
+        let ind_sig = m.sigs[ind_sid]
+        let tgt_sig = m.sigs[dsu]
+        let flg = f.flags[idx]
+        let is_musttail = (flg & INST_MUSTTAIL) != 0
+        let max_er = call_max_extract_idx(f, idx.to_u32())
+        if !opt_devirt_sig_abi_compatible(ind_sig, tgt_sig, argc, f.tys[idx], max_er, f.cc_contract, is_musttail) {
+            continue
+        }
+        if def_fi != INVALID_ID {
+            let cf = m.funcs[def_fi.to_u64()]
+            if cf.is_fastcc != ind_sig.is_fastcc || func_param_count(cf) > argc {
+                continue
+            }
+        }
+        let want_tail = (flg & (INST_TAIL | INST_MUSTTAIL)) != 0
+        let use_tail = want_tail && cc_tail_call_compatible(f.cc_contract, tgt_sig.cc_contract)
+        if is_musttail && !use_tail {
+            continue
+        }
+        f.ops[idx] = if use_tail { Op.TailCall } else { Op.Call }
+        if !use_tail && want_tail {
+            f.flags[idx] = flg & ((INST_TAIL | INST_MUSTTAIL) ^ 0xffff)
+        }
+        f.arg0[idx] = direct_sid
+        f.aux[idx] = if argc == 0 { INVALID_ID } else { ax + 1 }
+        stats.devirt_calls += 1
+        changed = true
+    }
+    changed
+}
+
+/// Rung 14 Bet 1 — Single-caller closed-world `MoveInline` (`LastCallToStaticBonus`) profitability gate:
+/// Uncaps spill-safe single-caller zero-growth MoveInline up to `<= 1,100` eff_ops with strict
+/// stack-frame (`alloca <= 512`), combined caller-size (`<= 4,500`), and register-pressure guards
+/// (never swallows multi-call non-loop helpers or outer-of-loop heavy looped kernels into looped callers!).
 priv fn opt_move_inline_profitable(
     p_cost: OptFuncCost,
     caller_has_loops: bool,
     callee_has_loops: bool,
+    caller_cur_eff: u64,
+    in_loop: bool,
     c_cost: OptFuncCost,
     c_eff: u64,
     c_alloca: u64,
 ) -> bool {
-    if p_cost.is_tiny_wrapper && c_eff <= 1200 {
+    if p_cost.is_tiny_wrapper && c_eff <= 1200 && c_alloca <= 512 {
         return true
     }
-    if c_cost.hot_returning_calls >= 2 && p_cost.eff_ops > 80 && caller_has_loops {
+    if c_alloca > 512 || c_eff > 1100 {
         return false
     }
-    if caller_has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1 {
+    let init_p_eff = p_cost.eff_ops.to_u64()
+    if init_p_eff >= 6000 || caller_cur_eff + c_eff > 4500 {
         return false
     }
-    if c_eff <= 120 && c_cost.hot_returning_calls <= 1 {
+    if init_p_eff >= 4000 {
+        return c_cost.hot_returning_calls == 0 && c_alloca <= 256 && c_eff <= (if in_loop { 350 } else { 250 })
+    }
+    let non_tls_calls: u32 = if c_cost.hot_returning_calls > c_cost.tls_lookups {
+        c_cost.hot_returning_calls - c_cost.tls_lookups
+    } else {
+        0
+    }
+    // Wave G3 register-pressure guard: never MoveInline a multi-call callee (>= 2 non-TLS returning calls)
+    // into a non-trivial looped caller (`bsqlite::fill_range_buf2 -> resume_range_cursor` guard).
+    if non_tls_calls >= 2 && init_p_eff > 80 && caller_has_loops {
+        return false
+    }
+    // 1. Small/medium single-caller helpers (e.g. `resume_on_owner`, `scan_physical_table`, `cmp_num_slice`).
+    if c_eff <= 80 && c_alloca <= 256 && c_cost.hot_returning_calls <= 4 && caller_cur_eff + c_eff <= 4500 {
         return true
     }
-    let zero_call_lim: u64 = if !callee_has_loops { 350 } else { 250 }
-    c_cost.hot_returning_calls == 0 && c_eff <= zero_call_lim && c_alloca <= 256
+    if c_eff <= 160 && c_alloca <= 256 && init_p_eff <= 500 && c_cost.hot_returning_calls <= 5 && caller_cur_eff + c_eff <= 1500 {
+        return true
+    }
+    if c_eff <= 120 && c_cost.hot_returning_calls <= 1 && c_alloca <= 256 && !(caller_has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1) {
+        return true
+    }
+    // 2. Low-call-clobber (`non_tls_hot_calls <= 1`) LastCallToStaticBonus uncapping:
+    //    - `fse_emit_sequences_quad` (`alloca == 0`, `non_tls_hot_calls <= 1`, `<= 600` eff_ops into `<= 2500` combined)
+    //      while blocking heavy multi-call kernels like `find_sequences_nodict_17` (12 calls) & `sort_perm_by_exprs` (5+ calls)!
+    if non_tls_calls <= 1 && c_alloca == 0 && c_eff <= 600 && caller_cur_eff + c_eff <= 2500 && init_p_eff < 1500 {
+        return true
+    }
+    // 3. Zero-call-clobber LastCallToStaticBonus uncapping (up to 1,100 eff_ops, alloca <= 512):
+    //    - Non-loop callee: up to 1,100 when caller < 2000 or call is in a loop (<= 350 otherwise).
+    //    - Looped callee: up to 1,100 ONLY when call is inside a loop or caller has no loops (<= 250 otherwise).
+    if c_cost.hot_returning_calls == 0 {
+        if !callee_has_loops {
+            if c_eff <= 350 && c_alloca <= 256 {
+                return true
+            }
+            if init_p_eff < 2000 || in_loop {
+                return true
+            }
+        } else {
+            if c_eff <= 250 && c_alloca <= 256 && init_p_eff < 2000 {
+                return true
+            }
+            if in_loop || !caller_has_loops {
+                return true
+            }
+        }
+        return false
+    }
+    false
 }
 
 /// Strip transient per-callsite ThinLTO approval bits across all functions in `m`.
@@ -8797,7 +9172,43 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
     let init_is_wrapper = Vec.filled<bool>(nf, false)
     let wrapper_specialized = Vec.filled<bool>(nf, false)
     let caller_growth = Vec.filled<u64>(nf, 0)
+    let single_added = Vec.filled<u64>(nf, 0)
+    let single_alloca_added = Vec.filled<u64>(nf, 0)
     let rec_alloca_added = Vec.filled<u64>(nf, 0)
+    let fn_has_rt = Vec.filled<u8>(nf, 0)
+    let fn_addr_taken = Vec.filled<u8>(nf, 0)
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        for ri in 0..g.init_relocs.len() {
+            let rel = g.init_relocs[ri]
+            if !rel.sym.is_empty() {
+                if name_to_fn.lookup(rel.sym) is .Some(tfi) {
+                    fn_addr_taken[tfi.to_u64()] = 1
+                }
+            }
+            if !rel.minus_sym.is_empty() {
+                if name_to_fn.lookup(rel.minus_sym) is .Some(tfi) {
+                    fn_addr_taken[tfi.to_u64()] = 1
+                }
+            }
+        }
+    }
+    for fi in 0..nf {
+        let f_ref = m.funcs[fi]
+        if opt_func_has_returns_twice(m, f_ref) {
+            fn_has_rt[fi] = 1
+        }
+        for idx in 0..f_ref.ops.len() {
+            if (f_ref.flags[idx] & INST_DEAD) == 0 && (f_ref.ops[idx] == Op.GlobalAddr || f_ref.ops[idx] == Op.TlsAddr) {
+                let si = f_ref.arg0[idx].to_u64()
+                if si < f_ref.sym_names.len() {
+                    if name_to_fn.lookup(f_ref.sym_names[si]) is .Some(tfi) {
+                        fn_addr_taken[tfi.to_u64()] = 1
+                    }
+                }
+            }
+        }
+    }
     let loop_dirty = Vec.filled<bool>(nf, true)
     let fn_inl_caches: Vec<Option<OptAnalysisCache>> = Vec.with_capacity(nf)
     for _ in 0..nf {
@@ -8939,7 +9350,9 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 let c_cost = fn_cost[cidx]
                 let c_eff = c_cost.eff_ops.to_u64()
                 let callee_raw = m.funcs[cidx].ops.len()
-                let is_oversize_tiny_leaf = c_eff <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
+                let is_oversize_tiny_leaf = (c_eff <= 32 || (is_always && c_eff <= 100 && !m.funcs[cidx].has_loops)) && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
                 if cur_n + callee_raw > 24000 {
                     if !(is_oversize_tiny_leaf && oversize_used[fi] + callee_raw <= oversize_cap[fi]) {
                         continue
@@ -8954,8 +9367,6 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
 
                 let blk_i = m.funcs[fi].inst_block[idx].to_u64()
                 let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
-                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
-                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
                 if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && is_always && c_eff <= 512) {
                     continue
                 }
@@ -9002,9 +9413,12 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 } else {
                     growth_cap
                 }
+                let caller_cur_eff = init_eff + caller_growth[fi] + single_added[fi]
                 let is_single_internal = can_discard_body(clink) && call_sites[cidx] == 1 && single_done[cidx] == 0
-                    && !(c_eff > 65 && init_eff <= 32 && call_sites[fi] >= 2 && !wrapper_specialized[fi])
-                    && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
+                    && fn_addr_taken[cidx] == 0 && fn_has_rt[fi] == 0 && fn_has_rt[cidx] == 0
+                    && single_alloca_added[fi] + c_cost.alloca_bytes <= 512
+                    && !(c_eff > 65 && call_sites[fi] >= 2 && !wrapper_specialized[fi] && (init_eff <= 260 || (fn_is_always[fi] != 0 && init_eff <= 540)))
+                    && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, caller_cur_eff, in_loop, c_cost, c_eff, c_cost.alloca_bytes)
 
                 let elig = false
                 let prio: u8 = 0
@@ -9028,6 +9442,11 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     elig = true
                     prio = 3
                     exempt_g = true
+                } else if is_single_internal {
+                    elig = true
+                    prio = 4
+                    exempt_g = true
+                    chosen_single = true
                 } else if is_low_fanout_always {
                     elig = true
                     prio = 3
@@ -9046,9 +9465,9 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     // Block high-fanout / non-loop medium-large alwaysinline bombs from blind cloning.
                     elig = false
                 } else if caller_is_huge {
-                    let ok_huge_loop_always = in_loop && is_always && clink != Linkage.AvailableExternally && eff_c <= 100 && call_sites[cidx] <= 4 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                    let ok_huge_loop_always = in_loop && is_always && (clink != Linkage.AvailableExternally || c_cost.hot_returning_calls == 0) && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls == 0) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                     let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                    let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 48
+                    let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 64
                     if ok_huge_loop_always || ok_huge_loop_tiny_hint || ok_huge_loop_leaf_hint {
                         elig = true
                         prio = 3
@@ -9072,11 +9491,6 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                             large_loop_cap
                         }
                     }
-                } else if is_single_internal {
-                    cand_cap = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
-                    elig = true
-                    prio = 4
-                    chosen_single = true
                 } else if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && !caller_is_rec[cidx]
                     && !(eff_c > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || (call_sites[fi] >= 2 && init_eff <= 32)))
                 {
@@ -9217,7 +9631,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                         continue
                     }
                     let c_cost = fn_cost[cidx]
-                    let is_ov_leaf = c_cost.eff_ops <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                    let is_ov_leaf = (c_cost.eff_ops <= 32 || (c.is_always && c_cost.eff_ops <= 100 && !m.funcs[cidx].has_loops)) && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
                     if est_raw + c.raw_ops > 24000 {
                         if !(is_ov_leaf && oversize_used[fi] + c.raw_ops <= oversize_cap[fi]) {
                             continue
@@ -9225,6 +9639,14 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     }
                     if caller_rec && (c.alloca_bytes > 256 || rec_alloca_added[fi] + c.alloca_bytes > 512) {
                         continue
+                    }
+                    if c.is_single {
+                        if init_eff + caller_growth[fi] + single_added[fi] + c_cost.eff_ops.to_u64() > 4500 {
+                            continue
+                        }
+                        if single_alloca_added[fi] + c.alloca_bytes > 512 {
+                            continue
+                        }
                     }
                     if !c.exempt_growth && caller_growth[fi] + c.g_cost > c.growth_cap {
                         continue
@@ -9245,9 +9667,13 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     rec_alloca_added[fi] += c.alloca_bytes
                     if !c.exempt_growth {
                         caller_growth[fi] += c.g_cost
+                    } else {
+                        single_added[fi] += c_cost.eff_ops.to_u64()
                     }
                     if c.is_single {
                         single_done[cidx] = 1
+                        single_alloca_added[fi] += c.alloca_bytes
+                        stats.single_move_inlines += 1
                     }
                     if c.is_spec || caller_cold_tiny || (c.is_always && wrapper_specialized[fi]) {
                         if c.is_spec {
@@ -9318,10 +9744,26 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     m.funcs[fi] = caller
                     return .Err(e)
                 }
-                if did_specialize {
+                let has_ind_post = opt_func_has_indirect_call(caller)
+                if did_specialize || has_ind_post {
                     if run_sccp_cached(m, mut caller, mut stats, mut inl_cache, verify_each) is .Err(e) {
                         m.funcs[fi] = caller
                         return .Err(e)
+                    }
+                }
+                if has_ind_post {
+                    if opt_devirtualize_func_indirect_calls(m, mut caller, mut stats) {
+                        inl_cache.gvn_ctx_valid = false
+                        caller_is_rec[fi] = true
+                        if opt_func_has_returns_twice(m, caller) {
+                            fn_has_rt[fi] = 1
+                        }
+                        if verify_each {
+                            if maybe_verify_pass(caller, true, "inline:devirt_indirect_calls") is .Err(e) {
+                                m.funcs[fi] = caller
+                                return .Err(e)
+                            }
+                        }
                     }
                 }
                 if run_cfg_cleanup_cached(mut caller, true, mut stats, mut inl_cache, verify_each) is .Err(e) {
@@ -9461,7 +9903,49 @@ priv fn inline_module_with_hints_checked(
     let init_is_wrapper = Vec.filled<bool>(nf, false)
     let wrapper_specialized = Vec.filled<bool>(nf, false)
     let caller_growth = Vec.filled<u64>(nf, 0)
+    let single_added = Vec.filled<u64>(nf, 0)
+    let single_alloca_added = Vec.filled<u64>(nf, 0)
     let rec_alloca_added = Vec.filled<u64>(nf, 0)
+    let fn_is_rec = Vec.filled<u8>(nf, 0)
+    for fi in 0..nf {
+        if fi < caller_is_recursive.len() && caller_is_recursive[fi] != 0 {
+            fn_is_rec[fi] = 1
+        }
+    }
+    let fn_has_rt = Vec.filled<u8>(nf, 0)
+    let fn_addr_taken = Vec.filled<u8>(nf, 0)
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        for ri in 0..g.init_relocs.len() {
+            let rel = g.init_relocs[ri]
+            if !rel.sym.is_empty() {
+                if name_to_fn.lookup(rel.sym) is .Some(tfi) {
+                    fn_addr_taken[tfi.to_u64()] = 1
+                }
+            }
+            if !rel.minus_sym.is_empty() {
+                if name_to_fn.lookup(rel.minus_sym) is .Some(tfi) {
+                    fn_addr_taken[tfi.to_u64()] = 1
+                }
+            }
+        }
+    }
+    for fi in 0..nf {
+        let f_ref = m.funcs[fi]
+        if opt_func_has_returns_twice(m, f_ref) {
+            fn_has_rt[fi] = 1
+        }
+        for idx in 0..f_ref.ops.len() {
+            if (f_ref.flags[idx] & INST_DEAD) == 0 && (f_ref.ops[idx] == Op.GlobalAddr || f_ref.ops[idx] == Op.TlsAddr) {
+                let si = f_ref.arg0[idx].to_u64()
+                if si < f_ref.sym_names.len() {
+                    if name_to_fn.lookup(f_ref.sym_names[si]) is .Some(tfi) {
+                        fn_addr_taken[tfi.to_u64()] = 1
+                    }
+                }
+            }
+        }
+    }
     let fn_cost: Vec<OptFuncCost> = Vec.with_capacity(nf)
     let cold_blks_cache: Vec<Vec<bool>> = Vec.with_capacity(nf)
     let loop_dirty = Vec.filled<bool>(nf, true)
@@ -9609,7 +10093,7 @@ priv fn inline_module_with_hints_checked(
             }
             let cold_blks = cold_blks_cache[fi]
             let cur_n = m.funcs[fi].ops.len()
-            let caller_rec = fi < caller_is_recursive.len() && caller_is_recursive[fi] != 0
+            let caller_rec = fn_is_rec[fi] != 0
             let pair_counts: Map<u32, u32> = Map.new()
             let pair_counts_ready = false
             let cands: Vec<OptInlineCand> = []
@@ -9641,7 +10125,9 @@ priv fn inline_module_with_hints_checked(
                 let c_cost = fn_cost[cidx]
                 let c_eff = c_cost.eff_ops.to_u64()
                 let callee_raw = m.funcs[cidx].ops.len()
-                let is_oversize_tiny_leaf = c_eff <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
+                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
+                let is_oversize_tiny_leaf = (c_eff <= 32 || (is_always && c_eff <= 100 && !m.funcs[cidx].has_loops)) && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
                 if cur_n + callee_raw > 24000 {
                     if !(is_oversize_tiny_leaf && oversize_used[fi] + callee_raw <= oversize_cap[fi]) {
                         continue
@@ -9656,8 +10142,6 @@ priv fn inline_module_with_hints_checked(
 
                 let blk_i = m.funcs[fi].inst_block[idx].to_u64()
                 let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
-                let site_always = (m.funcs[fi].flags[idx] & INST_CALL_ALWAYSINLINE) != 0
-                let is_always = csig.is_alwaysinline || fn_is_always[cidx] != 0 || site_always
                 let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
                 let clink = m.funcs[cidx].linkage
                 let is_non_interp = is_inline_bonus_linkage(clink)
@@ -9769,7 +10253,7 @@ priv fn inline_module_with_hints_checked(
                         } else if !caller_cold_tiny {
                             let is_tiny_exempt_imp = (eff_c <= 16 && callee_raw <= 32 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                                 || (c_cost.is_tiny_tls_accessor && callee_raw <= 32 && c_cost.alloca_bytes == 0)
-                                || (is_always && eff_c <= 80 && callee_raw <= 140 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && (!caller_is_huge || in_loop))
+                                || (is_always && eff_c <= 100 && callee_raw <= 220 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && (!caller_is_huge || in_loop))
                             let is_hint_leaf_imp = !caller_is_huge && (
                                 ((is_hint || is_always) && eff_c <= 40 && callee_raw <= 80 && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0)
                                 || (is_always && eff_c <= 48 && callee_raw <= 96 && c_cost.hot_returning_calls <= 1 && c_cost.alloca_bytes == 0)
@@ -9797,13 +10281,15 @@ priv fn inline_module_with_hints_checked(
                     let can_single_discard = can_discard_body(clink)
                         || (cidx < single_caller_flags.len() && single_caller_flags[cidx] != 0)
                     let caller_protect_multi = call_sites[fi] >= 2 && !wrapper_specialized[fi] && (
-                        init_eff <= 32
-                        || (fn_is_always[fi] != 0 && init_eff <= 260)
-                        || (fn_is_hint[fi] != 0 && init_eff <= 160)
+                        init_eff <= 260
+                        || (fn_is_always[fi] != 0 && init_eff <= 540)
                     )
-                    let is_single_internal = can_single_discard && call_sites[cidx] == 1 && single_done[cidx] == 0
+                    let caller_cur_eff = init_eff + caller_growth[fi] + single_added[fi]
+                    let is_single_internal = can_single_discard && !is_no_clone && fn_addr_taken[cidx] == 0 && call_sites[cidx] == 1 && single_done[cidx] == 0
+                        && fn_has_rt[fi] == 0 && fn_has_rt[cidx] == 0
+                        && single_alloca_added[fi] + c_cost.alloca_bytes <= 512
                         && !(c_eff > 65 && caller_protect_multi)
-                        && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, c_cost, c_eff, c_cost.alloca_bytes)
+                        && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, caller_cur_eff, in_loop, c_cost, c_eff, c_cost.alloca_bytes)
                     if caller_cold_tiny {
                         if is_cold_tiny_always {
                             elig = true
@@ -9818,6 +10304,11 @@ priv fn inline_module_with_hints_checked(
                         elig = true
                         prio = 3
                         exempt_g = true
+                    } else if is_single_internal {
+                        elig = true
+                        prio = 4
+                        exempt_g = true
+                        chosen_single = true
                     } else if is_low_fanout_always {
                         elig = true
                         prio = 3
@@ -9838,7 +10329,7 @@ priv fn inline_module_with_hints_checked(
                     } else if caller_is_huge {
                         let ok_huge_loop_always = in_loop && is_always && !is_no_clone && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls <= 1) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                         let ok_huge_loop_tiny_hint = in_loop && (is_hint || is_always) && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
-                        let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 48
+                        let ok_huge_loop_leaf_hint = in_loop && (is_hint || is_always) && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 64
                         if ok_huge_loop_always || ok_huge_loop_tiny_hint || ok_huge_loop_leaf_hint {
                             elig = true
                             prio = 3
@@ -9862,11 +10353,6 @@ priv fn inline_module_with_hints_checked(
                                 large_loop_cap
                             }
                         }
-                    } else if is_single_internal {
-                        cand_cap = if init_eff < 500 && growth_cap < 250 { 250 } else { growth_cap }
-                        elig = true
-                        prio = 4
-                        chosen_single = true
                     } else if !is_no_clone {
                         if is_wrap && init_eff <= 40 && fn_cost[fi].hot_returning_calls == 1 && !m.funcs[fi].has_loops && is_non_interp && call_sites[cidx] <= 2 && eff_c <= 160 && !(cidx < caller_is_recursive.len() && caller_is_recursive[cidx] != 0)
                             && !(eff_c > 65 && (fn_is_always[fi] != 0 || fn_is_hint[fi] != 0 || caller_protect_multi))
@@ -10014,7 +10500,7 @@ priv fn inline_module_with_hints_checked(
                         continue
                     }
                     let c_cost = fn_cost[cidx]
-                    let is_ov_leaf = c_cost.eff_ops <= 32 && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
+                    let is_ov_leaf = (c_cost.eff_ops <= 32 || (c.is_always && c_cost.eff_ops <= 100 && !m.funcs[cidx].has_loops)) && c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0
                     if est_raw + c.raw_ops > 24000 {
                         if !(is_ov_leaf && oversize_used[fi] + c.raw_ops <= oversize_cap[fi]) {
                             continue
@@ -10022,6 +10508,14 @@ priv fn inline_module_with_hints_checked(
                     }
                     if caller_rec && (c.alloca_bytes > 256 || rec_alloca_added[fi] + c.alloca_bytes > 512) {
                         continue
+                    }
+                    if c.is_single {
+                        if init_eff + caller_growth[fi] + single_added[fi] + c_cost.eff_ops.to_u64() > 4500 {
+                            continue
+                        }
+                        if single_alloca_added[fi] + c.alloca_bytes > 512 {
+                            continue
+                        }
                     }
                     if !c.exempt_growth && caller_growth[fi] + c.g_cost > c.growth_cap {
                         continue
@@ -10042,12 +10536,16 @@ priv fn inline_module_with_hints_checked(
                     rec_alloca_added[fi] += c.alloca_bytes
                     if !c.exempt_growth {
                         caller_growth[fi] += c.g_cost
+                    } else {
+                        single_added[fi] += c_cost.eff_ops.to_u64()
                     }
                     if c.is_move {
                         move_done[cidx] = 1
                     }
                     if c.is_single {
                         single_done[cidx] = 1
+                        single_alloca_added[fi] += c.alloca_bytes
+                        stats.single_move_inlines += 1
                     }
                     if c.is_spec || caller_cold_tiny || (c.is_always && wrapper_specialized[fi]) {
                         if c.is_spec {
@@ -10142,10 +10640,26 @@ priv fn inline_module_with_hints_checked(
                     m.funcs[fi] = caller
                     return .Err(e)
                 }
-                if did_specialize {
+                let has_ind_post = opt_func_has_indirect_call(caller)
+                if did_specialize || has_ind_post {
                     if run_sccp_cached(m, mut caller, mut stats, mut inl_cache, verify_each) is .Err(e) {
                         m.funcs[fi] = caller
                         return .Err(e)
+                    }
+                }
+                if has_ind_post {
+                    if opt_devirtualize_func_indirect_calls(m, mut caller, mut stats) {
+                        inl_cache.gvn_ctx_valid = false
+                        fn_is_rec[fi] = 1
+                        if opt_func_has_returns_twice(m, caller) {
+                            fn_has_rt[fi] = 1
+                        }
+                        if verify_each {
+                            if maybe_verify_pass(caller, true, "thinlto:inline:devirt_indirect_calls") is .Err(e) {
+                                m.funcs[fi] = caller
+                                return .Err(e)
+                            }
+                        }
                     }
                 }
                 if run_cfg_cleanup_cached(mut caller, true, mut stats, mut inl_cache, verify_each) is .Err(e) {
@@ -11341,6 +11855,11 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
+        if opt_devirtualize_func_indirect_calls(m, mut f, mut stats) {
+            changed = true
+            cache.gvn_ctx_valid = false
+            maybe_verify_pass(f, verify_each, "super:devirt_indirect_calls")?
+        }
         let jlp_ch = if prev_jlp_trigger {
             run_join_load_pre_cached(m, mut f, mut stats, mut cache, verify_each)?
         } else {

@@ -42,6 +42,9 @@ pub struct LtoStats {
     pub agg_bytes_saved: u64
     pub ipa_ro_bits: u64
     pub ipa_nc_bits: u64
+    pub devirt_calls: u64
+    pub single_move_inlines: u64
+    pub ae_leaves_kept: u64
     pub parse_ns: u64
     pub plan_ns: u64
     pub opt_codegen_ns: u64
@@ -72,6 +75,9 @@ pub fn lto_stats_new() -> LtoStats {
         agg_bytes_saved: 0,
         ipa_ro_bits: 0,
         ipa_nc_bits: 0,
+        devirt_calls: 0,
+        single_move_inlines: 0,
+        ae_leaves_kept: 0,
         parse_ns: 0,
         plan_ns: 0,
         opt_codegen_ns: 0,
@@ -87,6 +93,7 @@ priv struct LtoParseJob {
     uid: u32
     path: str
     file_size: u64
+    skip_avail_ext: bool
 }
 
 priv enum LtoParseOutcome {
@@ -177,6 +184,7 @@ priv struct P15bParentResult {
     p_gfn: u32
     did_inline: bool
     batch_cross: u64
+    devirt_calls: u64
     collapsed_leaves: Vec<u32>
     inst_count: u32
     alloca_bytes: u64
@@ -239,6 +247,8 @@ priv struct LtoPhase2Work {
     out_call_slots_elided: u64
     out_join_loads_phi: u64
     out_join_loads_pre: u64
+    out_devirt_calls: u64
+    out_single_move_inlines: u64
     out_err: str
 }
 
@@ -321,7 +331,7 @@ priv fn lto_parse_one(job: LtoParseJob) -> LtoParseOutcome needs { std.sys.Fs } 
             return LtoParseOutcome.Failed(job.uid, "oxozone: invalid UTF-8 in ${job.path}")
         }
     }
-    let m = parse_llvm_ir_with_opts(src, true) catch {
+    let m = parse_llvm_ir_with_opts(src, job.skip_avail_ext) catch {
         ParseError { message, line, col } => {
             return LtoParseOutcome.Failed(job.uid, "oxozone: ${job.path}:${line}:${col}: parse error: ${message}")
         }
@@ -334,12 +344,13 @@ priv fn lto_parse_all_modules(
     workers: u64,
 ) -> Vec<Module> needs { std.sys.Fs, std.tasks.Tasks } fails { LtoError } {
     let n = ll_paths.len()
+    let skip_ae = n > 1
     let jobs: Vec<LtoParseJob> = Vec.with_capacity(n)
     for uid in 0..n {
         let sz = if workers > 1 && n > 1 {
             let st = std.sys.Fs.stat(ll_paths[uid]) catch {
                 std.sys.IoError { .. } => {
-                    jobs.push(LtoParseJob { uid: uid.to_u32(), path: ll_paths[uid].clone(), file_size: 0 })
+                    jobs.push(LtoParseJob { uid: uid.to_u32(), path: ll_paths[uid].clone(), file_size: 0, skip_avail_ext: skip_ae })
                     continue
                 }
             }
@@ -347,7 +358,7 @@ priv fn lto_parse_all_modules(
         } else {
             0
         }
-        jobs.push(LtoParseJob { uid: uid.to_u32(), path: ll_paths[uid].clone(), file_size: sz })
+        jobs.push(LtoParseJob { uid: uid.to_u32(), path: ll_paths[uid].clone(), file_size: sz, skip_avail_ext: skip_ae })
     }
 
     if workers > 1 && n > 1 {
@@ -1520,6 +1531,8 @@ priv fn lto_phase2_one(
         work.out_call_slots_elided = st.call_slots_elided
         work.out_join_loads_phi = st.join_loads_phi
         work.out_join_loads_pre = st.join_loads_pre
+        work.out_devirt_calls = st.devirt_calls
+        work.out_single_move_inlines = st.single_move_inlines
     } else if copts.verify_each || copts.verify_alloc {
         if verify_module_pass_invariants(work.m, "thinlto:o0_input") is .Err(msg) {
             let err_msg = "oxozone: ${work.path}: ${msg}"
@@ -1626,7 +1639,7 @@ priv fn lto_phase15b_exec_shard(
             }
         }
         if did_inl {
-            opt_phase15b_cleanup(m, mut p_func, job.had_const_arg)
+            let p15_devirts = opt_phase15b_cleanup(m, mut p_func, job.had_const_arg)
             let ic = p_func.ops.len().to_u32()
             let ab = lto_func_alloca_bytes(p_func)
             let cb_new = opt_compute_cold_blocks(m, p_func)
@@ -1654,6 +1667,7 @@ priv fn lto_phase15b_exec_shard(
                 p_gfn: job.p_gfn,
                 did_inline: true,
                 batch_cross: b_cross,
+                devirt_calls: p15_devirts,
                 collapsed_leaves: move c_leaves,
                 inst_count: ic,
                 alloca_bytes: ab,
@@ -1669,14 +1683,20 @@ priv fn lto_phase15b_exec_shard(
     res_list
 }
 
-priv fn lto_is_phase15b_frozen_leaf(info: LtoFnInfo, f_has_loops: bool) -> bool {
+priv fn lto_is_phase15b_frozen_leaf(info: LtoFnInfo, f_has_loops: bool, f_has_indirect_call: bool) -> bool {
     if !info.live || info.is_interposable || info.is_noinline || info.is_cold
-        || info.is_vararg || info.has_frame_addr || info.in_recursive_scc
-        || f_has_loops || info.alloca_bytes != 0
+        || info.is_vararg || info.has_frame_addr || info.has_returns_twice || info.in_recursive_scc
+        || f_has_loops || info.alloca_bytes > 16
     {
         return false
     }
     let c = info.cost
+    if f_has_indirect_call && info.direct_call_sites == 1 && info.is_inlinehint && c.eff_ops <= 40 && c.hot_returning_calls == 1 {
+        return true
+    }
+    if info.alloca_bytes > 0 {
+        return c.eff_ops <= 16 && c.hot_returning_calls == 0
+    }
     (c.eff_ops <= 24 && c.hot_returning_calls == 0)
         || (info.is_inlinehint && c.eff_ops <= 32 && c.hot_returning_calls == 0)
         || (info.direct_call_sites == 1 && info.is_inlinehint && c.eff_ops <= 40 && c.hot_returning_calls == 0)
@@ -2025,6 +2045,168 @@ priv fn lto_thin_compile_to_units(
                 tgts.push(lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, modules[uid].sigs[si].name))
             }
             chunk[0] = move tgts
+        }
+    }
+
+    // Rung 14 Bet 1 — Pre-Step-2 ThinLTO `Op.IndirectCall(GlobalAddr) -> Op.Call` devirtualization:
+    // Rewrites constant-target indirect calls across all shards BEFORE Step 2 reachability GC,
+    // Step 4 IPA, and Step 6 MoveInline/CloneInline while keeping `mod_sig_target` 1:1 with `sigs`!
+    if opt_level >= 2 {
+        for uid in 0..n_shards {
+            let nf_u = modules[uid].funcs.len()
+            let glob_built_u = false
+            let glob_names_u: Set<str> = Set.new()
+            for fi in 0..nf_u {
+                if modules[uid].funcs[fi].linkage == Linkage.AvailableExternally {
+                    continue
+                }
+                if !opt_func_has_indirect_call(modules[uid].funcs[fi]) {
+                    continue
+                }
+                let f_dev = std.mem.replace(mut modules[uid].funcs[fi], func_new(""))
+                let fn_changed = false
+                let n_ops = f_dev.ops.len()
+                for idx in 0..n_ops {
+                    if f_dev.ops[idx] != Op.IndirectCall || (f_dev.flags[idx] & INST_DEAD) != 0 {
+                        continue
+                    }
+                    let sym = match opt_trace_const_fn_sym(f_dev, f_dev.arg0[idx], 0) {
+                        .Some(s) => s
+                        .None => continue
+                    }
+                    if sym.is_empty() || sym.starts_with("__indirect_") || sym.starts_with("llvm.") {
+                        continue
+                    }
+                    let ax = f_dev.aux[idx]
+                    let argc = f_dev.arg1[idx]
+                    if ax == INVALID_ID || ax.to_u64() + 1 + argc.to_u64() > f_dev.aux_pool.len() {
+                        continue
+                    }
+                    let ind_sid = f_dev.aux_pool[ax.to_u64()].to_u64()
+                    if ind_sid >= modules[uid].sigs.len() {
+                        continue
+                    }
+                    let flg = f_dev.flags[idx]
+                    let is_musttail = (flg & INST_MUSTTAIL) != 0
+                    let max_er = lto_call_max_extract(f_dev, idx.to_u32())
+                    let direct_sid: u32 = INVALID_ID
+                    let tgt_cc: u8 = CC_STANDARD
+                    let tgt_gfn = lto_resolve_fn(priv_fn_maps.view_of(), pub_fn_map, uid, sym)
+                    if tgt_gfn != INVALID_ID {
+                        let tinfo = fns[tgt_gfn.to_u64()]
+                        let t_uid = tinfo.uid.to_u64()
+                        let t_fi = tinfo.fi.to_u64()
+                        let is_self = t_uid == uid && t_fi == fi
+                        let t_sid = if is_self { f_dev.sig_id.to_u64() } else { modules[t_uid].funcs[t_fi].sig_id.to_u64() }
+                        let t_fastcc = if is_self { f_dev.is_fastcc } else { modules[t_uid].funcs[t_fi].is_fastcc }
+                        let t_pcount = if is_self { lto_func_param_count(f_dev) } else { lto_func_param_count(modules[t_uid].funcs[t_fi]) }
+                        if t_sid < modules[t_uid].sigs.len() {
+                            let ind_sig = modules[uid].sigs[ind_sid]
+                            let def_sig = modules[t_uid].sigs[t_sid]
+                            let abi_ok = opt_devirt_sig_abi_compatible(
+                                ind_sig,
+                                def_sig,
+                                argc,
+                                f_dev.tys[idx],
+                                max_er,
+                                f_dev.cc_contract,
+                                is_musttail,
+                            )
+                                && t_fastcc == ind_sig.is_fastcc
+                                && t_pcount <= argc
+                            if abi_ok {
+                                // Prefer the defining sig directly when in the same shard; otherwise validate
+                                // every candidate local `Sig` before adopting it (never emit an unchecked ABI!).
+                                if t_uid == uid && t_sid < mod_sig_target[uid].len() && mod_sig_target[uid][t_sid] == tgt_gfn {
+                                    direct_sid = t_sid.to_u32()
+                                    tgt_cc = def_sig.cc_contract
+                                } else {
+                                    let nsigs_cur = modules[uid].sigs.len()
+                                    let saw_same_name_sig = false
+                                    for si in 0..nsigs_cur {
+                                        if modules[uid].sigs[si].name == sym {
+                                            saw_same_name_sig = true
+                                            if mod_sig_target[uid][si] == tgt_gfn {
+                                                let cand_sig = modules[uid].sigs[si]
+                                                if opt_devirt_sig_abi_compatible(
+                                                    ind_sig,
+                                                    cand_sig,
+                                                    argc,
+                                                    f_dev.tys[idx],
+                                                    max_er,
+                                                    f_dev.cc_contract,
+                                                    is_musttail,
+                                                ) && cand_sig.is_fastcc == t_fastcc && cand_sig.cc_contract == def_sig.cc_contract {
+                                                    direct_sid = si.to_u32()
+                                                    tgt_cc = cand_sig.cc_contract
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Only clone `def_sig` if this shard has NO pre-existing same-name sig
+                                    // (prevents creating two same-name sigs with conflicting ABIs in one shard)
+                                    // and `musttail` is guaranteed satisfiable (prevents pushing an orphan sig).
+                                    if direct_sid == INVALID_ID && !saw_same_name_sig && (!is_musttail || cc_tail_call_compatible(f_dev.cc_contract, def_sig.cc_contract)) {
+                                        let cloned_sig = lto_clone_sig(def_sig)
+                                        cloned_sig.name = sym.clone()
+                                        tgt_cc = cloned_sig.cc_contract
+                                        direct_sid = modules[uid].sigs.len().to_u32()
+                                        modules[uid].sigs.push(move cloned_sig)
+                                        mod_sig_target[uid].push(tgt_gfn)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // External declared function (never a data global!).
+                        if !glob_built_u {
+                            glob_built_u = true
+                            for gi in 0..modules[uid].globals.len() {
+                                let _ = glob_names_u.insert(modules[uid].globals[gi].name.clone())
+                            }
+                        }
+                        if !glob_names_u.contains(sym) && !pub_glob_map.contains(mach_mangle_name(sym)) && !priv_glob_maps[uid].contains(mach_mangle_name(sym)) {
+                            let nsigs_cur = modules[uid].sigs.len()
+                            let ind_sig = modules[uid].sigs[ind_sid]
+                            for si in 0..nsigs_cur {
+                                if modules[uid].sigs[si].name == sym {
+                                    let tgt_sig = modules[uid].sigs[si]
+                                    if opt_devirt_sig_abi_compatible(ind_sig, tgt_sig, argc, f_dev.tys[idx], max_er, f_dev.cc_contract, is_musttail) {
+                                        direct_sid = si.to_u32()
+                                        tgt_cc = tgt_sig.cc_contract
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if direct_sid != INVALID_ID {
+                        let want_tail = (flg & (INST_TAIL | INST_MUSTTAIL)) != 0
+                        let use_tail = want_tail && cc_tail_call_compatible(f_dev.cc_contract, tgt_cc)
+                        if is_musttail && !use_tail {
+                            continue
+                        }
+                        f_dev.ops[idx] = if use_tail { Op.TailCall } else { Op.Call }
+                        if !use_tail && want_tail {
+                            f_dev.flags[idx] = flg & ((INST_TAIL | INST_MUSTTAIL) ^ 0xffff)
+                        }
+                        f_dev.arg0[idx] = direct_sid
+                        f_dev.aux[idx] = if argc == 0 { INVALID_ID } else { ax + 1 }
+                        stats.devirt_calls += 1
+                        fn_changed = true
+                    }
+                }
+                if fn_changed {
+                    let _ = opt_dce_func(modules[uid], mut f_dev)
+                    let g_id = orig_gfn_of[uid][fi]
+                    if g_id != INVALID_ID {
+                        fns[g_id.to_u64()].inst_count = f_dev.ops.len().to_u32()
+                        fns[g_id.to_u64()].has_returns_twice = opt_func_has_returns_twice(modules[uid], f_dev)
+                    }
+                }
+                modules[uid].funcs[fi] = f_dev
+            }
         }
     }
 
@@ -2837,6 +3019,7 @@ priv fn lto_thin_compile_to_units(
     // ------------------------------------------------------------------------
     // 5. Phase 1.5: Pre-Optimize Small Cross-Shard Candidate Helpers ONCE
     // ------------------------------------------------------------------------
+    let preopt_adj_changed = false
     if opt_level >= 2 {
         let preopt_lists: Vec<Vec<u32>> = Vec.with_capacity(n_shards)
         for _ in 0..n_shards {
@@ -2873,7 +3056,7 @@ priv fn lto_thin_compile_to_units(
                 || (has_tiny_wrapper_caller[gid] && info.distinct_callers <= 6 && info.inst_count <= 2000)
             let is_cand = info.inst_count <= 280
                 || (info.is_alwaysinline && info.inst_count <= 1200)
-                || (info.direct_call_sites == 1 && info.noncall_refs == 0 && !info.must_emit && info.inst_count <= 800)
+                || (info.direct_call_sites == 1 && info.noncall_refs == 0 && !info.must_emit && info.inst_count <= 1000)
                 || is_spec_cand
                 || is_wrapper_inner
             if is_cand {
@@ -2978,9 +3161,10 @@ priv fn lto_thin_compile_to_units(
                 )
                 fns[gid].is_leaf = loc_leaf
                 fns[gid].noncold_calls = loc_ncc
+                fns[gid].has_returns_twice = opt_func_has_returns_twice(modules[uid], f)
 
-                // Rebuild direct call adjacency list for pre-optimized functions so §6c never sees stale edges.
-                adj[gid].clear()
+                // Rebuild direct call adjacency list for pre-optimized functions so §6c / SCCs never see stale edges.
+                let old_adj = std.mem.replace(mut adj[gid], [])
                 let seen_c: Set<u32> = Set.new()
                 let nsigs_u = mod_sig_target[uid].len()
                 for idx in 0..f.ops.len() {
@@ -2991,7 +3175,21 @@ priv fn lto_thin_compile_to_units(
                             let tgt = mod_sig_target[uid][sid]
                             if tgt != INVALID_ID && fns[tgt.to_u64()].live && seen_c.insert(tgt) {
                                 adj[gid].push(tgt)
+                                let tu = tgt.to_u64()
+                                if fns[tu].uid != fns[gid].uid && fns[tu].cross_shard_calls == 0 {
+                                    fns[tu].cross_shard_calls = 1
+                                }
                             }
+                        }
+                    }
+                }
+                if old_adj.len() != adj[gid].len() {
+                    preopt_adj_changed = true
+                } else {
+                    for ai in 0..old_adj.len() {
+                        if old_adj[ai] != adj[gid][ai] {
+                            preopt_adj_changed = true
+                            break
                         }
                     }
                 }
@@ -3009,7 +3207,8 @@ priv fn lto_thin_compile_to_units(
             if fns[gid].live {
                 let uid = fns[gid].uid.to_u64()
                 let fi = fns[gid].fi.to_u64()
-                if lto_is_phase15b_frozen_leaf(fns[gid], modules[uid].funcs[fi].has_loops) {
+                let f_p15 = modules[uid].funcs[fi]
+                if lto_is_phase15b_frozen_leaf(fns[gid], f_p15.has_loops, opt_func_has_indirect_call(f_p15)) {
                     is_frozen_leaf[gid] = true
                     frozen_count += 1
                 }
@@ -3018,7 +3217,7 @@ priv fn lto_thin_compile_to_units(
 
         let was_collapsed_leaf = Vec.filled<bool>(num_gfns, false)
         let leaf_promo_checked = Vec.filled<bool>(num_gfns, false)
-        let p15b_any_modified = false
+        let p15b_any_modified = preopt_adj_changed
 
         if frozen_count > 0 {
             for p15_round in 0..3u32 {
@@ -3149,10 +3348,11 @@ priv fn lto_thin_compile_to_units(
                         let p_gfn = mems[mi]
                         let pi = p_gfn.to_u64()
                         let pinfo = fns[pi]
-                        if !pinfo.live || pinfo.is_cold || pinfo.is_noinline || pinfo.is_interposable || pinfo.is_vararg || pinfo.has_frame_addr {
+                        if !pinfo.live || pinfo.is_cold || pinfo.is_noinline || pinfo.is_interposable || pinfo.is_vararg || pinfo.has_frame_addr || pinfo.has_returns_twice {
                             continue
                         }
-                        if pinfo.direct_call_sites == 0 {
+                        let is_addr_taken_always_thunk = pinfo.direct_call_sites == 0 && pinfo.noncall_refs > 0 && pinfo.is_alwaysinline && pinfo.inst_count <= 32
+                        if pinfo.direct_call_sites == 0 && !is_addr_taken_always_thunk {
                             continue
                         }
                         // Only collapse leaves into genuine candidate export functions (cross-shard callees,
@@ -3167,6 +3367,7 @@ priv fn lto_thin_compile_to_units(
                         let is_exp_cand = (pinfo.cross_shard_calls > 0 && (pinfo.is_alwaysinline || pinfo.is_inlinehint || pinfo.cost.is_tiny_wrapper || pinfo.inst_count <= 120 || (pinfo.inst_count <= 280 && pinfo.direct_call_sites <= 24)))
                             || ((pinfo.is_alwaysinline || pinfo.cost.is_tiny_wrapper) && pinfo.inst_count <= 280)
                             || p_is_wrap_inner
+                            || is_addr_taken_always_thunk
                         if !is_exp_cand {
                             continue
                         }
@@ -3191,6 +3392,7 @@ priv fn lto_thin_compile_to_units(
                         let p_func = std.mem.replace(mut modules[p_uid].funcs[p_fi], func_new(""))
                         let p_cold = fn_cold_blks[pi]
                         let batch_added_raw: u64 = 0
+                        let batch_added_alloca: u64 = 0
                         let batch_calls: Vec<u32> = []
                         let batch_leaves: Vec<u32> = []
                         let had_const_arg = false
@@ -3223,6 +3425,15 @@ priv fn lto_thin_compile_to_units(
                                 continue
                             }
                             let linfo = fns[li]
+                            if linfo.has_returns_twice {
+                                continue
+                            }
+                            if pinfo.in_recursive_scc && linfo.alloca_bytes > 0 {
+                                continue
+                            }
+                            if batch_added_alloca + linfo.alloca_bytes > 64 {
+                                continue
+                            }
                             let l_uid = linfo.uid.to_u64()
                             let l_fi = linfo.fi.to_u64()
                             let l_raw = modules[l_uid].funcs[l_fi].ops.len()
@@ -3248,6 +3459,9 @@ priv fn lto_thin_compile_to_units(
                                 continue
                             }
                             if l_uid != p_uid {
+                                if !leaf_promo_checked[li] {
+                                    continue
+                                }
                                 let ik = (li << 32) | p_uid
                                 let imp_ok = if p15_can_import.lookup(ik) is .Some(v) {
                                     v
@@ -3267,6 +3481,7 @@ priv fn lto_thin_compile_to_units(
                             batch_calls.push(idx.to_u32())
                             batch_leaves.push(l_gfn)
                             batch_added_raw += l_raw
+                            batch_added_alloca += linfo.alloca_bytes
                         }
 
                         if batch_calls.is_empty() {
@@ -3427,6 +3642,7 @@ priv fn lto_thin_compile_to_units(
                                     p_gfn: 0,
                                     did_inline: false,
                                     batch_cross: 0,
+                                    devirt_calls: 0,
                                     collapsed_leaves: [],
                                     inst_count: 0,
                                     alloca_bytes: 0,
@@ -3439,6 +3655,7 @@ priv fn lto_thin_compile_to_units(
                             if !r.did_inline {
                                 continue
                             }
+                            stats.devirt_calls += r.devirt_calls
                             let pi = r.p_gfn.to_u64()
                             for ci in 0..r.collapsed_leaves.len() {
                                 was_collapsed_leaf[r.collapsed_leaves[ci].to_u64()] = true
@@ -3446,6 +3663,7 @@ priv fn lto_thin_compile_to_units(
                             fns[pi].inst_count = r.inst_count
                             fns[pi].alloca_bytes = r.alloca_bytes
                             fns[pi].cost = r.cost
+                            fns[pi].has_returns_twice = opt_func_has_returns_twice(modules[fns[pi].uid.to_u64()], modules[fns[pi].uid.to_u64()].funcs[fns[pi].fi.to_u64()])
                             fn_cold_blks[pi] = move r.cold_blks
                             fn_ml_cold_blks[pi] = []
                             fn_ml_cold_done[pi] = false
@@ -3455,7 +3673,7 @@ priv fn lto_thin_compile_to_units(
                             round_changed = true
                             leaf_promo_checked[pi] = false
                             is_frozen_leaf[pi] = false
-                            if lto_is_phase15b_frozen_leaf(fns[pi], r.has_loops) {
+                            if lto_is_phase15b_frozen_leaf(fns[pi], r.has_loops, opt_func_has_indirect_call(modules[fns[pi].uid.to_u64()].funcs[fns[pi].fi.to_u64()])) {
                                 newly_frozen.push(r.p_gfn)
                             }
                         }
@@ -3608,6 +3826,17 @@ priv fn lto_thin_compile_to_units(
                     }
                 }
             }
+            // Recompute SCCs / recursion flags from updated `adj` + `live` after Phase 1.5b leaf collapse & devirt.
+            let post_live_mask = Vec.filled<bool>(num_gfns, false)
+            for gid in 0..num_gfns {
+                post_live_mask[gid] = fns[gid].live
+            }
+            let (post_scc_id, post_sccs, post_in_rec) = lto_tarjan_scc(num_gfns, post_live_mask.view_of(), adj.view_of())
+            for gid in 0..num_gfns {
+                fns[gid].scc_id = post_scc_id[gid]
+                fns[gid].in_recursive_scc = post_in_rec[gid]
+            }
+            sccs = post_sccs
         }
     }
 
@@ -3874,7 +4103,7 @@ priv fn lto_thin_compile_to_units(
             if cinfo.direct_call_sites != 1 || cinfo.noncall_refs != 0 || cinfo.must_emit {
                 continue
             }
-            if cinfo.is_noinline || cinfo.is_cold || cinfo.is_interposable || cinfo.is_vararg || cinfo.has_frame_addr {
+            if cinfo.is_noinline || cinfo.is_cold || cinfo.is_interposable || cinfo.is_vararg || cinfo.has_frame_addr || cinfo.has_returns_twice {
                 continue
             }
             let mv_linkage_ok = if is_closed_world_plan {
@@ -3896,7 +4125,7 @@ priv fn lto_thin_compile_to_units(
             let caller_gfn = cinfo.sole_caller_gfn
             let pi = caller_gfn.to_u64()
             let pinfo = fns[pi]
-            if !pinfo.live || pinfo.is_cold || pinfo.scc_id == cinfo.scc_id {
+            if !pinfo.live || pinfo.is_cold || pinfo.has_returns_twice || pinfo.scc_id == cinfo.scc_id {
                 continue
             }
             // H2: Never MoveInline into a template already reserved for §6.0 specialization cloning,
@@ -3932,33 +4161,32 @@ priv fn lto_thin_compile_to_units(
             let p_cost = pinfo.cost
             let init_caller_eff = p_cost.eff_ops.to_u64()
 
-            // Wave J1-2 + K1.3 + Rung 9 Bet 2 `MoveInline` `no_clone_export` poisoning fix:
-            // Do NOT MoveInline a large callee (> 65 eff_ops) into a multi-caller tiny wrapper or
-            // exportable `alwaysinline`/`inlinehint` helper unless reserved as a specialization wrapper!
-            // Prevents large inner bodies (e.g. `find_byte_wide`) from poisoning multi-caller helpers with `no_clone_export`.
+            // Wave J1-2 + K1.3 + Rung 9 Bet 2 + Rung 14 Bet 1 `MoveInline` `no_clone_export` poisoning fix:
+            // Do NOT MoveInline a large callee (> 65 eff_ops) into a multi-caller exportable helper
+            // (`<= 260` eff_ops, or `alwaysinline <= 540`) unless reserved as a specialization wrapper!
+            // Prevents poisoning multi-caller helpers (e.g. `vm_next_batch_record`, `fast_agg_leaf_*`) with `no_clone_export`.
             let caller_is_exportable_multi = pinfo.direct_call_sites >= 2 && !is_spec_wrapper[pi] && (
-                init_caller_eff <= 32
-                || (pinfo.is_alwaysinline && init_caller_eff <= 260)
-                || (pinfo.is_inlinehint && pinfo.cross_shard_calls > 0 && init_caller_eff <= 160)
+                init_caller_eff <= 260
+                || (pinfo.is_alwaysinline && init_caller_eff <= 540)
             )
             if c_sz > 65 && caller_is_exportable_multi {
                 continue
             }
 
-            // G3b MoveInline profitability gate:
+            // Rung 14 Bet 1 (`LastCallToStaticBonus`): Uncap spill-safe single-caller zero-growth MoveInline
+            // up to `<= 1,100` eff_ops with strict stack-frame (`alloca <= 512`), combined caller-size (`<= 4,500`),
+            // and register-pressure guards matching `opt_move_inline_profitable`!
             let callee_has_loops = modules[src_uid].funcs[cinfo.fi.to_u64()].has_loops
-            let is_wrap_move = p_cost.is_tiny_wrapper && c_sz <= 1200
+            let is_wrap_move = p_cost.is_tiny_wrapper && c_sz <= 1200 && eff_alloca[ci] <= 512
             if !is_wrap_move {
-                if c_cost.hot_returning_calls >= 2 && init_caller_eff > 80 && caller_f_ref.has_loops {
+                if c_sz > 1100 || eff_alloca[ci] > 512 {
                     continue
                 }
-                if caller_f_ref.has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1 {
-                    continue
-                }
-                let ok_small_1 = c_sz <= 120 && c_cost.hot_returning_calls <= 1
-                let zero_lim: u64 = if !callee_has_loops { 350 } else { 250 }
-                let ok_zero_call = c_cost.hot_returning_calls == 0 && c_sz <= zero_lim && eff_alloca[ci] <= 256
-                if !ok_small_1 && !ok_zero_call {
+                if init_caller_eff >= 6000 {
+                    if !(c_cost.hot_returning_calls == 0 && c_sz <= 24 && eff_alloca[ci] == 0) {
+                        continue
+                    }
+                } else if eff_size[pi] + c_sz > 4500 {
                     continue
                 }
             }
@@ -4004,31 +4232,59 @@ priv fn lto_thin_compile_to_units(
                 }
             }
 
-            // G3b tiered caller-growth cap for MoveInline:
-            let mv_leaf = c_cost.hot_returning_calls == 0 || c_cost.is_tiny_tls_accessor || cinfo.is_alwaysinline || site_always_mv
+            let cbi = caller_f_ref.inst_block[cur_call_idx].to_u64()
             if is_wrap_move {
                 if caller_total_added[pi] + c_sz > 1600 {
                     continue
                 }
-            } else if init_caller_eff >= 6000 {
-                let cap = opt_caller_growth_cap(init_caller_eff, false, false, true)
-                if c_cost.hot_returning_calls > 0 || c_sz > 24 || caller_total_added[pi] + c_sz > cap {
-                    continue
-                }
-            } else if init_caller_eff >= 2000 {
-                let cap = opt_caller_growth_cap(init_caller_eff, false, false, true)
-                if c_cost.hot_returning_calls > 0 || caller_total_added[pi] + c_sz > cap {
-                    continue
-                }
             } else {
-                let base_cap = opt_caller_growth_cap(init_caller_eff, false, false, mv_leaf)
-                let mv_cap: u64 = if init_caller_eff < 500 && base_cap < 250 { 250 } else { base_cap }
-                if caller_total_added[pi] + c_sz > mv_cap {
+                // Only compute per-block loop depth lazily when the caller has loops AND loop-sensitivity matters!
+                let need_ld = caller_f_ref.has_loops && (
+                    init_caller_eff >= 4000
+                    || (c_cost.hot_returning_calls == 0 && (
+                        (!callee_has_loops && init_caller_eff >= 2000 && (c_sz > 350 || eff_alloca[ci] > 256))
+                        || (callee_has_loops && (c_sz > 250 || eff_alloca[ci] > 256 || init_caller_eff >= 2000))
+                    ))
+                )
+                let mv_in_loop = if need_ld {
+                    let lds = opt_compute_loop_depths(caller_f_ref)
+                    cbi < lds.len() && lds[cbi] > 0
+                } else {
+                    false
+                }
+                let non_tls_calls: u32 = if c_cost.hot_returning_calls > c_cost.tls_lookups {
+                    c_cost.hot_returning_calls - c_cost.tls_lookups
+                } else {
+                    0
+                }
+                let ok_mv = if init_caller_eff >= 6000 {
+                    c_cost.hot_returning_calls == 0 && c_sz <= 24 && eff_alloca[ci] == 0
+                } else if init_caller_eff >= 4000 {
+                    c_cost.hot_returning_calls == 0 && eff_alloca[ci] <= 256 && c_sz <= (if mv_in_loop { 350 } else { 250 })
+                } else if non_tls_calls >= 2 && init_caller_eff > 80 && caller_f_ref.has_loops {
+                    false
+                } else if c_sz <= 80 && eff_alloca[ci] <= 256 && c_cost.hot_returning_calls <= 4 && eff_size[pi] + c_sz <= 4500 {
+                    true
+                } else if c_sz <= 160 && eff_alloca[ci] <= 256 && init_caller_eff <= 500 && c_cost.hot_returning_calls <= 5 && eff_size[pi] + c_sz <= 1500 {
+                    true
+                } else if c_sz <= 120 && c_cost.hot_returning_calls <= 1 && eff_alloca[ci] <= 256 && !(caller_f_ref.has_loops && callee_has_loops && c_cost.hot_returning_calls >= 1) {
+                    true
+                } else if non_tls_calls <= 1 && eff_alloca[ci] == 0 && c_sz <= 600 && eff_size[pi] + c_sz <= 2500 && init_caller_eff < 1500 {
+                    true
+                } else if c_cost.hot_returning_calls == 0 {
+                    if !callee_has_loops {
+                        (c_sz <= 350 && eff_alloca[ci] <= 256) || init_caller_eff < 2000 || mv_in_loop
+                    } else {
+                        (c_sz <= 250 && eff_alloca[ci] <= 256 && init_caller_eff < 2000) || mv_in_loop || !caller_f_ref.has_loops
+                    }
+                } else {
+                    false
+                }
+                if !ok_mv {
                     continue
                 }
             }
             let caller_cold = fn_cold_blks[pi]
-            let cbi = caller_f_ref.inst_block[cur_call_idx].to_u64()
             if cbi < caller_cold.len() && caller_cold[cbi] {
                 if !(c_sz <= 6 && c_cost.is_pure_leaf) {
                     continue
@@ -4643,7 +4899,7 @@ priv fn lto_thin_compile_to_units(
                     if !linfo.live || linfo.scc_id == pinfo.scc_id {
                         continue
                     }
-                    if linfo.is_interposable || linfo.is_cold || linfo.is_noinline || linfo.is_vararg || linfo.has_frame_addr {
+                    if linfo.is_interposable || linfo.is_cold || linfo.is_noinline || linfo.is_vararg || linfo.has_frame_addr || linfo.has_returns_twice {
                         continue
                     }
                     if (move_target_of[li] != INVALID_ID && move_target_of[li] != c_gfn) || !move_children[li].is_empty() || no_clone_export[li] || is_spec_wrapper[li] || linfo.in_recursive_scc {
@@ -4655,9 +4911,10 @@ priv fn lto_thin_compile_to_units(
                     let caller_is_huge_p = pinfo.cost.eff_ops >= 6000
                     let ok_tiny = (l_cost.hot_returning_calls == 0 && l_sz <= 24)
                         || (!caller_large_or_huge && l_cost.is_tiny_tls_accessor)
+                        || (!caller_is_huge_p && linfo.is_inlinehint && l_cost.hot_returning_calls == 0 && !lf_has_loops && linfo.alloca_bytes == 0 && l_sz <= 64)
                         || (linfo.is_alwaysinline && l_sz <= 48 && (l_cost.hot_returning_calls <= 1 || (l_cost.hot_returning_calls <= 2 && l_cost.non_tail_hot_calls <= 1)))
                         || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && l_sz <= 24 && l_cost.hot_returning_calls <= 2)
-                        || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && l_cost.hot_returning_calls == 0 && l_sz <= 80)
+                        || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && l_cost.hot_returning_calls == 0 && l_sz <= 100)
                         || (!caller_is_huge_p && linfo.is_alwaysinline && l_cost.has_sret && l_sz <= 100 && l_cost.hot_returning_calls <= 2 && linfo.direct_call_sites <= 12)
                         || (!caller_large_or_huge && cinfo.direct_call_sites <= 16 && linfo.is_alwaysinline && l_cost.hot_returning_calls == 0 && l_sz <= 100 && linfo.direct_call_sites <= 16)
                         || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && cinfo.is_alwaysinline && cinfo.direct_call_sites <= 16 && l_sz <= 85 && l_cost.hot_returning_calls <= 3 && linfo.direct_call_sites <= 12)
@@ -4765,7 +5022,10 @@ priv fn lto_thin_compile_to_units(
                     }
                     shard_trans_approved_list[dst_uid].push((caller_gfn, l_gfn, LTO_EDGE_CLONE))
                     shard_trans_approved_map[dst_uid].insert(lkey, LTO_EDGE_CLONE)
-                    if linfo.is_alwaysinline && l_sz <= 48 && (l_cost.hot_returning_calls <= 1 || (l_cost.hot_returning_calls <= 2 && (l_cost.non_tail_hot_calls <= 1 || (l_sz <= 24 && !lf_has_loops && linfo.alloca_bytes == 0)))) {
+                    if (linfo.is_alwaysinline && l_sz <= 200 && !lf_has_loops && linfo.alloca_bytes == 0)
+                        || (linfo.is_alwaysinline && l_sz <= 48 && (l_cost.hot_returning_calls <= 1 || (l_cost.hot_returning_calls <= 2 && l_cost.non_tail_hot_calls <= 1)))
+                        || (linfo.is_inlinehint && l_sz <= 80 && !lf_has_loops && linfo.alloca_bytes == 0 && l_cost.hot_returning_calls <= 2)
+                    {
                         hop1_added.push((caller_gfn, l_gfn))
                     }
                 }
@@ -4788,7 +5048,7 @@ priv fn lto_thin_compile_to_units(
                     if !l2info.live || l2info.scc_id == pinfo.scc_id || l2info.in_recursive_scc || move_target_of[l2i] != INVALID_ID || !move_children[l2i].is_empty() || no_clone_export[l2i] || is_spec_wrapper[l2i] {
                         continue
                     }
-                    if l2info.is_interposable || l2info.is_cold || l2info.is_noinline || l2info.is_vararg || l2info.has_frame_addr {
+                    if l2info.is_interposable || l2info.is_cold || l2info.is_noinline || l2info.is_vararg || l2info.has_frame_addr || l2info.has_returns_twice {
                         continue
                     }
                     let l2_cost = l2info.cost
@@ -4796,7 +5056,7 @@ priv fn lto_thin_compile_to_units(
                     let l2f_has_loops = modules[l2info.uid.to_u64()].funcs[l2info.fi.to_u64()].has_loops
                     let ok_l2 = (l2_cost.hot_returning_calls == 0 && l2_sz <= 24)
                         || (l2info.is_alwaysinline && l2_sz <= 48 && (l2_cost.hot_returning_calls <= 1 || (l2_cost.hot_returning_calls <= 2 && l2_cost.non_tail_hot_calls <= 1)))
-                        || (l2info.is_alwaysinline && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && l2_sz <= 80)
+                        || (l2info.is_alwaysinline && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && l2_sz <= 100)
                         || (l2info.is_inlinehint && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && l2_sz <= 64)
                     if !ok_l2 {
                         continue
@@ -6090,7 +6350,7 @@ priv fn lto_thin_compile_to_units(
                 if !info.live || !info.prevailing || info.in_recursive_scc || info.must_emit {
                     continue
                 }
-                if info.is_noinline || info.is_cold || info.is_interposable || info.is_vararg || info.has_frame_addr {
+                if info.is_noinline || info.is_cold || info.is_interposable || info.is_vararg || info.has_frame_addr || info.has_returns_twice {
                     continue
                 }
                 if addr_taken_gfn[gid] || any_cross_exported[gid] || direct_calls_live[gid] != 1 || cross_calls_live[gid] != 0 {
@@ -6104,13 +6364,15 @@ priv fn lto_thin_compile_to_units(
                     continue
                 }
                 let pinfo = fns[sp]
+                if pinfo.has_returns_twice {
+                    continue
+                }
                 let p_eff = pinfo.cost.eff_ops.to_u64()
                 let c_eff_sc = info.cost.eff_ops.to_u64()
                 let p_multi = direct_calls_live[sp] >= 2 || pinfo.direct_call_sites >= 2
                 let p_exportable_multi = p_multi && (
-                    p_eff <= 32
-                    || (pinfo.is_alwaysinline && p_eff <= 260)
-                    || (pinfo.is_inlinehint && pinfo.cross_shard_calls > 0 && p_eff <= 160)
+                    p_eff <= 260
+                    || (pinfo.is_alwaysinline && p_eff <= 540)
                 )
                 if c_eff_sc > 65 && p_exportable_multi {
                     continue
@@ -6351,9 +6613,49 @@ priv fn lto_thin_compile_to_units(
 
         for fi in 0..m.funcs.len() {
             let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-            // Fix #1: Drop ALL original AvailableExternally bodies unconditionally before
-            // injecting our reachability-traversed, planned imports!
+            // Rung 14 Bet 1 Part C: Preserve small `<= 120`-op self-contained orphan `AvailableExternally`
+            // pure leaf bodies (no calls, no global/TLS symbol refs, no returns_twice, no frameaddr) when
+            // no prevailing definition exists (e.g. single-shard or pre-parsed external inline defs; note
+            // `skip_ae = n > 1` skips parsing AE bodies in multi-shard file loads). Zero emitted symbols!
             if f.linkage == Linkage.AvailableExternally {
+                let fmn = mach_mangle_name(f.name)
+                if opt_level >= 2 && !pub_fn_map.contains(fmn) && !priv_fn_maps[uid].contains(fmn) && !kept_names.contains(fmn) && !f.is_cold && !f.blocks.is_empty() && f.ops.len() <= 240 && f.sig_id != INVALID_ID && f.sig_id.to_u64() < m.sigs.len() {
+                    let fs = m.sigs[f.sig_id.to_u64()]
+                    let sig_ok = !fs.is_cold && !fs.is_noinline && !fs.is_vararg && !fs.is_returns_twice
+                    if sig_ok {
+                        let pure_leaf = true
+                        for oi in 0..f.ops.len() {
+                            if (f.flags[oi] & INST_DEAD) != 0 {
+                                continue
+                            }
+                            let op = f.ops[oi]
+                            if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall || op == Op.GlobalAddr || op == Op.TlsAddr {
+                                pure_leaf = false
+                                break
+                            }
+                            if op == Op.Intr && arch_intr_from_u32(f.arg0[oi]) == ArchIntr.FrameAddr {
+                                pure_leaf = false
+                                break
+                            }
+                        }
+                        if pure_leaf {
+                            let ae_cost = opt_compute_func_cost(m, f)
+                            if ae_cost.eff_ops <= 120 {
+                                let _ = kept_names.insert(move fmn)
+                                kept_funcs.push(move f)
+                                preopt_flags.push(0)
+                                move_flags.push(0)
+                                imp_flags.push(0)
+                                prev_flags.push(0)
+                                no_clone_flags.push(0)
+                                rec_flags.push(0)
+                                single_caller_flags.push(0)
+                                stats.ae_leaves_kept += 1
+                                continue
+                            }
+                        }
+                    }
+                }
                 continue
             }
             let gid = orig_ids[fi]
@@ -6459,6 +6761,8 @@ priv fn lto_thin_compile_to_units(
             out_call_slots_elided: 0,
             out_join_loads_phi: 0,
             out_join_loads_pre: 0,
+            out_devirt_calls: 0,
+            out_single_move_inlines: 0,
             out_err: "",
         })
     }
@@ -6743,6 +7047,8 @@ priv fn lto_thin_compile_to_units(
         stats.call_slots_elided += work_items[slot].out_call_slots_elided
         stats.join_loads_phi += work_items[slot].out_join_loads_phi
         stats.join_loads_pre += work_items[slot].out_join_loads_pre
+        stats.devirt_calls += work_items[slot].out_devirt_calls
+        stats.single_move_inlines += work_items[slot].out_single_move_inlines
         if !work_items[slot].out_err.is_empty() {
             if !had_p2_err || work_items[slot].uid < first_p2_uid {
                 had_p2_err = true
@@ -6959,7 +7265,7 @@ pub fn lto_thin_batch_run(
                     let oc_str = lto_fmt_ms(stats.opt_codegen_ns)
                     let d_str = lto_fmt_ms(t_d1 - t_d0)
                     let tot_str = lto_fmt_ms(t_d1 - t0)
-                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} cc_gpr=${stats.cc_preserve_gprs_fns} call_slots_elided=${stats.call_slots_elided} join_phi=${stats.join_loads_phi} join_pre=${stats.join_loads_pre} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B ipa_ro=${stats.ipa_ro_bits} ipa_nc=${stats.ipa_nc_bits} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
+                    std.sys.Stdio.eprintln("oxozone-thinlto-time: shards=${n_shards} jobs=${workers} parse=${p_str} plan=${pl_str} opt+codegen=${oc_str} direct_exe=${d_str} total=${tot_str} live_fns=${stats.live_fns}/${stats.total_fns} imported_callees=${stats.imported_callees} inlined_cross_shard=${stats.inlined_cross_shard} move_inlines=${stats.planned_move_inlines}+${stats.single_move_inlines} devirt=${stats.devirt_calls} ae_leaves=${stats.ae_leaves_kept} cc_leaf=${stats.cc_leaf_narrow_fns} cc_cold=${stats.cc_preserve_most_fns} cc_gpr=${stats.cc_preserve_gprs_fns} call_slots_elided=${stats.call_slots_elided} join_phi=${stats.join_loads_phi} join_pre=${stats.join_loads_pre} agg_proj_prods=${stats.agg_proj_prods} agg_proj_cons=${stats.agg_proj_cons} agg_proj_sites=${stats.agg_proj_sites} agg_bytes_saved=${stats.agg_bytes_saved}B ipa_ro=${stats.ipa_ro_bits} ipa_nc=${stats.ipa_nc_bits} atoms=${dstats.atom_count} text=${dstats.text_bytes}B")
                 }
                 return 0
             }
