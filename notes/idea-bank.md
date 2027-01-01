@@ -1,0 +1,145 @@
+# Oxozone idea bank
+
+An unordered set of experiments for rung reviews. A new profile can make an old idea attractive, retire it, or point outside this list. The entries describe hypotheses and tests. Their order carries no priority.
+
+| What shows up in a fresh profile? | Experiments to revisit |
+|---|---|
+| Many unchanged IR traversals or a slow final worker | [Pass selection and repeated analysis](#pass-selection-and-repeated-analysis) |
+| Saves around small calls, register pressure or large callee frames | [Register contracts across modules](#register-contracts-across-modules) |
+| Constant modes, unused arguments, copies or reloads surviving calls | [Information across calls](#information-across-calls) |
+| Hot spill chains or missed instruction folds | [Selective backend work](#selective-backend-work) |
+| A proposed retry, or a gain concentrated in one project | [Reopening earlier experiments](#reopening-earlier-experiments) |
+
+At a checkpoint, start with a fresh profile and side-by-side disassembly on identical macro IR. Compare runtime against `clang -flto=thin` and measure clean six-worker compile and link time, including candidate discovery. Look for gains that survive interleaved runs across layout seeds. [Rung 13](rung13-report.md) left 110 ms under 4.08 s. Refresh that budget before costing a new rung.
+
+When an experiment runs, add a result link and a condition for reopening it. Related records cover [rung results](README.md), [heuristic batches](heuristic-registry.md), [Blood co-design](future-work.md) and [measurement and verification](../AGENTS.md).
+
+## Pass selection and repeated analysis
+
+**Baseline at `e31c78b`.** A temporary trace of the six ThinLTO macro apps (824 shards) counted 31,124 functions entering `run_final_func_opt_cached` and 1,119 taking the short cold path. The full path made a median 47 optimization routine calls (90th percentile 88, maximum 117). The trace counted 1,558,036 calls at selected pipeline sites including early returns, loop transforms and final cleanup through `promote_sibling_tail_calls`. Repeated calls count each time. The count excludes planning, earlier promotion and inline cleanup, inner iterations and codegen. GVN, peepholes and forwarding share a traversal. The enclosing [super-pass](../src/opt_mid.blood) still calls up to 14 routines per round before optional SROA and DCE.
+
+**Trace summary.** Each unchanged round ended its phase immediately. Of 37,943 such rounds (44% of 86,037), 12,684 were the first attempt in that phase and 25,259 confirmed convergence after earlier edits. They consumed **18.5% of measured component time**. Recovering that entire share would require knowing convergence in advance.
+
+| Phase and round | Entered | No change reported | Total ms | No-change ms |
+|---|---:|---:|---:|---:|
+| Before loops 1 | 31,124 | 6,808 | 2,394.9 | 30.4 |
+| Before loops 2 | 24,316 | 9,459 | 1,385.6 | 90.7 |
+| Before loops 3 | 14,454 | 11,121 | 874.4 | 376.7 |
+| Before loops 4 | 3,333 | 2,526 | 394.0 | 198.3 |
+| After loop changes 1 | 9,343 | 5,876 | 686.8 | 293.9 |
+| After loop changes 2 | 3,467 | 2,153 | 317.3 | 131.8 |
+
+GVN took 35.1% and SCCP took 16.5% of the 6.05 s instrumented total. Devirtualization in these rounds reported a change once and took 0.13%. Earlier devirtualization runs separately. Skipping an infrequent rewrite may save little. Stopping at round three would miss 807 productive fourth rounds.
+
+<details>
+<summary>How to repeat the census at <code>e31c78b</code></summary>
+
+The aggregate table above is the retained record. The temporary instrumentation ran outside the repository. For each ThinLTO macro shard, count entries into the full pipeline and short cold path separately. In `run_super_pass_cached` log phase, round index, entry IR size, per-routine nanoseconds and one bit per routine reporting change. Count 12 unconditional component calls plus the two gated calls when enabled, and count optional promotion and its follow-up DCE separately. Log loop and terminal cleanup calls at their call sites outside the rounds. Stop counting at sibling tail-call promotion.
+
+Time components before formatting logs. The single-worker timing census and four-worker count run produced identical binaries for each app. Instrumentation overhead, parallelism and the unmeasured rest of the build prevent conversion to clean wall savings. Measure those separately with an uninstrumented six-worker A/B.
+
+</details>
+
+### Share cheap eligibility checks
+
+`run_tls_cse_cached`, `run_narrow_bool_phis`, `opt_func_has_indirect_call` and the copy passes each look for relevant operations. Try collecting conservative presence bits during an existing traversal or compaction. A known absence skips work. New instructions set bits, deletions may leave them set, and an untracked edit means unknown. Counts such as two TLS addresses need a saturating counter or a separate check.
+
+Compare against the existing early exits. Measure IR visits avoided, summary maintenance, clean wall and peak memory. Recompute under verification and check binary identity. Drop bits whose maintenance costs more than the searches.
+
+### Schedule repeat passes from actual edits
+
+After a round where only GVN reported a change, 11,066 of 11,316 follow-ups reported no change, 241 reported GVN alone and **nine reported changes outside GVN**. Five ran successful SCCP and CFG cleanup, three GVN and CFG cleanup, and one post-loop case changed SCCP, GVN, DCE and CFG. Examples include `regex.pat_symbol` and `std.compress.zstd.fse_write_desc`. The nine are occurrences across binaries, including shared library code.
+
+The existing `prev_jlp_trigger` and `prev_lcf_ch` flags already gate join-load PRE and memmove downgrading. Try a fixed-order pending-pass bitset fed by edits such as a changed branch operand, new memory access or newly constant argument. A later pass can re-enable an earlier one for the next round. Keep existing iteration caps, conservative fallback for unknown edits and required legalization, TLS and ABI checks. Track analysis invalidation separately from rewrite opportunities. For example, join-load PRE consumes GVN context. Invalidate or rebuild that context when skipping its producer.
+
+Replay the full pipeline from the same input in verification builds. Compare final IR, including the nine exceptions and cases after inlining and rotation. Investigate any divergence before claiming an equivalent speedup. Evaluate intentional differences as a separate optimization policy, and require bit-exact output across worker counts. [LLVM's analysis invalidation model](https://llvm.org/docs/NewPassManager.html) is relevant to cache lifetime. The rewrite triggers need their own validation.
+
+### Limit repeated GVN and SCCP to affected blocks
+
+If most edits touch a few blocks in large functions, first log which blocks a dependency worklist would visit. SCCP must follow changed uses, Phi inputs and executable edges into joins. GVN must account for dominance, memory kills and incoming facts. A changed block's dominator subtree alone misses effects at a join reachable by another path. Start with unchanged CFGs, fall back to a full traversal on unknown dependencies and compare facts and final IR against full reruns. Stop if bookkeeping costs more than the visits saved.
+
+### Select expensive work per function
+
+A diagnostic override could force an optional pass on or off for a stable function and pipeline phase. Compare the default, a wider search and a cheap selector on the same input. Sample small functions too, and measure downstream code size, spills and compile cost. Fixed work units keep worker completion order out of decisions.
+
+A learned selector is interesting only if it beats structural gates after feature cost. [Jayatilaka et al.](https://doi.org/10.1145/3458744.3473355) studied predicting unproductive passes. An Oxozone experiment could score end-to-end payoff, test interactions between passes and rotate the excluded macro project, grouping shared library bodies together to prevent leakage. The untouched holdouts remain outside training and selection.
+
+## Register contracts across modules
+
+**Baseline.** [ThinLTO step 6.5](../src/lto_thin.blood) fixes contracts before parallel codegen. `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` both protect X9–X15 and Q16–Q27. The former restricts the register pool. [Rung 13](rung13-report.md) added `CC_PRESERVE_GPRS` for X9–X15 alone. The [allocator](../src/codegen_a64.blood) already saves selected subsets, but a returning call can force a whole protected class to be saved.
+
+### Estimate caller demand and callee pressure together
+
+`opt_func_contract_analysis` counts definitions. The planner checks whether a caller uses vectors anywhere. A caller can use vectors heavily yet have no Q value live through the call. Try estimating peak simultaneous values by class and the values live across each surviving call. Test the improved classifier with the existing conventions first. Then try a small family of masks within the existing extra-preserved pools.
+
+For example, a callee needing X9–X10 could promise X11–X15. The allocator must honor that promise even if the estimate was wrong. Compare caller saves removed against callee saves, spills, argument moves and lost tail calls. Start with private, non-recursive callees reached only by direct calls. [Santhanam and Odnert §1.2](https://static.aminer.org/pdf/20170130/pdfs/pldi/a1g7yfonz9kjuuygsiiqfb2evmcrvr05.pdf#page=2) describe planning across frequently interacting procedures without imposing a compilation order.
+
+### Measure exact interprocedural register allocation (IPRA)
+
+A static scan of the six Rung 13 macro binaries found 34,608 matched X9–X15 save/restore instances around direct Blood calls. Only 869 targeted a callee with no calls or out-of-function branches. In 720 of those cases the register was absent from the callee's explicit operands. The scan matched identical SP operands within 12 instructions on either side without crossing another branch. It pools local and cross-module calls. It cannot prove the saves are redundant or give them a runtime weight.
+
+As a first test, separate same-shard from imported targets and weight the matched sites by executed calls. Include a second population of callees with no returning call that can clobber the mask, such as leaves with a proven terminal trap edge. Stop if the opportunities are cold.
+
+An offline experiment can propagate physical clobbers from finalized callees and intersect with actual caller live-through masks. Include argument setup, result registers, implicit writes, nested calls, W/X aliases and partial SIMD preservation. A register absent from a helper's local instructions may be clobbered by a descendant. Unknown targets and incompatible tail edges force conservative treatment.
+
+Compare this estimate with reallocating selected callers using frozen callee masks. Savings on the old allocation can miss newly profitable assignments. One pilot could compile a bounded set of exact-definition leaves in parallel, freeze their compiled units and verified masks, then compile the remaining shards in parallel. Measure idle workers at that barrier, peak memory and clean wall time. [LLVM collects register usage](https://llvm.org/doxygen/RegUsageInfoCollector_8cpp_source.html) and [propagates masks](https://llvm.org/doxygen/RegUsageInfoPropagate_8cpp_source.html). The [linking spec](../docs/linking-lto-spec.md) records why full IPRA was deferred.
+
+### Give mixed-use helpers a second calling convention
+
+Step 6.5 chooses one contract per definition. Count helpers whose hot callers prefer the standard ABI while rare branches in other callers force expensive saves or a frame on the common path. Compare a private preserving variant for those branches with the single body. A wrapper calling the original may simply move saves into the wrapper. Charge clone size, extra compile time and actual frequency of each path.
+
+### Preserve registers only on clobbering paths
+
+In the Rung 13 `bawk2` binary, `vm_cmp_field_bytes_vs_num` saves X0–X2 and X4–X7 around `parse_awk_num_bytes` (three STPs and one STR starting at `0x100057758`). This is one unweighted site. Ordinary parsing and argument/result handling clobber all seven. Moving the parser's frame cannot remove those saves. The fast digit loop also writes X9, but appears to leave X10–X15 untouched. Try reallocating caller values into that subset and protecting it across `num_parse_slow`. Measure moving the existing FP/LR save past successful fast parsing separately.
+
+Try one slow region that saves the promised subset before its first clobber and restores it on every returning exit. Reject paths that clobber earlier, re-enter with incompatible save state, or tail-call a weaker contract. Compare with existing frame shrink-wrapping and inlining. [Chow](https://www.cs.tufts.edu/~nr/cs257/archive/fred-chow/p85-chow.pdf) treats interprocedural assignment and intraprocedural save placement separately.
+
+**Shared verification.** Every preservation mask is a binding ABI guarantee. Keep linker scratch registers, the platform register, frame and link register obligations outside the experiment. Preserving a D register only covers the low half of Q. [LLVM issue 57482](https://github.com/llvm/llvm-project/issues/57482) illustrates the risk of treating reserved registers as ordinary allocator choices. Exclude suspension unless the runtime preserves the contract across a task switch. Check every caller signature against its definition and independently replay final machine code, including helpers introduced by lowering. A failed contract requires rejection or replanning all affected callers.
+
+## Information across calls
+
+### Propagate invariant arguments and return facts without cloning
+
+[Step 4](../src/lto_thin.blood) already propagates effects and parameter facts over the call graph. Tally internal callees whose live direct calls agree on a scalar constant, and callees returning a constant, unmodified argument or bounded scalar on every normal exit. Start with integer constants and preserve effects even when a result folds. Use the final live edge set after inlining. Mark address-taken and externally callable targets unknown for the pilot. Later devirtualization or cloning must preserve the consensus or invalidate it before use. Recursive components need a sound fixed point or conservative fallback.
+
+Measure branches and parameters removed, reduced inline growth and summary cost. For mixed inputs, compare one budgeted [specialization](https://llvm.org/docs/doxygen/FunctionSpecialization_8cpp_source.html) with the current tiny-wrapper path. A useful second case is propagating a known callback through a wrapper beyond `e31c78b`'s direct constant-target devirtualization. See [LLVM IPSCCP and dead argument elimination](https://llvm.org/docs/Passes.html).
+
+### Reshape internal arguments and results
+
+Count unused parameters, unused result components and pointer arguments consumed as a few fields. Step 6.25 already projects selected `sret` producer/consumer pairs using `ArgByteDemand`. The producer rewrite initially creates a full local result slot. Check which bytes, stores and calls survive cleanup. Log size, demand and clone-budget rejections separately from legality failures. A separate extension could solve byte demand to a fixed point in small recursive components.
+
+Compare dropping a dead scalar, [passing demanded fields](https://llvm.org/docs/doxygen/ArgumentPromotion_8cpp_source.html) and retaining the current memory ABI. Check register pressure, stack arguments and displaced copies across both sides. A speculative caller load needs proof of safety and equivalent timing relative to writes. Exclude escaping or externally observable signatures. Immutable incoming stack-slot reuse is a cheaper control when reshaping the ABI buys little.
+
+### Summarize accessed byte ranges
+
+A helper that updates only a descriptor's length might leave its data pointer reusable. Try bounded per-argument read/write intervals on exact definitions. Preserve facts only with proven disjointness across aliases, lifetime changes, frees and intervening calls. A store through a pointer loaded from a descriptor can still alias that descriptor. Track indirect writes separately and require an alias proof before preserving a load. Collapse unknown or excessive ranges to conservative effects. Test aliasing arguments and partial overlap, then count loads actually eliminated by GVN, PRE and LICM.
+
+### Inline the fast path and share the slow path
+
+Compare a small guard plus straight-line success path with whole-body inlining and keeping the call. Suitable cases have an expensive fallback and few live values crossing into it. Start with a single entry and a simple exit. Charge extra parameter shuffles, duplicated checks, frame growth and lost tail calls. Reject if the fallback needs captured stack state or changes trap, drop or TLS ordering.
+
+### Simplify private global data and duplicate code
+
+Try separate censuses for private globals with one provable initializer and for identical internal code after relocation normalization. A first fold could target immutable scalar loads. A first code-sharing test could require identical bytes and relocations, compatible unwind and ABI metadata and unobservable function identity. Exclude TLS, interposable symbols and address comparisons. Measure text, relocations and runtime separately. Keep an alias map for profiles since merged addresses lose per-function attribution.
+
+## Selective backend work
+
+### Split expensive live ranges only where conflicts are local
+
+[Rung 9](rung9-report.md) shipped local reuse with shrink-wrapping. Reuse alone against `238da7d` moved suite cycles by +0.07% ± 0.17% over five seeds. [Rung 12](rung12-report.md) added reassignment and extended H3c. [Rung 13 Bet 2](rung13-report.md) reverted permanent call-save homes plus selective splitting at −0.05% instructions and +0.17% cycles.
+
+Reopen when **executed** reloads of the same spilled SSA value survive across a hot call-free chain and the blocking interference is confined to a few edges. Exclude loads of addressable fields and cold call saves. Compare a free-register split with an extended search allowing one cold-path eviction. Price all edge copies, interference and caller saves. Reuse an existing valid spill home and check joins, Phi moves, reused slots and call masks under register stress. [LLVM SplitKit](https://llvm.org/doxygen/SplitKit_8h_source.html) separates live-range analysis and editing. [LLVM Greedy](https://llvm.org/doxygen/RegAllocGreedy_8cpp_source.html) bounds region growth by work.
+
+### Expose sparse machine constraints on OxoIR
+
+A Rung 12 static scan found 208 non-SP post-indexed instructions against 4,254 in clang ThinLTO, yet only 165 nearby base updates with a different register in Oxo. Trace whether the missing opportunity is a pointer recurrence or a register mismatch before changing allocation. The existing `try_find_post_index_ptradd` needs a suitable pointer update, tied base registers and legal operand overlap. Count failures by reason before adding sparse ties, early reads, late writes or clobber masks to the fusion plan. [regalloc2 operands](https://docs.rs/regalloc2/latest/regalloc2/struct.Operand.html) illustrate how to encode timing and ties. Compare with forming a pointer induction variable and with the existing post-allocation fold. Keep an independent machine-code check for implicit writes. Drop the added metadata if a local fold does as well after copies and spills. Future x86-64 memory operands would be a separate test of the same representation.
+
+## Reopening earlier experiments
+
+| Previous result | What would change the decision? |
+|---|---|
+| [Rung 8](rung8-report.md) rejected callee-first inlining under fixed growth limits and static frequency sorting under the fixed clone budget. | Show a new signal predicting profitable displaced edges, including cleanup and pressure in the caller. |
+| [Rung 12](rung12-report.md) reverted post-emit tail merging with wider rotation. Removing two-block short-circuit `CCMP` also improved cycles. | Find repeated **executed** tails or costly mispredictions, then ablate each transformation separately. Keep Rung 13's flag sharing as the control. |
+| [Rung 13](rung13-report.md) recorded a 1.114× ratio between holdout and macro geomeans. | Check whether a proposed policy still wins when each development app is left out in turn. Compare against simple rules and charge feature collection. Reserve holdouts for black-box checkpoint reporting. |
+
+For a joint [heuristic batch](heuristic-registry.md), first collect counterfactual outcomes for decisions with substantial cost and variation across projects. Keep legality and resource limits explicit. If a cheap deterministic gate matches the learned selector on excluded macro projects, prefer the gate.
