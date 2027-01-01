@@ -817,6 +817,8 @@ priv struct FuncAlloc {
     blk_live_in_fprs: Vec<u32>    // Rung 13 Bet 1: exact live-in FPR bitmask per reachable block
     slot_sp_off: Vec<i64>
     blk_outer_hdr: Vec<u32>        // Wave K1.4a: outermost natural loop header per block (INVALID_ID if depth 0)
+    blk_loop_depth: Vec<u8>        // Rung 16 Bet 2: natural loop nesting depth per block
+    blk_is_cold: Vec<bool>         // Rung 16 Bet 2: is_cold_blk || ml_cold_blk per block
     loop_narrow_st_lo: Vec<i64>    // Wave K1.4a: SP byte range [lo, hi) of unpaired loop stores
     loop_narrow_st_hi: Vec<i64>
     loop_narrow_st_hdr: Vec<u32>   // outermost loop header of each unpaired store (INVALID_ID - 1 = multi)
@@ -1887,22 +1889,21 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
                 hi -= 1
                 continue
             }
-            // Rung 13 Bet 5: 5-block scan-counter loop latch-first layout `[U, L, H, B, S]`!
-            // When `rot_blks` is `[H, B, S, U, L]` where:
-            //   - `H -> {B, normal_exit}`
-            //   - `B` (single-pred `H`) -> `{S, L}`
-            //   - `S` (single-pred `B`, non-cold) -> `{U, early_exit}` (non-cold exit outside loop)
-            //   - `U` (single-pred `S`, non-cold) -> `Br(L)`
-            //   - `L` (2 preds `{B, U}`) -> `Br(H)`
+            // Rung 13 Bet 5 + Rung 16 Bet 2: 5-block scan-counter loop latch-first layout `[U, L, H, B, S]`!
+            // When `H -> {B, normal_exit}`, `B -> {S, L}`, `S -> {U, early_exit}`, `U -> Br(L)`, `L -> Br(H)`:
             // laying out `[U, L, H, B, S]` makes U->L, L->H, H->B, B->S ALL fallthroughs, giving
             // ZERO unconditional `b` and ONLY 1 taken branch on BOTH the non-match (`B->L`) and
-            // match-continue (`S->U`) paths!
-            if rot_blks.len() == 5 {
+            // match-continue (`S->U`) paths — strictly dominating `[B, L, H, ..., S, U]` for every
+            // non-zero match rate! Handles both `rot_blks.len() == 5` (all in `[H..L]`) and
+            // `rot_blks.len() == 3` (`[H, B, L]` when ML branch hints pushed `S, U` past `L`).
+            if rot_blks.len() == 5 || rot_blks.len() == 3 {
                 let b_blk = body_entry
                 let b_u = b_blk.to_u64()
                 let s_blk: u32 = INVALID_ID
                 let u_blk: u32 = INVALID_ID
-                let is_scan5 = pred_cnt[b_u] == 1 && !is_loop_hdr[b_u] && pred_cnt[lu] == 2
+                let ee_blk: u32 = INVALID_ID
+                let is_scan5 = pred_cnt[b_u] == 1 && !is_loop_hdr[b_u] && !is_cold_blk[b_u]
+                    && pred_cnt[lu] == 2 && !locked_blk[hu] && !locked_blk[b_u] && !locked_blk[lu]
                 if is_scan5 {
                     let b_b = f.blocks[b_u]
                     if b_b.inst_len > 0 {
@@ -1918,33 +1919,58 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
                         }
                     }
                 }
-                if s_blk != INVALID_ID {
+                if s_blk != INVALID_ID && s_blk.to_u64() < nb {
                     let s_u = s_blk.to_u64()
-                    let s_in_rot = for rk in 1..5 {
-                        if rot_blks[rk] == s_blk { break true }
-                    } else { false }
-                    if s_in_rot && pred_cnt[s_u] == 1 && !is_loop_hdr[s_u] && !is_cold_blk[s_u] && !ml_cold_blk[s_u] {
+                    let s_pos_ok = if rot_blks.len() == 5 {
+                        for rk in 1..5 {
+                            if rot_blks[rk] == s_blk { break true }
+                        } else {
+                            false
+                        }
+                    } else {
+                        pos[s_u] != INVALID_ID && pos[s_u].to_u64() > li
+                    }
+                    if s_pos_ok && pred_cnt[s_u] == 1 && !is_loop_hdr[s_u] && !is_cold_blk[s_u] && !locked_blk[s_u] && blk_loop_depth[s_u] >= h_depth {
                         let s_b = f.blocks[s_u]
                         if s_b.inst_len > 0 {
                             let s_term = (s_b.inst_start + s_b.inst_len - 1).to_u64()
                             if f.ops[s_term] == Op.CondBr {
                                 let st = f.arg1[s_term]
                                 let sf_b = f.aux[s_term]
-                                let st_in = for rk in 1..5 { if rot_blks[rk] == st { break true } } else { false }
-                                let sf_in = for rk in 1..5 { if rot_blks[rk] == sf_b { break true } } else { false }
-                                if st_in != sf_in {
-                                    let cand_u = if st_in { st } else { sf_b }
-                                    let cand_exit = if st_in { sf_b } else { st }
-                                    let cu_u = cand_u.to_u64()
-                                    let ce_u = cand_exit.to_u64()
-                                    if cand_u != b_blk && cand_u != s_blk && cand_u != l && pred_cnt[cu_u] == 1 && !is_loop_hdr[cu_u] && !is_cold_blk[cu_u] && !ml_cold_blk[cu_u]
-                                        && ce_u < nb && !is_cold_blk[ce_u] && !ml_cold_blk[ce_u]
-                                    {
-                                        let u_b = f.blocks[cu_u]
-                                        if u_b.inst_len > 0 {
-                                            let u_term = (u_b.inst_start + u_b.inst_len - 1).to_u64()
-                                            if f.ops[u_term] == Op.Br && f.arg0[u_term] == l {
-                                                u_blk = cand_u
+                                if st != sf_b {
+                                    for side in 0u64..2 {
+                                        let cand_u = if side == 0 { st } else { sf_b }
+                                        let cand_exit = if side == 0 { sf_b } else { st }
+                                        let cu_u = cand_u.to_u64()
+                                        let ce_u = cand_exit.to_u64()
+                                        if cu_u >= nb || ce_u >= nb { continue }
+                                        if cand_u == h || cand_u == b_blk || cand_u == s_blk || cand_u == l { continue }
+                                        if cand_exit == h || cand_exit == b_blk || cand_exit == s_blk || cand_exit == l || cand_exit == cand_u { continue }
+                                        let cu_pos_ok = if rot_blks.len() == 5 {
+                                            for rk in 1..5 {
+                                                if rot_blks[rk] == cand_u { break true }
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            pos[cu_u] != INVALID_ID && pos[cu_u].to_u64() > li
+                                        }
+                                        let ce_in_rot = for rk in 0..rot_blks.len() {
+                                            if rot_blks[rk] == cand_exit { break true }
+                                        } else {
+                                            false
+                                        }
+                                        if cu_pos_ok && !ce_in_rot && pred_cnt[cu_u] == 1 && !is_loop_hdr[cu_u] && !is_cold_blk[cu_u] && !locked_blk[cu_u]
+                                            && !is_cold_blk[ce_u]
+                                        {
+                                            let u_b = f.blocks[cu_u]
+                                            if u_b.inst_len > 0 {
+                                                let u_term = (u_b.inst_start + u_b.inst_len - 1).to_u64()
+                                                if f.ops[u_term] == Op.Br && f.arg0[u_term] == l {
+                                                    u_blk = cand_u
+                                                    ee_blk = cand_exit
+                                                    break
+                                                }
                                             }
                                         }
                                     }
@@ -1954,13 +1980,60 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
                     }
                 }
                 if u_blk != INVALID_ID {
-                    let ord5: Vec<u32> = [u_blk, l, h, b_blk, s_blk]
-                    for rj in 0..5 {
-                        let nb_blk = ord5[rj]
-                        let dst_i = rot_idxs[rj]
-                        layout_rpo[dst_i] = nb_blk
-                        pos[nb_blk.to_u64()] = dst_i.to_u32()
-                        locked_blk[nb_blk.to_u64()] = true
+                    let ee_u = ee_blk.to_u64()
+                    let pull_ee = ee_blk != INVALID_ID && ee_u < nb && pos[ee_u] != INVALID_ID
+                        && pos[ee_u].to_u64() > li && !locked_blk[ee_u] && pred_cnt[ee_u] == 1
+                        && succs_cache[ee_u].is_empty() && !is_loop_hdr[ee_u] && !is_cold_blk[ee_u]
+                    if rot_blks.len() == 5 && !pull_ee {
+                        let ord5: Vec<u32> = [u_blk, l, h, b_blk, s_blk]
+                        for rj in 0..5 {
+                            let nb_blk = ord5[rj]
+                            let dst_i = rot_idxs[rj]
+                            layout_rpo[dst_i] = nb_blk
+                            pos[nb_blk.to_u64()] = dst_i.to_u32()
+                            locked_blk[nb_blk.to_u64()] = true
+                        }
+                    } else {
+                        // Splice `[U, L, H, B, S]` (plus dedicated single-pred terminal `early_exit` if eligible)
+                        // at `hi`, preserving all indices `0..hi` untouched!
+                        let new_lay: Vec<u32> = Vec.with_capacity(n_lay)
+                        for k in 0..hi {
+                            new_lay.push(layout_rpo[k])
+                        }
+                        new_lay.push(u_blk)
+                        new_lay.push(l)
+                        new_lay.push(h)
+                        new_lay.push(b_blk)
+                        new_lay.push(s_blk)
+                        if pull_ee {
+                            new_lay.push(ee_blk)
+                        }
+                        for k in hi..n_lay {
+                            let bk = layout_rpo[k]
+                            if bk == h || bk == b_blk || bk == l || bk == s_blk || bk == u_blk || (pull_ee && bk == ee_blk) {
+                                continue
+                            }
+                            new_lay.push(bk)
+                        }
+                        assert new_lay.len() == n_lay
+                        layout_rpo = new_lay
+                        for k in 0..n_lay {
+                            let bk = layout_rpo[k]
+                            if bk != INVALID_ID {
+                                pos[bk.to_u64()] = k.to_u32()
+                            }
+                        }
+                        locked_blk[u_blk.to_u64()] = true
+                        locked_blk[lu] = true
+                        locked_blk[hu] = true
+                        locked_blk[b_u] = true
+                        locked_blk[s_blk.to_u64()] = true
+                        ml_cold_blk[u_blk.to_u64()] = false
+                        ml_cold_blk[s_blk.to_u64()] = false
+                        if pull_ee {
+                            locked_blk[ee_u] = true
+                            ml_cold_blk[ee_u] = false
+                        }
                     }
                     hi -= 1
                     continue
@@ -2591,15 +2664,72 @@ priv fn cond_nzcv_false(cond: Cond) -> u8 {
     }
 }
 
-priv fn is_ccmp_scalar_icmp(f: Func, bi: u32, id: u64, use_count: [u32], fused_skip: [bool]) -> bool {
+/// Decompose a boolean `Op.And`, `Op.Or`, or boolean `Op.Select(c1, c2/const, const/c2)` at `cond_id`
+/// into `(is_or, c1, inv1, c2, inv2)` representing `(inv1 ? !c1 : c1) (is_or ? || : &&) (inv2 ? !c2 : c2)`.
+priv fn decompose_ccmp_bool(f: Func, cond_id: u64) -> Option<(bool, u64, bool, u64, bool)> {
+    if cond_id >= f.ops.len() || f.tys[cond_id] != Ty.Bool {
+        return .None
+    }
+    let cop = f.ops[cond_id]
+    if cop == Op.And || cop == Op.Or {
+        if f.aux[cond_id] != INVALID_ID && f.aux[cond_id] != 0 {
+            return .None
+        }
+        let c1 = f.arg0[cond_id].to_u64()
+        let c2 = f.arg1[cond_id].to_u64()
+        if c1 == c2 || c1 >= f.ops.len() || c2 >= f.ops.len() {
+            return .None
+        }
+        if f.ops[c1] != Op.ICmp || f.ops[c2] != Op.ICmp {
+            return .None
+        }
+        return .Some((cop == Op.Or, c1, false, c2, false))
+    }
+    if cop == Op.Select {
+        let a0 = f.arg0[cond_id].to_u64()
+        let a1 = f.arg1[cond_id].to_u64()
+        let ax = f.aux[cond_id].to_u64()
+        if a1 == ax || a0 >= f.ops.len() || a1 >= f.ops.len() || ax >= f.ops.len() {
+            return .None
+        }
+        if f.tys[a0] != Ty.Bool || f.ops[a0] != Op.ICmp {
+            return .None
+        }
+        if f.ops[ax] == Op.Const && f.ops[a1] == Op.ICmp && a0 != a1 {
+            let cv = f.consts[f.arg0[ax].to_u64()] & 1
+            if cv == 0 {
+                // `Select(a0, a1, false)` == `a0 && a1`
+                return .Some((false, a0, false, a1, false))
+            }
+            // `Select(a0, a1, true)` == `(!a0) || a1`
+            return .Some((true, a0, true, a1, false))
+        }
+        if f.ops[a1] == Op.Const && f.ops[ax] == Op.ICmp && a0 != ax {
+            let cv = f.consts[f.arg0[a1].to_u64()] & 1
+            if cv == 1 {
+                // `Select(a0, true, ax)` == `a0 || ax`
+                return .Some((true, a0, false, ax, false))
+            }
+            // `Select(a0, false, ax)` == `(!a0) && ax`
+            return .Some((false, a0, true, ax, false))
+        }
+    }
+    .None
+}
+
+priv fn is_ccmp_scalar_icmp_core(f: Func, bi: u32, id: u64, use_count: [u32], fused_skip: [bool], allow_fused: bool) -> bool {
     if id >= f.ops.len() || f.ops[id] != Op.ICmp || (f.aux[id] >> 8) != 0 {
         return false
     }
-    if f.inst_block[id] != bi || use_count[id] != 1 || fused_skip[id] {
+    if f.inst_block[id] != bi || use_count[id] != 1 || (!allow_fused && fused_skip[id]) {
         return false
     }
     let lty = f.tys[f.arg0[id].to_u64()]
-    lty == Ty.I32 || lty == Ty.I64 || lty == Ty.Ptr
+    lty == Ty.I8 || lty == Ty.I16 || lty == Ty.I32 || lty == Ty.I64 || lty == Ty.Ptr
+}
+
+priv fn is_ccmp_scalar_icmp(f: Func, bi: u32, id: u64, use_count: [u32], fused_skip: [bool]) -> bool {
+    is_ccmp_scalar_icmp_core(f, bi, id, use_count, fused_skip, false)
 }
 
 priv fn can_fuse_ccmp_bool(
@@ -2610,22 +2740,22 @@ priv fn can_fuse_ccmp_bool(
     fused_skip: [bool],
     has_fused_child: [bool],
 ) -> Option<(u64, u64)> {
-    let cop = f.ops[cond_id]
-    if (cop != Op.And && cop != Op.Or) || f.tys[cond_id] != Ty.Bool {
+    let .Some((_, c1, _, c2, _)) = decompose_ccmp_bool(f, cond_id) else {
         return .None
     }
-    if f.aux[cond_id] != INVALID_ID && f.aux[cond_id] != 0 {
+    let is_sel = f.ops[cond_id] == Op.Select
+    if f.inst_block[cond_id] != bi || use_count[cond_id] != 1 || fused_skip[cond_id] {
         return .None
     }
-    if f.inst_block[cond_id] != bi || use_count[cond_id] != 1 || fused_skip[cond_id] || has_fused_child[cond_id] {
+    // For `And`/`Or`, require `!has_fused_child[cond_id]` and `!fused_skip[c1]`.
+    // For `Ty.Bool` `Select`, Pass 2 visited `cond_id` earlier and fused ONLY its own `a0 == c1`
+    // (because `use_count[c1] == 1` and `Ty.Bool` `Select` never fuses `a1`/`ax`).
+    if !is_sel && has_fused_child[cond_id] {
         return .None
     }
-    let c1 = f.arg0[cond_id].to_u64()
-    let c2 = f.arg1[cond_id].to_u64()
-    if c1 == c2 {
-        return .None
-    }
-    if !is_ccmp_scalar_icmp(f, bi, c1, use_count, fused_skip) || !is_ccmp_scalar_icmp(f, bi, c2, use_count, fused_skip) {
+    if !is_ccmp_scalar_icmp_core(f, bi, c1, use_count, fused_skip, is_sel)
+        || !is_ccmp_scalar_icmp_core(f, bi, c2, use_count, fused_skip, false)
+    {
         return .None
     }
     // Second compare is lowered directly via `CCMP`, so it cannot carry a fused `TST`/`And` child.
@@ -12345,6 +12475,10 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
     }
 
     let home_locs: Vec<ValLoc> = if blk_region.is_empty() { [] } else { locs.clone() }
+    let blk_is_cold: Vec<bool> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        blk_is_cold.push(is_cold_blk[bi] || ml_cold_blk[bi])
+    }
     let alloc_out = FuncAlloc {
         rpo: layout_rpo
         blk_in_rpo: blk_in_rpo
@@ -12363,6 +12497,8 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
         blk_live_in_fprs: blk_live_in_fprs
         slot_sp_off: slot_sp_off
         blk_outer_hdr: blk_outer_hdr
+        blk_loop_depth: blk_loop_depth
+        blk_is_cold: blk_is_cold
         loop_narrow_st_lo: loop_narrow_st_lo
         loop_narrow_st_hi: loop_narrow_st_hi
         loop_narrow_st_hdr: loop_narrow_st_hdr
@@ -15378,11 +15514,18 @@ priv fn is_pure_speculatable_move(f: Func, alloc: FuncAlloc, mv: CopyMove) -> bo
     false
 }
 
-/// Rung 13 Bet 1: Check whether `br_moves` (a single pure 1-insn non-memory move on `blk -> br_blk`)
-/// can be safely speculated right BEFORE `Op.CondBr` / 1-case `Op.Switch` (`condbr_idx`) to eliminate
-/// an out-of-line trampoline! Proven faster on Apple M4 than 2-move speculation (avoids polluting hot
-/// fallthrough loops like `zstd.encode` and `bjq`).
-priv fn can_speculate_condbr_move(
+/// Rung 13 Bet 1 + Rung 16 Bet 2: Check whether `br_moves` (1 or 2 pure 1-insn non-memory NZCV-preserving
+/// moves on `blk -> br_blk`) can be safely speculated to eliminate an out-of-line trampoline!
+/// Returns:
+///   - `0`: cannot speculate
+///   - `1`: speculate in order `[0]` / `[0, 1]` BEFORE compare/branch (safe for ALL branch kinds)
+///   - `2`: speculate in reverse order `[1, 0]` BEFORE compare/branch (when `m0.dst == m1.src`)
+///   - `3`: speculate in order `[0]` / `[0, 1]` AFTER `CMP`/`FCMP`/`CCMP` and BEFORE `B.cond`
+///          (only when `allow_post_cmp` and dst is dead on `fall_blk`/`fall_moves`, read only by compare)
+///   - `4`: speculate in reverse order `[1, 0]` AFTER `CMP`/`FCMP`/`CCMP` and BEFORE `B.cond`
+/// For 2-move speculation, additionally guards against polluting hot loop fallthroughs with rare exit
+/// moves (`!blk_is_cold[br_blk]` and `blk_loop_depth[blk] == 0 || blk_loop_depth[br_blk] >= blk_loop_depth[blk]`).
+priv fn can_speculate_condbr_moves(
     f: Func,
     alloc: FuncAlloc,
     blk: u32,
@@ -15393,22 +15536,52 @@ priv fn can_speculate_condbr_move(
     br_moves: [CopyMove],
     fall_moves: [CopyMove],
     any_active_cb_borrow: bool,
-) -> bool {
-    if br_moves.len() != 1 || any_active_cb_borrow { return false }
+    allow_post_cmp: bool,
+) -> u8 {
+    let nm = br_moves.len()
+    if (nm != 1 && nm != 2) || any_active_cb_borrow { return 0 }
     let bu = blk.to_u64()
-    if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[bu] { return false }
+    let bru = br_blk.to_u64()
+    if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[bu] { return 0 }
     if !alloc.blk_region.is_empty() {
         let br_r = alloc.blk_region[bu]
-        if alloc.blk_region[br_blk.to_u64()] != br_r || alloc.blk_region[fall_blk.to_u64()] != br_r {
-            return false
+        if alloc.blk_region[bru] != br_r || alloc.blk_region[fall_blk.to_u64()] != br_r {
+            return 0
         }
     }
-    let mv = br_moves[0]
-    if !is_pure_speculatable_move(f, alloc, mv) { return false }
+    if nm == 2 {
+        // Only speculate 2 moves outside loops (depth 0, non-cold target) so hot loop fallthroughs
+        // (e.g. `zstd.encode`, `bjq`) never pay 2 wasted moves per iteration!
+        if !alloc.blk_is_cold.is_empty() && bru < alloc.blk_is_cold.len() && alloc.blk_is_cold[bru] {
+            return 0
+        }
+        if !alloc.blk_loop_depth.is_empty() && bu < alloc.blk_loop_depth.len() && alloc.blk_loop_depth[bu] > 0 {
+            return 0
+        }
+    }
+    for mi in 0..nm {
+        if !is_pure_speculatable_move(f, alloc, br_moves[mi]) { return 0 }
+    }
+    let rev = false
+    if nm == 2 {
+        let m0 = br_moves[0]
+        let m1 = br_moves[1]
+        let c0 = ty_class(m0.ty)
+        let c1 = ty_class(m1.ty)
+        if c0 == c1 {
+            if m0.dst.reg == m1.dst.reg { return 0 }
+            let w0_r1 = m1.src.kind == LOC_REG && m0.dst.reg == m1.src.reg
+            let w1_r0 = m0.src.kind == LOC_REG && m1.dst.reg == m0.src.reg
+            if w0_r1 && w1_r0 { return 0 } // Reject swap cycle `rA <-> rB`!
+            rev = w0_r1
+        }
+    }
 
-    // Build exact live/used register guard masks for `fall_blk` + `fall_moves` + `CondBr` operands!
-    let guard_gpr: u32 = alloc.blk_live_in_gprs[fall_blk.to_u64()]
-    let guard_fpr: u32 = alloc.blk_live_in_fprs[fall_blk.to_u64()]
+    // Build exact live/used register guard masks:
+    // - `fall_gpr/fall_fpr`: registers live on `fall_blk` (live-in, Phi incoming, `fall_moves` srcs)
+    // - `cond_gpr/cond_fpr`: registers read by `CondBr` itself & its recursive `fused_skip`/`remat_ptr_base` tree
+    let fall_gpr: u32 = alloc.blk_live_in_gprs[fall_blk.to_u64()]
+    let fall_fpr: u32 = alloc.blk_live_in_fprs[fall_blk.to_u64()]
 
     // 1. ALL Phi incoming values in `fall_blk` on edge `blk -> fall_blk` (or redirected `fall_phi_pred`)
     //    (Crucial: catches coalesced Phis whose move was omitted from `fall_moves`!)
@@ -15427,12 +15600,12 @@ priv fn can_speculate_condbr_move(
                 let sloc = loc_in_block(alloc, blk, pv)
                 if sloc.kind == LOC_REG {
                     let cls = ty_class(f.tys[pv.to_u64()])
-                    if cls == CLASS_GPR && sloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << sloc.reg.to_u32()) }
-                    else if cls == CLASS_FPR && sloc.reg < 32 { guard_fpr = guard_fpr | (1u32 << sloc.reg.to_u32()) }
+                    if cls == CLASS_GPR && sloc.reg < 31 { fall_gpr = fall_gpr | (1u32 << sloc.reg.to_u32()) }
+                    else if cls == CLASS_FPR && sloc.reg < 32 { fall_fpr = fall_fpr | (1u32 << sloc.reg.to_u32()) }
                 } else if sloc.kind == LOC_REMAT && alloc.remat_ptr_base[pv.to_u64()] != INVALID_ID {
                     let rb = alloc.remat_ptr_base[pv.to_u64()]
                     let rloc = loc_in_block(alloc, blk, rb)
-                    if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+                    if rloc.kind == LOC_REG && rloc.reg < 31 { fall_gpr = fall_gpr | (1u32 << rloc.reg.to_u32()) }
                 }
             }
         }
@@ -15443,18 +15616,20 @@ priv fn can_speculate_condbr_move(
         let fm = fall_moves[fi]
         if fm.src.kind == LOC_REG {
             let cls = ty_class(fm.ty)
-            if cls == CLASS_GPR && fm.src.reg < 31 { guard_gpr = guard_gpr | (1u32 << fm.src.reg.to_u32()) }
-            else if cls == CLASS_FPR && fm.src.reg < 32 { guard_fpr = guard_fpr | (1u32 << fm.src.reg.to_u32()) }
+            if cls == CLASS_GPR && fm.src.reg < 31 { fall_gpr = fall_gpr | (1u32 << fm.src.reg.to_u32()) }
+            else if cls == CLASS_FPR && fm.src.reg < 32 { fall_fpr = fall_fpr | (1u32 << fm.src.reg.to_u32()) }
         } else if fm.src.kind == LOC_REMAT {
             let vu = fm.src.sp_off.to_u64()
             if alloc.remat_ptr_base[vu] != INVALID_ID {
                 let rloc = loc_in_block(alloc, blk, alloc.remat_ptr_base[vu])
-                if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+                if rloc.kind == LOC_REG && rloc.reg < 31 { fall_gpr = fall_gpr | (1u32 << rloc.reg.to_u32()) }
             }
         }
     }
 
     // 3. All registers read by `CondBr` itself and its recursive `fused_skip` / `remat_ptr_base` tree
+    let cond_gpr: u32 = 0
+    let cond_fpr: u32 = 0
     let c_uses: Vec<u32> = []
     collect_root_eff_uses(f, condbr_idx, alloc.fused_skip.view_of(), mut c_uses)
     let ui: u64 = 0
@@ -15467,23 +15642,63 @@ priv fn can_speculate_condbr_move(
             }
         } else if alloc.remat_ptr_base[uu] != INVALID_ID {
             let rloc = loc_in_block(alloc, blk, alloc.remat_ptr_base[uu])
-            if rloc.kind == LOC_REG && rloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << rloc.reg.to_u32()) }
+            if rloc.kind == LOC_REG && rloc.reg < 31 { cond_gpr = cond_gpr | (1u32 << rloc.reg.to_u32()) }
         } else {
             let uloc = loc_in_block(alloc, blk, u)
             if uloc.kind == LOC_REG {
                 let cls = ty_class(f.tys[uu])
-                if cls == CLASS_GPR && uloc.reg < 31 { guard_gpr = guard_gpr | (1u32 << uloc.reg.to_u32()) }
-                else if cls == CLASS_FPR && uloc.reg < 32 { guard_fpr = guard_fpr | (1u32 << uloc.reg.to_u32()) }
+                if cls == CLASS_GPR && uloc.reg < 31 { cond_gpr = cond_gpr | (1u32 << uloc.reg.to_u32()) }
+                else if cls == CLASS_FPR && uloc.reg < 32 { cond_fpr = cond_fpr | (1u32 << uloc.reg.to_u32()) }
             }
         }
         ui += 1
     }
 
-    let cls = ty_class(mv.ty)
-    let bit = 1u32 << mv.dst.reg.to_u32()
-    if cls == CLASS_GPR && (guard_gpr & bit) != 0 { return false }
-    if cls == CLASS_FPR && (guard_fpr & bit) != 0 { return false }
-    true
+    let hits_cond = false
+    for mi in 0..nm {
+        let mv = br_moves[mi]
+        let cls = ty_class(mv.ty)
+        let bit = 1u32 << mv.dst.reg.to_u32()
+        if cls == CLASS_GPR {
+            if (fall_gpr & bit) != 0 { return 0 }
+            if (cond_gpr & bit) != 0 { hits_cond = true }
+        } else if cls == CLASS_FPR {
+            if (fall_fpr & bit) != 0 { return 0 }
+            if (cond_fpr & bit) != 0 { hits_cond = true }
+        }
+    }
+    if !hits_cond {
+        return if rev { 2 } else { 1 }
+    }
+    if allow_post_cmp {
+        // Only speculate post-CMP moves onto non-cold branch targets (never pollute hot fallthroughs for cold exits)
+        if !alloc.blk_is_cold.is_empty() && bru < alloc.blk_is_cold.len() && alloc.blk_is_cold[bru] {
+            return 0
+        }
+        return if rev { 4 } else { 3 }
+    }
+    0
+}
+
+/// Emit 1 or 2 validated pure speculated moves in provably non-clobbering order.
+priv fn emit_speculated_condbr_moves(
+    mut ec: EmitCtx,
+    f: Func,
+    alloc: FuncAlloc,
+    moves: [CopyMove],
+    rev: bool,
+) {
+    if moves.len() == 1 {
+        emit_speculated_condbr_move(mut ec, f, alloc, moves[0])
+    } else if moves.len() == 2 {
+        if rev {
+            emit_speculated_condbr_move(mut ec, f, alloc, moves[1])
+            emit_speculated_condbr_move(mut ec, f, alloc, moves[0])
+        } else {
+            emit_speculated_condbr_move(mut ec, f, alloc, moves[0])
+            emit_speculated_condbr_move(mut ec, f, alloc, moves[1])
+        }
+    }
 }
 
 /// Emit a validated pure 1-insn non-memory speculated move directly before `CondBr` / 1-case `Switch`
@@ -18502,85 +18717,135 @@ priv fn emit_call_restore_after(mut cb: CodeBuf, alloc: FuncAlloc, idx: u64) {
     emit_call_save_or_restore(mut cb, alloc, idx, false)
 }
 
+/// Classify whether constant `raw` for comparison `(ty, is_signed)` fits in `CCMP #imm5` (`1, imm`)
+/// or `CCMN #imm5` (`2, imm`); otherwise `(0, 0)`.
+priv fn ccmp_const_imm5(ty: Ty, is_signed: bool, raw: u64) -> (u8, u8) {
+    if ty == Ty.I8 {
+        let cv = raw & 0xFF
+        if !is_signed {
+            return if cv <= 31 { (1, cv.to_u8()) } else { (0, 0) }
+        }
+        let sv = if (cv & 0x80) != 0 { cv.to_i64() - 256 } else { cv.to_i64() }
+        if sv >= 0 && sv <= 31 { return (1, sv.to_u8()) }
+        if sv < 0 && sv >= -31 { return (2, (-sv).to_u8()) }
+        return (0, 0)
+    }
+    if ty == Ty.I16 {
+        let cv = raw & 0xFFFF
+        if !is_signed {
+            return if cv <= 31 { (1, cv.to_u8()) } else { (0, 0) }
+        }
+        let sv = if (cv & 0x8000) != 0 { cv.to_i64() - 65536 } else { cv.to_i64() }
+        if sv >= 0 && sv <= 31 { return (1, sv.to_u8()) }
+        if sv < 0 && sv >= -31 { return (2, (-sv).to_u8()) }
+        return (0, 0)
+    }
+    let sf = ty_is_64_gpr(ty)
+    let mask: u64 = if sf { std.u64.MAX } else { 0xffff_ffff }
+    let cv = raw & mask
+    if cv <= 31 { return (1, cv.to_u8()) }
+    let sv = if sf {
+        std.u64.cast_signed(cv)
+    } else {
+        cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
+    }
+    if sv < 0 && sv >= -31 { return (2, (-sv).to_u8()) }
+    (0, 0)
+}
+
 /// Helper: true iff scalar `ICmp` at `cid` has a constant operand fitting in `CCMP #imm5` (`0..=31`)
 /// or `CCMN #imm5` (`-31..=-1`).
 priv fn icmp_has_ccmp_imm5(f: Func, cid: u64) -> bool {
     let a0 = f.arg0[cid].to_u64()
     let a1 = f.arg1[cid].to_u64()
-    let sf = ty_is_64_gpr(f.tys[a0])
-    let mask: u64 = if sf { std.u64.MAX } else { 0xffff_ffff }
+    let ty = f.tys[a0]
+    let pred = icmp_pred_from_u32(f.aux[cid] & 255)
+    let is_signed = pred == ICmpPred.Slt || pred == ICmpPred.Sle || pred == ICmpPred.Sgt || pred == ICmpPred.Sge
     for side in 0u64..2 {
         let u = if side == 0 { a1 } else { a0 }
         if f.ops[u] == Op.Const {
-            let cv = f.consts[f.arg0[u].to_u64()] & mask
-            if cv <= 31 { return true }
-            let sv = if sf {
-                std.u64.cast_signed(cv)
-            } else {
-                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
-            }
-            if sv < 0 && sv >= -31 { return true }
+            let (k, _) = ccmp_const_imm5(ty, is_signed, f.consts[f.arg0[u].to_u64()])
+            if k != 0 { return true }
         }
     }
     false
 }
 
-/// Emit the second `CCMP`/`CCMN` of `Op.And(ICmp1, ICmp2)` or `Op.Or(ICmp1, ICmp2)` when
-/// NZCV flags for `ICmp1` (`arg0[cond_id]`) were ALREADY computed by a preceding `SUBS` (`cond1`).
-priv fn emit_ccmp_second_from_flags(
+/// Load a scalar `CCMP` operand (`I8`/`I16`/`I32`/`I64`/`Ptr`) without modifying NZCV.
+priv fn load_ccmp_operand(
     mut ec: EmitCtx,
+    m: Module,
     f: Func,
     alloc: FuncAlloc,
-    cond_id: u64,
+    val: u32,
+    ty: Ty,
+    is_signed: bool,
+    scratch: u8,
+) -> u8 {
+    let is_sub = ty == Ty.I8 || ty == Ty.I16
+    if !is_sub {
+        return get_gpr_or_xzr(mut ec, f, alloc, val, scratch)
+    }
+    let vu = val.to_u64()
+    if f.ops[vu] == Op.Const {
+        let raw = f.consts[f.arg0[vu].to_u64()]
+        let ext_u32: u32 = if ty == Ty.I8 {
+            let cv = raw & 0xFF
+            if is_signed && (cv & 0x80) != 0 { (cv | 0xFFFF_FF00).to_u32() } else { cv.to_u32() }
+        } else {
+            let cv = raw & 0xFFFF
+            if is_signed && (cv & 0x8000) != 0 { (cv | 0xFFFF_0000).to_u32() } else { cv.to_u32() }
+        }
+        if ext_u32 == 0 {
+            return XZR
+        }
+        sc_inval_reg(mut ec, scratch)
+        emit_mov_imm32_smart(mut ec.cb, scratch, ext_u32)
+        return scratch
+    }
+    let r_raw = get_gpr_or_xzr(mut ec, f, alloc, val, scratch)
+    if is_signed {
+        sc_inval_reg(mut ec, scratch)
+        emit_sext_subword(mut ec.cb, ty, false, scratch, r_raw)
+        return scratch
+    }
+    if !is_already_zext(m, f, vu, ty) {
+        sc_inval_reg(mut ec, scratch)
+        emit_zext_subword(mut ec.cb, ty, scratch, r_raw)
+        return scratch
+    }
+    r_raw
+}
+
+/// Emit `CCMP`/`CCMN` for scalar `ICmp` `second` (optionally logically inverted via `inv2`),
+/// combining with already-evaluated `cond1` via `is_or` (`||` vs `&&`), and return final `Cond`.
+priv fn emit_ccmp_second_icmp(
+    mut ec: EmitCtx,
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    second: u64,
+    inv2: bool,
     cond1: Cond,
+    is_or: bool,
 ) -> Cond {
-    let is_or = f.ops[cond_id] == Op.Or
-    let second = f.arg1[cond_id].to_u64()
     assert f.ops[second] == Op.ICmp
     let lhs2 = f.arg0[second]
     let rhs2 = f.arg1[second]
     let pred2 = icmp_pred_from_u32(f.aux[second] & 255)
     let ty2 = f.tys[lhs2.to_u64()]
     let sf2 = ty_is_64_gpr(ty2)
-    let mask2: u64 = if sf2 { std.u64.MAX } else { 0xffff_ffff }
+    let is_signed = pred2 == ICmpPred.Slt || pred2 == ICmpPred.Sle || pred2 == ICmpPred.Sgt || pred2 == ICmpPred.Sge
 
     let rhs2_kind: u8 = 0
     let rhs2_imm: u8 = 0
     if f.ops[rhs2.to_u64()] == Op.Const {
-        let cv = f.consts[f.arg0[rhs2.to_u64()].to_u64()] & mask2
-        if cv <= 31 {
-            rhs2_kind = 1
-            rhs2_imm = cv.to_u8()
-        } else {
-            let sv = if sf2 {
-                std.u64.cast_signed(cv)
-            } else {
-                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
-            }
-            if sv < 0 && sv >= -31 {
-                rhs2_kind = 2
-                rhs2_imm = (-sv).to_u8()
-            }
-        }
+        let (rk, rimm) = ccmp_const_imm5(ty2, is_signed, f.consts[f.arg0[rhs2.to_u64()].to_u64()])
+        rhs2_kind = rk
+        rhs2_imm = rimm
     }
     if rhs2_kind == 0 && f.ops[lhs2.to_u64()] == Op.Const {
-        let cv = f.consts[f.arg0[lhs2.to_u64()].to_u64()] & mask2
-        let lk: u8 = 0
-        let limm: u8 = 0
-        if cv <= 31 {
-            lk = 1
-            limm = cv.to_u8()
-        } else {
-            let sv = if sf2 {
-                std.u64.cast_signed(cv)
-            } else {
-                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
-            }
-            if sv < 0 && sv >= -31 {
-                lk = 2
-                limm = (-sv).to_u8()
-            }
-        }
+        let (lk, limm) = ccmp_const_imm5(ty2, is_signed, f.consts[f.arg0[lhs2.to_u64()].to_u64()])
         if lk != 0 {
             let tmp = lhs2
             lhs2 = rhs2
@@ -18591,43 +18856,68 @@ priv fn emit_ccmp_second_from_flags(
         }
     }
 
-    let cond2 = icmp_to_cond(pred2)
+    let cond2_raw = icmp_to_cond(pred2)
+    let cond2 = if inv2 { cond_invert(cond2_raw) } else { cond2_raw }
     let ccmp_cond = if is_or { cond_invert(cond1) } else { cond1 }
     let nzcv = if is_or { cond_nzcv_true(cond2) } else { cond_nzcv_false(cond2) }
 
     if rhs2_kind == 1 {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
+        let rn = load_ccmp_operand(mut ec, m, f, alloc, lhs2, ty2, is_signed, SCRATCH0)
         emit_ccmp_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
     } else if rhs2_kind == 2 {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
+        let rn = load_ccmp_operand(mut ec, m, f, alloc, lhs2, ty2, is_signed, SCRATCH0)
         emit_ccmn_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
     } else {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
-        let rm = get_gpr_or_xzr(mut ec, f, alloc, rhs2, SCRATCH1)
+        let rn = load_ccmp_operand(mut ec, m, f, alloc, lhs2, ty2, is_signed, SCRATCH0)
+        let rm = load_ccmp_operand(mut ec, m, f, alloc, rhs2, ty2, is_signed, SCRATCH1)
         emit_ccmp_reg(mut ec.cb, sf2, rn, rm, nzcv, ccmp_cond)
     }
     cond2
 }
 
-/// Emit fused `CMP1; CCMP2/CCMN2` for `Op.And(ICmp1, ICmp2)` or `Op.Or(ICmp1, ICmp2)` and return final `Cond`.
+/// Emit the second `CCMP`/`CCMN` of boolean `And`/`Or`/`Select` when NZCV flags for `c1`
+/// were ALREADY computed by a preceding `SUBS` (`cond1_raw`).
+priv fn emit_ccmp_second_from_flags(
+    mut ec: EmitCtx,
+    m: Module,
+    f: Func,
+    alloc: FuncAlloc,
+    cond_id: u64,
+    cond1_raw: Cond,
+) -> Cond {
+    let .Some((is_or, _, inv1, c2, inv2)) = decompose_ccmp_bool(f, cond_id) else {
+        assert false
+        return cond1_raw
+    }
+    let cond1 = if inv1 { cond_invert(cond1_raw) } else { cond1_raw }
+    emit_ccmp_second_icmp(mut ec, m, f, alloc, c2, inv2, cond1, is_or)
+}
+
+/// Emit fused `CMP1; CCMP2/CCMN2` for boolean `And`/`Or`/`Select(ICmp1, ICmp2, const)` and return final `Cond`.
 priv fn emit_ccmp_bool_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, cond_id: u64) -> Cond {
-    let is_or = f.ops[cond_id] == Op.Or
-    let c1 = f.arg0[cond_id].to_u64()
-    let c2 = f.arg1[cond_id].to_u64()
-    assert f.ops[c1] == Op.ICmp && f.ops[c2] == Op.ICmp
+    let .Some((is_or, c1, inv1, c2, inv2)) = decompose_ccmp_bool(f, cond_id) else {
+        assert false
+        return Cond.Eq
+    }
     let c1_fused = alloc.fused_skip[f.arg0[c1].to_u64()] || alloc.fused_skip[f.arg1[c1].to_u64()]
     let c2_fused = alloc.fused_skip[f.arg0[c2].to_u64()] || alloc.fused_skip[f.arg1[c2].to_u64()]
     let first = c1
+    let first_inv = inv1
     let second = c2
+    let second_inv = inv2
     if c2_fused && !c1_fused {
         first = c2
+        first_inv = inv2
         second = c1
+        second_inv = inv1
     } else if !c1_fused && !c2_fused && icmp_has_ccmp_imm5(f, c1) && !icmp_has_ccmp_imm5(f, c2) {
         first = c2
+        first_inv = inv2
         second = c1
+        second_inv = inv1
     }
 
-    let cond1 = emit_scalar_icmp_flags(mut ec,
+    let cond1_raw = emit_scalar_icmp_flags(mut ec,
         m,
         f,
         alloc,
@@ -18635,78 +18925,8 @@ priv fn emit_ccmp_bool_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAll
         f.arg1[first],
         icmp_pred_from_u32(f.aux[first] & 255),
     )
-
-    let lhs2 = f.arg0[second]
-    let rhs2 = f.arg1[second]
-    let pred2 = icmp_pred_from_u32(f.aux[second] & 255)
-    let ty2 = f.tys[lhs2.to_u64()]
-    let sf2 = ty_is_64_gpr(ty2)
-    let mask2: u64 = if sf2 { std.u64.MAX } else { 0xffff_ffff }
-
-    // Canonicalize single imm5 (`0..=31` CCMP or `-31..=-1` CCMN) constant onto rhs2!
-    let rhs2_kind: u8 = 0 // 0=reg, 1=ccmp_imm, 2=ccmn_imm
-    let rhs2_imm: u8 = 0
-    if f.ops[rhs2.to_u64()] == Op.Const {
-        let cv = f.consts[f.arg0[rhs2.to_u64()].to_u64()] & mask2
-        if cv <= 31 {
-            rhs2_kind = 1
-            rhs2_imm = cv.to_u8()
-        } else {
-            let sv = if sf2 {
-                std.u64.cast_signed(cv)
-            } else {
-                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
-            }
-            if sv < 0 && sv >= -31 {
-                rhs2_kind = 2
-                rhs2_imm = (-sv).to_u8()
-            }
-        }
-    }
-    if rhs2_kind == 0 && f.ops[lhs2.to_u64()] == Op.Const {
-        let cv = f.consts[f.arg0[lhs2.to_u64()].to_u64()] & mask2
-        let lk: u8 = 0
-        let limm: u8 = 0
-        if cv <= 31 {
-            lk = 1
-            limm = cv.to_u8()
-        } else {
-            let sv = if sf2 {
-                std.u64.cast_signed(cv)
-            } else {
-                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
-            }
-            if sv < 0 && sv >= -31 {
-                lk = 2
-                limm = (-sv).to_u8()
-            }
-        }
-        if lk != 0 {
-            let tmp = lhs2
-            lhs2 = rhs2
-            rhs2 = tmp
-            pred2 = swap_icmp_pred(pred2)
-            rhs2_kind = lk
-            rhs2_imm = limm
-        }
-    }
-
-    let cond2 = icmp_to_cond(pred2)
-    let ccmp_cond = if is_or { cond_invert(cond1) } else { cond1 }
-    let nzcv = if is_or { cond_nzcv_true(cond2) } else { cond_nzcv_false(cond2) }
-
-    if rhs2_kind == 1 {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
-        emit_ccmp_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
-    } else if rhs2_kind == 2 {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
-        emit_ccmn_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
-    } else {
-        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
-        let rm = get_gpr_or_xzr(mut ec, f, alloc, rhs2, SCRATCH1)
-        emit_ccmp_reg(mut ec.cb, sf2, rn, rm, nzcv, ccmp_cond)
-    }
-    cond2
+    let cond1 = if first_inv { cond_invert(cond1_raw) } else { cond1_raw }
+    emit_ccmp_second_icmp(mut ec, m, f, alloc, second, second_inv, cond1, is_or)
 }
 
 /// Emit a real AArch64 sibling tail call (`parallel arg moves -> epilogue restore -> B sym`).
@@ -21972,17 +22192,13 @@ priv fn try_find_subs_flag_consumer(
             let c0 = f.arg0[k].to_u64()
             if alloc.fused_skip[c0] && f.ops[c0] == Op.ICmp && (f.aux[c0] >> 8) == 0 {
                 cid = c0
-            } else if alloc.fused_skip[c0]
-                && (f.ops[c0] == Op.And || f.ops[c0] == Op.Or)
-                && f.ops[f.arg0[c0].to_u64()] == Op.ICmp
-                && f.ops[f.arg1[c0].to_u64()] == Op.ICmp
-            {
-                let ic1 = f.arg0[c0].to_u64()
-                let ic2 = f.arg1[c0].to_u64()
-                let ic1_fused = alloc.fused_skip[f.arg0[ic1].to_u64()] || alloc.fused_skip[f.arg1[ic1].to_u64()]
-                let ic2_fused = alloc.fused_skip[f.arg0[ic2].to_u64()] || alloc.fused_skip[f.arg1[ic2].to_u64()]
-                if !ic1_fused && !ic2_fused && (f.aux[ic1] >> 8) == 0 && (f.aux[ic2] >> 8) == 0 {
-                    cid = ic1
+            } else if alloc.fused_skip[c0] {
+                if decompose_ccmp_bool(f, c0) is .Some((_, ic1, _, ic2, _)) {
+                    let ic1_fused = alloc.fused_skip[f.arg0[ic1].to_u64()] || alloc.fused_skip[f.arg1[ic1].to_u64()]
+                    let ic2_fused = alloc.fused_skip[f.arg0[ic2].to_u64()] || alloc.fused_skip[f.arg1[ic2].to_u64()]
+                    if !ic1_fused && !ic2_fused && (f.aux[ic1] >> 8) == 0 && (f.aux[ic2] >> 8) == 0 {
+                        cid = ic1
+                    }
                 }
             }
         } else if kop == Op.ICmp {
@@ -22210,7 +22426,9 @@ priv fn block_pure_jump_target(f: Func, alloc: FuncAlloc, blk: u32) -> u32 {
     let term = start + b.inst_len.to_u64() - 1
     if f.ops[term] != Op.Br { return INVALID_ID }
     let tgt = f.arg0[term]
-    if tgt == blk { return INVALID_ID }
+    if tgt == blk || tgt.to_u64() >= f.blocks.len() || !alloc.blk_in_rpo[tgt.to_u64()] {
+        return INVALID_ID
+    }
     for idx in start..term {
         if !alloc.fused_skip[idx] && !inst_emits_zero_code(f, alloc, idx) {
             return INVALID_ID
@@ -22691,6 +22909,10 @@ priv fn emit_block(
     eff_next_blk: u32,
     cond_redir_from: u32,
     cond_redir_to: u32,
+    ccmp_chain_c2: u32,
+    ccmp_chain_shared: u32,
+    ccmp_chain_other: u32,
+    ccmp_chain_flags: u8,
     blk_rpo_idx: u64,
     carry_in: bool,
     skip_entry_reg_param_moves: bool,
@@ -24747,11 +24969,7 @@ priv fn emit_block(
                     shared_icmp_id = INVALID_ID
                     shared_alias_id = INVALID_ID
                     tested_bool_cond = INVALID_ID
-                } else if alloc.fused_skip[a0.to_u64()]
-                    && (f.ops[a0.to_u64()] == Op.And || f.ops[a0.to_u64()] == Op.Or)
-                    && f.ops[f.arg0[a0.to_u64()].to_u64()] == Op.ICmp
-                    && f.ops[f.arg1[a0.to_u64()].to_u64()] == Op.ICmp
-                {
+                } else if alloc.fused_skip[a0.to_u64()] && decompose_ccmp_bool(f, a0.to_u64()) is .Some(_) {
                     sel_cond = emit_ccmp_bool_flags(mut ec, m, f, alloc, a0.to_u64())
                     sel_flags_off = codebuf_len(ec.cb)
                     shared_icmp_id = INVALID_ID
@@ -25625,6 +25843,60 @@ priv fn emit_block(
                 let cond_id = a0
                 let t_blk = a1
                 let f_blk = ax
+                // Rung 16 Bet 2 (Piece 2C-3): Adjacent 2-block short-circuit `CondBr` -> `CMP + CCMP + B.cond`!
+                if ccmp_chain_c2 != INVALID_ID {
+                    let inv1 = (ccmp_chain_flags & 1) == 0
+                    let inv2 = (ccmp_chain_flags & 2) == 0
+                    let t_is_ft = ccmp_chain_shared == eff_next_blk
+                    let invert = t_is_ft
+                    let br_target = if invert { ccmp_chain_other } else { ccmp_chain_shared }
+                    let fall_blk = if invert { ccmp_chain_shared } else { ccmp_chain_other }
+                    let cond2 = if subs_flags_consumer == idx {
+                        let cond1_raw = subs_flags_cond
+                        subs_flags_consumer = INVALID_ID.to_u64()
+                        shared_icmp_id = INVALID_ID
+                        shared_alias_id = INVALID_ID
+                        let cond1 = if inv1 { cond_invert(cond1_raw) } else { cond1_raw }
+                        let c2_res = emit_ccmp_second_icmp(mut ec, m, f, alloc, ccmp_chain_c2.to_u64(), inv2, cond1, true)
+                        if ec.verify_alloc {
+                            ec.nzcv_checks.push(NzcvReplayCheck {
+                                blk_rpo: ec.cur_blk_rpo,
+                                start_off: subs_flags_set_off,
+                                end_off: codebuf_len(ec.cb) - 4,
+                            })
+                        }
+                        c2_res
+                    } else if match_shared_icmp_pair(f, cond_id, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[cond_id.to_u64()], false) is .Some(alias_c) {
+                        shared_icmp_id = INVALID_ID
+                        shared_alias_id = INVALID_ID
+                        let cond1 = if inv1 { cond_invert(alias_c) } else { alias_c }
+                        let c2_res = emit_ccmp_second_icmp(mut ec, m, f, alloc, ccmp_chain_c2.to_u64(), inv2, cond1, true)
+                        if ec.verify_alloc {
+                            ec.nzcv_checks.push(NzcvReplayCheck {
+                                blk_rpo: ec.cur_blk_rpo,
+                                start_off: shared_icmp_set_off,
+                                end_off: codebuf_len(ec.cb) - 4,
+                            })
+                        }
+                        c2_res
+                    } else {
+                        let lhs1 = f.arg0[cond_id.to_u64()]
+                        let rhs1 = f.arg1[cond_id.to_u64()]
+                        let pred1 = icmp_pred_from_u32(f.aux[cond_id.to_u64()] & 255)
+                        let cond1_raw = emit_scalar_icmp_flags(mut ec, m, f, alloc, lhs1, rhs1, pred1)
+                        let cond1 = if inv1 { cond_invert(cond1_raw) } else { cond1_raw }
+                        emit_ccmp_second_icmp(mut ec, m, f, alloc, ccmp_chain_c2.to_u64(), inv2, cond1, true)
+                    }
+                    let eff_cond = if invert { cond_invert(cond2) } else { cond2 }
+                    emit_cond_br_target(mut ec, eff_cond, br_target)
+                    if fall_blk != eff_next_blk {
+                        let off = codebuf_len(ec.cb)
+                        emit_b(mut ec.cb, 0)
+                        ec.patches.push(BranchPatch { code_off: off, target_blk: fall_blk, kind: .B })
+                    }
+                    sc_clear(mut ec)
+                    continue
+                }
                 // Compute edge moves from canonical (non-borrowed) spill locations so a coalesced
                 // Phi sharing `b_saved_loc` never sees a spurious `br -> [sp, #off]` edge move!
                 let any_active_cb_borrow = false
@@ -25688,9 +25960,9 @@ priv fn emit_block(
                 } else if !t_moves.is_empty() && f_moves.is_empty() {
                     true
                 } else if !t_moves.is_empty() && !f_moves.is_empty() {
-                    let t_spec = can_speculate_condbr_move(f, alloc, blk, idx, t_blk, f_blk, f_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow)
-                    let f_spec = can_speculate_condbr_move(f, alloc, blk, idx, f_blk, t_blk, t_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow)
-                    f_spec && !t_spec
+                    let t_spec = can_speculate_condbr_moves(f, alloc, blk, idx, t_blk, f_blk, f_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow, true)
+                    let f_spec = can_speculate_condbr_moves(f, alloc, blk, idx, f_blk, t_blk, t_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow, true)
+                    f_spec != 0 && t_spec == 0
                 } else {
                     false
                 }
@@ -25700,29 +25972,31 @@ priv fn emit_block(
                 let fall_moves_empty = if invert { t_moves.is_empty() } else { f_moves.is_empty() }
                 let fall_phi_pred = if invert { t_phi_pred } else { f_phi_pred }
 
-                // Rung 13 Bet 1: Speculative pre-branch move insertion to eliminate critical-edge trampolines!
-                // If the taken branch has a single pure 1-insn non-memory NZCV-preserving move whose
-                // destination is proven dead on `fall_blk` and unread by `CondBr`/`fall_moves`, emit it
-                // BEFORE the branch and jump directly to `br_blk` (zero trampoline, zero unconditional `b`!).
+                // Rung 13 Bet 1 + Rung 16 Bet 2: Speculative pre-branch (or post-CMP pre-B.cond)
+                // 1-2 move insertion to eliminate critical-edge trampolines!
+                let post_spec_mode: u8 = 0
                 if !br_empty {
-                    let can_spec = if invert {
-                        can_speculate_condbr_move(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow)
+                    let spec_mode = if invert {
+                        can_speculate_condbr_moves(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, f_moves.view_of(), t_moves.view_of(), any_active_cb_borrow, true)
                     } else {
-                        can_speculate_condbr_move(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow)
+                        can_speculate_condbr_moves(f, alloc, blk, idx, br_blk, fall_blk, fall_phi_pred, t_moves.view_of(), f_moves.view_of(), any_active_cb_borrow, true)
                     }
-                    if can_spec {
+                    if spec_mode == 1 || spec_mode == 2 {
+                        let rev = spec_mode == 2
                         if invert {
-                            emit_speculated_condbr_move(mut ec, f, alloc, f_moves[0])
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
                             f_moves = []
                         } else {
-                            emit_speculated_condbr_move(mut ec, f, alloc, t_moves[0])
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
                             t_moves = []
                         }
                         br_empty = true
+                    } else if spec_mode == 3 || spec_mode == 4 {
+                        post_spec_mode = spec_mode
                     }
                 }
 
-                let br_target = if br_empty {
+                let br_target = if br_empty || post_spec_mode != 0 {
                     br_blk
                 } else if invert {
                     alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
@@ -25739,31 +26013,64 @@ priv fn emit_block(
                     subs_flags_consumer = INVALID_ID.to_u64()
                     shared_icmp_id = INVALID_ID
                     shared_alias_id = INVALID_ID
-                    if alloc.fused_skip[cond_id.to_u64()]
-                        && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or)
-                        && f.ops[f.arg0[cond_id.to_u64()].to_u64()] == Op.ICmp
-                        && f.ops[f.arg1[cond_id.to_u64()].to_u64()] == Op.ICmp
-                    {
-                        cond = emit_ccmp_second_from_flags(mut ec, f, alloc, cond_id.to_u64(), cond)
+                    let used_ccmp = false
+                    let ccmp_set_off: u64 = 0
+                    if alloc.fused_skip[cond_id.to_u64()] && decompose_ccmp_bool(f, cond_id.to_u64()) is .Some(_) {
+                        cond = emit_ccmp_second_from_flags(mut ec, m, f, alloc, cond_id.to_u64(), cond)
+                        used_ccmp = true
+                        ccmp_set_off = codebuf_len(ec.cb)
                         if ec.verify_alloc {
                             ec.nzcv_checks.push(NzcvReplayCheck {
                                 blk_rpo: ec.cur_blk_rpo,
                                 start_off: subs_flags_set_off,
-                                end_off: codebuf_len(ec.cb) - 4,
+                                end_off: ccmp_set_off - 4,
                             })
                         }
-                    } else if ec.verify_alloc {
-                        ec.nzcv_checks.push(NzcvReplayCheck {
-                            blk_rpo: ec.cur_blk_rpo,
-                            start_off: subs_flags_set_off,
-                            end_off: codebuf_len(ec.cb),
-                        })
+                    }
+                    if post_spec_mode != 0 {
+                        let rev = post_spec_mode == 4
+                        if invert {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                            t_moves = []
+                        }
+                        post_spec_mode = 0
+                    }
+                    if ec.verify_alloc {
+                        if used_ccmp {
+                            if codebuf_len(ec.cb) > ccmp_set_off {
+                                ec.nzcv_checks.push(NzcvReplayCheck {
+                                    blk_rpo: ec.cur_blk_rpo,
+                                    start_off: ccmp_set_off,
+                                    end_off: codebuf_len(ec.cb),
+                                })
+                            }
+                        } else {
+                            ec.nzcv_checks.push(NzcvReplayCheck {
+                                blk_rpo: ec.cur_blk_rpo,
+                                start_off: subs_flags_set_off,
+                                end_off: codebuf_len(ec.cb),
+                            })
+                        }
                     }
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else if match_shared_icmp_pair(f, cond_id, shared_icmp_id, shared_icmp_cond, shared_alias_id, shared_alias_cond, alloc.fused_skip[cond_id.to_u64()], false) is .Some(alias_c) {
                     let eff_cond = if invert { cond_invert(alias_c) } else { alias_c }
+                    if post_spec_mode != 0 {
+                        let rev = post_spec_mode == 4
+                        if invert {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                            t_moves = []
+                        }
+                        post_spec_mode = 0
+                    }
                     term_br_off = codebuf_len(ec.cb)
                     if ec.verify_alloc {
                         ec.nzcv_checks.push(NzcvReplayCheck {
@@ -25903,6 +26210,14 @@ priv fn emit_block(
                         }
                     }
                     if bt_lsr_mask != INVALID_ID {
+                        if post_spec_mode != 0 {
+                            br_target = if invert {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
+                            } else {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
+                            }
+                            post_spec_mode = 0
+                        }
                         let lsf = lty == Ty.I64
                         let sh_eff = peel_fused_shift_count(f, alloc, bt_lsr_shift, lty)
                         let rm = get_gpr_or_xzr(mut ec, f, alloc, bt_lsr_mask, SCRATCH0)
@@ -25916,6 +26231,14 @@ priv fn emit_block(
                             emit_tbnz_target(mut ec, SCRATCH0, 0, br_target)
                         }
                     } else if tbz_val != INVALID_ID {
+                        if post_spec_mode != 0 {
+                            br_target = if invert {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
+                            } else {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
+                            }
+                            post_spec_mode = 0
+                        }
                         let ra = get_gpr_or_xzr(mut ec, f, alloc, tbz_val, SCRATCH0)
                         term_br_off = codebuf_len(ec.cb)
                         if tbz_want_zero {
@@ -25924,6 +26247,14 @@ priv fn emit_block(
                             emit_tbnz_target(mut ec, ra, tbz_bit, br_target)
                         }
                     } else if cbz_val != INVALID_ID {
+                        if post_spec_mode != 0 {
+                            br_target = if invert {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
+                            } else {
+                                alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
+                            }
+                            post_spec_mode = 0
+                        }
                         let ra = get_gpr_or_xzr(mut ec, f, alloc, cbz_val, SCRATCH0)
                         let csf = ty_is_64_gpr(lty)
                         let want_zero = (pred == ICmpPred.Eq) != invert
@@ -25935,11 +26266,30 @@ priv fn emit_block(
                         }
                     } else {
                         let cond = emit_scalar_icmp_flags(mut ec, m, f, alloc, lhs, rhs, pred)
+                        if post_spec_mode != 0 {
+                            let rev = post_spec_mode == 4
+                            if invert {
+                                emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                                f_moves = []
+                            } else {
+                                emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                                t_moves = []
+                            }
+                            post_spec_mode = 0
+                        }
                         let eff_cond = if invert { cond_invert(cond) } else { cond }
                         term_br_off = codebuf_len(ec.cb)
                         emit_cond_br_target(mut ec, eff_cond, br_target)
                     }
                 } else if alloc.fused_skip[cond_id.to_u64()] && f.ops[cond_id.to_u64()] == Op.Xor {
+                    if post_spec_mode != 0 {
+                        br_target = if invert {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
+                        } else {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
+                        }
+                        post_spec_mode = 0
+                    }
                     let xa0 = f.arg0[cond_id.to_u64()]
                     let xa1 = f.arg1[cond_id.to_u64()]
                     let raw_inner = if f.ops[xa1.to_u64()] == Op.Const && (f.consts[f.arg0[xa1.to_u64()].to_u64()] & 1) == 1 {
@@ -25965,16 +26315,34 @@ priv fn emit_block(
                     let va = get_fpr(mut ec.cb, f, alloc, lhs, VSCRATCH0)
                     let vb = get_fpr(mut ec.cb, f, alloc, rhs, VSCRATCH1)
                     emit_fcmp(mut ec.cb, is_f64, va, vb)
+                    if post_spec_mode != 0 {
+                        let rev = post_spec_mode == 4
+                        if invert {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                            t_moves = []
+                        }
+                        post_spec_mode = 0
+                    }
                     let cond = fcmp_single_cond(pred) ?? Cond.Eq
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
-                } else if alloc.fused_skip[cond_id.to_u64()]
-                    && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or)
-                    && f.ops[f.arg0[cond_id.to_u64()].to_u64()] == Op.ICmp
-                    && f.ops[f.arg1[cond_id.to_u64()].to_u64()] == Op.ICmp
-                {
+                } else if alloc.fused_skip[cond_id.to_u64()] && decompose_ccmp_bool(f, cond_id.to_u64()) is .Some(_) {
                     let cond = emit_ccmp_bool_flags(mut ec, m, f, alloc, cond_id.to_u64())
+                    if post_spec_mode != 0 {
+                        let rev = post_spec_mode == 4
+                        if invert {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                            t_moves = []
+                        }
+                        post_spec_mode = 0
+                    }
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
@@ -25982,10 +26350,29 @@ priv fn emit_block(
                     // Blood overflow-check branch fusion: NZCV flags were JUST set by checked add/sub/mul!
                     let ovf_id = f.arg0[cond_id.to_u64()].to_u64()
                     let cond = ovf_intr_cond_for_inst(f, ovf_id) ?? Cond.Ne
+                    if post_spec_mode != 0 {
+                        let rev = post_spec_mode == 4
+                        if invert {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, f_moves.view_of(), rev)
+                            f_moves = []
+                        } else {
+                            emit_speculated_condbr_moves(mut ec, f, alloc, t_moves.view_of(), rev)
+                            t_moves = []
+                        }
+                        post_spec_mode = 0
+                    }
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
                 } else {
+                    if post_spec_mode != 0 {
+                        br_target = if invert {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, f_moves.view_of())
+                        } else {
+                            alloc_trampoline(mut ec, f, alloc, nb, blk, br_blk, t_moves.view_of())
+                        }
+                        post_spec_mode = 0
+                    }
                     let raw_cond = unwrap_fused_bit0(f, alloc, cond_id)
                     let rc = get_gpr(mut ec, f, alloc, raw_cond, SCRATCH0)
                     term_br_off = codebuf_len(ec.cb)
@@ -26064,17 +26451,18 @@ priv fn emit_block(
                         let fall_blk1 = if invert_1 { tgt } else { def_blk }
                         let br_empty1 = if invert_1 { dmoves.is_empty() } else { cmoves.is_empty() }
                         if !br_empty1 {
-                            let can_spec1 = if invert_1 {
-                                can_speculate_condbr_move(f, alloc, blk, idx, br_blk1, fall_blk1, blk, dmoves.view_of(), cmoves.view_of(), false)
+                            let spec_mode1 = if invert_1 {
+                                can_speculate_condbr_moves(f, alloc, blk, idx, br_blk1, fall_blk1, blk, dmoves.view_of(), cmoves.view_of(), false, false)
                             } else {
-                                can_speculate_condbr_move(f, alloc, blk, idx, br_blk1, fall_blk1, blk, cmoves.view_of(), dmoves.view_of(), false)
+                                can_speculate_condbr_moves(f, alloc, blk, idx, br_blk1, fall_blk1, blk, cmoves.view_of(), dmoves.view_of(), false, false)
                             }
-                            if can_spec1 {
+                            if spec_mode1 == 1 || spec_mode1 == 2 {
+                                let rev1 = spec_mode1 == 2
                                 if invert_1 {
-                                    emit_speculated_condbr_move(mut ec, f, alloc, dmoves[0])
+                                    emit_speculated_condbr_moves(mut ec, f, alloc, dmoves.view_of(), rev1)
                                     dmoves = []
                                 } else {
-                                    emit_speculated_condbr_move(mut ec, f, alloc, cmoves[0])
+                                    emit_speculated_condbr_moves(mut ec, f, alloc, cmoves.view_of(), rev1)
                                     cmoves = []
                                 }
                                 br_empty1 = true
@@ -27243,6 +27631,211 @@ priv fn emit_func_body_relaxed_sites_checked(
             }
         }
     }
+    // Rung 16 Bet 2 (Piece 2C-3): Adjacent 2-block short-circuit `CondBr` -> `CCMP` fusion!
+    // When `A = rpo[ri]` falls through to single-pred `B = rpo[ri + 1]` containing ONLY a single
+    // scalar `ICmp` + `CondBr` sharing a target `shared_tgt` with `A` (zero edge moves, same region),
+    // fuse `A` and `B` into `CMP c1; CCMP c2; B.cond` and skip `B`!
+    let ccmp_chain_c2: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    let ccmp_chain_shared: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    let ccmp_chain_other: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
+    let ccmp_chain_flags: Vec<u8> = Vec.filled(rpo_len, 0)
+    for ri in 0..rpo_len {
+        if ri + 1 >= rpo_len || skip_jump_blk[ri] || skip_jump_blk[ri + 1] { continue }
+        if cond_redir_from[ri] != INVALID_ID || cond_redir_from[ri + 1] != INVALID_ID { continue }
+        let a_blk = alloc.rpo[ri]
+        let b_blk = alloc.rpo[ri + 1]
+        let au = a_blk.to_u64()
+        let bu = b_blk.to_u64()
+        if b_blk == 0 || b_blk == a_blk || b_blk == alloc.shrink_wrap_slow_blk { continue }
+        if alloc.pred_cnt[bu] != 1 || sink_entry_pred[bu] != INVALID_ID { continue }
+        // Never speculate `B`'s compare into `A` when `B` is predicted cold (i.e. `A -> shared` short-circuits hot!)
+        if !alloc.blk_is_cold.is_empty() && bu < alloc.blk_is_cold.len() && alloc.blk_is_cold[bu] { continue }
+        if !alloc.blk_region.is_empty() && alloc.blk_region[au] != alloc.blk_region[bu] { continue }
+        if !alloc.shrink_wrap_fast.is_empty() && alloc.shrink_wrap_fast[au] != alloc.shrink_wrap_fast[bu] { continue }
+        if !alloc.blk_borrow_len.is_empty() && (alloc.blk_borrow_len[au] != 0 || alloc.blk_borrow_len[bu] != 0) { continue }
+        let ab = f.blocks[au]
+        let bb = f.blocks[bu]
+        if ab.inst_len == 0 || bb.inst_len == 0 { continue }
+        let a_term = (ab.inst_start + ab.inst_len - 1).to_u64()
+        let b_start = bb.inst_start.to_u64()
+        let b_term = b_start + bb.inst_len.to_u64() - 1
+        if f.ops[a_term] != Op.CondBr || f.ops[b_term] != Op.CondBr || f.ops[b_start] == Op.Phi { continue }
+        let t1 = f.arg1[a_term]
+        let f1 = f.aux[a_term]
+        let t2 = f.arg1[b_term]
+        let f2 = f.aux[b_term]
+        if t1 == f1 || t2 == f2 { continue }
+        let a_to_shared_on_true = if f1 == b_blk {
+            true
+        } else if t1 == b_blk {
+            false
+        } else {
+            continue
+        }
+        let shared_tgt = if a_to_shared_on_true { t1 } else { f1 }
+        if shared_tgt == a_blk || shared_tgt == b_blk || shared_tgt.to_u64() >= nb { continue }
+        let b_to_shared_on_true = if t2 == shared_tgt {
+            true
+        } else if f2 == shared_tgt {
+            false
+        } else {
+            continue
+        }
+        let other_tgt = if b_to_shared_on_true { f2 } else { t2 }
+        if other_tgt == b_blk || other_tgt == shared_tgt || other_tgt.to_u64() >= nb { continue }
+        let c1 = f.arg0[a_term].to_u64()
+        let c2 = f.arg0[b_term].to_u64()
+        if !alloc.fused_skip[c1] || f.ops[c1] != Op.ICmp || (f.aux[c1] >> 8) != 0 { continue }
+        if !alloc.fused_skip[c2] || f.ops[c2] != Op.ICmp || (f.aux[c2] >> 8) != 0 || f.inst_block[c2] != b_blk { continue }
+        let lty1 = f.tys[f.arg0[c1].to_u64()]
+        if lty1 != Ty.I8 && lty1 != Ty.I16 && lty1 != Ty.I32 && lty1 != Ty.I64 && lty1 != Ty.Ptr { continue }
+        // Skip when `c1` lowers to a 1-insn `CBZ`/`CBNZ`/`TBZ`/`TBNZ` (compare vs 0), where short-circuiting
+        // executes 1 insn instead of unconditionally executing `CMP + CCMP + B.cond` (3 insns)!
+        let c1_pred = icmp_pred_from_u32(f.aux[c1] & 255)
+        let c1_a0 = f.arg0[c1].to_u64()
+        let c1_a1 = f.arg1[c1].to_u64()
+        let c1_m: u64 = match lty1 { Ty.I8 => 0xFF, Ty.I16 => 0xFFFF, Ty.I32 => 0xFFFF_FFFF, _ => std.u64.MAX }
+        let c1_vs_zero = (f.ops[c1_a1] == Op.Const && (f.consts[f.arg0[c1_a1].to_u64()] & c1_m) == 0)
+            || (f.ops[c1_a0] == Op.Const && (f.consts[f.arg0[c1_a0].to_u64()] & c1_m) == 0)
+        if c1_vs_zero && (c1_pred == ICmpPred.Eq || c1_pred == ICmpPred.Ne || c1_pred == ICmpPred.Slt || c1_pred == ICmpPred.Sge || c1_pred == ICmpPred.Sgt || c1_pred == ICmpPred.Sle) {
+            continue
+        }
+        let c2_a0 = f.arg0[c2].to_u64()
+        let c2_a1 = f.arg1[c2].to_u64()
+        let lty2 = f.tys[c2_a0]
+        if lty2 != Ty.I8 && lty2 != Ty.I16 && lty2 != Ty.I32 && lty2 != Ty.I64 && lty2 != Ty.Ptr { continue }
+        if alloc.fused_skip[c2_a0] || alloc.fused_skip[c2_a1] { continue }
+        // Require `c2` operands to be cheap (in register or `CCMP/CCMN #imm5` constant — never speculate spill loads!)
+        let c2_pred = icmp_pred_from_u32(f.aux[c2] & 255)
+        let c2_signed = c2_pred == ICmpPred.Slt || c2_pred == ICmpPred.Sle || c2_pred == ICmpPred.Sgt || c2_pred == ICmpPred.Sge
+        let c2_a0_ok = loc_in_block(alloc, b_blk, f.arg0[c2]).kind == LOC_REG
+            || (f.ops[c2_a0] == Op.Const && ccmp_const_imm5(lty2, c2_signed, f.consts[f.arg0[c2_a0].to_u64()]).0 != 0)
+        let c2_a1_ok = loc_in_block(alloc, b_blk, f.arg1[c2]).kind == LOC_REG
+            || (f.ops[c2_a1] == Op.Const && ccmp_const_imm5(lty2, c2_signed, f.consts[f.arg0[c2_a1].to_u64()]).0 != 0)
+        if !c2_a0_ok || !c2_a1_ok { continue }
+        if (f.inst_block[c2_a0] == b_blk && f.ops[c2_a0] != Op.Const)
+            || (f.inst_block[c2_a1] == b_blk && f.ops[c2_a1] != Op.Const)
+        {
+            continue
+        }
+        let b_body_ok = true
+        for k in b_start..b_term {
+            if k == c2 { continue }
+            if !inst_emits_zero_code(f, alloc, k) {
+                b_body_ok = false
+                break
+            }
+        }
+        if !b_body_ok { continue }
+        if sink_entry_pred[shared_tgt.to_u64()] != INVALID_ID || sink_entry_pred[other_tgt.to_u64()] != INVALID_ID {
+            continue
+        }
+        if !collect_edge_moves(f, alloc, a_blk, b_blk).is_empty()
+            || !collect_edge_moves(f, alloc, a_blk, shared_tgt).is_empty()
+            || !collect_edge_moves(f, alloc, b_blk, shared_tgt).is_empty()
+            || !collect_edge_moves(f, alloc, b_blk, other_tgt).is_empty()
+        {
+            continue
+        }
+        skip_jump_blk[ri + 1] = true
+        is_skipped_blk[bu] = true
+        ccmp_chain_c2[ri] = c2.to_u32()
+        ccmp_chain_shared[ri] = shared_tgt
+        ccmp_chain_other[ri] = other_tgt
+        ccmp_chain_flags[ri] = (if a_to_shared_on_true { 1u8 } else { 0u8 }) | (if b_to_shared_on_true { 2u8 } else { 0u8 })
+    }
+
+    // Rung 16 Bet 2 (Piece 2A): Bare branch-chain redirect (`redir_blk[b]`) — follow pure
+    // zero-insn, zero-edge-move, region-0 unconditional jump blocks (`M -> T`) to their final
+    // target with full O(N) cycle-safe path compression (no hop cap!), while keeping `M` emitted
+    // whenever any preceding block may fall through into `M` or any redirect resolves to `M`!
+    let pure_jump_by_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    for ri in 0..rpo_len {
+        if skip_jump_blk[ri] { continue }
+        let pt = pure_jump_tgt[ri]
+        if pt != INVALID_ID && pt.to_u64() < nb && sink_entry_pred[pt.to_u64()] == INVALID_ID && !is_skipped_blk[pt.to_u64()] {
+            pure_jump_by_blk[alloc.rpo[ri].to_u64()] = pt
+        }
+    }
+    let redir_blk: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    let redir_state: Vec<u8> = Vec.filled(nb, 0) // 0 = unvisited, 1 = on-stack, 2 = resolved
+    let redir_path: Vec<u32> = []
+    for bi in 0..nb {
+        if redir_state[bi] == 2 { continue }
+        redir_path.clear()
+        let cur = bi.to_u32()
+        let resolved = cur
+        while true {
+            let cu = cur.to_u64()
+            if redir_state[cu] == 2 {
+                resolved = redir_blk[cu]
+                break
+            }
+            if redir_state[cu] == 1 {
+                // Pure-jump cycle: resolve every node on the path to cycle member `cur`
+                // (`pure_jump_by_blk[cur] != INVALID_ID`, so NO cycle member is ever elided).
+                resolved = cur
+                break
+            }
+            redir_state[cu] = 1
+            redir_path.push(cur)
+            let nxt = pure_jump_by_blk[cu]
+            if nxt == INVALID_ID || nxt == cur {
+                resolved = cur
+                break
+            }
+            cur = nxt
+        }
+        for pk in 0..redir_path.len() {
+            let pu = redir_path[pk].to_u64()
+            redir_blk[pu] = resolved
+            redir_state[pu] = 2
+        }
+    }
+    let is_redir_target: Vec<bool> = Vec.filled(nb, false)
+    for bi in 0..nb {
+        let r = redir_blk[bi]
+        if r != bi.to_u32() && r.to_u64() < nb {
+            is_redir_target[r.to_u64()] = true
+        }
+    }
+    // Elide dead unreachable pure-jump blocks ONLY when no redirect resolves to them AND
+    // the preceding non-skipped block provably cannot fall through into them (preserving Astra's invariant!).
+    for ri in 1..rpo_len {
+        if ri + 1 >= rpo_len || skip_jump_blk[ri] { continue }
+        let m_blk = alloc.rpo[ri]
+        let mu = m_blk.to_u64()
+        let m_tgt = pure_jump_by_blk[mu]
+        if m_tgt == INVALID_ID { continue }
+        let final_tgt = redir_blk[mu]
+        if is_redir_target[mu] || final_tgt == m_blk || pure_jump_by_blk[final_tgt.to_u64()] != INVALID_ID || is_skipped_blk[final_tgt.to_u64()] {
+            continue
+        }
+        // Find nearest non-skipped preceding block in layout order
+        let prev_ri = ri
+        let found_prev = false
+        while prev_ri > 0 {
+            prev_ri -= 1
+            if !skip_jump_blk[prev_ri] {
+                found_prev = true
+                break
+            }
+        }
+        if !found_prev { continue }
+        let prev_blk = alloc.rpo[prev_ri]
+        if cond_redir_to[prev_ri] == m_blk || ccmp_chain_shared[prev_ri] == m_blk || ccmp_chain_other[prev_ri] == m_blk { continue }
+        let prev_succs = block_succs(f, prev_blk)
+        let prev_can_reach_m = for si in 0..prev_succs.len() {
+            if prev_succs[si] == m_blk { break true }
+        } else {
+            false
+        }
+        if !prev_can_reach_m {
+            skip_jump_blk[ri] = true
+            is_skipped_blk[mu] = true
+        }
+    }
+
     let is_empty_ft: Vec<bool> = Vec.filled(rpo_len, false)
     let eff_next_arr: Vec<u32> = Vec.filled(rpo_len, INVALID_ID)
     if rpo_len >= 2 {
@@ -27251,10 +27844,10 @@ priv fn emit_func_body_relaxed_sites_checked(
             ri -= 1
             let nxt = alloc.rpo[ri + 1]
             if skip_jump_blk[ri + 1] {
-                eff_next_arr[ri] = if ri + 2 < rpo_len { alloc.rpo[ri + 2] } else { INVALID_ID }
+                eff_next_arr[ri] = eff_next_arr[ri + 1]
             } else {
                 let j_tgt = pure_jump_tgt[ri + 1]
-                let nxt_after = if ri + 2 < rpo_len { alloc.rpo[ri + 2] } else { INVALID_ID }
+                let nxt_after = if ri + 2 < rpo_len && !skip_jump_blk[ri + 2] { alloc.rpo[ri + 2] } else { INVALID_ID }
                 if j_tgt != INVALID_ID && (j_tgt == nxt_after || (eff_next_arr[ri + 1] != INVALID_ID && j_tgt == eff_next_arr[ri + 1])) {
                     is_empty_ft[ri + 1] = true
                     eff_next_arr[ri] = j_tgt
@@ -27285,8 +27878,111 @@ priv fn emit_func_body_relaxed_sites_checked(
         emit_prologue(mut ec.cb, alloc)
     }
 
+    // Piece 2B-2: Find safe hot/cold boundary index to emit hot-target trampolines near hot code
+    // (instead of cold end-of-function) whenever no preceding hot block can fall through into
+    // `cb` or across an empty-fallthrough `cb` into `eff_next_arr[prev_ri]`.
+    let hot_tramp_emit_ri: u64 = std.u64.MAX
+    if alloc.shrink_wrap_slow_blk == INVALID_ID && !alloc.blk_is_cold.is_empty() && rpo_len >= 2 {
+        for ri in 1..rpo_len {
+            if skip_jump_blk[ri] { continue }
+            let cb = alloc.rpo[ri]
+            let cbu = cb.to_u64()
+            if cbu < alloc.blk_is_cold.len() && alloc.blk_is_cold[cbu] {
+                if is_empty_ft[ri] { break }
+                let prev_ri = ri
+                let found_prev = false
+                while prev_ri > 0 {
+                    prev_ri -= 1
+                    if !skip_jump_blk[prev_ri] {
+                        found_prev = true
+                        break
+                    }
+                }
+                if found_prev && !is_empty_ft[prev_ri] {
+                    let prev_blk = alloc.rpo[prev_ri]
+                    let prev_b = f.blocks[prev_blk.to_u64()]
+                    if prev_b.inst_len > 0 {
+                        let ft_tgt = eff_next_arr[prev_ri]
+                        let prev_next = if prev_ri + 1 < rpo_len { alloc.rpo[prev_ri + 1] } else { INVALID_ID }
+                        let prev_succs = block_succs(f, prev_blk)
+                        let prev_can_ft = cond_redir_to[prev_ri] == cb
+                            || ccmp_chain_shared[prev_ri] == cb
+                            || ccmp_chain_other[prev_ri] == cb
+                            || (ft_tgt != INVALID_ID && (cond_redir_to[prev_ri] == ft_tgt || ccmp_chain_shared[prev_ri] == ft_tgt || ccmp_chain_other[prev_ri] == ft_tgt))
+                            || for si in 0..prev_succs.len() {
+                                let s = prev_succs[si]
+                                if s == cb || (ft_tgt != INVALID_ID && s == ft_tgt) || (prev_next != INVALID_ID && s == prev_next) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                        if !prev_can_ft {
+                            hot_tramp_emit_ri = ri
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let tramp_offsets: Vec<u64> = []
+
     let carry_in = false
     for ri in 0..rpo_len {
+        if ri == hot_tramp_emit_ri && !ec.trampolines.is_empty() {
+            let pre_tramp_off = codebuf_len(ec.cb)
+            let emitted_hot_tramp = false
+            let prev_sc_en = ec.sc.enabled
+            ec.sc.enabled = false
+            sc_clear(mut ec)
+            rco_clear(mut ec)
+            carry_in = false
+            while tramp_offsets.len() < ec.trampolines.len() {
+                tramp_offsets.push(std.u64.MAX)
+            }
+            for ti in 0..ec.trampolines.len() {
+                let tr = ec.trampolines[ti]
+                let tu = tr.to_blk.to_u64()
+                if tu < alloc.blk_is_cold.len() && !alloc.blk_is_cold[tu] {
+                    emitted_hot_tramp = true
+                    sc_clear(mut ec)
+                    tramp_offsets[ti] = codebuf_len(ec.cb)
+                    let moves = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
+                    emit_parallel_moves(mut ec, f, alloc, moves.view_of())
+                    let off = codebuf_len(ec.cb)
+                    emit_b(mut ec.cb, 0)
+                    ec.patches.push(BranchPatch { code_off: off, target_blk: tr.to_blk, kind: .B })
+                }
+            }
+            if emitted_hot_tramp && ec.verify_alloc {
+                let ends_inline_jt = for jti in 0..ec.jump_tables.len() {
+                    let jt = ec.jump_tables[jti]
+                    if jt.inline_table_off != 0 && jt.inline_table_off + jt.targets.len() * 4 == pre_tramp_off {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !ends_inline_jt {
+                    if pre_tramp_off < 4 {
+                        return .Err("Hot-boundary trampoline emitted at offset ${pre_tramp_off} with no preceding terminator in @${f.name}")
+                    }
+                    let prev_w = cc_read_u32_le(ec.cb.bytes.view_of(), pre_tramp_off - 4)
+                    let is_uncond_term = (prev_w & 0xFC00_0000) == 0x1400_0000 // B
+                        || prev_w == 0xD65F_03C0                               // RET
+                        || (prev_w & 0xFFFF_FC1F) == 0xD61F_0000               // BR Xn
+                        || (prev_w & 0xFFE0_001F) == 0xD420_0000               // BRK #imm
+                        || (prev_w & 0xFFFF_0000) == 0x0000_0000               // UDF
+                    if !is_uncond_term {
+                        return .Err("Hot-boundary trampoline emitted after fallthrough-capable word 0x${prev_w} at off ${pre_tramp_off} in @${f.name}")
+                    }
+                }
+            }
+            ec.sc.enabled = prev_sc_en
+            sc_clear(mut ec)
+            rco_clear(mut ec)
+        }
         let blk = alloc.rpo[ri]
         let next_blk = if ri + 1 < rpo_len { alloc.rpo[ri + 1] } else { INVALID_ID }
         let blk_start_off = codebuf_len(ec.cb)
@@ -27350,7 +28046,9 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
         carry_in = emit_block(
             mut ec, m, f, mut alloc, blk, next_blk, eff_next_arr[ri],
-            cond_redir_from[ri], cond_redir_to[ri], ri, carry_in,
+            cond_redir_from[ri], cond_redir_to[ri],
+            ccmp_chain_c2[ri], ccmp_chain_shared[ri], ccmp_chain_other[ri], ccmp_chain_flags[ri],
+            ri, carry_in,
             defer_params_ok,
             sink_entry_pred.view_of(), local_syms, tls_syms,
         )
@@ -27397,12 +28095,15 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
     }
 
-    // Emit edge phi-copy trampolines at end of function
-    let tramp_offsets: Vec<u64> = Vec.with_capacity(ec.trampolines.len())
+    // Emit remaining edge phi-copy trampolines at end of function
+    while tramp_offsets.len() < ec.trampolines.len() {
+        tramp_offsets.push(std.u64.MAX)
+    }
     ec.sc.enabled = false
     for ti in 0..ec.trampolines.len() {
+        if tramp_offsets[ti] != std.u64.MAX { continue }
         sc_clear(mut ec)
-        tramp_offsets.push(codebuf_len(ec.cb))
+        tramp_offsets[ti] = codebuf_len(ec.cb)
         let tr = ec.trampolines[ti]
         let moves = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
         emit_parallel_moves(mut ec, f, alloc, moves.view_of())
@@ -27422,8 +28123,9 @@ priv fn emit_func_body_relaxed_sites_checked(
     for pi in 0..ec.patches.len() {
         let p = ec.patches[pi]
         let target_off = if p.target_blk < nb_u32 {
-            assert !is_skipped_blk[p.target_blk.to_u64()]
-            ec.blk_offsets[p.target_blk.to_u64()]
+            let eff_tgt = redir_blk[p.target_blk.to_u64()]
+            assert !is_skipped_blk[eff_tgt.to_u64()]
+            ec.blk_offsets[eff_tgt.to_u64()]
         } else {
             tramp_offsets[(p.target_blk - nb_u32).to_u64()]
         }
@@ -27503,7 +28205,8 @@ priv fn emit_func_body_relaxed_sites_checked(
                         let sid_u = sid.to_u64()
                         if sid_u < marked.len() && marked[sid_u] != 0 { continue }
                         let target_off = if p.target_blk < nb_u32 {
-                            ec.blk_offsets[p.target_blk.to_u64()]
+                            let eff_tgt = redir_blk[p.target_blk.to_u64()]
+                            ec.blk_offsets[eff_tgt.to_u64()]
                         } else {
                             tramp_offsets[(p.target_blk - nb_u32).to_u64()]
                         }
@@ -27552,8 +28255,9 @@ priv fn emit_func_body_relaxed_sites_checked(
                 for ti in 0..jt.targets.len() {
                     let tgt_id = jt.targets[ti]
                     let target_off = if tgt_id < nb_u32 {
-                        assert !is_skipped_blk[tgt_id.to_u64()]
-                        ec.blk_offsets[tgt_id.to_u64()]
+                        let eff_tgt = redir_blk[tgt_id.to_u64()]
+                        assert !is_skipped_blk[eff_tgt.to_u64()]
+                        ec.blk_offsets[eff_tgt.to_u64()]
                     } else {
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
                     }
@@ -27568,8 +28272,9 @@ priv fn emit_func_body_relaxed_sites_checked(
                 for ti in 0..jt.targets.len() {
                     let tgt_id = jt.targets[ti]
                     let target_off = if tgt_id < nb_u32 {
-                        assert !is_skipped_blk[tgt_id.to_u64()]
-                        ec.blk_offsets[tgt_id.to_u64()]
+                        let eff_tgt = redir_blk[tgt_id.to_u64()]
+                        assert !is_skipped_blk[eff_tgt.to_u64()]
+                        ec.blk_offsets[eff_tgt.to_u64()]
                     } else {
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
                     }
