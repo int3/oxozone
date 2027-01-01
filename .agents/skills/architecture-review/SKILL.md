@@ -1,0 +1,28 @@
+---
+name: architecture-review
+description: Evaluate architectural alternatives alongside profile-driven fixes at each Oxozone rung checkpoint. Use when reviewing a completed rung and recommending the next one. Excludes implementation work and individual diff audits.
+---
+
+# Oxozone architecture review
+
+Use the existing end-of-rung discussion. Start from the checkpoint's macro profiles, side-by-side disassembly, clean compile wall and latest rung report. Follow [AGENTS.md](../../../AGENTS.md) for measurement, compute locks and holdout discipline.
+
+Form an initial view independently before debating the proposed bets. Identify the most consequential measured cost and the best local fix. Ask all five questions about the assumptions behind that fix. Consider alternatives outside the [idea bank](../../../notes/idea-bank.md), then check the bank for related experiments and negative results.
+
+## Five questions
+
+1. **Elimination.** What work could the compiler avoid entirely? If a pass is expensive, check why it runs, what it changes and which later passes depend on its results.
+2. **Selectivity.** What previously rejected optimization becomes affordable on a small subset of functions, call sites or live ranges? Identify a cheap predictor of benefit and count the cost of finding candidates.
+3. **Representation.** What information do we repeatedly reconstruct that we could preserve or express directly? Identify who owns the fact, what invalidates it and how to check it independently.
+4. **Boundaries.** What changes if a decision moves across a pass, function, module, linker or language boundary? Account for information gained, lost parallelism and new correctness obligations. Keep Blood co-design proposals in [future-work.md](../../../notes/future-work.md) while comparing compilers on identical IR.
+5. **Specialization.** Which costs come from supporting requirements Oxozone does not have? State the target, ABI or closed-world guarantee that permits a simpler design and what happens when it is absent.
+
+## Decide what is worth testing
+
+Distinguish a failed implementation from the underlying idea. For example, Rung 13 reverted permanent call-save slots with selective splitting. Reopen splitting only with evidence for a different opportunity, such as frequent reloads on a call-free path with one localized conflict.
+
+Researcher can use a focused literature or source check during the review to challenge a shared assumption. If evidence is missing, name the cheapest discriminating measurement and explain which decision it would change.
+
+Compare the strongest alternatives with the local fix on expected runtime benefit, clean compile cost, generalization and verification risk. Separate static counts from executed costs and measured results from hypotheses. For a promising experiment, give the control, the correctness check and a result that would end the experiment.
+
+Return a short, self-contained recommendation. Report only questions that changed the decision or exposed a useful test. A local fix can win. End the review at handoff to the next rung.

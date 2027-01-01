@@ -13,6 +13,7 @@ Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), 
 
 ## Roadmap, `notes/`, & README Discipline
 
+- **Before every end-of-rung review**, all advisors (Fable, Astra and Researcher) must read the [architecture-review skill](.agents/skills/architecture-review/SKILL.md). Neon should include that path alongside the fresh evidence in the review brief. Apply the five questions during the existing review. Do not run this research in the background while Neon implements a rung.
 - **Rung-only roadmap (from Rung 9 onward):** Do NOT create nested "Wave" / "sub-wave" codes (like `K2.3c-S1`). Use **Rungs (`Rung 9`, `Rung 10`, …)** for major milestone checkpoints (`notes/rung<N>-report.md`) and plain descriptive commit titles inside each rung.
 - **Blood co-design backlog:** When Oxozone has to reconstruct a fact or undo work that Blood could handle more directly, add or update an entry in [notes/future-work.md](notes/future-work.md). Review at rung checkpoints. Record evidence, the proposed upstream change and a way to test it. Keep this work deferred while targeting LLVM parity on identical inputs.
 - **`notes/` discipline:** Keep `notes/` strictly as a chronological record of decisions, tradeoffs, and measured state (`notes/README.md`, `notes/rung<N>-report.md`, plus durable registries like `notes/heuristic-registry.md`). Never put standing agent instructions in `notes/`; if a temporary `notes/handoff-*.md` is ever created, delete it once absorbed.
