@@ -35,6 +35,7 @@ pub struct OptStats {
     pub join_loads_pre: u64
     pub devirt_calls: u64
     pub single_move_inlines: u64
+    pub calls_partially_inlined: u64
     pub slot_copies_elided: u64
     pub insts_sunk: u64
 }
@@ -63,6 +64,7 @@ pub fn opt_stats_new() -> OptStats {
         join_loads_pre: 0
         devirt_calls: 0
         single_move_inlines: 0
+        calls_partially_inlined: 0
         slot_copies_elided: 0
         insts_sunk: 0
     }
@@ -688,6 +690,7 @@ priv fn opt_preopt_func_light_with_cache(
 pub const LTO_EDGE_CLONE: u8 = 1
 pub const LTO_EDGE_MOVE: u8 = 2
 pub const LTO_EDGE_SPECIALIZE: u8 = 3
+pub const LTO_EDGE_PARTIAL: u8 = 4
 
 /// Optimize a module prepared by ThinLTO Phase 2:
 /// - Skips Phase 1 SROA/mem2reg on functions already pre-optimized in Phase 1.5 (`preopt_flags`)
@@ -9625,7 +9628,8 @@ priv fn opt_move_inline_profitable(
         return false
     }
     if init_p_eff >= 4000 {
-        return c_cost.hot_returning_calls == 0 && c_alloca <= 256 && c_eff <= (if in_loop { 350 } else { 250 })
+        return (c_cost.hot_returning_calls == 0 && c_alloca <= 256 && c_eff <= (if in_loop { 350 } else { 250 }))
+            || (c_eff <= 40 && c_alloca == 0 && !callee_has_loops && c_cost.non_tail_hot_calls <= 1 && (!caller_has_loops || in_loop))
     }
     let non_tls_calls: u32 = if c_cost.hot_returning_calls > c_cost.tls_lookups {
         c_cost.hot_returning_calls - c_cost.tls_lookups
@@ -9981,7 +9985,8 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
             }
             let init_eff = init_eff_ops[fi]
             let caller_cold_tiny = m.funcs[fi].is_cold && init_eff <= 48
-            if (m.funcs[fi].is_cold && !caller_cold_tiny) || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
+            let caller_cold_leaf_only = m.funcs[fi].is_cold && !caller_cold_tiny
+            if m.funcs[fi].cc_contract == CC_LEAF_NARROW {
                 continue
             }
 
@@ -10053,7 +10058,12 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
 
                 let blk_i = m.funcs[fi].inst_block[idx].to_u64()
                 let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
-                if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && is_always && c_eff <= 512) {
+                let is_tiny_cold_leaf = !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                    && c_cost.hot_returning_calls == 0 && (c_eff <= 16 || (is_always && c_eff <= 24))
+                if caller_cold_leaf_only && !is_tiny_cold_leaf {
+                    continue
+                }
+                if site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && ((is_always && c_eff <= 512) || is_tiny_cold_leaf)) && !(caller_cold_leaf_only && is_tiny_cold_leaf) {
                     continue
                 }
 
@@ -10112,7 +10122,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                 let exempt_g = false
                 let chosen_single = false
                 if caller_cold_tiny {
-                    if is_cold_tiny_always {
+                    if is_cold_tiny_always || is_tiny_cold_leaf {
                         elig = true
                         prio = 5
                         exempt_g = true
@@ -10506,6 +10516,18 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
             break
         }
     }
+    let no_imp: Vec<u8> = []
+    let no_edges: Map<u64, u8> = Map.new()
+    let _ = opt_run_partial_inlining_postpass(
+        mut m,
+        mut stats,
+        sig_to_fn.view_of(),
+        fn_blocked.view_of(),
+        fn_cost.view_of(),
+        no_imp.view_of(),
+        no_edges,
+        verify_each,
+    )?
     .Ok(())
 }
 
@@ -10772,7 +10794,8 @@ priv fn inline_module_with_hints_checked(
             }
             let init_eff = init_eff_ops[fi]
             let caller_cold_tiny = m.funcs[fi].is_cold && init_eff <= 48
-            if (m.funcs[fi].is_cold && !caller_cold_tiny) || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
+            let caller_cold_leaf_only = m.funcs[fi].is_cold && !caller_cold_tiny
+            if m.funcs[fi].cc_contract == CC_LEAF_NARROW {
                 continue
             }
 
@@ -10844,6 +10867,11 @@ priv fn inline_module_with_hints_checked(
 
                 let blk_i = m.funcs[fi].inst_block[idx].to_u64()
                 let site_cold = blk_i < cold_blks.len() && cold_blks[blk_i]
+                let is_tiny_cold_leaf = !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
+                    && c_cost.hot_returning_calls == 0 && (c_eff <= 16 || (is_always && c_eff <= 24))
+                if caller_cold_leaf_only && !is_tiny_cold_leaf {
+                    continue
+                }
                 let is_hint = csig.is_inlinehint || fn_is_hint[cidx] != 0
                 let clink = m.funcs[cidx].linkage
                 let is_non_interp = is_inline_bonus_linkage(clink)
@@ -10854,7 +10882,7 @@ priv fn inline_module_with_hints_checked(
                 let trans_ek = local_approved.lookup(edge_key) ?? 0
                 let edge_kind: u8 = if site_ek != 0 { site_ek } else { trans_ek }
 
-                if site_ek == 0 && site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && is_always && c_eff <= 512) {
+                if site_ek == 0 && site_cold && !(c_eff <= 6 && c_cost.is_pure_leaf) && !(caller_cold_tiny && ((is_always && c_eff <= 512) || is_tiny_cold_leaf)) && !(caller_cold_leaf_only && is_tiny_cold_leaf) {
                     continue
                 }
 
@@ -10993,7 +11021,7 @@ priv fn inline_module_with_hints_checked(
                         && !(c_eff > 65 && caller_protect_multi)
                         && opt_move_inline_profitable(fn_cost[fi], m.funcs[fi].has_loops, m.funcs[cidx].has_loops, caller_cur_eff, in_loop, c_cost, c_eff, c_cost.alloca_bytes)
                     if caller_cold_tiny {
-                        if is_cold_tiny_always {
+                        if is_cold_tiny_always || is_tiny_cold_leaf {
                             elig = true
                             prio = 5
                             exempt_g = true
@@ -11067,6 +11095,7 @@ priv fn inline_module_with_hints_checked(
                         } else if (is_hint || is_always) && (
                             ((in_loop || call_sites[cidx] == 1) && eff_c <= 240 && c_cost.hot_returning_calls <= 3 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls <= 1))
                             || (eff_c <= 120 && c_cost.hot_returning_calls <= 2)
+                            || (init_eff <= 48 && !m.funcs[fi].has_loops && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 80 && c_cost.hot_returning_calls <= 3)
                             || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && eff_c <= 160 && call_sites[cidx] <= 12)
                             || (c_cost.has_sret && eff_c <= 80 && !m.funcs[cidx].has_loops && c_cost.hot_returning_calls <= 4)
                         ) {
@@ -11429,7 +11458,984 @@ priv fn inline_module_with_hints_checked(
     }
     // Strip transient per-callsite ThinLTO approval bits so downstream IR/codegen is completely clean.
     strip_module_lto_call_flags(mut m)
+    let partial_cross = opt_run_partial_inlining_postpass(
+        mut m,
+        mut stats,
+        sig_to_fn.view_of(),
+        fn_blocked.view_of(),
+        fn_cost.view_of(),
+        imported_flags,
+        local_approved,
+        verify_each,
+    )?
+    cross_inlines += partial_cross
     .Ok(cross_inlines)
+}
+
+// ============================================================================
+// Partial Inlining: Pure Early-Exit Fast-Path Peeling
+// ============================================================================
+
+priv fn opt_partial_op_is_pure(op: Op, flags: u16, arg0: u32, callee_has_sync: bool) -> bool {
+    match op {
+        Op.Param | Op.Const | Op.FConst
+        | Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi
+        | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr
+        | Op.ICmp | Op.Select
+        | Op.ZExt | Op.SExt | Op.Trunc | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.PtrAdd => true
+        Op.Load => (flags & (INST_VOLATILE | INST_ATOMIC)) == 0 && !callee_has_sync
+        Op.Intr => arch_intr_from_u32(arg0) == ArchIntr.Assume
+        _ => false
+    }
+}
+
+priv fn opt_partial_phi_incoming(f: Func, phi_idx: u64, prev_blk: u32) -> u32 {
+    if prev_blk == INVALID_ID {
+        return INVALID_ID
+    }
+    let np = f.arg0[phi_idx].to_u64()
+    let ax = f.aux[phi_idx].to_u64()
+    if ax == INVALID_ID.to_u64() || ax + np * 2 > f.aux_pool.len() {
+        return INVALID_ID
+    }
+    for k in 0..np {
+        if f.aux_pool[ax + k * 2] == prev_blk {
+            return f.aux_pool[ax + k * 2 + 1]
+        }
+    }
+    INVALID_ID
+}
+
+priv fn opt_partial_icmp_same_val(pred: ICmpPred) -> u64 {
+    match pred {
+        ICmpPred.Eq | ICmpPred.Ule | ICmpPred.Uge | ICmpPred.Sle | ICmpPred.Sge => 1
+        _ => 0
+    }
+}
+
+priv fn opt_partial_probe_early_ret(
+    callee: Func,
+    start_blk: u32,
+    start_prev: u32,
+    env: [u32],
+    visited: [bool],
+    stub_const: Map<u32, u64>,
+    ret_ty: Ty,
+) -> (bool, bool, bool, u64, u32) {
+    // Returns (ok, is_void, is_const, const_val, stub_val_id)
+    let nb = callee.blocks.len()
+    let cur_b = start_blk
+    let prev_b = start_prev
+    let loc_env: Map<u32, u32> = Map.new()
+    let loc_const: Map<u32, u64> = Map.new()
+    let seen: Vec<u32> = []
+    let pure_cnt: u32 = 0
+
+    for _hop in 0..8u32 {
+        let bi = cur_b.to_u64()
+        if bi >= nb || (bi < visited.len() && visited[bi]) {
+            return (false, false, false, 0, INVALID_ID)
+        }
+        let already = for sk in 0..seen.len() {
+            if seen[sk] == cur_b {
+                break true
+            }
+        } else {
+            false
+        }
+        if already {
+            return (false, false, false, 0, INVALID_ID)
+        }
+        seen.push(cur_b)
+        let blk = callee.blocks[bi]
+        let s = blk.inst_start.to_u64()
+        let e = s + blk.inst_len.to_u64()
+        if s >= e {
+            return (false, false, false, 0, INVALID_ID)
+        }
+        let term = e - 1
+        // Evaluate block Phis in parallel before updating `loc_env`/`loc_const`.
+        let phi_env_updates: Vec<(u32, u32)> = []
+        let phi_const_updates: Vec<(u32, u64)> = []
+        let idx_start = s
+        while idx_start < term {
+            if (callee.flags[idx_start] & INST_DEAD) != 0 {
+                idx_start += 1
+                continue
+            }
+            if callee.ops[idx_start] != Op.Phi {
+                break
+            }
+            let pv = opt_partial_phi_incoming(callee, idx_start, prev_b)
+            if pv == INVALID_ID {
+                return (false, false, false, 0, INVALID_ID)
+            }
+            let has_c = false
+            let cval_p: u64 = 0
+            if loc_const.lookup(pv) is .Some(cv) {
+                has_c = true
+                cval_p = cv
+            }
+            let mapped = if loc_env.lookup(pv) is .Some(mv) {
+                mv
+            } else if pv.to_u64() < env.len() {
+                env[pv.to_u64()]
+            } else {
+                INVALID_ID
+            }
+            if mapped != INVALID_ID {
+                phi_env_updates.push((idx_start.to_u32(), mapped))
+                if !has_c {
+                    if stub_const.lookup(mapped) is .Some(cv) {
+                        has_c = true
+                        cval_p = cv
+                    }
+                }
+            } else if !has_c {
+                return (false, false, false, 0, INVALID_ID)
+            }
+            if has_c {
+                phi_const_updates.push((idx_start.to_u32(), cval_p))
+            }
+            idx_start += 1
+        }
+        for pk in 0..phi_env_updates.len() {
+            let (pid, mv) = phi_env_updates[pk]
+            loc_env.insert(pid, mv)
+        }
+        for pk in 0..phi_const_updates.len() {
+            let (pid, cv) = phi_const_updates[pk]
+            loc_const.insert(pid, cv)
+        }
+        for idx in idx_start..term {
+            if (callee.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = callee.ops[idx]
+            if op == Op.Phi {
+                return (false, false, false, 0, INVALID_ID)
+            } else if op == Op.Const {
+                let ci = callee.arg0[idx].to_u64()
+                if ci >= callee.consts.len() {
+                    return (false, false, false, 0, INVALID_ID)
+                }
+                loc_const.insert(idx.to_u32(), callee.consts[ci])
+                pure_cnt += 1
+            } else if op == Op.ICmp {
+                pure_cnt += 1
+                if pure_cnt > 6 {
+                    return (false, false, false, 0, INVALID_ID)
+                }
+                let a0 = callee.arg0[idx]
+                let a1 = callee.arg1[idx]
+                let pred = icmp_pred_from_u32(callee.aux[idx])
+                let m0 = if loc_env.lookup(a0) is .Some(v) { v } else if a0.to_u64() < env.len() { env[a0.to_u64()] } else { INVALID_ID }
+                let m1 = if loc_env.lookup(a1) is .Some(v) { v } else if a1.to_u64() < env.len() { env[a1.to_u64()] } else { INVALID_ID }
+                if m0 != INVALID_ID && m0 == m1 {
+                    loc_const.insert(idx.to_u32(), opt_partial_icmp_same_val(pred))
+                } else {
+                    let c0: Option<u64> = if loc_const.lookup(a0) is .Some(v) {
+                        .Some(v)
+                    } else if m0 != INVALID_ID {
+                        stub_const.lookup(m0)
+                    } else {
+                        .None
+                    }
+                    let c1: Option<u64> = if loc_const.lookup(a1) is .Some(v) {
+                        .Some(v)
+                    } else if m1 != INVALID_ID {
+                        stub_const.lookup(m1)
+                    } else {
+                        .None
+                    }
+                    if c0 is .Some(v0) && c1 is .Some(v1) {
+                        if eval_icmp(pred, callee.tys[a0.to_u64()], v0, v1) is .Some(res) {
+                            loc_const.insert(idx.to_u32(), res)
+                        } else {
+                            return (false, false, false, 0, INVALID_ID)
+                        }
+                    } else {
+                        return (false, false, false, 0, INVALID_ID)
+                    }
+                }
+            } else if op == Op.Intr && arch_intr_from_u32(callee.arg0[idx]) == ArchIntr.Assume {
+                continue
+            } else {
+                return (false, false, false, 0, INVALID_ID)
+            }
+        }
+        let top = callee.ops[term]
+        if top == Op.Br {
+            prev_b = cur_b
+            cur_b = callee.arg0[term]
+            continue
+        }
+        if top == Op.CondBr {
+            let cond_id = callee.arg0[term]
+            let cval: Option<u64> = if loc_const.lookup(cond_id) is .Some(v) {
+                .Some(v)
+            } else {
+                let mc = if loc_env.lookup(cond_id) is .Some(v) { v } else if cond_id.to_u64() < env.len() { env[cond_id.to_u64()] } else { INVALID_ID }
+                if mc != INVALID_ID { stub_const.lookup(mc) } else { .None }
+            }
+            if cval is .Some(cv) {
+                prev_b = cur_b
+                cur_b = if cv != 0 { callee.arg1[term] } else { callee.aux[term] }
+                continue
+            }
+            return (false, false, false, 0, INVALID_ID)
+        }
+        if top == Op.Ret {
+            let a0 = callee.arg0[term]
+            let a1 = callee.arg1[term]
+            if ret_ty == Ty.Void {
+                if a0 == INVALID_ID {
+                    return (true, true, false, 0, INVALID_ID)
+                }
+                return (false, false, false, 0, INVALID_ID)
+            }
+            if a0 == INVALID_ID || (a1 != INVALID_ID && a1 != 1) {
+                return (false, false, false, 0, INVALID_ID)
+            }
+            if a0.to_u64() >= callee.tys.len() || callee.tys[a0.to_u64()] != ret_ty {
+                return (false, false, false, 0, INVALID_ID)
+            }
+            if loc_const.lookup(a0) is .Some(cv) {
+                return (true, false, true, cv, INVALID_ID)
+            }
+            let mv = if loc_env.lookup(a0) is .Some(v) {
+                v
+            } else if a0.to_u64() < env.len() {
+                env[a0.to_u64()]
+            } else {
+                INVALID_ID
+            }
+            if mv != INVALID_ID {
+                return (true, false, false, 0, mv)
+            }
+            return (false, false, false, 0, INVALID_ID)
+        }
+        return (false, false, false, 0, INVALID_ID)
+    }
+    (false, false, false, 0, INVALID_ID)
+}
+
+priv fn opt_partial_block_is_pure_step(
+    callee: Func,
+    blk_id: u32,
+    prev_blk: u32,
+    env: [u32],
+    callee_has_sync: bool,
+    rem_ops: u32,
+) -> (bool, u32) {
+    let bi = blk_id.to_u64()
+    if bi >= callee.blocks.len() {
+        return (false, 0)
+    }
+    let blk = callee.blocks[bi]
+    let s = blk.inst_start.to_u64()
+    let e = s + blk.inst_len.to_u64()
+    if s >= e {
+        return (false, 0)
+    }
+    let term = e - 1
+    let top = callee.ops[term]
+    if top != Op.Br && top != Op.CondBr && top != Op.Ret {
+        return (false, 0)
+    }
+    let added: u32 = 0
+    for idx in s..term {
+        if (callee.flags[idx] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = callee.ops[idx]
+        if op == Op.Param {
+            continue
+        }
+        if op == Op.Phi {
+            let pv = opt_partial_phi_incoming(callee, idx, prev_blk)
+            if pv == INVALID_ID || pv.to_u64() >= env.len() || env[pv.to_u64()] == INVALID_ID {
+                return (false, 0)
+            }
+            continue
+        }
+        if !opt_partial_op_is_pure(op, callee.flags[idx], callee.arg0[idx], callee_has_sync) {
+            return (false, 0)
+        }
+        if op == Op.Intr {
+            continue
+        }
+        // Check operands are defined either in `env` or earlier in this block.
+        let oa0 = callee.arg0[idx]
+        let oa1 = callee.arg1[idx]
+        let oax = callee.aux[idx]
+        let ok_ops = match op {
+            Op.Const | Op.FConst => oa0.to_u64() < callee.consts.len()
+            Op.Trunc | Op.ZExt | Op.SExt | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load => {
+                let u0 = oa0.to_u64()
+                (u0 < env.len() && env[u0] != INVALID_ID) || (u0 >= s && u0 < idx)
+            }
+            Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.ICmp | Op.PtrAdd => {
+                let u0 = oa0.to_u64()
+                let u1 = oa1.to_u64()
+                ((u0 < env.len() && env[u0] != INVALID_ID) || (u0 >= s && u0 < idx))
+                    && ((u1 < env.len() && env[u1] != INVALID_ID) || (u1 >= s && u1 < idx))
+            }
+            Op.Select => {
+                let u0 = oa0.to_u64()
+                let u1 = oa1.to_u64()
+                let u2 = oax.to_u64()
+                ((u0 < env.len() && env[u0] != INVALID_ID) || (u0 >= s && u0 < idx))
+                    && ((u1 < env.len() && env[u1] != INVALID_ID) || (u1 >= s && u1 < idx))
+                    && ((u2 < env.len() && env[u2] != INVALID_ID) || (u2 >= s && u2 < idx))
+            }
+            _ => false
+        }
+        if !ok_ops {
+            return (false, 0)
+        }
+        added += 1
+        if added > rem_ops {
+            return (false, 0)
+        }
+    }
+    if top == Op.CondBr {
+        let u0 = callee.arg0[term].to_u64()
+        if !((u0 < env.len() && env[u0] != INVALID_ID) || (u0 >= s && u0 < term)) {
+            return (false, 0)
+        }
+    } else if top == Op.Ret && callee.arg0[term] != INVALID_ID {
+        let a1 = callee.arg1[term]
+        if a1 != INVALID_ID && a1 != 1 {
+            return (false, 0)
+        }
+        let u0 = callee.arg0[term].to_u64()
+        if !((u0 < env.len() && env[u0] != INVALID_ID) || (u0 >= s && u0 < term)) {
+            return (false, 0)
+        }
+    }
+    (true, added)
+}
+
+/// Build a semantically equivalent pure early-exit peeling stub for `callee` if `callee`'s entry
+/// CFG starts with a small, zero-side-effect guard chain (`<= 20` pure ops, `<= 6` guards) that
+/// has at least one pure early return AND at least one slow-path fallback calling `callee`
+/// (stamped `INST_CALL_NOINLINE`). Returns `.None` if `callee` does not match or fails verification.
+pub fn opt_try_build_early_exit_stub(m: Module, callee: Func) -> Option<Func> {
+    let nb = callee.blocks.len()
+    let cn = callee.ops.len()
+    if nb < 2 || cn == 0 || callee.is_cold || !can_inline_body(callee.linkage) {
+        return .None
+    }
+    if callee.sig_id == INVALID_ID || callee.sig_id.to_u64() >= m.sigs.len() {
+        return .None
+    }
+    let sig = m.sigs[callee.sig_id.to_u64()]
+    if sig.is_cold || sig.is_noinline || sig.is_vararg || sig.is_returns_twice || sig.sret_size != 0 {
+        return .None
+    }
+    if sig.ret_tys.len() > 1 {
+        return .None
+    }
+    let ret_ty = if sig.ret_tys.is_empty() { Ty.Void } else { sig.ret_tys[0] }
+    if ret_ty == Ty.F32 || ret_ty == Ty.F64 || ret_ty == Ty.V128 || ret_ty == Ty.V256 {
+        return .None
+    }
+    let param_cnt = sig.param_tys.len()
+    if func_param_count(callee).to_u64() > param_cnt {
+        return .None
+    }
+
+    let callee_has_sync = false
+    for i in 0..cn {
+        if (callee.flags[i] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = callee.ops[i]
+        if op == Op.Param {
+            let pi = callee.arg0[i].to_u64()
+            if pi >= param_cnt || callee.tys[i] != sig.param_tys[pi] {
+                return .None
+            }
+        } else if op == Op.Intr {
+            if arch_intr_from_u32(callee.arg0[i]) == ArchIntr.FrameAddr {
+                return .None
+            }
+        } else if op == Op.AtomicRmw || op == Op.CmpXchg || op == Op.Fence {
+            callee_has_sync = true
+        } else if (op == Op.Load || op == Op.Store) && (callee.flags[i] & (INST_ATOMIC | INST_VOLATILE)) != 0 {
+            callee_has_sync = true
+        }
+    }
+
+    let stub = func_new("__oxo_partial_${callee.name}")
+    stub.sig_id = callee.sig_id
+    stub.is_fastcc = callee.is_fastcc
+    let blk_insts: Vec<Vec<u32>> = [[], []]
+    // Block 0 = entry, Block 1 = slow-path fallback calling original `callee`!
+    let stub_params: Vec<u32> = Vec.with_capacity<u32>(param_cnt)
+    for pi in 0..param_cnt {
+        let pid = raw_emit(mut stub, 0, Op.Param, sig.param_tys[pi], pi.to_u32(), INVALID_ID, INVALID_ID)
+        blk_insts[0].push(pid)
+        stub_params.push(pid)
+    }
+
+    let env = Vec.filled<u32>(cn, INVALID_ID)
+    let stub_const: Map<u32, u64> = Map.new()
+    let visited = Vec.filled<bool>(nb, false)
+    let cur_cblk: u32 = 0
+    let prev_cblk: u32 = INVALID_ID
+    let cur_sblk: u32 = 0
+    let pure_ops: u32 = 0
+    let guards: u32 = 0
+    let has_fast_ret = false
+    let has_slow_edge = false
+    let cur_terminated = false
+
+    for _step in 0..12u32 {
+        let cbi = cur_cblk.to_u64()
+        if cbi >= nb || visited[cbi] {
+            let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+            blk_insts[cur_sblk.to_u64()].push(br_s)
+            has_slow_edge = true
+            cur_terminated = true
+            break
+        }
+        visited[cbi] = true
+        let cblk_pre = callee.blocks[cbi]
+        if cblk_pre.inst_len > 0 {
+            let term_pre = (cblk_pre.inst_start + cblk_pre.inst_len - 1).to_u64()
+            if callee.ops[term_pre] == Op.Br {
+                let dst_pre = callee.arg0[term_pre].to_u64()
+                if dst_pre < nb && visited[dst_pre] {
+                    if !has_fast_ret && guards == 0 {
+                        return .None
+                    }
+                    let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+                    blk_insts[cur_sblk.to_u64()].push(br_s)
+                    has_slow_edge = true
+                    cur_terminated = true
+                    break
+                }
+            }
+        }
+        let rem: u32 = if pure_ops < 24 { 24 - pure_ops } else { 0 }
+        let (step_ok, added_ops) = opt_partial_block_is_pure_step(callee, cur_cblk, prev_cblk, env.view_of(), callee_has_sync, rem)
+        if !step_ok {
+            if !has_fast_ret && guards == 0 {
+                return .None
+            }
+            let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+            blk_insts[cur_sblk.to_u64()].push(br_s)
+            has_slow_edge = true
+            cur_terminated = true
+            break
+        }
+        pure_ops += added_ops
+
+        let cblk = callee.blocks[cbi]
+        let s = cblk.inst_start.to_u64()
+        let e = s + cblk.inst_len.to_u64()
+        let term = e - 1
+        for idx in s..term {
+            if (callee.flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = callee.ops[idx]
+            if op == Op.Param {
+                env[idx] = stub_params[callee.arg0[idx].to_u64()]
+                continue
+            }
+            if op == Op.Phi {
+                let pv = opt_partial_phi_incoming(callee, idx, prev_cblk)
+                env[idx] = env[pv.to_u64()]
+                continue
+            }
+            if op == Op.Intr {
+                continue
+            }
+            let oa0 = callee.arg0[idx]
+            let oa1 = callee.arg1[idx]
+            let oax = callee.aux[idx]
+            let ty = callee.tys[idx]
+            let nid: u32 = match op {
+                Op.Const | Op.FConst => {
+                    let cv = callee.consts[oa0.to_u64()]
+                    let nci = func_add_const(mut stub, cv)
+                    let id = raw_emit(mut stub, cur_sblk, op, ty, nci, INVALID_ID, INVALID_ID)
+                    if op == Op.Const {
+                        stub_const.insert(id, cv)
+                    }
+                    id
+                }
+                Op.Trunc | Op.ZExt | Op.SExt | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load => {
+                    raw_emit(mut stub, cur_sblk, op, ty, env[oa0.to_u64()], oa1, oax)
+                }
+                Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.ICmp | Op.PtrAdd => {
+                    let m0 = env[oa0.to_u64()]
+                    let m1 = env[oa1.to_u64()]
+                    let id = raw_emit(mut stub, cur_sblk, op, ty, m0, m1, oax)
+                    if op == Op.ICmp {
+                        let pred = icmp_pred_from_u32(oax)
+                        if m0 == m1 {
+                            stub_const.insert(id, opt_partial_icmp_same_val(pred))
+                        } else if stub_const.lookup(m0) is .Some(v0) && stub_const.lookup(m1) is .Some(v1) {
+                            if eval_icmp(pred, stub.tys[m0.to_u64()], v0, v1) is .Some(res) {
+                                stub_const.insert(id, res)
+                            }
+                        }
+                    }
+                    id
+                }
+                Op.Select => {
+                    raw_emit(mut stub, cur_sblk, op, ty, env[oa0.to_u64()], env[oa1.to_u64()], env[oax.to_u64()])
+                }
+                _ => {
+                    return .None
+                }
+            }
+            stub.flags[nid.to_u64()] = callee.flags[idx] & (INST_DEAD ^ 0xffff)
+            stub.regions[nid.to_u64()] = if callee.regions[idx] == REGION_RODATA { REGION_RODATA } else { REGION_GLOBAL }
+            stub.facts[nid.to_u64()] = callee.facts[idx]
+            blk_insts[cur_sblk.to_u64()].push(nid)
+            env[idx] = nid
+        }
+
+        let top = callee.ops[term]
+        if top == Op.Br {
+            prev_cblk = cur_cblk
+            cur_cblk = callee.arg0[term]
+            continue
+        }
+        if top == Op.Ret {
+            let ra0 = callee.arg0[term]
+            if ret_ty == Ty.Void {
+                if ra0 != INVALID_ID {
+                    return .None
+                }
+                let r_id = raw_emit(mut stub, cur_sblk, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+                blk_insts[cur_sblk.to_u64()].push(r_id)
+            } else {
+                if ra0 == INVALID_ID || callee.tys[ra0.to_u64()] != ret_ty {
+                    return .None
+                }
+                let mv = env[ra0.to_u64()]
+                if mv == INVALID_ID {
+                    return .None
+                }
+                let r_id = raw_emit(mut stub, cur_sblk, Op.Ret, Ty.Void, mv, 1, INVALID_ID)
+                blk_insts[cur_sblk.to_u64()].push(r_id)
+            }
+            has_fast_ret = true
+            cur_terminated = true
+            break
+        }
+        if top == Op.CondBr {
+            let cond_s = env[callee.arg0[term].to_u64()]
+            let t_blk = callee.arg1[term]
+            let f_blk = callee.aux[term]
+            if stub_const.lookup(cond_s) is .Some(cv) {
+                prev_cblk = cur_cblk
+                cur_cblk = if cv != 0 { t_blk } else { f_blk }
+                continue
+            }
+            if guards >= 6 {
+                let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+                blk_insts[cur_sblk.to_u64()].push(br_s)
+                has_slow_edge = true
+                cur_terminated = true
+                break
+            }
+            let (t_ok, t_void, t_is_c, t_cv, t_sv) = opt_partial_probe_early_ret(callee, t_blk, cur_cblk, env.view_of(), visited.view_of(), stub_const, ret_ty)
+            let (f_ok, f_void, f_is_c, f_cv, f_sv) = opt_partial_probe_early_ret(callee, f_blk, cur_cblk, env.view_of(), visited.view_of(), stub_const, ret_ty)
+            if t_ok && f_ok {
+                if !has_slow_edge {
+                    return .None
+                }
+                let t_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                if t_void {
+                    let r_id = raw_emit(mut stub, t_sb, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+                    blk_insts[t_sb.to_u64()].push(r_id)
+                } else {
+                    let rv_id = if t_is_c {
+                        let ci = func_add_const(mut stub, t_cv)
+                        let cid = raw_emit(mut stub, t_sb, Op.Const, ret_ty, ci, INVALID_ID, INVALID_ID)
+                        blk_insts[t_sb.to_u64()].push(cid)
+                        cid
+                    } else {
+                        t_sv
+                    }
+                    let r_id = raw_emit(mut stub, t_sb, Op.Ret, Ty.Void, rv_id, 1, INVALID_ID)
+                    blk_insts[t_sb.to_u64()].push(r_id)
+                }
+                let f_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                if f_void {
+                    let r_id = raw_emit(mut stub, f_sb, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+                    blk_insts[f_sb.to_u64()].push(r_id)
+                } else {
+                    let rv_id = if f_is_c {
+                        let ci = func_add_const(mut stub, f_cv)
+                        let cid = raw_emit(mut stub, f_sb, Op.Const, ret_ty, ci, INVALID_ID, INVALID_ID)
+                        blk_insts[f_sb.to_u64()].push(cid)
+                        cid
+                    } else {
+                        f_sv
+                    }
+                    let r_id = raw_emit(mut stub, f_sb, Op.Ret, Ty.Void, rv_id, 1, INVALID_ID)
+                    blk_insts[f_sb.to_u64()].push(r_id)
+                }
+                let cb_id = raw_emit(mut stub, cur_sblk, Op.CondBr, Ty.Void, cond_s, t_sb, f_sb)
+                blk_insts[cur_sblk.to_u64()].push(cb_id)
+                has_fast_ret = true
+                cur_terminated = true
+                break
+            } else if t_ok {
+                let ret_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                if t_void {
+                    let r_id = raw_emit(mut stub, ret_sb, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+                    blk_insts[ret_sb.to_u64()].push(r_id)
+                } else {
+                    let rv_id = if t_is_c {
+                        let ci = func_add_const(mut stub, t_cv)
+                        let cid = raw_emit(mut stub, ret_sb, Op.Const, ret_ty, ci, INVALID_ID, INVALID_ID)
+                        blk_insts[ret_sb.to_u64()].push(cid)
+                        cid
+                    } else {
+                        t_sv
+                    }
+                    let r_id = raw_emit(mut stub, ret_sb, Op.Ret, Ty.Void, rv_id, 1, INVALID_ID)
+                    blk_insts[ret_sb.to_u64()].push(r_id)
+                }
+                let next_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                let cb_id = raw_emit(mut stub, cur_sblk, Op.CondBr, Ty.Void, cond_s, ret_sb, next_sb)
+                blk_insts[cur_sblk.to_u64()].push(cb_id)
+                has_fast_ret = true
+                guards += 1
+                prev_cblk = cur_cblk
+                cur_cblk = f_blk
+                cur_sblk = next_sb
+                continue
+            } else if f_ok {
+                let ret_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                if f_void {
+                    let r_id = raw_emit(mut stub, ret_sb, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+                    blk_insts[ret_sb.to_u64()].push(r_id)
+                } else {
+                    let rv_id = if f_is_c {
+                        let ci = func_add_const(mut stub, f_cv)
+                        let cid = raw_emit(mut stub, ret_sb, Op.Const, ret_ty, ci, INVALID_ID, INVALID_ID)
+                        blk_insts[ret_sb.to_u64()].push(cid)
+                        cid
+                    } else {
+                        f_sv
+                    }
+                    let r_id = raw_emit(mut stub, ret_sb, Op.Ret, Ty.Void, rv_id, 1, INVALID_ID)
+                    blk_insts[ret_sb.to_u64()].push(r_id)
+                }
+                let next_sb = blk_insts.len().to_u32()
+                blk_insts.push([])
+                let cb_id = raw_emit(mut stub, cur_sblk, Op.CondBr, Ty.Void, cond_s, next_sb, ret_sb)
+                blk_insts[cur_sblk.to_u64()].push(cb_id)
+                has_fast_ret = true
+                guards += 1
+                prev_cblk = cur_cblk
+                cur_cblk = t_blk
+                cur_sblk = next_sb
+                continue
+            } else {
+                let rem2: u32 = if pure_ops < 24 { 24 - pure_ops } else { 0 }
+                let t_unvisited = t_blk.to_u64() < nb && !visited[t_blk.to_u64()]
+                let f_unvisited = f_blk.to_u64() < nb && !visited[f_blk.to_u64()]
+                let (t_pure_raw, _) = if t_unvisited {
+                    opt_partial_block_is_pure_step(callee, t_blk, cur_cblk, env.view_of(), callee_has_sync, rem2)
+                } else {
+                    (false, 0u32)
+                }
+                let (f_pure_raw, _) = if f_unvisited {
+                    opt_partial_block_is_pure_step(callee, f_blk, cur_cblk, env.view_of(), callee_has_sync, rem2)
+                } else {
+                    (false, 0u32)
+                }
+                let t_pure = t_pure_raw
+                let f_pure = f_pure_raw
+                if t_pure && !f_pure {
+                    let next_sb = blk_insts.len().to_u32()
+                    blk_insts.push([])
+                    let cb_id = raw_emit(mut stub, cur_sblk, Op.CondBr, Ty.Void, cond_s, next_sb, 1)
+                    blk_insts[cur_sblk.to_u64()].push(cb_id)
+                    has_slow_edge = true
+                    guards += 1
+                    prev_cblk = cur_cblk
+                    cur_cblk = t_blk
+                    cur_sblk = next_sb
+                    continue
+                } else if f_pure && !t_pure {
+                    let next_sb = blk_insts.len().to_u32()
+                    blk_insts.push([])
+                    let cb_id = raw_emit(mut stub, cur_sblk, Op.CondBr, Ty.Void, cond_s, 1, next_sb)
+                    blk_insts[cur_sblk.to_u64()].push(cb_id)
+                    has_slow_edge = true
+                    guards += 1
+                    prev_cblk = cur_cblk
+                    cur_cblk = f_blk
+                    cur_sblk = next_sb
+                    continue
+                } else {
+                    let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+                    blk_insts[cur_sblk.to_u64()].push(br_s)
+                    has_slow_edge = true
+                    cur_terminated = true
+                    break
+                }
+            }
+        }
+        return .None
+    }
+
+    if !cur_terminated {
+        let br_s = raw_emit(mut stub, cur_sblk, Op.Br, Ty.Void, 1, INVALID_ID, INVALID_ID)
+        blk_insts[cur_sblk.to_u64()].push(br_s)
+        has_slow_edge = true
+    }
+    if !has_fast_ret || !has_slow_edge || guards < 2 {
+        return .None
+    }
+
+    // Emit slow-path fallback block 1: `call callee(p0..pk)` with `INST_CALL_NOINLINE` + `ret`.
+    let call_ax: u32 = if param_cnt == 0 {
+        INVALID_ID
+    } else {
+        let ax0 = stub.aux_pool.len().to_u32()
+        for pi in 0..param_cnt {
+            stub.aux_pool.push(stub_params[pi])
+        }
+        ax0
+    }
+    let slow_call = raw_emit(mut stub, 1, Op.Call, ret_ty, callee.sig_id, param_cnt.to_u32(), call_ax)
+    stub.flags[slow_call.to_u64()] = INST_CALL_NOINLINE
+    blk_insts[1].push(slow_call)
+    let slow_ret = if ret_ty == Ty.Void {
+        raw_emit(mut stub, 1, Op.Ret, Ty.Void, INVALID_ID, INVALID_ID, INVALID_ID)
+    } else {
+        raw_emit(mut stub, 1, Op.Ret, Ty.Void, slow_call, 1, INVALID_ID)
+    }
+    blk_insts[1].push(slow_ret)
+
+    let stub_nb = blk_insts.len()
+    let keep = Vec.filled<u8>(stub_nb, 1)
+    let vf = Vec.filled<u32>(stub.ops.len(), INVALID_ID)
+    compact_func(mut stub, blk_insts, keep, mut vf)
+    if !func_verify_detail(stub).is_empty() {
+        return .None
+    }
+    // Reject degenerate stubs that perform an unused memory load on the peeled prefix
+    // (e.g. a hoisted loop-invariant load whose consumer stayed in the slow path).
+    // Backward liveness pass from roots (`Ret`, `CondBr`, `Call`, `TailCall`).
+    let st_n = stub.ops.len()
+    let st_live = Vec.filled<u8>(st_n, 0)
+    let ri = st_n
+    while ri > 0 {
+        ri -= 1
+        let sop = stub.ops[ri]
+        let is_root = sop == Op.Ret || sop == Op.CondBr || sop == Op.Call || sop == Op.TailCall
+        if is_root {
+            st_live[ri] = 1
+        }
+        if st_live[ri] == 0 {
+            continue
+        }
+        let sa0 = stub.arg0[ri]
+        let sa1 = stub.arg1[ri]
+        let sax = stub.aux[ri]
+        match sop {
+            Op.Call | Op.TailCall => {
+                if sax != INVALID_ID {
+                    for k in 0..sa1.to_u64() {
+                        let v = stub.aux_pool[sax.to_u64() + k].to_u64()
+                        if v < st_n { st_live[v] = 1 }
+                    }
+                }
+            }
+            Op.Ret | Op.CondBr | Op.Trunc | Op.ZExt | Op.SExt | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load => {
+                if sa0 != INVALID_ID && sa0.to_u64() < st_n {
+                    st_live[sa0.to_u64()] = 1
+                }
+            }
+            Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.ICmp | Op.PtrAdd => {
+                if sa0 != INVALID_ID && sa0.to_u64() < st_n { st_live[sa0.to_u64()] = 1 }
+                if sa1 != INVALID_ID && sa1.to_u64() < st_n { st_live[sa1.to_u64()] = 1 }
+            }
+            Op.Select => {
+                if sa0 != INVALID_ID && sa0.to_u64() < st_n { st_live[sa0.to_u64()] = 1 }
+                if sa1 != INVALID_ID && sa1.to_u64() < st_n { st_live[sa1.to_u64()] = 1 }
+                if sax != INVALID_ID && sax.to_u64() < st_n { st_live[sax.to_u64()] = 1 }
+            }
+            _ => {}
+        }
+    }
+    for si in 0..st_n {
+        if stub.ops[si] == Op.Load && st_live[si] == 0 {
+            return .None
+        }
+    }
+    .Some(move stub)
+}
+
+/// Fast read-only predicate for ThinLTO planning: true iff `callee` yields a valid pure early-exit stub.
+pub fn opt_has_early_exit_stub(m: Module, callee: Func) -> bool {
+    opt_try_build_early_exit_stub(m, callee) is .Some(_)
+}
+
+/// Post-full-inlining partial-inlining pass: peels pure early-exit fast paths into hot surviving
+/// direct call sites whose callees were not full-inlined (e.g., looped / multi-site / huge-caller).
+priv fn opt_run_partial_inlining_postpass(
+    mut m: Module,
+    mut stats: OptStats,
+    sig_to_fn: [u32],
+    fn_blocked: [u8],
+    fn_cost: [OptFuncCost],
+    imported_flags: [u8],
+    local_approved: Map<u64, u8>,
+    verify_each: bool,
+) -> Result<u64, str> {
+    let nf = m.funcs.len()
+    let nsigs = m.sigs.len()
+    if nf <= 1 {
+        return .Ok(0)
+    }
+    let stub_checked = Vec.filled<bool>(nf, false)
+    let stub_idx_of = Vec.filled<u32>(nf, INVALID_ID)
+    let stubs: Vec<Func> = []
+    let partial_cross: u64 = 0
+
+    for fi in 0..nf {
+        if m.funcs[fi].linkage == Linkage.AvailableExternally || m.funcs[fi].is_cold || m.funcs[fi].cc_contract == CC_LEAF_NARROW {
+            continue
+        }
+        let cur_n = m.funcs[fi].ops.len()
+        if cur_n == 0 || cur_n >= 36000 {
+            continue
+        }
+        let cold_blks = opt_compute_cold_blocks(m, m.funcs[fi])
+        let p_calls: Vec<u32> = []
+        let p_stubs: Vec<u32> = []
+        let p_callee_fis: Vec<u32> = []
+        let est_added: u64 = 0
+
+        for idx in 0..cur_n {
+            if p_calls.len() >= 48 || cur_n + est_added + 28 > 36000 {
+                break
+            }
+            if (m.funcs[fi].flags[idx] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = m.funcs[fi].ops[idx]
+            if op != Op.Call && op != Op.TailCall {
+                continue
+            }
+            if (m.funcs[fi].flags[idx] & (INST_MUSTTAIL | INST_CALL_NOINLINE)) != 0 {
+                continue
+            }
+            let sid = m.funcs[fi].arg0[idx].to_u64()
+            if sid >= nsigs {
+                continue
+            }
+            let cfi = sig_to_fn[sid]
+            if cfi == INVALID_ID || cfi.to_u64() == fi {
+                continue
+            }
+            let cidx = cfi.to_u64()
+            if fn_blocked[cidx] != 0 {
+                continue
+            }
+            let csig = m.sigs[sid]
+            if csig.is_cold || csig.is_noinline || csig.is_vararg || csig.sret_size != 0 {
+                continue
+            }
+            let blk_i = m.funcs[fi].inst_block[idx].to_u64()
+            if blk_i < cold_blks.len() && cold_blks[blk_i] {
+                continue
+            }
+            let c_cost = fn_cost[cidx]
+            let c_eff = c_cost.eff_ops.to_u64()
+            if c_eff <= 20 || c_eff > 260 || c_cost.has_sret || !m.funcs[cidx].has_loops
+                || c_cost.hot_returning_calls != 0 || c_cost.alloca_bytes != 0 || m.funcs[cidx].blocks.len() < 2
+            {
+                continue
+            }
+            if !opt_callsite_sig_abi_compatible(m, sid, m.funcs[cidx].sig_id) {
+                continue
+            }
+            let is_imported = cidx < imported_flags.len() && imported_flags[cidx] != 0
+            if is_imported {
+                let edge_key = (fi << 32) | cidx
+                let trans_ek = local_approved.lookup(edge_key) ?? 0
+                if trans_ek != LTO_EDGE_PARTIAL {
+                    continue
+                }
+            }
+            if call_max_extract_idx(m.funcs[fi], idx.to_u32()) > 0 {
+                continue
+            }
+            if !stub_checked[cidx] {
+                stub_checked[cidx] = true
+                if opt_try_build_early_exit_stub(m, m.funcs[cidx]) is .Some(st) {
+                    let st_id = stubs.len().to_u32()
+                    stubs.push(move st)
+                    stub_idx_of[cidx] = st_id
+                }
+            }
+            let st_id = stub_idx_of[cidx]
+            if st_id == INVALID_ID {
+                continue
+            }
+            let st_ref = stubs[st_id.to_u64()]
+            let argc = m.funcs[fi].arg1[idx]
+            if func_param_count(st_ref) > argc {
+                continue
+            }
+            p_calls.push(idx.to_u32())
+            p_stubs.push(st_id)
+            p_callee_fis.push(cfi)
+            est_added += st_ref.ops.len()
+        }
+
+        if !p_calls.is_empty() {
+            let caller = std.mem.replace(mut m.funcs[fi], func_new(""))
+            let done_n = inline_call_sites_batch(mut caller, p_calls.view_of(), p_stubs.view_of(), stubs.view_of())
+            if done_n > 0 {
+                stats.calls_partially_inlined += done_n.to_u64()
+                let cross_queued: u64 = 0
+                for k in 0..p_callee_fis.len() {
+                    let ci = p_callee_fis[k].to_u64()
+                    if ci < imported_flags.len() && imported_flags[ci] != 0 {
+                        cross_queued += 1
+                    }
+                }
+                let dn64 = done_n.to_u64()
+                partial_cross += if cross_queued <= dn64 { cross_queued } else { dn64 }
+                let p_cache = opt_cache_new()
+                if run_cfg_cleanup_cached(mut caller, true, mut stats, mut p_cache, verify_each) is .Err(e) {
+                    m.funcs[fi] = caller
+                    return .Err(e)
+                }
+                let _ = run_dce(m, mut caller, mut stats)
+                if verify_each {
+                    if maybe_verify_pass(caller, true, "inline:partial_early_exit") is .Err(e) {
+                        m.funcs[fi] = caller
+                        return .Err(e)
+                    }
+                }
+            }
+            m.funcs[fi] = caller
+        }
+    }
+    .Ok(partial_cross)
 }
 
 priv fn call_max_extract_idx(f: Func, call_id: u32) -> u32 {

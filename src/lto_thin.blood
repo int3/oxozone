@@ -2955,6 +2955,7 @@ priv fn lto_is_phase15b_frozen_leaf(info: LtoFnInfo, f_has_loops: bool, f_has_in
     }
     (c.eff_ops <= 24 && c.hot_returning_calls == 0)
         || (info.is_inlinehint && c.eff_ops <= 48 && c.hot_returning_calls == 0)
+        || (info.is_inlinehint && info.direct_call_sites == 1 && info.cross_shard_calls == 0 && c.has_sret && c.eff_ops <= 100 && c.hot_returning_calls == 0)
         || (info.is_alwaysinline && c.eff_ops <= 48 && c.hot_returning_calls <= 1)
         || (info.is_alwaysinline && c.eff_ops <= 48 && c.hot_returning_calls <= 2 && c.hot_returning_calls == c.tls_lookups)
         || c.is_tiny_tls_accessor
@@ -4303,7 +4304,23 @@ priv fn lto_thin_compile_to_units(
     // 5. Phase 1.5: Pre-Optimize Small Cross-Shard Candidate Helpers ONCE
     // ------------------------------------------------------------------------
     let preopt_adj_changed = false
+    let has_xsh_caller = Vec.filled<bool>(num_gfns, false)
     if opt_level >= 2 {
+        for caller_g in 0..num_gfns {
+            let pinfo_x = fns[caller_g]
+            if !pinfo_x.live || pinfo_x.is_cold || (pinfo_x.cross_shard_calls == 0 && !pinfo_x.is_alwaysinline) {
+                continue
+            }
+            let p_inlinable_xsh = pinfo_x.cost.is_tiny_wrapper
+                || (pinfo_x.is_alwaysinline && pinfo_x.inst_count <= 280)
+                || (pinfo_x.is_inlinehint && pinfo_x.inst_count <= 140)
+            if !p_inlinable_xsh {
+                continue
+            }
+            for ei in 0..adj[caller_g].len() {
+                has_xsh_caller[adj[caller_g][ei].to_u64()] = true
+            }
+        }
         let preopt_lists: Vec<Vec<u32>> = Vec.with_capacity(n_shards)
         for _ in 0..n_shards {
             preopt_lists.push([])
@@ -4329,7 +4346,10 @@ priv fn lto_thin_compile_to_units(
                 && info.inst_count <= 140
                 && info.cost.hot_returning_calls == 0
                 && !modules[info.uid.to_u64()].funcs[info.fi.to_u64()].has_loops
-            if info.cross_shard_calls == 0 && !is_wrapper_inner && !is_small_hint_leaf {
+            let is_xsh_trans_cand = has_xsh_caller[gid]
+                && info.linkage != Linkage.Internal
+                && (info.inst_count <= 400 || (info.is_alwaysinline && info.inst_count <= 600))
+            if info.cross_shard_calls == 0 && !is_wrapper_inner && !is_small_hint_leaf && !is_xsh_trans_cand {
                 continue
             }
             // Pre-optimize:
@@ -4347,6 +4367,7 @@ priv fn lto_thin_compile_to_units(
                 || is_spec_cand
                 || is_wrapper_inner
                 || is_small_hint_leaf
+                || is_xsh_trans_cand
             if is_cand {
                 preopt_lists[info.uid.to_u64()].push(info.fi)
                 preopt_gfns.push(gid.to_u32())
@@ -4663,9 +4684,12 @@ priv fn lto_thin_compile_to_units(
                             && fns[pinfo.sole_caller_gfn.to_u64()].cross_shard_calls > 0
                             && fns[pinfo.sole_caller_gfn.to_u64()].cost.eff_ops <= 16
                             && fns[pinfo.sole_caller_gfn.to_u64()].cost.direct_calls_total == 1
+                        let p_is_xsh_trans = has_xsh_caller[pi] && pinfo.inst_count <= 160 && pinfo.alloca_bytes == 0
+                            && !modules[pinfo.uid.to_u64()].funcs[pinfo.fi.to_u64()].has_loops
                         let is_exp_cand = (pinfo.cross_shard_calls > 0 && (pinfo.is_alwaysinline || pinfo.is_inlinehint || pinfo.cost.is_tiny_wrapper || pinfo.inst_count <= 120 || (pinfo.inst_count <= 280 && pinfo.direct_call_sites <= 24)))
                             || ((pinfo.is_alwaysinline || pinfo.cost.is_tiny_wrapper) && pinfo.inst_count <= 280)
                             || p_is_wrap_inner
+                            || p_is_xsh_trans
                             || is_addr_taken_always_thunk
                         if !is_exp_cand {
                             continue
@@ -5622,7 +5646,8 @@ priv fn lto_thin_compile_to_units(
                 let ok_mv = if init_caller_eff >= 6000 {
                     c_cost.hot_returning_calls == 0 && c_sz <= 24 && eff_alloca[ci] == 0
                 } else if init_caller_eff >= 4000 {
-                    c_cost.hot_returning_calls == 0 && eff_alloca[ci] <= 256 && c_sz <= (if mv_in_loop { 350 } else { 250 })
+                    (c_cost.hot_returning_calls == 0 && eff_alloca[ci] <= 256 && c_sz <= (if mv_in_loop { 350 } else { 250 }))
+                        || (c_sz <= 40 && eff_alloca[ci] == 0 && !callee_has_loops && c_cost.non_tail_hot_calls <= 1 && (!caller_f_ref.has_loops || mv_in_loop))
                 } else if eff_clobber_calls >= 2 && init_caller_eff > 80 && caller_f_ref.has_loops && !ok_single_nontail_small {
                     false
                 } else if ok_single_nontail_small {
@@ -5775,12 +5800,16 @@ priv fn lto_thin_compile_to_units(
         let exempt_clone_used: u64 = 0
 
         let cand_edges: Vec<LtoCallEdge> = []
+        let partial_stub_state = Vec.filled<u8>(num_gfns, 0) // 0=unchecked, 1=no, 2=yes
+        let partial_pair_seen: Set<u64> = Set.new()
+        let partial_cand_edges: Vec<(u32, u32, u32)> = []
         for caller_gid in 0..num_gfns {
             let pinfo = fns[caller_gid]
             let p_cost = pinfo.cost
             let init_caller_eff = p_cost.eff_ops.to_u64()
             let caller_cold_tiny = pinfo.is_cold && init_caller_eff <= 48
-            if !pinfo.live || (pinfo.is_cold && !caller_cold_tiny) {
+            let caller_cold_leaf_only = pinfo.is_cold && !caller_cold_tiny
+            if !pinfo.live {
                 continue
             }
             let dst_uid = pinfo.uid.to_u64()
@@ -5847,16 +5876,22 @@ priv fn lto_thin_compile_to_units(
                     || (eff_c_sz > 100 && eff_c_sz <= 260 && cinfo.direct_call_sites <= 16 && (c_cost.has_sret || c_cost.hot_returning_calls <= 2 || eff_c_sz <= 160))
                 )
                 let is_sret_med_always = is_med_always && c_cost.has_sret
+                let cf_has_loops = modules[cinfo.uid.to_u64()].funcs[cinfo.fi.to_u64()].has_loops
+                let is_tiny_cold_leaf = c_cost.hot_returning_calls == 0 && !cf_has_loops && cinfo.alloca_bytes == 0
+                    && (c_sz <= 16 || (eff_always && c_sz <= 24))
+                if caller_cold_leaf_only && !is_tiny_cold_leaf {
+                    continue
+                }
                 let blocked_cold = false
                 // G3a + Wave J1-2: NEVER inline into cold blocks unless callee is <= 6 pure 0-call leaf,
+                // tiny 0-call 0-loop 0-alloca leaf (<= 16, or alwaysinline <= 24),
                 // OR caller is a cold tiny wrapper (`<= 48` eff_ops) calling Tier 0 `alwaysinline`!
-                if site_cold && !(c_sz <= 6 && c_cost.is_pure_leaf) && !is_cold_tiny_always {
+                if site_cold && !(c_sz <= 6 && c_cost.is_pure_leaf) && !is_cold_tiny_always && !((caller_cold_tiny || caller_cold_leaf_only) && is_tiny_cold_leaf) {
                     if copts.inline_fuzz_seed == 0 {
                         continue
                     }
                     blocked_cold = true
                 }
-                let cf_has_loops = modules[cinfo.uid.to_u64()].funcs[cinfo.fi.to_u64()].has_loops
                 let is_hint = cinfo.is_inlinehint
 
                 // Wave J1-2 + K1.3 Calibrated Tier classification (check unconditional Tier 0 / Tier 1 BEFORE loop depths & ML-cold!):
@@ -5893,7 +5928,7 @@ priv fn lto_thin_compile_to_units(
                 let tier: u8 = if blocked_cold {
                     255
                 } else if caller_cold_tiny {
-                    if is_cold_tiny_always {
+                    if is_cold_tiny_always || is_tiny_cold_leaf {
                         is_free_tier = true
                         0
                     } else {
@@ -5960,6 +5995,7 @@ priv fn lto_thin_compile_to_units(
                     } else if (is_hint || eff_always) && (
                         ((in_loop || cinfo.direct_call_sites == 1) && eff_c_sz <= 240 && c_cost.hot_returning_calls <= 3 && (!cf_has_loops || c_cost.hot_returning_calls <= 1))
                         || (eff_c_sz <= 120 && c_cost.hot_returning_calls <= 2)
+                        || (init_caller_eff <= 48 && !pf.has_loops && !cf_has_loops && cinfo.alloca_bytes <= 16 && eff_c_sz <= 80 && c_cost.hot_returning_calls <= 3)
                         || (c_cost.hot_returning_calls == 0 && cinfo.alloca_bytes == 0 && eff_c_sz <= 160 && cinfo.direct_call_sites <= 12)
                         || (c_cost.has_sret && eff_c_sz <= 80 && !cf_has_loops && c_cost.hot_returning_calls <= 4)
                     ) {
@@ -6051,6 +6087,23 @@ priv fn lto_thin_compile_to_units(
                     }
                 }
                 if tier == 255 {
+                    if !pinfo.is_cold && !site_cold && !blocked_cold && c_sz > 20 && c_sz <= 260
+                        && cinfo.linkage != Linkage.Internal && !c_cost.has_sret
+                        && cf_has_loops && c_cost.hot_returning_calls == 0 && cinfo.alloca_bytes == 0
+                    {
+                        let pkey = (caller_gid << 32) | ci
+                        if !partial_pair_seen.contains(pkey) {
+                            if partial_stub_state[ci] == 0 {
+                                let c_m = modules[cinfo.uid.to_u64()]
+                                let c_f = c_m.funcs[cinfo.fi.to_u64()]
+                                partial_stub_state[ci] = if opt_has_early_exit_stub(c_m, c_f) { 2 } else { 1 }
+                            }
+                            if partial_stub_state[ci] == 2 {
+                                let _ = partial_pair_seen.insert(pkey)
+                                partial_cand_edges.push((caller_gid.to_u32(), c_gfn, idx.to_u32()))
+                            }
+                        }
+                    }
                     continue
                 }
                 if copts.inline_fuzz_seed == 0 || is_free_tier {
@@ -6253,6 +6306,58 @@ priv fn lto_thin_compile_to_units(
             }
         }
 
+        // 6b.5. Cross-shard Partial Inlining (`LTO_EDGE_PARTIAL`) for early-exit fast-path callees
+        // whose full-inlining was rejected (e.g. looped / multi-site / huge caller).
+        for pi_e in 0..partial_cand_edges.len() {
+            let (caller_gfn, c_gfn, call_idx_u32) = partial_cand_edges[pi_e]
+            let pi = caller_gfn.to_u64()
+            let ci = c_gfn.to_u64()
+            let pinfo = fns[pi]
+            let cinfo = fns[ci]
+            let dst_uid = pinfo.uid.to_u64()
+            let src_uid = cinfo.uid.to_u64()
+            let pkey = (pi << 32) | ci
+            if move_target_of[ci] != INVALID_ID {
+                continue
+            }
+            if shard_import_is_move[dst_uid].lookup(c_gfn) == .Some(true) {
+                continue
+            }
+            if shard_approved_map[dst_uid].contains(pkey) || shard_trans_approved_map[dst_uid].contains(pkey) {
+                continue
+            }
+            if !lto_callsite_abi_compatible(
+                modules[dst_uid],
+                modules[dst_uid].funcs[pinfo.fi.to_u64()],
+                call_idx_u32.to_u64(),
+                modules[src_uid],
+                modules[src_uid].funcs[cinfo.fi.to_u64()],
+            ) {
+                continue
+            }
+            let imp_ok = if shard_import_is_move[dst_uid].contains(c_gfn) {
+                true
+            } else {
+                let ik = (ci << 32) | dst_uid
+                if can_import_cache.lookup(ik) is .Some(v) {
+                    v
+                } else {
+                    let v = lto_can_import_callee(modules.view_of(), fns.view_of(), priv_fn_maps.view_of(), priv_glob_maps.view_of(), c_gfn, dst_uid)
+                    can_import_cache.insert(ik, v)
+                    v
+                }
+            }
+            if !imp_ok {
+                continue
+            }
+            if !shard_import_is_move[dst_uid].contains(c_gfn) {
+                shard_import_list[dst_uid].push(c_gfn)
+                shard_import_is_move[dst_uid].insert(c_gfn, false)
+            }
+            shard_trans_approved_list[dst_uid].push((caller_gfn, c_gfn, LTO_EDGE_PARTIAL))
+            shard_trans_approved_map[dst_uid].insert(pkey, LTO_EDGE_PARTIAL)
+        }
+
         // 6c. Bound 1-hop / 2-hop transitive closure (populates `shard_trans_approved_list`!):
         // Cache `(C, L)` ABI verification & `(L, dst_uid)` importability so each pair is checked AT MOST ONCE!
         let abi_pair_cache: Map<u64, bool> = Map.new()
@@ -6290,7 +6395,7 @@ priv fn lto_thin_compile_to_units(
                         || (l_sz <= 12 && l_cost.hot_returning_calls <= 1 && !lf_has_loops && linfo.alloca_bytes == 0)
                         || (!caller_large_or_huge && l_cost.is_tiny_tls_accessor)
                         || (!caller_large_or_huge && l_cost.tls_lookups > 0 && l_cost.hot_returning_calls == l_cost.tls_lookups && !lf_has_loops && linfo.alloca_bytes == 0 && l_sz <= 64)
-                        || (!caller_is_huge_p && linfo.is_inlinehint && l_cost.hot_returning_calls == 0 && !lf_has_loops && linfo.alloca_bytes == 0 && l_sz <= 64)
+                        || (!caller_is_huge_p && linfo.is_inlinehint && l_cost.hot_returning_calls == 0 && !lf_has_loops && linfo.alloca_bytes == 0 && (l_sz <= 64 || (l_cost.has_sret && l_sz <= 100)))
                         || (linfo.is_alwaysinline && l_sz <= 48 && (l_cost.hot_returning_calls <= 1 || (l_cost.hot_returning_calls <= 2 && l_cost.non_tail_hot_calls <= 1)))
                         || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && l_sz <= 24 && l_cost.hot_returning_calls <= 2)
                         || (linfo.is_alwaysinline && !lf_has_loops && linfo.alloca_bytes == 0 && l_cost.hot_returning_calls == 0 && l_sz <= 100)
@@ -6302,6 +6407,7 @@ priv fn lto_thin_compile_to_units(
                             (l_cost.hot_returning_calls == 0 && l_sz <= 70)
                             || (l_cost.hot_returning_calls <= 1 && l_sz <= 48)
                         ))
+                        || (!caller_large_or_huge && callee_eff_sz[c_gfn.to_u64()] <= 16 && cinfo.cost.direct_calls_total == 1 && (linfo.is_inlinehint || linfo.is_alwaysinline) && !lf_has_loops && linfo.alloca_bytes == 0 && linfo.direct_call_sites == 1 && l_cost.hot_returning_calls <= 1 && l_sz <= 110)
                     let ok_spec_helper = (ek == LTO_EDGE_SPECIALIZE || ek == LTO_EDGE_MOVE) && !caller_large_or_huge && (
                         (l_cost.hot_returning_calls == 0 && l_sz <= 65)
                         || (l_cost.non_tail_hot_calls == 0 && l_cost.hot_returning_calls <= 3 && l_sz <= 65)
@@ -6404,7 +6510,7 @@ priv fn lto_thin_compile_to_units(
                     shard_trans_approved_map[dst_uid].insert(lkey, LTO_EDGE_CLONE)
                     if (linfo.is_alwaysinline && l_sz <= 200 && !lf_has_loops && linfo.alloca_bytes == 0)
                         || (linfo.is_alwaysinline && l_sz <= 48 && (l_cost.hot_returning_calls <= 1 || (l_cost.hot_returning_calls <= 2 && l_cost.non_tail_hot_calls <= 1)))
-                        || (linfo.is_inlinehint && l_sz <= 80 && !lf_has_loops && linfo.alloca_bytes == 0 && l_cost.hot_returning_calls <= 2)
+                        || ((linfo.is_inlinehint || linfo.is_alwaysinline) && l_sz <= 80 && !lf_has_loops && linfo.alloca_bytes <= 40 && l_cost.hot_returning_calls <= 2)
                         || (l_sz <= 12 && l_cost.hot_returning_calls <= 1 && !lf_has_loops && linfo.alloca_bytes == 0)
                     {
                         hop1_added.push((caller_gfn, l_gfn))
@@ -6436,8 +6542,10 @@ priv fn lto_thin_compile_to_units(
                     let l2_sz = callee_eff_sz[l2i]
                     let l2f_has_loops = modules[l2info.uid.to_u64()].funcs[l2info.fi.to_u64()].has_loops
                     let ok_l2 = (l2_cost.hot_returning_calls == 0 && l2_sz <= 24)
+                        || (l2_sz <= 12 && l2_cost.hot_returning_calls <= 1 && !l2f_has_loops && l2info.alloca_bytes == 0)
                         || (pinfo.cost.eff_ops < 2000 && l2_cost.tls_lookups > 0 && l2_cost.hot_returning_calls == l2_cost.tls_lookups && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_sz <= 64)
                         || (l2info.is_alwaysinline && l2_sz <= 48 && (l2_cost.hot_returning_calls <= 1 || (l2_cost.hot_returning_calls <= 2 && l2_cost.non_tail_hot_calls <= 1)))
+                        || (l2info.is_alwaysinline && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_sz <= 24 && l2_cost.hot_returning_calls <= 2)
                         || (l2info.is_alwaysinline && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && l2_sz <= 100)
                         || (pinfo.cost.eff_ops <= 300 && l2info.is_alwaysinline && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && l2_sz <= 140)
                         || (l2info.is_inlinehint && !l2f_has_loops && l2info.alloca_bytes == 0 && l2_cost.hot_returning_calls == 0 && (l2_sz <= 64 || (l2_cost.has_sret && l2_sz <= 100)))
