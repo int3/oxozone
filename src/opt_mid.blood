@@ -428,6 +428,8 @@ priv fn run_final_func_opt_cached(
         }
         if run_fold_cmp_chain_to_switch_cached(mut f, mut stats, mut cache, verify_each)? {
             maybe_verify_pass(f, verify_each, "fold_cmp_chain_to_switch")?
+            let _ = run_dce(m, mut f, mut stats)
+            maybe_verify_pass(f, verify_each, "fold_cmp_chain_to_switch:dce")?
         }
         if run_fold_subs_branches_cached(mut f, mut stats, mut cache, verify_each)? {
             maybe_verify_pass(f, verify_each, "fold_subs_branches")?
@@ -11920,10 +11922,12 @@ priv fn run_super_pass_cached(
                 return .Err("verify-each super:tls_cse in @${f.name}: introduced new TLS-derived value live across returning call (${pre_tls_cross} -> ${post_tls_cross})")
             }
         }
+        let pre_fwd_cnt = stats.loads_forwarded
         if run_dom_gvn_peephole_forward_cached(m, mut f, mut stats, mut cache, verify_each, prev_jlp_trigger)? {
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:dom_gvn_peephole_forward")?
+        let gvn_fwd_any = stats.loads_forwarded > pre_fwd_cnt
         if opt_devirtualize_func_indirect_calls(m, mut f, mut stats) {
             changed = true
             cache.gvn_ctx_valid = false
@@ -11967,6 +11971,13 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:local_copy_forward")?
+        if !lcf_ch && gvn_fwd_any && !f.slots.is_empty() {
+            if run_cold_dead_slot_cleanup(m, mut f, mut stats) {
+                changed = true
+                cache.gvn_ctx_valid = false
+                maybe_verify_pass(f, verify_each, "super:dead_slot_cleanup")?
+            }
+        }
         let cso_ch = run_call_slot_opt_cached(m, mut f, mut stats, mut cache, verify_each)?
         if cso_ch {
             changed = true
@@ -18567,6 +18578,108 @@ priv fn run_dom_gvn_with_cfg(
                                 }
                             }
                         }
+                    } else if ty == Ty.V128 && p_off >= -0x4000_0000 && p_off <= 0x4000_0000 {
+                        // Vector-pair store-to-load / load-to-load forwarding:
+                        // Forward `Load(V128, p_root + p_off)` covered by two active 8-byte
+                        // `MemEntry`s (`I64`/`Ptr`/`F64`) at `p_off` and `p_off + 8` on the same root!
+                        let lo_val: u32 = INVALID_ID
+                        let lo_ty = Ty.Void
+                        let hi_val: u32 = INVALID_ID
+                        let hi_ty = Ty.Void
+                        let vmi = mem_entries.len()
+                        while vmi > 0 && (lo_val == INVALID_ID || hi_val == INVALID_ID) {
+                            vmi -= 1
+                            let e = mem_entries[vmi]
+                            if e.active && e.root == p_root && (e.ty == Ty.I64 || e.ty == Ty.Ptr || e.ty == Ty.F64) {
+                                if lo_val == INVALID_ID && e.off == p_off {
+                                    let eu = e.val.to_u64()
+                                    if eu < f.ops.len() && (f.flags[eu] & INST_DEAD) == 0 && f.tys[eu] == e.ty {
+                                        lo_val = e.val
+                                        lo_ty = e.ty
+                                    }
+                                } else if hi_val == INVALID_ID && e.off == p_off + 8 {
+                                    let eu = e.val.to_u64()
+                                    if eu < f.ops.len() && (f.flags[eu] & INST_DEAD) == 0 && f.tys[eu] == e.ty {
+                                        hi_val = e.val
+                                        hi_ty = e.ty
+                                    }
+                                }
+                            }
+                        }
+                        if lo_val != INVALID_ID && hi_val != INVALID_ID {
+                            did_subword = true
+                            let lou = lo_val.to_u64()
+                            let hiu = hi_val.to_u64()
+                            let lo_is_c = f.ops[lou] == Op.Const || f.ops[lou] == Op.FConst
+                            let hi_is_c = f.ops[hiu] == Op.Const || f.ops[hiu] == Op.FConst
+                            if lo_is_c && hi_is_c {
+                                let w0 = f.consts[f.arg0[lou].to_u64()]
+                                let w1 = f.consts[f.arg0[hiu].to_u64()]
+                                let vi = func_add_vconst(mut f, w0, w1, 0, 0, false)
+                                f.ops[idx] = Op.VConst
+                                f.arg0[idx] = vi
+                                f.arg1[idx] = 2
+                                f.aux[idx] = INVALID_ID
+                                f.regions[idx] = 0
+                                f.scopes[idx] = alias_scope_empty()
+                                f.flags[idx] = 0
+                                stats.loads_forwarded += 1
+                                changed = true
+                            } else {
+                                let eff_lo = if lo_ty == Ty.Ptr {
+                                    let c_id = raw_emit(mut f, b, Op.PtrToInt, Ty.I64, lo_val, INVALID_ID, INVALID_ID)
+                                    while val_fwd.len() <= c_id.to_u64() { val_fwd.push(INVALID_ID) }
+                                    extra_before_target.push(idx.to_u32())
+                                    extra_before_inst.push(c_id)
+                                    c_id
+                                } else if lo_ty == Ty.F64 {
+                                    let c_id = raw_emit(mut f, b, Op.Bitcast, Ty.I64, lo_val, INVALID_ID, INVALID_ID)
+                                    while val_fwd.len() <= c_id.to_u64() { val_fwd.push(INVALID_ID) }
+                                    extra_before_target.push(idx.to_u32())
+                                    extra_before_inst.push(c_id)
+                                    c_id
+                                } else {
+                                    lo_val
+                                }
+                                let eff_hi = if hi_ty == Ty.Ptr {
+                                    let c_id = raw_emit(mut f, b, Op.PtrToInt, Ty.I64, hi_val, INVALID_ID, INVALID_ID)
+                                    while val_fwd.len() <= c_id.to_u64() { val_fwd.push(INVALID_ID) }
+                                    extra_before_target.push(idx.to_u32())
+                                    extra_before_inst.push(c_id)
+                                    c_id
+                                } else if hi_ty == Ty.F64 {
+                                    let c_id = raw_emit(mut f, b, Op.Bitcast, Ty.I64, hi_val, INVALID_ID, INVALID_ID)
+                                    while val_fwd.len() <= c_id.to_u64() { val_fwd.push(INVALID_ID) }
+                                    extra_before_target.push(idx.to_u32())
+                                    extra_before_inst.push(c_id)
+                                    c_id
+                                } else {
+                                    hi_val
+                                }
+                                let vz = emit_b0_vconst(mut f, 0, 0, 2, mut val_fwd, mut extra_b0_insts)
+                                let c0 = emit_b0_const(mut f, Ty.I32, 0, mut val_fwd, mut extra_b0_insts)
+                                let c1 = emit_b0_const(mut f, Ty.I32, 1, mut val_fwd, mut extra_b0_insts)
+                                let ax0 = f.aux_pool.len().to_u32()
+                                f.aux_pool.push(c0)
+                                f.aux_pool.push(64)
+                                let ins0 = raw_emit(mut f, b, Op.VInsert, Ty.V128, vz, eff_lo, ax0)
+                                while val_fwd.len() <= ins0.to_u64() { val_fwd.push(INVALID_ID) }
+                                extra_before_target.push(idx.to_u32())
+                                extra_before_inst.push(ins0)
+                                let ax1 = f.aux_pool.len().to_u32()
+                                f.aux_pool.push(c1)
+                                f.aux_pool.push(64)
+                                f.ops[idx] = Op.VInsert
+                                f.arg0[idx] = ins0
+                                f.arg1[idx] = eff_hi
+                                f.aux[idx] = ax1
+                                f.regions[idx] = 0
+                                f.scopes[idx] = alias_scope_empty()
+                                f.flags[idx] = 0
+                                stats.loads_forwarded += 1
+                                changed = true
+                            }
+                        }
                     }
                     if !did_subword && mem_entries.len() < 128 {
                         let eff_reg = if (flg & INST_INVARIANT) != 0 { REGION_RODATA } else { reg }
@@ -19031,11 +19144,11 @@ priv fn run_dom_gvn_with_cfg(
                 mod_lists.push(new_b0)
             }
             if !extra_before_target.is_empty() {
-                let before_map = Map.new<u32, u32>()
+                let before_has = Set.new<u32>()
                 let touched_blks: Vec<u64> = []
                 for k in 0..extra_before_target.len() {
                     let tgt = extra_before_target[k]
-                    before_map.insert(tgt, extra_before_inst[k])
+                    let _ = before_has.insert(tgt)
                     let tbi = f.inst_block[tgt.to_u64()].to_u64()
                     if tbi < nb && !touched_blks.contains(tbi) {
                         touched_blks.push(tbi)
@@ -19048,8 +19161,12 @@ priv fn run_dom_gvn_with_cfg(
                     let nb_list: Vec<u32> = Vec.with_capacity(list.len() + 4)
                     for k in 0..list.len() {
                         let id = list[k]
-                        if before_map.lookup(id) is .Some(pre_id) {
-                            nb_list.push(pre_id)
+                        if before_has.contains(id) {
+                            for ek in 0..extra_before_target.len() {
+                                if extra_before_target[ek] == id {
+                                    nb_list.push(extra_before_inst[ek])
+                                }
+                            }
                         }
                         nb_list.push(id)
                     }
@@ -25235,6 +25352,232 @@ priv fn run_fold_cmp_chain_to_switch(mut f: Func, mut stats: OptStats) -> bool {
     }
 }
 
+/// Match a small unsigned range `ICmp` leaf (`(x - lo) <=u hi` or `x <=u hi`, `span <= 16`, no wrap)
+/// or equality `ICmp(Eq/Ne, x, C)`.
+/// If `want_eq == true`, matches `x in S` (`Eq`, `Ule`, `Ult`); if `false`, matches `x not in S` (`Ne`, `Ugt`, `Uge`).
+/// Returns `.Some((x, keys, extra_sub_id))` where `extra_sub_id` is the `Sub`/`Add` inst if present.
+priv fn match_icmp_small_key_set(f: Func, cid_u32: u32, want_eq: bool) -> Option<(u32, Vec<u64>, u32)> {
+    let cid = cid_u32.to_u64()
+    if cid >= f.ops.len() || (f.flags[cid] & INST_DEAD) != 0 || f.ops[cid] != Op.ICmp || f.tys[cid] != Ty.Bool {
+        return .None
+    }
+    if (f.aux[cid] >> 8) != 0 { return .None }
+    let pred = icmp_pred_from_u32(f.aux[cid] & 255)
+    let lhs = f.arg0[cid]
+    let rhs = f.arg1[cid]
+    let want_eq_pred = if want_eq { ICmpPred.Eq } else { ICmpPred.Ne }
+    if pred == want_eq_pred {
+        let x: u32 = INVALID_ID
+        let c_inst: u32 = INVALID_ID
+        if f.ops[rhs.to_u64()] == Op.Const && f.ops[lhs.to_u64()] != Op.Const {
+            x = lhs
+            c_inst = rhs
+        } else if f.ops[lhs.to_u64()] == Op.Const && f.ops[rhs.to_u64()] != Op.Const {
+            x = rhs
+            c_inst = lhs
+        } else {
+            return .None
+        }
+        let xty = f.tys[x.to_u64()]
+        if xty != Ty.I8 && xty != Ty.I16 && xty != Ty.I32 && xty != Ty.I64 { return .None }
+        if f.tys[c_inst.to_u64()] != xty { return .None }
+        let cval = mask_val(f.consts[f.arg0[c_inst.to_u64()].to_u64()], xty)
+        return .Some((x, [cval], INVALID_ID))
+    }
+    // Pure equality leaves only: expanding a 1-test unsigned range (`'0'..'9'`) into 10 keys
+    // turns a cheap 2-branch check (`is_digit || c == '.'`) into an unconditional 7-insn bitmask!
+    .None
+}
+
+/// Recursively extract all constant membership keys from an if-converted boolean tree:
+/// - `want_or == true`: `Or(a, b)`, `Select(c, Const(1), b)`, `Select(c, b, Const(1))` (with inverted `c`), or `ICmp(Eq|Ule|Ult)`.
+/// - `want_or == false`: `And(a, b)`, `Select(c, b, Const(0))`, or `ICmp(Ne|Ugt|Uge)`.
+priv fn extract_bool_tree_keys(
+    f: Func,
+    id: u32,
+    want_or: bool,
+    depth: u32,
+    mut x_out: u32,
+    mut keys_out: Vec<u64>,
+    mut leaf_cnt: u32,
+) -> bool {
+    if depth > 24 || keys_out.len() > 67 { return false }
+    let u = id.to_u64()
+    if u >= f.ops.len() || (f.flags[u] & INST_DEAD) != 0 || f.tys[u] != Ty.Bool { return false }
+    let op = f.ops[u]
+    if want_or {
+        if op == Op.Or && (f.aux[u] == 0 || f.aux[u] == INVALID_ID) {
+            return extract_bool_tree_keys(f, f.arg0[u], true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                && extract_bool_tree_keys(f, f.arg1[u], true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+        }
+        if op == Op.Select {
+            let sc = f.arg0[u]
+            let st = f.arg1[u]
+            let sf = f.aux[u]
+            let st_is_1 = f.ops[st.to_u64()] == Op.Const && (f.consts[f.arg0[st.to_u64()].to_u64()] & 1) == 1
+            let sf_is_1 = f.ops[sf.to_u64()] == Op.Const && (f.consts[f.arg0[sf.to_u64()].to_u64()] & 1) == 1
+            if st_is_1 {
+                return extract_bool_tree_keys(f, sc, true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                    && extract_bool_tree_keys(f, sf, true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+            }
+            if sf_is_1 {
+                // `select sc, st, true` == `!sc || st`
+                return extract_bool_tree_keys(f, sc, false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                    && extract_bool_tree_keys(f, st, true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+            }
+            return false
+        }
+    } else {
+        if op == Op.And && (f.aux[u] == 0 || f.aux[u] == INVALID_ID) {
+            return extract_bool_tree_keys(f, f.arg0[u], false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                && extract_bool_tree_keys(f, f.arg1[u], false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+        }
+        if op == Op.Select {
+            let sc = f.arg0[u]
+            let st = f.arg1[u]
+            let sf = f.aux[u]
+            let sf_is_0 = f.ops[sf.to_u64()] == Op.Const && (f.consts[f.arg0[sf.to_u64()].to_u64()] & 1) == 0
+            let st_is_0 = f.ops[st.to_u64()] == Op.Const && (f.consts[f.arg0[st.to_u64()].to_u64()] & 1) == 0
+            if sf_is_0 {
+                // `select sc, st, false` == `sc && st`
+                return extract_bool_tree_keys(f, sc, false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                    && extract_bool_tree_keys(f, st, false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+            }
+            if st_is_0 {
+                // `select sc, false, sf` == `!sc && sf`
+                return extract_bool_tree_keys(f, sc, true, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+                    && extract_bool_tree_keys(f, sf, false, depth + 1, mut x_out, mut keys_out, mut leaf_cnt)
+            }
+            return false
+        }
+    }
+    if op == Op.ICmp {
+        if match_icmp_small_key_set(f, id, want_or) is .Some((lx, lkeys, _)) {
+            if x_out == INVALID_ID {
+                x_out = lx
+            } else if x_out != lx {
+                return false
+            }
+            for k in 0..lkeys.len() {
+                if !keys_out.contains(lkeys[k]) {
+                    keys_out.push(lkeys[k])
+                    if keys_out.len() > 67 { return false }
+                }
+            }
+            leaf_cnt += 1
+            return true
+        }
+    }
+    false
+}
+
+/// Rung 15 Bet 3C: Route if-converted `CondBr(Or/Select/And-tree of ICmp(Eq/Ne/range, x, C))`
+/// (e.g. `skip_ws`, `parse_sigil_name`) into a single `Op.Switch(x, def_blk, cases)` so `codegen_a64`
+/// lowers it to a compact O(1) 64-bit bitmask test! Preserves exact `{t_blk, f_blk}` edges (0 Phi edits).
+priv fn run_fold_bool_tree_to_switch(mut f: Func, mut stats: OptStats) -> bool {
+    let nb = f.blocks.len()
+    if nb == 0 || f.ops.is_empty() { return false }
+    let any_folded = false
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        if b.inst_len == 0 { continue }
+        let term = (b.inst_start + b.inst_len - 1).to_u64()
+        if f.ops[term] != Op.CondBr { continue }
+        let cond_id = f.arg0[term]
+        let t_blk = f.arg1[term]
+        let f_blk = f.aux[term]
+        if t_blk == f_blk { continue }
+        let cu = cond_id.to_u64()
+        if cu >= f.ops.len() || (f.flags[cu] & INST_DEAD) != 0 { continue }
+        let cop = f.ops[cu]
+        if cop != Op.Or && cop != Op.And && cop != Op.Select { continue }
+
+        let x_val: u32 = INVALID_ID
+        let keys: Vec<u64> = []
+        let leaf_cnt: u32 = 0
+        let match_blk = t_blk
+        let def_blk = f_blk
+        let ok = if cop == Op.Or {
+            extract_bool_tree_keys(f, cond_id, true, 0, mut x_val, mut keys, mut leaf_cnt)
+        } else if cop == Op.And {
+            match_blk = f_blk
+            def_blk = t_blk
+            extract_bool_tree_keys(f, cond_id, false, 0, mut x_val, mut keys, mut leaf_cnt)
+        } else {
+            // `Op.Select`: try OR-shape first, then AND-shape
+            if extract_bool_tree_keys(f, cond_id, true, 0, mut x_val, mut keys, mut leaf_cnt) {
+                true
+            } else {
+                x_val = INVALID_ID
+                keys.clear()
+                leaf_cnt = 0
+                match_blk = f_blk
+                def_blk = t_blk
+                extract_bool_tree_keys(f, cond_id, false, 0, mut x_val, mut keys, mut leaf_cnt)
+            }
+        }
+        if !ok || x_val == INVALID_ID || leaf_cnt < 4 || keys.len() < 4 || keys.len() > 67 {
+            continue
+        }
+        // Sort `keys` ascending
+        for si in 1..keys.len() {
+            let kv = keys[si]
+            let sj = si
+            while sj > 0 && keys[sj - 1] > kv {
+                keys[sj] = keys[sj - 1]
+                sj -= 1
+            }
+            keys[sj] = kv
+        }
+        let span = keys[keys.len() - 1] - keys[0]
+        let elig = span <= 63 || (keys.len() >= 4 && sorted_keys_cluster_split_check(keys.view_of()).0)
+        if !elig { continue }
+
+        // Rewrite `CondBr` in-place to `Op.Switch(x_val, def_blk, [k -> match_blk ...])`!
+        let sax = f.aux_pool.len().to_u32()
+        f.aux_pool.push(keys.len().to_u32())
+        for k in 0..keys.len() {
+            let cidx = func_add_const(mut f, keys[k])
+            f.aux_pool.push(cidx)
+            f.aux_pool.push(match_blk)
+        }
+        f.ops[term] = Op.Switch
+        f.tys[term] = Ty.Void
+        f.arg0[term] = x_val
+        f.arg1[term] = def_blk
+        f.aux[term] = sax
+        f.flags[term] = 0
+        f.blocks[bi].succ0 = def_blk
+        f.blocks[bi].succ1 = INVALID_ID
+        stats.insts_folded += 1
+        any_folded = true
+    }
+    any_folded
+}
+
+/// Match a block ending in `CondBr` on either `ICmp(Eq/Ne, x, C)` OR a small unsigned range
+/// `ICmp(Ule/Ult/Ugt/Uge, Sub/Add(x, lo), hi)` (`span <= 16`).
+priv fn match_eq_ne_or_range_condbr(f: Func, bi: u32) -> Option<(u32, Vec<u64>, u32, u32, u32, u32)> {
+    if match_eq_ne_condbr(f, bi) is .Some((x, cval, m_blk, f_blk, cmp_id, _ci)) {
+        return .Some((x, [cval], m_blk, f_blk, cmp_id, INVALID_ID))
+    }
+    let b = f.blocks[bi.to_u64()]
+    if b.inst_len == 0 { return .None }
+    let term = (b.inst_start + b.inst_len - 1).to_u64()
+    if f.ops[term] != Op.CondBr { return .None }
+    let cond_id = f.arg0[term]
+    let t_blk = f.arg1[term]
+    let f_blk = f.aux[term]
+    if t_blk == f_blk { return .None }
+    if match_icmp_small_key_set(f, cond_id, true) is .Some((x, keys, extra_sub)) {
+        return .Some((x, keys, t_blk, f_blk, cond_id, extra_sub))
+    }
+    if match_icmp_small_key_set(f, cond_id, false) is .Some((x, keys, extra_sub)) {
+        return .Some((x, keys, f_blk, t_blk, cond_id, extra_sub))
+    }
+    .None
+}
+
 priv fn run_fold_cmp_chain_to_switch_cached(
     mut f: Func,
     mut stats: OptStats,
@@ -25243,20 +25586,29 @@ priv fn run_fold_cmp_chain_to_switch_cached(
 ) -> Result<bool, str> {
     let nb = f.blocks.len()
     let n = f.ops.len()
-    if nb < 3 || n == 0 {
+    if nb == 0 || n == 0 {
         return .Ok(false)
     }
 
-    // Zero-allocation fast skip: require at least 3 blocks matching `ICmp(Eq|Ne, x, Const) + CondBr`.
+    // 1. Fold single-block if-converted `Or`/`Select`/`And` trees of `ICmp`s -> bitmask `Op.Switch`.
+    let tree_folded = run_fold_bool_tree_to_switch(mut f, mut stats)
+    if tree_folded {
+        opt_cache_invalidate(mut cache)
+    }
+    if nb < 2 {
+        return .Ok(tree_folded)
+    }
+
+    // 2. Zero-allocation fast skip for cascaded `CondBr` chains (eq/ne + small range blocks).
     let eq_ne_cnt: u64 = 0
     for bi in 0..nb {
-        if match_eq_ne_condbr(f, bi.to_u32()) is .Some(_) {
-            eq_ne_cnt += 1
+        if match_eq_ne_or_range_condbr(f, bi.to_u32()) is .Some((_, ks, _, _, _, _)) {
+            eq_ne_cnt += ks.len()
             if eq_ne_cnt >= 3 { break }
         }
     }
     if eq_ne_cnt < 3 {
-        return .Ok(false)
+        return .Ok(tree_folded)
     }
 
     opt_cache_ensure_cfg_light(f, mut cache, verify_each, "fold_cmp_chain_to_switch")?
@@ -25264,13 +25616,13 @@ priv fn run_fold_cmp_chain_to_switch_cached(
     if folded {
         opt_cache_invalidate(mut cache)
     }
-    .Ok(folded)
+    .Ok(tree_folded || folded)
 }
 
 priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptStats) -> bool {
     let nb = f.blocks.len()
     let n = f.ops.len()
-    if cfg.rpo.len() < 3 {
+    if cfg.rpo.len() < 2 {
         return false
     }
 
@@ -25319,19 +25671,20 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
     for ri in 0..cfg.rpo.len() {
         let b0 = cfg.rpo[ri]
         if blk_claimed[b0.to_u64()] != 0 { continue }
-        let .Some((x, c0, m0, f0, cmp0, ci0)) = match_eq_ne_condbr(f, b0) else { continue }
+        let .Some((x, ks0, m0, f0, cmp0, sub0)) = match_eq_ne_or_range_condbr(f, b0) else { continue }
 
         let chain_blks: Vec<u32> = [b0]
-        let chain_keys: Vec<u64> = [c0]
+        let chain_blk_keys: Vec<Vec<u64>> = [ks0]
         let chain_match: Vec<u32> = [m0]
         let chain_fall: Vec<u32> = [f0]
         let chain_cmp: Vec<u32> = [cmp0]
-        let chain_cinst: Vec<u32> = [ci0]
+        let chain_sub: Vec<u32> = [sub0]
         let walk_tgts: Vec<u32> = [m0]
+        let total_raw_keys: u64 = chain_blk_keys[0].len()
 
         let cur = f0
         let prev = b0
-        while cur != 0 && cur.to_u64() < nb && blk_claimed[cur.to_u64()] == 0 && chain_blks.len() < max_chain_len {
+        while cur != 0 && cur.to_u64() < nb && blk_claimed[cur.to_u64()] == 0 && chain_blks.len() < max_chain_len && total_raw_keys <= 75 {
             let cur_u = cur.to_u64()
             // Must not cycle back into the chain, must have sole predecessor `prev` across entire func,
             // and must not be a loop header (strictly later in RPO than `prev`).
@@ -25348,11 +25701,12 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
             if p1 - p0 != 1 || cfg.pred_flat[p0] != prev { break }
             if cfg.rpo_num[cur_u] <= cfg.rpo_num[prev.to_u64()] { break }
 
-            let .Some((cx, ck, cm, cf, ccmp, cci)) = match_eq_ne_condbr(f, cur) else { break }
+            let .Some((cx, cks, cm, cf, ccmp, csub)) = match_eq_ne_or_range_condbr(f, cur) else { break }
             if cx != x { break }
+            if total_raw_keys + cks.len() > 75 { break }
 
             // Verify interior block `cur` has 0 Phis, 0 side effects, and contains ONLY `Op.Const`s
-            // plus `ccmp` and the `CondBr` terminator (`use_cnt[ccmp] == 1` checked lazily below).
+            // plus `ccmp`, optional `csub`, and the `CondBr` terminator (`use_cnt == 1` checked lazily below).
             let cb = f.blocks[cur_u]
             let cstart = cb.inst_start.to_u64()
             let cend = cstart + cb.inst_len.to_u64()
@@ -25360,7 +25714,7 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
             let interior_ok = true
             for idx in cstart..cend {
                 if (f.flags[idx] & INST_DEAD) != 0 { continue }
-                if idx == term_idx || idx == ccmp.to_u64() || f.ops[idx] == Op.Const {
+                if idx == term_idx || idx == ccmp.to_u64() || (csub != INVALID_ID && idx == csub.to_u64()) || f.ops[idx] == Op.Const {
                     continue
                 }
                 interior_ok = false
@@ -25371,29 +25725,23 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
             // Stop early on distinct-target ladders (> 5 distinct non-duplicate match targets can
             // never leave <= 4 non-default targets even after removing `def_bb`).
             if !walk_tgts.contains(cm) {
-                let is_dup_key = for j in 0..chain_keys.len() {
-                    if chain_keys[j] == ck { break true }
-                } else {
-                    false
-                }
-                if !is_dup_key {
-                    walk_tgts.push(cm)
-                    if walk_tgts.len() > 5 { break }
-                }
+                walk_tgts.push(cm)
+                if walk_tgts.len() > 5 { break }
             }
 
+            total_raw_keys += cks.len()
             chain_blks.push(cur)
-            chain_keys.push(ck)
+            chain_blk_keys.push(cks)
             chain_match.push(cm)
             chain_fall.push(cf)
             chain_cmp.push(ccmp)
-            chain_cinst.push(cci)
+            chain_sub.push(csub)
             prev = cur
             cur = cf
         }
 
         let raw_len = chain_blks.len()
-        if raw_len < 3 { continue }
+        if raw_len < 3 || total_raw_keys < 3 { continue }
 
         // Lazily compute exact SSA use counts across ALL non-dead instructions on first candidate chain.
         if use_cnt.is_empty() {
@@ -25412,15 +25760,20 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
             }
         }
 
-        // Truncate `raw_len` before any interior block whose local `ccmp` has external uses (`use_cnt != 1`).
+        // Truncate `raw_len` before any interior block whose local `ccmp`/`csub` has external uses (`use_cnt != 1`).
         for i in 1..raw_len {
             let cu = chain_cmp[i].to_u64()
             if f.inst_block[cu] == chain_blks[i] && use_cnt[cu] != 1 {
                 raw_len = i
                 break
             }
+            let su = chain_sub[i]
+            if su != INVALID_ID && f.inst_block[su.to_u64()] == chain_blks[i] && use_cnt[su.to_u64()] != 1 {
+                raw_len = i
+                break
+            }
         }
-        if raw_len < 3 { continue }
+        if raw_len < 2 { continue }
 
         // Single incremental forward pass: deduplicate keys (first match wins), maintain target
         // histogram (`<= 5` targets), and record all bitmask/cluster-eligible prefix lengths.
@@ -25436,52 +25789,58 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
         let t0_cluster_dead = false
         let eligible_lens: Vec<u64> = []
 
+        let too_many_tgts = false
         for i in 0..raw_len {
-            let ki = chain_keys[i]
-            let dup = for j in 0..kept_keys.len() {
-                if kept_keys[j] == ki { break true }
-            } else {
-                false
-            }
-            if !dup {
-                let cm = chain_match[i]
-                kept_keys.push(ki)
-                kept_tgts.push(cm)
-                kept_srcs.push(chain_blks[i])
+            let bkeys = chain_blk_keys[i]
+            let cm = chain_match[i]
+            for bk_i in 0..bkeys.len() {
+                let ki = bkeys[bk_i]
+                let dup = for j in 0..kept_keys.len() {
+                    if kept_keys[j] == ki { break true }
+                } else {
+                    false
+                }
+                if !dup {
+                    kept_keys.push(ki)
+                    kept_tgts.push(cm)
+                    kept_srcs.push(chain_blks[i])
 
-                let found_ci: u64 = tgt_list.len()
-                for ci in 0..tgt_list.len() {
-                    if tgt_list[ci] == cm {
-                        found_ci = ci
+                    let found_ci: u64 = tgt_list.len()
+                    for ci in 0..tgt_list.len() {
+                        if tgt_list[ci] == cm {
+                            found_ci = ci
+                            break
+                        }
+                    }
+                    if found_ci == tgt_list.len() {
+                        tgt_list.push(cm)
+                        tgt_cnts.push(1)
+                        tgt_mins.push(ki)
+                        tgt_maxs.push(ki)
+                    } else {
+                        tgt_cnts[found_ci] += 1
+                        if ki < tgt_mins[found_ci] { tgt_mins[found_ci] = ki }
+                        if ki > tgt_maxs[found_ci] { tgt_maxs[found_ci] = ki }
+                    }
+                    if tgt_list.len() > 5 {
+                        too_many_tgts = true
                         break
                     }
-                }
-                if found_ci == tgt_list.len() {
-                    tgt_list.push(cm)
-                    tgt_cnts.push(1)
-                    tgt_mins.push(ki)
-                    tgt_maxs.push(ki)
-                } else {
-                    tgt_cnts[found_ci] += 1
-                    if ki < tgt_mins[found_ci] { tgt_mins[found_ci] = ki }
-                    if ki > tgt_maxs[found_ci] { tgt_maxs[found_ci] = ki }
-                }
-                if tgt_list.len() > 5 {
-                    break
-                }
-                if tgt_list.len() == 1 && !t0_cluster_dead && sorted_t0.len() < 68 {
-                    let pos = sorted_t0.len()
-                    sorted_t0.push(ki)
-                    while pos > 0 && sorted_t0[pos - 1] > ki {
-                        sorted_t0[pos] = sorted_t0[pos - 1]
-                        pos -= 1
+                    if tgt_list.len() == 1 && !t0_cluster_dead && sorted_t0.len() < 68 {
+                        let pos = sorted_t0.len()
+                        sorted_t0.push(ki)
+                        while pos > 0 && sorted_t0[pos - 1] > ki {
+                            sorted_t0[pos] = sorted_t0[pos - 1]
+                            pos -= 1
+                        }
+                        sorted_t0[pos] = ki
                     }
-                    sorted_t0[pos] = ki
                 }
             }
+            if too_many_tgts { break }
             prefix_kept_len.push(kept_keys.len())
 
-            if i + 1 >= 3 {
+            if i + 1 >= 2 && kept_keys.len() >= 3 {
                 let def_bb = chain_fall[i]
                 let total_nd: u64 = 0
                 let best_ci: u64 = tgt_list.len()
@@ -25721,14 +26080,10 @@ priv fn run_fold_cmp_chain_with_cfg(mut f: Func, cfg: CfgInfo, mut stats: OptSta
             let cb = f.blocks[biu]
             let cstart = cb.inst_start.to_u64()
             let cend = cstart + cb.inst_len.to_u64()
-            let cci = chain_cinst[i].to_u64()
             for idx in cstart..cend {
                 if (f.flags[idx] & INST_DEAD) != 0 { continue }
-                if f.ops[idx] == Op.Const {
-                    let only_local_cmp = idx == cci && use_cnt[idx] == 1
-                    if !only_local_cmp && use_cnt[idx] > 0 {
-                        blk_insts[b0u].push(idx.to_u32())
-                    }
+                if f.ops[idx] == Op.Const && use_cnt[idx] > 0 {
+                    blk_insts[b0u].push(idx.to_u32())
                 }
             }
         }

@@ -295,6 +295,7 @@ priv fn emit_add_signed_imm(mut cb: CodeBuf, rd: u8, rn: u8, delta: i64, tmp: u8
             emit_add_imm(mut cb, true, rd, rd, lo, false)
             return
         }
+        assert tmp != rn
         emit_mov_imm64(mut cb, tmp, u)
         if rd == SP || rn == SP {
             emit_add_sp_reg(mut cb, rd, rn, tmp)
@@ -323,6 +324,7 @@ priv fn emit_add_signed_imm(mut cb: CodeBuf, rd: u8, rn: u8, delta: i64, tmp: u8
             emit_sub_imm(mut cb, true, rd, rd, lo, false)
             return
         }
+        assert tmp != rn
         emit_mov_imm64(mut cb, tmp, u)
         if rd == SP || rn == SP {
             emit_sub_sp_reg(mut cb, rd, rn, tmp)
@@ -583,6 +585,44 @@ priv fn emit_add_ext_reg(mut cb: CodeBuf, rd: u8, rn: u8, rm: u8, ext_opt: u8, s
 priv fn enc_ldst_reg_ext(base: u32, rt: u8, rn: u8, rm: u8, ext_opt: u8, scaled: bool) -> u32 {
     let s_bit: u32 = if scaled { 1u32 << 12 } else { 0u32 }
     base | (r5(rm) << 16) | ((ext_opt.to_u32() & 7) << 13) | s_bit | (r5(rn) << 5) | r5(rt)
+}
+
+/// Load a sign-extended narrow integer (`I8`/`I16`/`I32`) from `[base + off]` into `rt`
+/// (`LDRSB`/`LDRSH`/`LDRSW`, `dst_64 == true` -> 64-bit `Xt`, `false` -> 32-bit `Wt`).
+priv fn emit_load_mem_signed(mut cb: CodeBuf, src_ty: Ty, dst_64: bool, rt: u8, base: u8, off: i64, addr_tmp: u8) {
+    let sz = ty_size(src_ty).to_i64()
+    if off >= 0 && sz > 0 && (off % sz) == 0 && (off / sz) <= 4095 {
+        let uoff = off.to_u32()
+        match src_ty {
+            Ty.I8 => emit_ldrsb(mut cb, dst_64, rt, base, uoff)
+            Ty.I16 => emit_ldrsh(mut cb, dst_64, rt, base, uoff)
+            Ty.I32 => emit_ldrsw(mut cb, rt, base, uoff)
+            _ => assert false
+        }
+        return
+    }
+    if off >= -256 && off <= 255 {
+        let ioff = off.to_i16()
+        match src_ty {
+            Ty.I8 => emit_ldursb(mut cb, dst_64, rt, base, ioff)
+            Ty.I16 => emit_ldursh(mut cb, dst_64, rt, base, ioff)
+            Ty.I32 => emit_ldursw(mut cb, rt, base, ioff)
+            _ => assert false
+        }
+        return
+    }
+    emit_add_signed_imm(mut cb, addr_tmp, base, off, addr_tmp)
+    emit_load_mem_signed(mut cb, src_ty, dst_64, rt, addr_tmp, 0, addr_tmp)
+}
+
+/// Sign-extending register-offset load (`LDRSB`/`LDRSH`/`LDRSW [base, idx, <ext> {#scale}]`).
+priv fn emit_load_reg_mem_ext_signed(mut cb: CodeBuf, src_ty: Ty, dst_64: bool, rt: u8, base: u8, idx: u8, ext_opt: u8, scaled: bool) {
+    match src_ty {
+        Ty.I8 => codebuf_emit32(mut cb, enc_ldst_reg_ext(if dst_64 { 0x38A0_0800 } else { 0x38E0_0800 }, rt, base, idx, ext_opt, false))
+        Ty.I16 => codebuf_emit32(mut cb, enc_ldst_reg_ext(if dst_64 { 0x78A0_0800 } else { 0x78E0_0800 }, rt, base, idx, ext_opt, scaled))
+        Ty.I32 => codebuf_emit32(mut cb, enc_ldst_reg_ext(0xB8A0_0800, rt, base, idx, ext_opt, scaled))
+        _ => assert false
+    }
 }
 
 /// Load scalar/V128 from `[base, idx, <UXTW|UXTX|SXTW> {#scale}]` (1 single AArch64 instruction!).
@@ -3097,6 +3137,82 @@ priv fn load_addr_compatible_with_narrow(
     true
 }
 
+/// Match `ZExt(ICmp)` or `Select(ICmp, 1, 0)` / `Select(ICmp, 0, 1)` where `ICmp` is a scalar GPR
+/// comparison (`Bool`) yielding 0/1 of type `add_ty` (`I32`/`I64`).
+/// Returns `.Some((cmp_id, invert_cond, is_select))`.
+priv fn match_zext_scalar_icmp(f: Func, z_id: u64, add_ty: Ty) -> Option<(u64, bool, bool)> {
+    let op = f.ops[z_id]
+    if f.tys[z_id] != add_ty { return .None }
+    if op == Op.ZExt {
+        let cmp_id = f.arg0[z_id].to_u64()
+        if f.ops[cmp_id] != Op.ICmp || f.tys[cmp_id] != Ty.Bool || (f.aux[cmp_id] >> 8) != 0 { return .None }
+        if ty_class(f.tys[f.arg0[cmp_id].to_u64()]) != CLASS_GPR { return .None }
+        return .Some((cmp_id, false, false))
+    }
+    if op == Op.Select {
+        let cmp_id = f.arg0[z_id].to_u64()
+        if f.ops[cmp_id] != Op.ICmp || f.tys[cmp_id] != Ty.Bool || (f.aux[cmp_id] >> 8) != 0 { return .None }
+        if ty_class(f.tys[f.arg0[cmp_id].to_u64()]) != CLASS_GPR { return .None }
+        let tv = f.arg1[z_id].to_u64()
+        let fv = f.aux[z_id].to_u64()
+        if f.ops[tv] != Op.Const || f.ops[fv] != Op.Const { return .None }
+        let mask: u64 = if add_ty == Ty.I32 { 0xFFFF_FFFF } else { 0xFFFF_FFFF_FFFF_FFFF }
+        let tc = f.consts[f.arg0[tv].to_u64()] & mask
+        let fc = f.consts[f.arg0[fv].to_u64()] & mask
+        if tc == 1 && fc == 0 {
+            return .Some((cmp_id, false, true))
+        }
+        if tc == 0 && fc == 1 {
+            return .Some((cmp_id, true, true))
+        }
+    }
+    .None
+}
+
+/// True iff `Op.Add` at `idx` has a fused `ZExt(ICmp)` / `Select(ICmp, 1, 0)` child (emits `CMP + CINC`, writing NZCV!).
+priv fn is_add_fused_cinc(f: Func, fused_skip: [bool], idx: u64) -> bool {
+    if f.ops[idx] != Op.Add { return false }
+    let ty = f.tys[idx]
+    if ty != Ty.I32 && ty != Ty.I64 { return false }
+    let a0 = f.arg0[idx].to_u64()
+    let a1 = f.arg1[idx].to_u64()
+    if fused_skip[a1] {
+        if match_zext_scalar_icmp(f, a1, ty) is .Some((cid, _, _)) {
+            if fused_skip[cid] { return true }
+        }
+    }
+    if fused_skip[a0] {
+        if match_zext_scalar_icmp(f, a0, ty) is .Some((cid, _, _)) {
+            if fused_skip[cid] { return true }
+        }
+    }
+    false
+}
+
+/// True iff `u` is a 64-bit value whose low 32 bits are guaranteed sign-extended from <=32 bits
+/// (so `SMADDL`/`SMSUBL`/`SMULL` reading `Wu` computes exact `SignExtend64(Wu) == Xu`),
+/// returning `(operand_id_to_read, is_fused_skipped_sext)`.
+priv fn match_smull_operand(f: Func, fused_skip: [bool], u: u64) -> Option<(u32, bool)> {
+    if f.tys[u] != Ty.I64 || f.ops[u] != Op.SExt { return .None }
+    let src = f.arg0[u]
+    let sty = f.tys[src.to_u64()]
+    if fused_skip[u] {
+        if sty == Ty.I32 { return .Some((src, true)) }
+        return .None
+    }
+    if sty == Ty.I8 || sty == Ty.I16 || sty == Ty.I32 {
+        return .Some((u.to_u32(), false))
+    }
+    .None
+}
+
+/// True iff `Op.Mul` of `Ty.I64` at `mul_id` fused one or both `SExt(I32->I64)` inputs into `SMULL`/`SMADDL`.
+priv fn match_smull_pair(f: Func, fused_skip: [bool], m0: u32, m1: u32) -> Option<(u32, u32)> {
+    let .Some((w0, s0)) = match_smull_operand(f, fused_skip, m0.to_u64()) else { return .None }
+    let .Some((w1, s1)) = match_smull_operand(f, fused_skip, m1.to_u64()) else { return .None }
+    if s0 || s1 { .Some((w0, w1)) } else { .None }
+}
+
 /// Strict allowlist of instructions guaranteed to preserve AArch64 NZCV flags between consumers of a
 /// shared multi-use `Op.ICmp` (paired with `shared_icmp_id == INVALID_ID` guard on `SUBS` fusion!).
 priv fn inst_preserves_nzcv_for_shared_icmp(
@@ -3115,7 +3231,8 @@ priv fn inst_preserves_nzcv_for_shared_icmp(
         | Op.ExtractResult | Op.PtrAdd | Op.ZExt | Op.SExt | Op.Trunc | Op.Bitcast
         | Op.PtrToInt | Op.IntToPtr => true
         Op.Load | Op.Store => (f.flags[idx] & INST_ATOMIC) == 0
-        Op.Add | Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => {
+        Op.Add => ty_class(f.tys[idx]) == CLASS_GPR && !is_add_fused_cinc(f, fused_skip, idx)
+        Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => {
             ty_class(f.tys[idx]) == CLASS_GPR
         }
         Op.Intr => {
@@ -3145,7 +3262,8 @@ priv fn inst_preserves_nzcv_emit(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, 
         | Op.ExtractResult | Op.PtrAdd | Op.ZExt | Op.SExt | Op.Trunc | Op.Bitcast
         | Op.PtrToInt | Op.IntToPtr => true
         Op.Load | Op.Store => (f.flags[idx] & INST_ATOMIC) == 0
-        Op.Add | Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => {
+        Op.Add => ty_class(f.tys[idx]) == CLASS_GPR && !is_add_fused_cinc(f, alloc.fused_skip.view_of(), idx)
+        Op.Sub | Op.Mul | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr => {
             ty_class(f.tys[idx]) == CLASS_GPR
         }
         Op.Intr => {
@@ -4792,6 +4910,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
 
     // 1b. Identify all rematerializable stack-slot addresses (`SlotAddr` and chained `PtrAdd(slot_ptr, Const)`),
     // rematerializable constants, and multi-use `PtrAdd(base, small_const)` feeding only Load/Store/PtrAdd!
+    let est_slot_bytes: u64 = 0
+    for si in 0..f.slots.len() {
+        est_slot_bytes += f.slots[si].size.to_u64()
+    }
     let remat_slot_id: Vec<u32> = Vec.filled(n, INVALID_ID)
     let remat_slot_off: Vec<i64> = Vec.filled(n, 0)
     let remat_ptr_base: Vec<u32> = Vec.filled(n, INVALID_ID)
@@ -4849,6 +4971,88 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         locs[idx] = loc_remat(idx.to_u32())
                     }
                 }
+            }
+        }
+    }
+
+    // 1b-slot: Detect loop-invariant `SlotAddr` / `PtrAdd(SlotAddr, Const)` bases materialized
+    // inside deeper loops (dynamic `PtrAdd`, call/select/phi/store-value, or large-frame direct load/store).
+    // Give them `remat_fallback = true, remat_cost = 1` (0 eviction power in linear scan; zero-spill
+    // C2d / H3c promotes them into provably free GPRs / odd-CSR pair-buddies across the loop!).
+    if !f.slots.is_empty() {
+        let slot_loop_uses: Vec<u32> = Vec.filled(n, 0)
+        for ri in 0..dfs_rpo.len() {
+            let bi_u32 = dfs_rpo[ri]
+            let bi = bi_u32.to_u64()
+            let ld = blk_loop_depth[bi]
+            if ld == 0 || is_cold_blk[bi] { continue }
+            let b = f.blocks[bi]
+            let start = b.inst_start.to_u64()
+            let end = start + b.inst_len.to_u64()
+            for idx in start..end {
+                let op = f.ops[idx]
+                if op == Op.PtrAdd {
+                    let b_id = f.arg0[idx].to_u64()
+                    let o_id = f.arg1[idx].to_u64()
+                    if remat_slot_id[b_id] != INVALID_ID && f.ops[o_id] != Op.Const {
+                        let dblk = f.inst_block[b_id].to_u64()
+                        if dblk < nb && blk_loop_depth[dblk] < ld {
+                            slot_loop_uses[b_id] += 1
+                        }
+                    }
+                } else if op == Op.Store {
+                    let v_id = f.arg1[idx].to_u64()
+                    if remat_slot_id[v_id] != INVALID_ID {
+                        let dblk = f.inst_block[v_id].to_u64()
+                        if dblk < nb && blk_loop_depth[dblk] < ld {
+                            slot_loop_uses[v_id] += 1
+                        }
+                    }
+                } else if op == Op.ICmp || op == Op.PtrToInt {
+                    let u0 = f.arg0[idx].to_u64()
+                    if remat_slot_id[u0] != INVALID_ID {
+                        let dblk = f.inst_block[u0].to_u64()
+                        if dblk < nb && blk_loop_depth[dblk] < ld { slot_loop_uses[u0] += 1 }
+                    }
+                    if op == Op.ICmp {
+                        let u1 = f.arg1[idx].to_u64()
+                        if remat_slot_id[u1] != INVALID_ID {
+                            let dblk = f.inst_block[u1].to_u64()
+                            if dblk < nb && blk_loop_depth[dblk] < ld { slot_loop_uses[u1] += 1 }
+                        }
+                    }
+                } else if op == Op.Select {
+                    let u1 = f.arg1[idx].to_u64()
+                    let ux = f.aux[idx].to_u64()
+                    if remat_slot_id[u1] != INVALID_ID {
+                        let dblk = f.inst_block[u1].to_u64()
+                        if dblk < nb && blk_loop_depth[dblk] < ld { slot_loop_uses[u1] += 1 }
+                    }
+                    if remat_slot_id[ux] != INVALID_ID {
+                        let dblk = f.inst_block[ux].to_u64()
+                        if dblk < nb && blk_loop_depth[dblk] < ld { slot_loop_uses[ux] += 1 }
+                    }
+                } else if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall {
+                    let ac = f.arg1[idx].to_u64()
+                    let ax = f.aux[idx].to_u64()
+                    let base_off_a: u64 = if op == Op.IndirectCall { 1 } else { 0 }
+                    for k in 0..ac {
+                        let av = f.aux_pool[ax + base_off_a + k].to_u64()
+                        if remat_slot_id[av] != INVALID_ID {
+                            let dblk = f.inst_block[av].to_u64()
+                            if dblk < nb && blk_loop_depth[dblk] < ld { slot_loop_uses[av] += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        for idx in 0..n {
+            if remat_slot_id[idx] != INVALID_ID && slot_loop_uses[idx] > 0 {
+                always_remat[idx] = false
+                remat_fallback[idx] = true
+                remat_cost[idx] = 1
+                has_nonfusible_loop_use[idx] = true
+                locs[idx] = loc_none()
             }
         }
     }
@@ -5324,6 +5528,43 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                         has_fused_child[idx] = true
                     }
                 }
+            } else if op == Op.SExt {
+                // Fuse single-use same-block `SExt(Load(I8/I16/I32))` -> `LDRSB`/`LDRSH`/`LDRSW`
+                // (preserving exact memory ordering via `no_mem_write_between` and keeping Load's fused PtrAdd!).
+                let ty = f.tys[idx]
+                let ld_id = f.arg0[idx].to_u64()
+                let sty = f.tys[ld_id]
+                let width_ok = (ty == Ty.I32 || ty == Ty.I64)
+                    && (sty == Ty.I8 || sty == Ty.I16 || (sty == Ty.I32 && ty == Ty.I64))
+                if width_ok
+                    && f.ops[ld_id] == Op.Load
+                    && (f.flags[ld_id] & (INST_VOLATILE | INST_ATOMIC)) == 0
+                    && f.inst_block[ld_id] == bi
+                    && use_count[ld_id] == 1
+                    && !fused_skip[ld_id]
+                    && !has_fused_child[idx]
+                    && no_mem_write_between(f, ld_id, idx)
+                {
+                    fused_skip[ld_id] = true
+                    has_fused_child[idx] = true
+                }
+            } else if op == Op.Mul && (f.aux[idx] == 0 || f.aux[idx] == INVALID_ID) && f.tys[idx] == Ty.I64 {
+                // Fuse `Mul(SExt32(a), SExt32(b))` -> `SMULL` (and feeds `Add`/`Sub` -> `SMADDL`/`SMSUBL`!).
+                let a0 = f.arg0[idx].to_u64()
+                let a1 = f.arg1[idx].to_u64()
+                let same_op = a0 == a1
+                let req_u: u32 = if same_op { 2 } else { 1 }
+                let a0_skip_ok = f.ops[a0] == Op.SExt && f.tys[f.arg0[a0].to_u64()] == Ty.I32
+                    && f.inst_block[a0] == bi && use_count[a0] == req_u && !fused_skip[a0] && !has_fused_child[a0]
+                let a1_skip_ok = f.ops[a1] == Op.SExt && f.tys[f.arg0[a1].to_u64()] == Ty.I32
+                    && f.inst_block[a1] == bi && use_count[a1] == req_u && !fused_skip[a1] && !has_fused_child[a1]
+                let a0_s32 = a0_skip_ok || (f.ops[a0] == Op.SExt && (f.tys[f.arg0[a0].to_u64()] == Ty.I8 || f.tys[f.arg0[a0].to_u64()] == Ty.I16 || f.tys[f.arg0[a0].to_u64()] == Ty.I32))
+                let a1_s32 = a1_skip_ok || (f.ops[a1] == Op.SExt && (f.tys[f.arg0[a1].to_u64()] == Ty.I8 || f.tys[f.arg0[a1].to_u64()] == Ty.I16 || f.tys[f.arg0[a1].to_u64()] == Ty.I32))
+                if a0_s32 && a1_s32 && (a0_skip_ok || a1_skip_ok) {
+                    if a0_skip_ok { fused_skip[a0] = true }
+                    if a1_skip_ok && !same_op { fused_skip[a1] = true }
+                    has_fused_child[idx] = true
+                }
             } else if op == Op.Select {
                 // Fuse single-use same-block `ICmp`/`FCmp` condition AND/OR `Add(x, 1)` -> `CSINC` (`CINC`)!
                 let ty = f.tys[idx]
@@ -5452,24 +5693,53 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let a0 = f.arg0[idx].to_u64()
                     let a1 = f.arg1[idx].to_u64()
                     let did_mul = false
+                    let a0_mul_ok = f.ops[a0] == Op.Mul && (f.aux[a0] == 0 || f.aux[a0] == INVALID_ID) && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0]
+                        && (!has_fused_child[a0] || (ty == Ty.I64 && match_smull_pair(f, fused_skip.view_of(), f.arg0[a0], f.arg1[a0]) is .Some(_)))
+                    let a1_mul_ok = f.ops[a1] == Op.Mul && (f.aux[a1] == 0 || f.aux[a1] == INVALID_ID) && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1]
+                        && (!has_fused_child[a1] || (ty == Ty.I64 && match_smull_pair(f, fused_skip.view_of(), f.arg0[a1], f.arg1[a1]) is .Some(_)))
                     if op == Op.Add {
-                        if f.ops[a0] == Op.Mul && (f.aux[a0] == 0 || f.aux[a0] == INVALID_ID) && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] {
+                        if a0_mul_ok {
                             fused_skip[a0] = true
                             has_fused_child[idx] = true
                             did_mul = true
-                        } else if f.ops[a1] == Op.Mul && (f.aux[a1] == 0 || f.aux[a1] == INVALID_ID) && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] {
+                        } else if a1_mul_ok {
                             fused_skip[a1] = true
                             has_fused_child[idx] = true
                             did_mul = true
                         }
                     } else {
-                        if f.ops[a1] == Op.Mul && (f.aux[a1] == 0 || f.aux[a1] == INVALID_ID) && f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] {
+                        if a1_mul_ok {
                             fused_skip[a1] = true
                             has_fused_child[idx] = true
                             did_mul = true
                         }
                     }
-                    if !did_mul {
+                    let did_cinc = false
+                    if !did_mul && op == Op.Add {
+                        if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] {
+                            if match_zext_scalar_icmp(f, a1, ty) is .Some((cid, _, is_sel)) {
+                                let child_ok = if is_sel { fused_skip[cid] } else { !has_fused_child[a1] && !fused_skip[cid] }
+                                if child_ok && f.inst_block[cid] == bi && use_count[cid] == 1 {
+                                    fused_skip[a1] = true
+                                    fused_skip[cid] = true
+                                    has_fused_child[idx] = true
+                                    did_cinc = true
+                                }
+                            }
+                        }
+                        if !did_cinc && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] {
+                            if match_zext_scalar_icmp(f, a0, ty) is .Some((cid, _, is_sel)) {
+                                let child_ok = if is_sel { fused_skip[cid] } else { !has_fused_child[a0] && !fused_skip[cid] }
+                                if child_ok && f.inst_block[cid] == bi && use_count[cid] == 1 {
+                                    fused_skip[a0] = true
+                                    fused_skip[cid] = true
+                                    has_fused_child[idx] = true
+                                    did_cinc = true
+                                }
+                            }
+                        }
+                    }
+                    if !did_mul && !did_cinc {
                         let did_shift = false
                         if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] {
                             if match_alu_shift(f, a1, ty) is .Some((sy, sk, sh)) {
@@ -6793,6 +7063,12 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 if ty_class(f.tys[idx]) == ty_class(f.tys[a0.to_u64()]) && !always_remat[a0.to_u64()] && !fused_skip[a0.to_u64()] {
                     copy_src_partner[idx] = a0
                 }
+            } else if op == Op.VInsert && f.tys[idx] == Ty.V128 {
+                // Coalesce destructive NEON `INS Vd.elem[lane], Xn` base vector `a0` with dst (0 MOVs!).
+                let va0 = f.arg0[idx]
+                if !always_remat[va0.to_u64()] && !fused_skip[va0.to_u64()] {
+                    copy_src_partner[idx] = va0
+                }
             } else if op == Op.Intr && arch_intr_from_u32(f.arg0[idx]) == ArchIntr.Fma && f.tys[idx] == Ty.V128 {
                 // Coalesce destructive NEON FMLA accumulator `acc` with dst so `FMLA Vd, Va, Vb` needs 0 MOVs!
                 let acc_id = f.aux_pool[f.aux[idx].to_u64() + 2]
@@ -7147,6 +7423,14 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         let iid = iv.inst.to_u64()
         let cur_pos_s = iv.start
         let contract_only = !iv.crosses_std_call && iv.crosses_contract_call
+
+        // Rung 15 Bet 3B: Never let loop `SlotAddr` bases perturb GPR linear scan (zero extra spills!).
+        // Keep them in `LOC_REMAT` during linear scan; post-allocation `C2d` and `H3c` promote them
+        // strictly into provably free GPRs, already-opened CSRs, or odd-CSR pair buddies!
+        if remat_slot_id[iid] != INVALID_ID {
+            locs[iid] = loc_remat(iv.inst)
+            continue
+        }
 
         // Rung 15 Bet 1A (online): If this pass-through join Phi's loop-header partner `h` is
         // already spilled, keep `iv` in `LOC_SPILL` immediately so it never occupies a GPR or
@@ -8176,18 +8460,45 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
         }
         let n_cs_opened = popcount_u32(cur_cs_mask)
         let fresh_cs_used: u32 = 0
+        let c2d_forb_gpr = sw_forbidden_gpr_mask(f.cc_contract)
+        let entry_can_sw = false
+        if nb >= 2 && f.blocks[0].inst_len > 0 && f.ops[(f.blocks[0].inst_start + f.blocks[0].inst_len - 1).to_u64()] != Op.Br {
+            let b0 = f.blocks[0]
+            let b0_s = b0.inst_start.to_u64()
+            let b0_e = b0_s + b0.inst_len.to_u64()
+            let b0_dirty = false
+            for idx0 in b0_s..b0_e {
+                let op0 = f.ops[idx0]
+                if op0 == Op.Call || op0 == Op.IndirectCall || op0 == Op.TailCall {
+                    b0_dirty = true
+                    break
+                }
+                let l0 = locs[idx0]
+                if l0.kind == LOC_SPILL || (l0.kind == LOC_REG && l0.reg < 32 && (c2d_forb_gpr & (1u32 << l0.reg.to_u32())) != 0) {
+                    b0_dirty = true
+                    break
+                }
+            }
+            entry_can_sw = !b0_dirty
+        }
         for ci in 0..remat_cands.len() {
             let gi_u32 = remat_cands[ci].1
             let iv = gpr_ivs[gi_u32.to_u64()]
             let v = iv.inst.to_u64()
+            let is_slot_base = remat_slot_id[v] != INVALID_ID
+            // Never emit `add xR, sp, #off` in a shrink-wrappable entry block 0!
+            if is_slot_base && entry_can_sw && f.inst_block[v] == 0 {
+                continue
+            }
             let chosen_r: u8 = 255
-            // Tier 1: Free caller-saved GPR (0 prologue cost, 0 call-save cost)
+            // Tier 1: Free caller-saved GPR (0 prologue cost, 0 call-save cost; never open extra_save_gprs for SlotAddr!)
             if !iv.crosses_call {
                 for k in 0..n_gpr_caller {
                     let r = gpr_caller_order[k]
                     if iv.crosses_tls && r == 0 { continue }
                     let rbit = 1u32 << r.to_u32()
                     if (allowed_gpr_mask & rbit) == 0 { continue }
+                    if is_slot_base && (c2d_forb_gpr & rbit) != 0 { continue }
                     let rlist = r_ivs[r.to_u64()]
                     let ov = false
                     for ri in 0..rlist.len() {
@@ -8202,6 +8513,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 for r in 9u8..16 {
                     let rbit = 1u32 << r.to_u32()
                     if (allowed_gpr_mask & rbit) == 0 { continue }
+                    if is_slot_base && (c2d_forb_gpr & rbit) != 0 { continue }
                     let rlist = r_ivs[r.to_u64()]
                     let ov = false
                     for ri in 0..rlist.len() {
@@ -8229,8 +8541,10 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 }
             }
             // Tier 3: Odd-CSR pair-buddy (0 extra STP/LDP insns!) or up to 2 fresh CSRs in frames already saving CSRs
+            // (for `SlotAddr` bases, ONLY take an odd-CSR pair-buddy — never open a fresh CSR pair!).
             if chosen_r == 255 && f.cc_contract == CC_STANDARD && !has_returns_twice && n_cs_opened > 0 {
-                let allow_fresh = (n_cs_opened & 1) == 1 || (fresh_cs_used < 2 && (iv.remat_cost >= 2 || iv.access_weight >= 8))
+                let allow_fresh = (n_cs_opened & 1) == 1
+                    || (!is_slot_base && fresh_cs_used < 2 && (iv.remat_cost >= 2 || iv.access_weight >= 8))
                 if allow_fresh {
                     for k in 0..n_gpr_callee {
                         let r = gpr_callee_order[k]
@@ -8712,6 +9026,68 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                 let isc: u8 = if iv.ty == Ty.V128 { 2 } else { 1 }
                 locs[iid] = loc_spill(0)
                 spill_items.push(SpillItem { inst: iv.inst, start: iv.start, end: iv.end, size_cls: isc })
+            }
+        }
+    }
+
+    // C2d-FPR: Zero-Spill Loop `MOVI` VConst (`vzero`, byte splats) Promotion into provably free caller-saved FPRs.
+    let fpr_remat_cands: Vec<(u64, u32)> = []
+    for fi in 0..fpr_ivs.len() {
+        let iv = fpr_ivs[fi]
+        let v = iv.inst.to_u64()
+        if locs[v].kind == LOC_REMAT && iv.remat_fallback && max_loop_depth[v] > 0 && (!iv.crosses_call || (!iv.crosses_std_call && (allowed_fpr_mask & CONTRACT_PRESERVED_FPR_MASK) != 0)) {
+            fpr_remat_cands.push((iv.access_weight, fi.to_u32()))
+        }
+    }
+    if !fpr_remat_cands.is_empty() {
+        fpr_remat_cands.sort_by { a, b =>
+            if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { Ordering.Equal }
+        }
+        let fr_ivs: Vec<Vec<u32>> = Vec.with_capacity(28)
+        for _r in 0u64..28 { fr_ivs.push([]) }
+        for fi in 0..fpr_ivs.len() {
+            let vl = locs[fpr_ivs[fi].inst.to_u64()]
+            if vl.kind == LOC_REG && vl.reg < 28 {
+                fr_ivs[vl.reg.to_u64()].push(fi.to_u32())
+            }
+        }
+        let c2d_forb_fpr = sw_forbidden_fpr_mask(f.cc_contract)
+        for ci in 0..fpr_remat_cands.len() {
+            let fi_u32 = fpr_remat_cands[ci].1
+            let iv = fpr_ivs[fi_u32.to_u64()]
+            let v = iv.inst.to_u64()
+            let chosen_fr: u8 = 255
+            if !iv.crosses_call {
+                for k in 0..n_fpr_caller {
+                    let r = fpr_caller_order[k]
+                    let rbit = 1u32 << r.to_u32()
+                    if (allowed_fpr_mask & rbit) == 0 || (c2d_forb_fpr & rbit) != 0 { continue }
+                    let rlist = fr_ivs[r.to_u64()]
+                    let ov = false
+                    for ri in 0..rlist.len() {
+                        let a = fpr_ivs[rlist[ri].to_u64()]
+                        if a.end <= iv.start || iv.end <= a.start { continue }
+                        if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) { ov = true; break }
+                    }
+                    if !ov { chosen_fr = r; break }
+                }
+            } else if !iv.crosses_std_call {
+                for r in 16u8..28 {
+                    let rbit = 1u32 << r.to_u32()
+                    if (allowed_fpr_mask & rbit) == 0 || (c2d_forb_fpr & rbit) != 0 { continue }
+                    let rlist = fr_ivs[r.to_u64()]
+                    let ov = false
+                    for ri in 0..rlist.len() {
+                        let a = fpr_ivs[rlist[ri].to_u64()]
+                        if a.end <= iv.start || iv.end <= a.start { continue }
+                        if ivs_overlap(iv, a, seg_starts.view_of(), seg_ends.view_of()) { ov = true; break }
+                    }
+                    if !ov { chosen_fr = r; break }
+                }
+            }
+            if chosen_fr != 255 {
+                locs[v] = loc_reg(chosen_fr)
+                fr_ivs[chosen_fr.to_u64()].push(fi_u32)
             }
         }
     }
@@ -9819,7 +10195,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let v_u32 = in_loop_gprs[gi]
                     let v = v_u32.to_u64()
                     let is_sp = locs[v].kind == LOC_SPILL
-                    let is_rm = locs[v].kind == LOC_REMAT && remat_fallback[v] && remat_cost[v] >= 2
+                    let is_rm = locs[v].kind == LOC_REMAT && remat_fallback[v] && (remat_cost[v] >= 2 || has_nonfusible_loop_use[v])
                     if !is_sp && !is_rm { continue }
                     if in_loop_hot_uses[v] == 0 { continue }
                     // Rung 15 Bet 1A: Never promote a pass-through join Phi independently while its
@@ -10051,8 +10427,15 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     let best_evac: u32 = INVALID_ID
                     let best_net_score: u64 = 0
 
+                    let is_cheap_rm = !is_sp && remat_cost[v] < 2
+                    let h3c_forb_gpr = sw_forbidden_gpr_mask(f.cc_contract)
                     for rki in 0..cand_r_list.len() {
                         let r = cand_r_list[rki]
+                        let rbit = 1u32 << r.to_u32()
+                        // Never open a fresh CSR or contract-saved X9..X15 for a cheap remat / SlotAddr base in loop-local H3c!
+                        if is_cheap_rm && ((r >= 19 && r <= 28 && (used_callee_gpr_mask & rbit) == 0) || (r >= 9 && r <= 15 && (h3c_forb_gpr & rbit) != 0)) {
+                            continue
+                        }
                         let cold_split_extra: u64 = if in_loop_cold_call[v] && r <= 15 {
                             2u64
                         } else if in_loop_cold_contract_call[v] && r < 9 {
@@ -10119,7 +10502,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                                     best_net_score = net_score
                                 }
                             }
-                        } else if conf_cnt == 1 {
+                        } else if conf_cnt == 1 && !is_cheap_rm {
                             // Tier 2: Check if sole conflicting occupant `u` is live-through with 0 hot uses
                             // (or strictly fewer hot uses than `v`, e.g. 1 hot use vs 3+ hot uses!) and `!u_def_in_l`.
                             let u = sole_conf.to_u64()
@@ -12968,9 +13351,9 @@ priv fn emit_single_move(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, dst: ValLoc
             assert f.ops[vid.to_u64()] == Op.VConst
             let vi = f.arg0[vid.to_u64()].to_u64()
             if dst.kind == LOC_REG {
-                emit_load_vconst128(mut ec.cb, dst.reg, f.vconsts[vi], f.vconsts[vi + 1])
+                emit_load_vconst128_ec(mut ec, dst.reg, f.vconsts[vi], f.vconsts[vi + 1])
             } else if dst.kind == LOC_SPILL {
-                emit_load_vconst128(mut ec.cb, VSCRATCH1, f.vconsts[vi], f.vconsts[vi + 1])
+                emit_load_vconst128_ec(mut ec, VSCRATCH1, f.vconsts[vi], f.vconsts[vi + 1])
                 emit_store_mem(mut ec.cb, mty, VSCRATCH1, SP, dst.sp_off, SCRATCH0)
             }
             return
@@ -14132,6 +14515,8 @@ priv struct EmitCtx {
     epilogue_b_patches: Vec<u64>
     has_fallthrough_ret: bool
     fallthrough_ret_end: u64
+    v128_pool: Vec<(u64, u64)>
+    vscratch0_zero_off: u64
 }
 
 /// Clear all tracked intra-block GPR copy equivalences (`reg_copy_of`).
@@ -14143,6 +14528,7 @@ priv fn rco_clear(mut ec: EmitCtx) {
         ec.reg_copy_active = false
     }
     ec.reg_copy_pos = codebuf_len(ec.cb)
+    ec.vscratch0_zero_off = std.u64.MAX
 }
 
 /// Invalidate any tracked equivalence involving GPR `r`.
@@ -14223,6 +14609,7 @@ priv fn rco_record_parallel_moves(mut ec: EmitCtx, moves: [CopyMove]) {
         }
     }
     ec.reg_copy_pos = codebuf_len(ec.cb)
+    ec.vscratch0_zero_off = std.u64.MAX
 }
 
 /// Emit a conditional branch to `target_blk` (±1 MiB range), automatically expanding to
@@ -17381,6 +17768,57 @@ priv fn emit_load_vconst128_with_tmp(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64, 
     emit_ins_x_from_gpr(mut cb, vd, 1, gpr_tmp)
 }
 
+/// True iff 128-bit constant `(w0, w1)` is cheap to materialize inline (1-insn `MOVI`, or
+/// 2-insn `MOV/ORR + DUP.2D` when `w0 == w1`). More expensive multi-insn V128 literals
+/// (3..10 insns, e.g. `0x8040_2010_0804_0201` or distinct `(w0, w1)` pairs) load in 2 insns
+/// via `ADRP + LDR Q` from a deduplicated 16B-aligned read-only constant pool.
+priv fn vconst128_is_cheap_inline(w0: u64, w1: u64) -> bool {
+    if vconst128_is_movi(w0, w1) { return true }
+    w0 == w1 && const_mat_cost(true, w0) <= 1
+}
+
+/// Deterministic symbol name for a deduplicated 16B-aligned V128 literal `(w0, w1)`.
+priv fn v128_pool_sym_name(w0: u64, w1: u64) -> str {
+    let hex = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(45)
+    b.push_str("__oxo.v128.")
+    for shift_i in 0u64..16 {
+        let nib = (w0 >> ((15 - shift_i) * 4)) & 0xF
+        b.push_byte(hex.byte(nib))
+    }
+    b.push_byte('.')
+    for shift_i in 0u64..16 {
+        let nib = (w1 >> ((15 - shift_i) * 4)) & 0xF
+        b.push_byte(hex.byte(nib))
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Emit a 128-bit constant into `vd`, routing multi-insn V128 literals to the shared
+/// 16B-aligned `__TEXT,__const` pool (`ADRP gpr_tmp, sym@PAGE; LDR qD, [gpr_tmp, sym@PAGEOFF]`).
+priv fn emit_load_vconst128_ec_with_tmp(mut ec: EmitCtx, vd: u8, w0: u64, w1: u64, gpr_tmp: u8) {
+    if vconst128_is_cheap_inline(w0, w1) {
+        if !vconst128_is_movi(w0, w1) {
+            sc_inval_reg(mut ec, gpr_tmp)
+        }
+        emit_load_vconst128_with_tmp(mut ec.cb, vd, w0, w1, gpr_tmp)
+        return
+    }
+    sc_inval_reg(mut ec, gpr_tmp)
+    let sym = v128_pool_sym_name(w0, w1)
+    ec.v128_pool.push((w0, w1))
+    let off0 = codebuf_len(ec.cb).to_u32()
+    emit_adrp(mut ec.cb, gpr_tmp)
+    let off1 = codebuf_len(ec.cb).to_u32()
+    emit_ldr_q(mut ec.cb, vd, gpr_tmp, 0)
+    ec.relocs.push(PendingReloc { offset: off0, sym_name: sym.clone(), kind: .Page21, addend: 0 })
+    ec.relocs.push(PendingReloc { offset: off1, sym_name: move sym, kind: .PageOff12, addend: 0 })
+}
+
+priv fn emit_load_vconst128_ec(mut ec: EmitCtx, vd: u8, w0: u64, w1: u64) {
+    emit_load_vconst128_ec_with_tmp(mut ec, vd, w0, w1, SCRATCH0)
+}
+
 priv fn emit_load_vconst128(mut cb: CodeBuf, vd: u8, w0: u64, w1: u64) {
     emit_load_vconst128_with_tmp(mut cb, vd, w0, w1, SCRATCH0)
 }
@@ -18904,7 +19342,31 @@ priv fn emit_intr_inst(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, bl
                         }
                     }
                 } else if bval == 0 {
-                    emit_movi_v2d_zero(mut ec.cb, VSCRATCH0)
+                    // Zero-trust intra-block `vscratch0` zero-cache: reuse `V28 == 0` if `cc_decode_insn`
+                    // proves every intervening word since the previous `MOVI.2D V28, #0` is non-branch
+                    // (`kind == 0`) and never writes `V28`!
+                    let v28_still_zero = false
+                    let cur_off = codebuf_len(ec.cb)
+                    if ec.vscratch0_zero_off != std.u64.MAX && ec.vscratch0_zero_off <= cur_off && (cur_off - ec.vscratch0_zero_off) <= 256 {
+                        v28_still_zero = true
+                        let scan = ec.vscratch0_zero_off
+                        while scan < cur_off {
+                            let w = cc_read_u32_le(ec.cb.bytes.view_of(), scan)
+                            let (_gm, fm, k) = cc_decode_insn(w)
+                            let is_cond_br = (w & 0xFF00_0010) == 0x5400_0000
+                                || (w & 0x7E00_0000) == 0x3400_0000
+                                || (w & 0x7E00_0000) == 0x3600_0000
+                            if k != 0 || is_cond_br || (fm & (1u32 << VSCRATCH0.to_u32())) != 0 {
+                                v28_still_zero = false
+                                break
+                            }
+                            scan += 4
+                        }
+                    }
+                    if !v28_still_zero {
+                        emit_movi_v2d_zero(mut ec.cb, VSCRATCH0)
+                    }
+                    ec.vscratch0_zero_off = codebuf_len(ec.cb)
                     while off < len {
                         let rem = len - off
                         let doff_i = dst_off0 + off.to_i64()
@@ -21366,6 +21828,57 @@ priv fn emit_madd_or_msub(
     m1: u32,
     acc: u32,
 ) {
+    // Check `SMADDL` / `SMSUBL` (`Add`/`Sub(acc, Mul(SExt32(a), SExt32(b)))` on 64-bit GPR)!
+    if sf {
+        if match_smull_pair(f, alloc.fused_skip.view_of(), m0, m1) is .Some((w0, w1)) {
+            let w0_reg = alloc.locs[w0.to_u64()].kind == LOC_REG
+            let w1_reg = alloc.locs[w1.to_u64()].kind == LOC_REG
+            let acc_reg = alloc.locs[acc.to_u64()].kind == LOC_REG
+            let acc_zero = f.ops[acc.to_u64()] == Op.Const && f.consts[f.arg0[acc.to_u64()].to_u64()] == 0
+            let need_s: u32 = (if w0_reg { 0 } else { 1 }) + (if w1_reg { 0 } else { 1 }) + (if acc_reg || acc_zero { 0 } else { 1 })
+            if need_s <= 2 {
+                let next_s: u8 = SCRATCH0
+                let rm0 = if w0_reg {
+                    alloc.locs[w0.to_u64()].reg
+                } else {
+                    let s = next_s
+                    next_s = SCRATCH1
+                    get_gpr(mut ec, f, alloc, w0, s)
+                }
+                let rm1 = if w1_reg {
+                    alloc.locs[w1.to_u64()].reg
+                } else {
+                    let s = next_s
+                    next_s = SCRATCH1
+                    get_gpr(mut ec, f, alloc, w1, s)
+                }
+                let racc = if acc_reg {
+                    alloc.locs[acc.to_u64()].reg
+                } else if acc_zero {
+                    XZR
+                } else {
+                    get_gpr(mut ec, f, alloc, acc, next_s)
+                }
+                if is_sub {
+                    emit_smsubl(mut ec.cb, rd, rm0, rm1, racc)
+                } else {
+                    emit_smaddl(mut ec.cb, rd, rm0, rm1, racc)
+                }
+            } else {
+                let rm0 = get_gpr(mut ec, f, alloc, w0, SCRATCH0)
+                let rm1 = get_gpr(mut ec, f, alloc, w1, SCRATCH1)
+                sc_inval_reg(mut ec, SCRATCH0)
+                emit_smull(mut ec.cb, SCRATCH0, rm0, rm1)
+                let racc = get_gpr(mut ec, f, alloc, acc, SCRATCH1)
+                if is_sub {
+                    emit_sub_reg(mut ec.cb, true, rd, racc, SCRATCH0)
+                } else {
+                    emit_add_reg(mut ec.cb, true, rd, racc, SCRATCH0)
+                }
+            }
+            return
+        }
+    }
     // Check constant multiplier strength reduction (`m0 * C` or `C * m1`)
     let cmul_x: u32 = INVALID_ID
     let cmul_raw: u64 = 0
@@ -22276,12 +22789,12 @@ priv fn emit_block(
                 if lk != LOC_REG && lk != LOC_SPILL { continue }
                 let vi = a0.to_u64()
                 if ty == Ty.V256 {
-                    emit_load_vconst128(mut ec.cb, VSCRATCH0, f.vconsts[vi], f.vconsts[vi + 1])
-                    emit_load_vconst128(mut ec.cb, VSCRATCH1, f.vconsts[vi + 2], f.vconsts[vi + 3])
+                    emit_load_vconst128_ec(mut ec, VSCRATCH0, f.vconsts[vi], f.vconsts[vi + 1])
+                    emit_load_vconst128_ec(mut ec, VSCRATCH1, f.vconsts[vi + 2], f.vconsts[vi + 3])
                     emit_store_v256(mut ec.cb, VSCRATCH0, VSCRATCH1, SP, alloc.locs[idx].sp_off, SCRATCH0)
                 } else {
                     let vd = dst_fpr(alloc, id, VSCRATCH0)
-                    emit_load_vconst128(mut ec.cb, vd, f.vconsts[vi], f.vconsts[vi + 1])
+                    emit_load_vconst128_ec(mut ec, vd, f.vconsts[vi], f.vconsts[vi + 1])
                     commit_fpr(mut ec.cb, f, alloc, id, vd)
                 }
             }
@@ -22411,6 +22924,49 @@ priv fn emit_block(
                     emit_madd_or_msub(mut ec, f, alloc, sf, true, rd, m0, m1, a0)
                     commit_gpr(mut ec, f, alloc, id, rd)
                     continue
+                }
+                // Check `CINC` fusion: `Add(x, ZExt(ICmp))` or `Add(x, Select(ICmp, 1/0, 0/1))` -> `CMP + CSINC rd, rx, rx, inv(cond)`!
+                if op == Op.Add && (ty == Ty.I32 || ty == Ty.I64) {
+                    let cinc_cmp: u64 = INVALID_ID.to_u64()
+                    let cinc_x: u32 = INVALID_ID
+                    let cinc_inv = false
+                    if alloc.fused_skip[a1.to_u64()] {
+                        if match_zext_scalar_icmp(f, a1.to_u64(), ty) is .Some((cid, inv, _)) {
+                            if alloc.fused_skip[cid] {
+                                cinc_cmp = cid
+                                cinc_x = a0
+                                cinc_inv = inv
+                            }
+                        }
+                    }
+                    if cinc_cmp == INVALID_ID.to_u64() && alloc.fused_skip[a0.to_u64()] {
+                        if match_zext_scalar_icmp(f, a0.to_u64(), ty) is .Some((cid, inv, _)) {
+                            if alloc.fused_skip[cid] {
+                                cinc_cmp = cid
+                                cinc_x = a1
+                                cinc_inv = inv
+                            }
+                        }
+                    }
+                    if cinc_cmp != INVALID_ID.to_u64() {
+                        tested_bool_cond = INVALID_ID
+                        let c_pred = icmp_pred_from_u32(f.aux[cinc_cmp] & 255)
+                        let raw_cond = emit_scalar_icmp_flags(mut ec, m, f, alloc, f.arg0[cinc_cmp], f.arg1[cinc_cmp], c_pred)
+                        assert !(raw_cond is Cond.Al)
+                        let cond = if cinc_inv { cond_invert(raw_cond) } else { raw_cond }
+                        let cmp_end_off = codebuf_len(ec.cb)
+                        let rx = get_gpr_or_xzr(mut ec, f, alloc, cinc_x, SCRATCH0)
+                        if ec.verify_alloc {
+                            ec.nzcv_checks.push(NzcvReplayCheck {
+                                blk_rpo: ec.cur_blk_rpo
+                                start_off: cmp_end_off
+                                end_off: codebuf_len(ec.cb)
+                            })
+                        }
+                        emit_csinc(mut ec.cb, sf, rd, rx, rx, cond_invert(cond))
+                        commit_gpr(mut ec, f, alloc, id, rd)
+                        continue
+                    }
                 }
                 // Check shifted-register and extended-register (`UXTW`/`SXTW {#sh}`) ADD / SUB fusion!
                 if (ty == Ty.I32 || ty == Ty.I64) && alloc.fused_skip[a1.to_u64()] {
@@ -22650,6 +23206,17 @@ priv fn emit_block(
                             commit_gpr(mut ec, f, alloc, id, rd)
                             continue
                         }
+                    }
+                }
+                // Check `SMULL` fusion: `Mul(SExt32(a), SExt32(b))` -> `SMULL Xd, Wa, Wb`!
+                if ty == Ty.I64 {
+                    if match_smull_pair(f, alloc.fused_skip.view_of(), a0, a1) is .Some((w0, w1)) {
+                        let ra = get_gpr_or_xzr(mut ec, f, alloc, w0, SCRATCH0)
+                        let rb = get_gpr_or_xzr(mut ec, f, alloc, w1, SCRATCH1)
+                        let rd = dst_gpr(alloc, id, SCRATCH0)
+                        emit_smull(mut ec.cb, rd, ra, rb)
+                        commit_gpr(mut ec, f, alloc, id, rd)
+                        continue
                     }
                 }
                 let ra = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH0)
@@ -23156,7 +23723,7 @@ priv fn emit_block(
                             emit_and_v16b(mut ec.cb, VSCRATCH1, VSCRATCH1, VSCRATCH2)
                             emit_neg_vec(mut ec.cb, 0, VSCRATCH0, VSCRATCH0)
                             emit_neg_vec(mut ec.cb, 0, VSCRATCH1, VSCRATCH1)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
                             emit_and_v16b(mut ec.cb, VSCRATCH0, VSCRATCH0, VSCRATCH2)
                             emit_and_v16b(mut ec.cb, VSCRATCH1, VSCRATCH1, VSCRATCH2)
                             emit_addp_v16b(mut ec.cb, VSCRATCH0, VSCRATCH0, VSCRATCH1)
@@ -23249,11 +23816,11 @@ priv fn emit_block(
                     if sty == Ty.V128 && ty == Ty.V256 {
                         if seb == 1 && deb == 8 {
                             let va = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH3)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH0, 0x0000_0000_0000_0000, 0x0101_0101_0101_0101)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH0, 0x0000_0000_0000_0000, 0x0101_0101_0101_0101)
                             emit_tbl1_v16b(mut ec.cb, VSCRATCH0, va, VSCRATCH0)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH1, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH1, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303)
                             emit_tbl1_v16b(mut ec.cb, VSCRATCH1, va, VSCRATCH1)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
                             emit_cmtst_v16b(mut ec.cb, VSCRATCH0, VSCRATCH0, VSCRATCH2)
                             emit_cmtst_v16b(mut ec.cb, VSCRATCH1, VSCRATCH1, VSCRATCH2)
                             if !is_sext {
@@ -23367,6 +23934,85 @@ priv fn emit_block(
                         assert false
                     }
                 } else {
+                    // Fused `SExt(Load(I8/I16/I32))` -> `LDRSB`/`LDRSH`/`LDRSW` (imm, unscaled, or reg-indexed)!
+                    if is_sext && alloc.fused_skip[a0.to_u64()] && f.ops[a0.to_u64()] == Op.Load {
+                        let ld_u = a0.to_u64()
+                        let lptr = f.arg0[ld_u]
+                        let use_reg_idx = false
+                        let idx_id: u32 = INVALID_ID
+                        let idx_ext: u8 = EXT_UXTX
+                        let idx_scaled = false
+                        let base_id = lptr
+                        let base_off: i64 = 0
+                        let use_sp_base = false
+                        if alloc.remat_ptr_base[lptr.to_u64()] != INVALID_ID {
+                            base_id = alloc.remat_ptr_base[lptr.to_u64()]
+                            base_off = alloc.remat_ptr_off[lptr.to_u64()]
+                        } else if alloc.fused_skip[lptr.to_u64()] && f.ops[lptr.to_u64()] == Op.PtrAdd {
+                            let pbase = f.arg0[lptr.to_u64()]
+                            let oid = f.arg1[lptr.to_u64()]
+                            if f.ops[oid.to_u64()] == Op.Const {
+                                base_id = pbase
+                                base_off = std.u64.cast_signed(f.consts[f.arg0[oid.to_u64()].to_u64()])
+                            } else {
+                                use_reg_idx = true
+                                base_id = pbase
+                                if alloc.fused_skip[oid.to_u64()] {
+                                    let mem_sz = ty_size(sty).to_u64()
+                                    if match_scaled_mem_index(f, oid.to_u64(), mem_sz) is .Some(raw_idx) {
+                                        idx_scaled = mem_sz > 1
+                                        if alloc.fused_skip[raw_idx.to_u64()] {
+                                            if match_i32_to_i64_ext(f, raw_idx.to_u64()) is .Some((w_idx, eopt)) {
+                                                idx_id = w_idx
+                                                idx_ext = eopt
+                                            } else {
+                                                idx_id = raw_idx
+                                            }
+                                        } else {
+                                            idx_id = raw_idx
+                                        }
+                                    } else if match_i32_to_i64_ext(f, oid.to_u64()) is .Some((w_idx, eopt)) {
+                                        idx_id = w_idx
+                                        idx_ext = eopt
+                                    } else {
+                                        idx_id = oid
+                                    }
+                                } else {
+                                    idx_id = oid
+                                }
+                            }
+                        }
+                        if !use_reg_idx && alloc.remat_slot_id[base_id.to_u64()] != INVALID_ID {
+                            use_sp_base = true
+                            base_off = alloc.slot_sp_off[alloc.remat_slot_id[base_id.to_u64()].to_u64()] + alloc.remat_slot_off[base_id.to_u64()] + base_off
+                        }
+                        let dst_64 = ty == Ty.I64
+                        let rd_s = dst_gpr(alloc, id, SCRATCH1)
+                        if use_reg_idx {
+                            let rbase = if alloc.remat_slot_id[base_id.to_u64()] != INVALID_ID && (alloc.slot_sp_off[alloc.remat_slot_id[base_id.to_u64()].to_u64()] + alloc.remat_slot_off[base_id.to_u64()]) == 0 {
+                                SP
+                            } else {
+                                get_gpr(mut ec, f, alloc, base_id, SCRATCH0)
+                            }
+                            let ridx = get_gpr_or_xzr(mut ec, f, alloc, idx_id, SCRATCH1)
+                            emit_load_reg_mem_ext_signed(mut ec.cb, sty, dst_64, rd_s, rbase, ridx, idx_ext, idx_scaled)
+                        } else {
+                            let rptr = if use_sp_base { SP } else { get_gpr(mut ec, f, alloc, base_id, SCRATCH0) }
+                            let sz = ty_size(sty).to_i64()
+                            let direct_ok = (base_off >= 0 && sz > 0 && (base_off % sz) == 0 && (base_off / sz) <= 4095)
+                                || (base_off >= -256 && base_off <= 255)
+                            if !direct_ok && rptr == SP {
+                                emit_sp_addr_cached(mut ec, SCRATCH0, base_off)
+                                emit_load_mem_signed(mut ec.cb, sty, dst_64, rd_s, SCRATCH0, 0, SCRATCH0)
+                            } else {
+                                let atmp = if rptr == SCRATCH0 { SCRATCH1 } else { SCRATCH0 }
+                                if !direct_ok { sc_inval_reg(mut ec, atmp) }
+                                emit_load_mem_signed(mut ec.cb, sty, dst_64, rd_s, rptr, base_off, atmp)
+                            }
+                        }
+                        commit_gpr(mut ec, f, alloc, id, rd_s)
+                        continue
+                    }
                     if !is_sext && alloc.fused_skip[a0.to_u64()] {
                         if match_ubfx_zext_trunc(f, idx) is .Some((ux, u_sf, immr, imms)) {
                             let rx = get_gpr_or_xzr(mut ec, f, alloc, ux, SCRATCH0)
@@ -23802,11 +24448,11 @@ priv fn emit_block(
                             // Packed 32-bit bitmask in V128 (from `trunc <32 x i8> to <32 x i1>`):
                             // unpack bits 0..31 into 32 full bytes (0xFF/0x00) in (VSCRATCH0, VSCRATCH1).
                             let vm = get_fpr(mut ec.cb, f, alloc, a0, VSCRATCH3)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH0, 0x0000_0000_0000_0000, 0x0101_0101_0101_0101)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH0, 0x0000_0000_0000_0000, 0x0101_0101_0101_0101)
                             emit_tbl1_v16b(mut ec.cb, VSCRATCH0, vm, VSCRATCH0)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH1, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH1, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303)
                             emit_tbl1_v16b(mut ec.cb, VSCRATCH1, vm, VSCRATCH1)
-                            emit_load_vconst128(mut ec.cb, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
+                            emit_load_vconst128_ec(mut ec, VSCRATCH2, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201)
                             emit_cmtst_v16b(mut ec.cb, VSCRATCH0, VSCRATCH0, VSCRATCH2)
                             emit_cmtst_v16b(mut ec.cb, VSCRATCH1, VSCRATCH1, VSCRATCH2)
                             emit_load_mem(mut ec.cb, Ty.V128, VSCRATCH2, SP, lt.sp_off, SCRATCH0)
@@ -24682,17 +25328,29 @@ priv fn emit_block(
                     let sty = if ebytes == 1 { Ty.I8 } else if ebytes == 2 { Ty.I16 } else if ebytes == 4 { Ty.I32 } else { Ty.I64 }
                     emit_store_mem(mut ec.cb, sty, rval, SP, boff, SCRATCH1)
                 } else {
-                    let va = get_fpr_with_tmp(mut ec.cb, f, alloc, a0, VSCRATCH0, SCRATCH1)
                     let vd = dst_fpr(alloc, id, VSCRATCH0)
-                    emit_mov_v128(mut ec.cb, vd, va)
-                    if ebytes == 1 {
-                        emit_ins_b_from_gpr(mut ec.cb, vd, (lane & 15).to_u8(), rval)
-                    } else if ebytes == 2 {
-                        emit_ins_h_from_gpr(mut ec.cb, vd, (lane & 7).to_u8(), rval)
-                    } else if ebytes == 4 {
-                        emit_ins_s_from_gpr(mut ec.cb, vd, (lane & 3).to_u8(), rval)
+                    let a0u = a0.to_u64()
+                    let is_vzero_lane0_64 = ebytes == 8
+                        && (lane & 1) == 0
+                        && f.ops[a0u] == Op.VConst
+                        && f.tys[a0u] == Ty.V128
+                        && f.vconsts[f.arg0[a0u].to_u64()] == 0
+                        && f.vconsts[f.arg0[a0u].to_u64() + 1] == 0
+                    if is_vzero_lane0_64 {
+                        // `FMOV Dd, Xn` writes lane 0 and zeroes lane 1 in 1 single instruction!
+                        emit_fmov_gpr_to_fp(mut ec.cb, true, vd, rval)
                     } else {
-                        emit_ins_x_from_gpr(mut ec.cb, vd, (lane & 1).to_u8(), rval)
+                        let va = get_fpr_with_tmp(mut ec.cb, f, alloc, a0, VSCRATCH0, SCRATCH1)
+                        emit_mov_v128(mut ec.cb, vd, va)
+                        if ebytes == 1 {
+                            emit_ins_b_from_gpr(mut ec.cb, vd, (lane & 15).to_u8(), rval)
+                        } else if ebytes == 2 {
+                            emit_ins_h_from_gpr(mut ec.cb, vd, (lane & 7).to_u8(), rval)
+                        } else if ebytes == 4 {
+                            emit_ins_s_from_gpr(mut ec.cb, vd, (lane & 3).to_u8(), rval)
+                        } else {
+                            emit_ins_x_from_gpr(mut ec.cb, vd, (lane & 1).to_u8(), rval)
+                        }
                     }
                     commit_fpr(mut ec.cb, f, alloc, id, vd)
                 }
@@ -26193,7 +26851,7 @@ priv fn emit_block(
 }
 
 priv enum EmitBodyResult {
-    Ok(Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>, Vec<ScratchCacheHit>)
+    Ok(Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>, Vec<ScratchCacheHit>, Vec<(u64, u64)>)
     ShortBranchOverflow(Vec<u32>)
     CondBranchOverflow
 }
@@ -26278,6 +26936,8 @@ priv fn emit_func_body_relaxed_sites_checked(
         epilogue_b_patches: []
         has_fallthrough_ret: false
         fallthrough_ret_end: 0
+        v128_pool: []
+        vscratch0_zero_off: std.u64.MAX
     }
 
     // Precompute single-pred non-fallthrough edge-move sinking into target entry blocks
@@ -26761,7 +27421,7 @@ priv fn emit_func_body_relaxed_sites_checked(
             return .Err("TrapOnlyFpLr machine-code verification failed in @${f.name}: ${msg}")
         }
     }
-    .Ok(EmitBodyResult.Ok(code, ec.relocs, jt_data_ranges, ec.sc_hits))
+    .Ok(EmitBodyResult.Ok(code, ec.relocs, jt_data_ranges, ec.sc_hits, ec.v128_pool))
 }
 
 priv fn emit_func_body_relaxed_checked(
@@ -28368,7 +29028,7 @@ priv fn emit_func_body(
     use_long_cond_br: bool,
 ) -> Option<(Vec<u8>, Vec<PendingReloc>)> {
     match emit_func_body_relaxed(m, f, mut alloc, local_syms, tls_syms, use_long_cond_br, use_long_cond_br) {
-        EmitBodyResult.Ok(code, relocs, _jt, _sc) => .Some((code, relocs))
+        EmitBodyResult.Ok(code, relocs, _jt, _sc, _vp) => .Some((code, relocs))
         _ => .None
     }
 }
@@ -29782,7 +30442,15 @@ pub fn verify_cc_contract_machine_code(m: Module, f: Func, code: [u8], relocs: [
 /// Compile a single OxoIR `Func` into AArch64 machine code bytes and pending Mach-O relocations.
 /// Uses zero-overhead short branches on the fast path, proactively relaxing `TBZ`/`TBNZ` (>4k insts)
 /// or `B.cond`/`CBZ`/`CBNZ`/`ADR` (>120k insts), and automatically re-emitting on any unexpected overflow.
-priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str>, opts: CompileOpts) -> Result<(Vec<u8>, Vec<PendingReloc>), str> {
+priv fn compile_func_checked_with_vpool(
+    m: Module,
+    f: Func,
+    local_syms: Set<str>,
+    tls_syms: Set<str>,
+    opts: CompileOpts,
+    mut v128_seen: Set<str>,
+    mut v128_entries: Vec<(str, u64, u64)>,
+) -> Result<(Vec<u8>, Vec<PendingReloc>), str> {
     // Unconditional contract range & consistency check (even when `f.cc_contract == CC_STANDARD` or `!verify_alloc`):
     if f.cc_contract > CC_PRESERVE_GPRS {
         return .Err("invalid cc_contract=${f.cc_contract} in @${f.name}")
@@ -29815,10 +30483,17 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
             .Err(msg) => return .Err(msg)
         }
         match emit_res {
-            EmitBodyResult.Ok(code, relocs, jt_ranges, _sc_hits) => {
+            EmitBodyResult.Ok(code, relocs, jt_ranges, _sc_hits, vpool) => {
                 if opts.verify_alloc && f.cc_contract != CC_STANDARD {
                     if verify_cc_contract_machine_code_with_ranges(m, f, code.view_of(), relocs.view_of(), jt_ranges.view_of()) is .Err(msg) {
                         return .Err("verify_cc_contract_machine_code failed in @${f.name}: ${msg}")
+                    }
+                }
+                for vi in 0..vpool.len() {
+                    let (w0, w1) = vpool[vi]
+                    let sname = v128_pool_sym_name(w0, w1)
+                    if v128_seen.insert(sname.clone()) {
+                        v128_entries.push((move sname, w0, w1))
                     }
                 }
                 return .Ok((code, relocs))
@@ -29846,6 +30521,12 @@ priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms:
     }
     assert false
     .Err("branch relaxation did not converge in @${f.name}")
+}
+
+priv fn compile_func_checked(m: Module, f: Func, local_syms: Set<str>, tls_syms: Set<str>, opts: CompileOpts) -> Result<(Vec<u8>, Vec<PendingReloc>), str> {
+    let seen: Set<str> = Set.new()
+    let entries: Vec<(str, u64, u64)> = []
+    compile_func_checked_with_vpool(m, f, local_syms, tls_syms, opts, mut seen, mut entries)
 }
 
 /// Convenience wrapper for unit tests: compiles a single function and always runs `verify_alloc`.
@@ -29996,14 +30677,16 @@ pub fn compile_module_to_compiled_unit_checked(m: Module, unit_id: u32, name: st
         }
     }
 
-    // 3. Emit all defined functions as `Code` atoms.
+    // 3. Emit all defined functions as `Code` atoms (collecting deduplicated V128 pool literals in deterministic order).
+    let v128_pool_seen: Set<str> = Set.new()
+    let v128_pool_entries: Vec<(str, u64, u64)> = []
     for fi in 0..m.funcs.len() {
         let f = m.funcs[fi]
         if f.linkage == Linkage.AvailableExternally {
             continue
         }
         let align_p2: u32 = if f.has_loops { 6 } else { 4 }
-        let (code, relocs) = match compile_func_checked(m, f, local_syms, tls_syms, opts) {
+        let (code, relocs) = match compile_func_checked_with_vpool(m, f, local_syms, tls_syms, opts, mut v128_pool_seen, mut v128_pool_entries) {
             .Ok(pair) => pair
             .Err(msg) => return .Err(msg)
         }
@@ -30016,9 +30699,30 @@ pub fn compile_module_to_compiled_unit_checked(m: Module, unit_id: u32, name: st
         for ri in 0..relocs.len() {
             let r = relocs[ri]
             let target_sym = cu_intern_sym(mut cu, r.sym_name, .Import, .Strong, .Undef)
-            let fk = cu_reloc_kind_to_fixup(r.kind)
+            let fk = if r.kind == .PageOff12 && (r.offset.to_u64() + 4 <= code.len())
+                && (cc_read_u32_le(code.view_of(), r.offset.to_u64()) & 0x3b00_0000) == 0x3900_0000
+            {
+                FixupKind.PageOff12Ldst
+            } else {
+                cu_reloc_kind_to_fixup(r.kind)
+            }
             cu_add_fixup(mut cu, fn_atom, r.offset, fk, target_sym, INVALID_ID, r.addend.to_i64())
         }
+    }
+
+    // 3b. Emit deduplicated 16B-aligned read-only V128 constant pool atoms (`OdrMergeable` + `HiddenWeakDef`).
+    for vi in 0..v128_pool_entries.len() {
+        let (sname, w0, w1) = v128_pool_entries[vi]
+        let vbytes: Vec<u8> = Vec.with_capacity(16)
+        for bi in 0u64..8 {
+            vbytes.push(((w0 >> (bi * 8)) & 0xFF).to_u8())
+        }
+        for bi in 0u64..8 {
+            vbytes.push(((w1 >> (bi * 8)) & 0xFF).to_u8())
+        }
+        let vsym = cu_intern_sym(mut cu, sname, .Data, .OdrMergeable, .HiddenWeakDef)
+        let vatom = cu_add_atom(mut cu, .RoBytes, vbytes.view_of(), 16, 4, vsym, false)
+        cu_define_sym(mut cu, vsym, vatom, 0, 16)
     }
 
     // 4. Register `@llvm.global_ctors` -> `cu.init_syms` (and mark local ctor atoms as roots).
