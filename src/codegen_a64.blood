@@ -1789,6 +1789,85 @@ priv fn compute_rpo_full(m: Module, f: Func, ml_branch: bool) -> (Vec<u32>, Vec<
                 hi -= 1
                 continue
             }
+            // Rung 13 Bet 5: 5-block scan-counter loop latch-first layout `[U, L, H, B, S]`!
+            // When `rot_blks` is `[H, B, S, U, L]` where:
+            //   - `H -> {B, normal_exit}`
+            //   - `B` (single-pred `H`) -> `{S, L}`
+            //   - `S` (single-pred `B`, non-cold) -> `{U, early_exit}` (non-cold exit outside loop)
+            //   - `U` (single-pred `S`, non-cold) -> `Br(L)`
+            //   - `L` (2 preds `{B, U}`) -> `Br(H)`
+            // laying out `[U, L, H, B, S]` makes U->L, L->H, H->B, B->S ALL fallthroughs, giving
+            // ZERO unconditional `b` and ONLY 1 taken branch on BOTH the non-match (`B->L`) and
+            // match-continue (`S->U`) paths!
+            if rot_blks.len() == 5 {
+                let b_blk = body_entry
+                let b_u = b_blk.to_u64()
+                let s_blk: u32 = INVALID_ID
+                let u_blk: u32 = INVALID_ID
+                let is_scan5 = pred_cnt[b_u] == 1 && !is_loop_hdr[b_u] && pred_cnt[lu] == 2
+                if is_scan5 {
+                    let b_b = f.blocks[b_u]
+                    if b_b.inst_len > 0 {
+                        let b_term = (b_b.inst_start + b_b.inst_len - 1).to_u64()
+                        if f.ops[b_term] == Op.CondBr {
+                            let bt = f.arg1[b_term]
+                            let bf = f.aux[b_term]
+                            if bt == l && bf != l && bf != h && bf != b_blk {
+                                s_blk = bf
+                            } else if bf == l && bt != l && bt != h && bt != b_blk {
+                                s_blk = bt
+                            }
+                        }
+                    }
+                }
+                if s_blk != INVALID_ID {
+                    let s_u = s_blk.to_u64()
+                    let s_in_rot = for rk in 1..5 {
+                        if rot_blks[rk] == s_blk { break true }
+                    } else { false }
+                    if s_in_rot && pred_cnt[s_u] == 1 && !is_loop_hdr[s_u] && !is_cold_blk[s_u] && !ml_cold_blk[s_u] {
+                        let s_b = f.blocks[s_u]
+                        if s_b.inst_len > 0 {
+                            let s_term = (s_b.inst_start + s_b.inst_len - 1).to_u64()
+                            if f.ops[s_term] == Op.CondBr {
+                                let st = f.arg1[s_term]
+                                let sf_b = f.aux[s_term]
+                                let st_in = for rk in 1..5 { if rot_blks[rk] == st { break true } } else { false }
+                                let sf_in = for rk in 1..5 { if rot_blks[rk] == sf_b { break true } } else { false }
+                                if st_in != sf_in {
+                                    let cand_u = if st_in { st } else { sf_b }
+                                    let cand_exit = if st_in { sf_b } else { st }
+                                    let cu_u = cand_u.to_u64()
+                                    let ce_u = cand_exit.to_u64()
+                                    if cand_u != b_blk && cand_u != s_blk && cand_u != l && pred_cnt[cu_u] == 1 && !is_loop_hdr[cu_u] && !is_cold_blk[cu_u] && !ml_cold_blk[cu_u]
+                                        && ce_u < nb && !is_cold_blk[ce_u] && !ml_cold_blk[ce_u]
+                                    {
+                                        let u_b = f.blocks[cu_u]
+                                        if u_b.inst_len > 0 {
+                                            let u_term = (u_b.inst_start + u_b.inst_len - 1).to_u64()
+                                            if f.ops[u_term] == Op.Br && f.arg0[u_term] == l {
+                                                u_blk = cand_u
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if u_blk != INVALID_ID {
+                    let ord5: Vec<u32> = [u_blk, l, h, b_blk, s_blk]
+                    for rj in 0..5 {
+                        let nb_blk = ord5[rj]
+                        let dst_i = rot_idxs[rj]
+                        layout_rpo[dst_i] = nb_blk
+                        pos[nb_blk.to_u64()] = dst_i.to_u32()
+                        locked_blk[nb_blk.to_u64()] = true
+                    }
+                    hi -= 1
+                    continue
+                }
+            }
             // Check fallthrough from rotated `H` (at `li`) to `normal_exit` (at `ei`):
             // either `normal_exit` is already the very next live block after `li`, or at most 4
             // out-of-loop unlocked hot blocks (e.g. early returns) intervene and can be safely sunk.
@@ -2813,6 +2892,36 @@ priv fn match_bitwise_not(f: Func, xor_id: u64, ty: Ty) -> Option<u32> {
     if is_all_ones_const(f, x1.to_u64(), ty) { return .Some(x0) }
     if is_all_ones_const(f, x0.to_u64(), ty) { return .Some(x1) }
     .None
+}
+
+/// Match `Sub(Shl(Const(1), n), Const(1))` or `Add(Shl(Const(1), n), Const(-1))` (`Ty.I32`/`Ty.I64`).
+/// Returns `.Some((shl_id, n_id))` so `And(x, mask)` lowers directly to `mvn tmp, xzr; lsl tmp, tmp, n; bic dst, x, tmp`.
+priv fn match_bitmask_lsl1_sub1(f: Func, mask_id: u64, ty: Ty) -> Option<(u64, u32)> {
+    if (ty != Ty.I32 && ty != Ty.I64) || f.tys[mask_id] != ty { return .None }
+    if f.aux[mask_id] != 0 && f.aux[mask_id] != INVALID_ID { return .None }
+    let mask: u64 = if ty == Ty.I64 { std.u64.MAX } else { 0xFFFF_FFFF }
+    let op = f.ops[mask_id]
+    let shl_id: u64 = INVALID_ID.to_u64()
+    if op == Op.Sub {
+        let a1 = f.arg1[mask_id].to_u64()
+        if f.ops[a1] == Op.Const && (f.consts[f.arg0[a1].to_u64()] & mask) == 1 {
+            shl_id = f.arg0[mask_id].to_u64()
+        }
+    } else if op == Op.Add {
+        let a0 = f.arg0[mask_id].to_u64()
+        let a1 = f.arg1[mask_id].to_u64()
+        if f.ops[a1] == Op.Const && (f.consts[f.arg0[a1].to_u64()] & mask) == mask {
+            shl_id = a0
+        } else if f.ops[a0] == Op.Const && (f.consts[f.arg0[a0].to_u64()] & mask) == mask {
+            shl_id = a1
+        }
+    }
+    if shl_id == INVALID_ID.to_u64() { return .None }
+    if f.ops[shl_id] != Op.Shl || f.tys[shl_id] != ty { return .None }
+    if f.aux[shl_id] != 0 && f.aux[shl_id] != INVALID_ID { return .None }
+    let s0 = f.arg0[shl_id].to_u64()
+    if f.ops[s0] != Op.Const || (f.consts[f.arg0[s0].to_u64()] & mask) != 1 { return .None }
+    .Some((shl_id, f.arg1[shl_id]))
 }
 
 /// Match constant multiply `x * C` (`sf`: 64-bit vs 32-bit) for exact shift+add/sub strength reduction:
@@ -4914,9 +5023,9 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                     if cand != INVALID_ID.to_u64() {
                         let ca0 = f.arg0[cand].to_u64()
                         let ca1 = f.arg1[cand].to_u64()
-                        let has_narrow_ld = (fused_skip[ca0] && f.ops[ca0] == Op.Load)
-                            || (fused_skip[ca1] && f.ops[ca1] == Op.Load)
-                        let sub_ok = if has_narrow_ld {
+                        let has_non_tst_child = (fused_skip[ca0] && (f.ops[ca0] == Op.Load || f.ops[ca0] == Op.Sub || f.ops[ca0] == Op.Add))
+                            || (fused_skip[ca1] && (f.ops[ca1] == Op.Load || f.ops[ca1] == Op.Sub || f.ops[ca1] == Op.Add))
+                        let sub_ok = if has_non_tst_child {
                             false
                         } else if !is_sub {
                             true
@@ -5014,10 +5123,33 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             }
                         }
                     }
+                    let did_bitmask = false
+                    if !did_ror && !did_ubfx && !did_narrow_load && op == Op.And {
+                        if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] {
+                            if match_bitmask_lsl1_sub1(f, a1, ty) is .Some((shl_id, _n_id)) {
+                                if f.inst_block[shl_id] == bi && use_count[shl_id] == 1 && !fused_skip[shl_id] && !has_fused_child[shl_id] {
+                                    fused_skip[a1] = true
+                                    fused_skip[shl_id] = true
+                                    has_fused_child[idx] = true
+                                    did_bitmask = true
+                                }
+                            }
+                        }
+                        if !did_bitmask && f.inst_block[a0] == bi && use_count[a0] == 1 && !fused_skip[a0] && !has_fused_child[a0] {
+                            if match_bitmask_lsl1_sub1(f, a0, ty) is .Some((shl_id, _n_id)) {
+                                if f.inst_block[shl_id] == bi && use_count[shl_id] == 1 && !fused_skip[shl_id] && !has_fused_child[shl_id] {
+                                    fused_skip[a0] = true
+                                    fused_skip[shl_id] = true
+                                    has_fused_child[idx] = true
+                                    did_bitmask = true
+                                }
+                            }
+                        }
+                    }
                     let is_not_xor = op == Op.Xor && match_bitwise_not(f, idx, ty) is .Some(_)
                     let did_not = false
                     let bi_depth = blk_loop_depth[bi.to_u64()]
-                    if !did_ror && !did_ubfx && !did_narrow_load && !is_not_xor {
+                    if !did_ror && !did_ubfx && !did_narrow_load && !did_bitmask && !is_not_xor {
                         if blk_loop_depth[f.inst_block[a1].to_u64()] >= bi_depth && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_bitwise_not(f, a1, ty) is .Some(_) {
                             fused_skip[a1] = true
                             has_fused_child[idx] = true
@@ -5028,7 +5160,7 @@ priv fn allocate_func_with_opts(m: Module, f: Func, local_syms: Set<str>, tls_sy
                             did_not = true
                         }
                     }
-                    if !did_ror && !did_ubfx && !did_narrow_load && !did_not && !is_not_xor {
+                    if !did_ror && !did_ubfx && !did_narrow_load && !did_bitmask && !did_not && !is_not_xor {
                         if f.inst_block[a1] == bi && use_count[a1] == 1 && !fused_skip[a1] && !has_fused_child[a1] && match_alu_shift(f, a1, ty) is .Some(_) {
                             fused_skip[a1] = true
                             has_fused_child[idx] = true
@@ -16383,6 +16515,90 @@ priv fn icmp_has_ccmp_imm5(f: Func, cid: u64) -> bool {
     false
 }
 
+/// Emit the second `CCMP`/`CCMN` of `Op.And(ICmp1, ICmp2)` or `Op.Or(ICmp1, ICmp2)` when
+/// NZCV flags for `ICmp1` (`arg0[cond_id]`) were ALREADY computed by a preceding `SUBS` (`cond1`).
+priv fn emit_ccmp_second_from_flags(
+    mut ec: EmitCtx,
+    f: Func,
+    alloc: FuncAlloc,
+    cond_id: u64,
+    cond1: Cond,
+) -> Cond {
+    let is_or = f.ops[cond_id] == Op.Or
+    let second = f.arg1[cond_id].to_u64()
+    assert f.ops[second] == Op.ICmp
+    let lhs2 = f.arg0[second]
+    let rhs2 = f.arg1[second]
+    let pred2 = icmp_pred_from_u32(f.aux[second] & 255)
+    let ty2 = f.tys[lhs2.to_u64()]
+    let sf2 = ty_is_64_gpr(ty2)
+    let mask2: u64 = if sf2 { std.u64.MAX } else { 0xffff_ffff }
+
+    let rhs2_kind: u8 = 0
+    let rhs2_imm: u8 = 0
+    if f.ops[rhs2.to_u64()] == Op.Const {
+        let cv = f.consts[f.arg0[rhs2.to_u64()].to_u64()] & mask2
+        if cv <= 31 {
+            rhs2_kind = 1
+            rhs2_imm = cv.to_u8()
+        } else {
+            let sv = if sf2 {
+                std.u64.cast_signed(cv)
+            } else {
+                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
+            }
+            if sv < 0 && sv >= -31 {
+                rhs2_kind = 2
+                rhs2_imm = (-sv).to_u8()
+            }
+        }
+    }
+    if rhs2_kind == 0 && f.ops[lhs2.to_u64()] == Op.Const {
+        let cv = f.consts[f.arg0[lhs2.to_u64()].to_u64()] & mask2
+        let lk: u8 = 0
+        let limm: u8 = 0
+        if cv <= 31 {
+            lk = 1
+            limm = cv.to_u8()
+        } else {
+            let sv = if sf2 {
+                std.u64.cast_signed(cv)
+            } else {
+                cv.to_i64() - (if (cv & 0x8000_0000) != 0 { 0x1_0000_0000i64 } else { 0 })
+            }
+            if sv < 0 && sv >= -31 {
+                lk = 2
+                limm = (-sv).to_u8()
+            }
+        }
+        if lk != 0 {
+            let tmp = lhs2
+            lhs2 = rhs2
+            rhs2 = tmp
+            pred2 = swap_icmp_pred(pred2)
+            rhs2_kind = lk
+            rhs2_imm = limm
+        }
+    }
+
+    let cond2 = icmp_to_cond(pred2)
+    let ccmp_cond = if is_or { cond_invert(cond1) } else { cond1 }
+    let nzcv = if is_or { cond_nzcv_true(cond2) } else { cond_nzcv_false(cond2) }
+
+    if rhs2_kind == 1 {
+        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
+        emit_ccmp_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
+    } else if rhs2_kind == 2 {
+        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
+        emit_ccmn_imm(mut ec.cb, sf2, rn, rhs2_imm, nzcv, ccmp_cond)
+    } else {
+        let rn = get_gpr_or_xzr(mut ec, f, alloc, lhs2, SCRATCH0)
+        let rm = get_gpr_or_xzr(mut ec, f, alloc, rhs2, SCRATCH1)
+        emit_ccmp_reg(mut ec.cb, sf2, rn, rm, nzcv, ccmp_cond)
+    }
+    cond2
+}
+
 /// Emit fused `CMP1; CCMP2/CCMN2` for `Op.And(ICmp1, ICmp2)` or `Op.Or(ICmp1, ICmp2)` and return final `Cond`.
 priv fn emit_ccmp_bool_flags(mut ec: EmitCtx, m: Module, f: Func, alloc: FuncAlloc, cond_id: u64) -> Cond {
     let is_or = f.ops[cond_id] == Op.Or
@@ -19661,6 +19877,18 @@ priv fn try_find_subs_flag_consumer(
             let c0 = f.arg0[k].to_u64()
             if alloc.fused_skip[c0] && f.ops[c0] == Op.ICmp && (f.aux[c0] >> 8) == 0 {
                 cid = c0
+            } else if alloc.fused_skip[c0]
+                && (f.ops[c0] == Op.And || f.ops[c0] == Op.Or)
+                && f.ops[f.arg0[c0].to_u64()] == Op.ICmp
+                && f.ops[f.arg1[c0].to_u64()] == Op.ICmp
+            {
+                let ic1 = f.arg0[c0].to_u64()
+                let ic2 = f.arg1[c0].to_u64()
+                let ic1_fused = alloc.fused_skip[f.arg0[ic1].to_u64()] || alloc.fused_skip[f.arg1[ic1].to_u64()]
+                let ic2_fused = alloc.fused_skip[f.arg0[ic2].to_u64()] || alloc.fused_skip[f.arg1[ic2].to_u64()]
+                if !ic1_fused && !ic2_fused && (f.aux[ic1] >> 8) == 0 && (f.aux[ic2] >> 8) == 0 {
+                    cid = ic1
+                }
             }
         } else if kop == Op.ICmp {
             if alloc.locs[k].kind != LOC_NONE && (f.aux[k] >> 8) == 0 {
@@ -20681,6 +20909,37 @@ priv fn emit_block(
                         }
                         commit_gpr(mut ec, f, alloc, id, rd_n)
                         continue
+                    }
+                }
+                // Fused `And(x, Sub(Shl(1, n), 1))` -> `MVN SCRATCH0, XZR; LSL SCRATCH0, SCRATCH0, n; BIC rd, x, SCRATCH0`!
+                if op == Op.And && (ty == Ty.I32 || ty == Ty.I64) {
+                    if alloc.fused_skip[a1.to_u64()] {
+                        if match_bitmask_lsl1_sub1(f, a1.to_u64(), ty) is .Some((shl_id, n_id)) {
+                            if alloc.fused_skip[shl_id] {
+                                let rn = get_gpr_or_xzr(mut ec, f, alloc, n_id, SCRATCH1)
+                                sc_inval_reg(mut ec, SCRATCH0)
+                                emit_orn_reg(mut ec.cb, sf, SCRATCH0, XZR, XZR)
+                                emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH0, rn)
+                                let rx = get_gpr_or_xzr(mut ec, f, alloc, a0, SCRATCH1)
+                                emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
+                                commit_gpr(mut ec, f, alloc, id, rd)
+                                continue
+                            }
+                        }
+                    }
+                    if alloc.fused_skip[a0.to_u64()] {
+                        if match_bitmask_lsl1_sub1(f, a0.to_u64(), ty) is .Some((shl_id, n_id)) {
+                            if alloc.fused_skip[shl_id] {
+                                let rn = get_gpr_or_xzr(mut ec, f, alloc, n_id, SCRATCH1)
+                                sc_inval_reg(mut ec, SCRATCH0)
+                                emit_orn_reg(mut ec.cb, sf, SCRATCH0, XZR, XZR)
+                                emit_lslv(mut ec.cb, sf, SCRATCH0, SCRATCH0, rn)
+                                let rx = get_gpr_or_xzr(mut ec, f, alloc, a1, SCRATCH1)
+                                emit_bic_reg(mut ec.cb, sf, rd, rx, SCRATCH0)
+                                commit_gpr(mut ec, f, alloc, id, rd)
+                                continue
+                            }
+                        }
                     }
                 }
                 // Fused `And(x, Xor(y, -1))` -> `BIC`, `Or(x, Xor(y, -1))` -> `ORN`, `Xor(x, Xor(y, -1))` -> `EON`!
@@ -22604,6 +22863,26 @@ priv fn emit_block(
                     subs_flags_consumer = INVALID_ID.to_u64()
                     shared_icmp_id = INVALID_ID
                     shared_alias_id = INVALID_ID
+                    if alloc.fused_skip[cond_id.to_u64()]
+                        && (f.ops[cond_id.to_u64()] == Op.And || f.ops[cond_id.to_u64()] == Op.Or)
+                        && f.ops[f.arg0[cond_id.to_u64()].to_u64()] == Op.ICmp
+                        && f.ops[f.arg1[cond_id.to_u64()].to_u64()] == Op.ICmp
+                    {
+                        cond = emit_ccmp_second_from_flags(mut ec, f, alloc, cond_id.to_u64(), cond)
+                        if ec.verify_alloc {
+                            ec.nzcv_checks.push(NzcvReplayCheck {
+                                blk_rpo: ec.cur_blk_rpo,
+                                start_off: subs_flags_set_off,
+                                end_off: codebuf_len(ec.cb) - 4,
+                            })
+                        }
+                    } else if ec.verify_alloc {
+                        ec.nzcv_checks.push(NzcvReplayCheck {
+                            blk_rpo: ec.cur_blk_rpo,
+                            start_off: subs_flags_set_off,
+                            end_off: codebuf_len(ec.cb),
+                        })
+                    }
                     let eff_cond = if invert { cond_invert(cond) } else { cond }
                     term_br_off = codebuf_len(ec.cb)
                     emit_cond_br_target(mut ec, eff_cond, br_target)
