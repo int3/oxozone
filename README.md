@@ -31,8 +31,8 @@ Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blo
 <!-- BENCH:MACRO:START -->
 ![Real-World Blood Applications Benchmark](docs/assets/macro_bench.png)
 
-*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 887 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting; recorded `rung17-final` @ `bba65c8`).*
-*`oxo --batch --lto thin --direct-exe` compiles and directly links all 887 shards in **`4.72 s`** vs **`40.47 s`** (`clang -flto=thin` + `ld`, **`9.01×`** geomean speedup), at **`1.01×`** runtime geomean vs `clang -flto=thin` (beating it on **`bgrep 0.93×`**).*
+*6 real-world Blood apps (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 887 LLVM IR shards) on Apple M4 (`6` workers, median of `5` runs, `6/6` exact stdout/checksum parity, 3-stage bit-exact signed self-hosting; recorded `rung18-final` @ `669d5e5`).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 887 shards in **`4.79 s`** vs **`40.47 s`** (`clang -flto=thin` + `ld`, **`8.91×`** geomean speedup), at **`1.02×`** runtime geomean vs `clang -flto=thin` (beating it on **`bgrep 0.95×`**, **`bjq 1.00×`**).*
 <!-- BENCH:MACRO:END -->
 
 ### 2. Untouched Holdout Blood Applications (`bench/holdout_bench.py`)
@@ -40,8 +40,8 @@ Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blo
 <!-- BENCH:HOLDOUT:START -->
 ![Untouched Holdout Blood Applications Benchmark](docs/assets/holdout_bench.png)
 
-*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity; recorded `rung17-final` @ `bba65c8`).*
-*`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.86 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`10.15×`** geomean speedup), at **`1.12×`** runtime geomean vs `clang -flto=thin`.*
+*4 untouched holdout Blood apps (`bsort`, `bdiff`, `bmd`, `btoml` — 234 LLVM IR shards, never used during tuning) on Apple M4 (`6` workers, median of `5` runs, `4/4` exact stdout/checksum parity; recorded `rung18-final` @ `669d5e5`).*
+*`oxo --batch --lto thin --direct-exe` compiles and directly links all 234 shards in **`0.89 s`** vs **`8.70 s`** (`clang -flto=thin` + `ld`, **`9.77×`** geomean speedup), at **`1.13×`** runtime geomean vs `clang -flto=thin`.*
 <!-- BENCH:HOLDOUT:END -->
 
 ---
