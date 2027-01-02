@@ -521,6 +521,11 @@ priv fn run_final_func_opt_cached(
     let _ = erase_assumes_and_dce(m, mut f, mut stats)
     maybe_verify_pass(f, verify_each, "erase_assumes_and_dce")?
     if level >= 2 {
+        if run_combine_adjacent_byte_loads(mut f, mut stats) {
+            maybe_verify_pass(f, verify_each, "combine_adjacent_byte_loads")?
+            let _ = run_dce_cached(m, mut f, mut stats, mut cache)
+            maybe_verify_pass(f, verify_each, "combine_adjacent_byte_loads:dce")?
+        }
         if run_coalesce_zero_stores(mut f, mut stats) {
             maybe_verify_pass(f, verify_each, "coalesce_zero_stores")?
             let _ = run_dce_cached(m, mut f, mut stats, mut cache)
@@ -28708,21 +28713,21 @@ priv fn run_optimize_loops_cached(
             did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:small_loop_unroll")?
         }
-        let vec_hdrs: Vec<u32> = []
-        if run_vectorize_f64_2x(mut f, mut stats, mut vec_hdrs, mut cache, verify_each)? {
+        let unroll_skip_hdrs: Vec<u32> = []
+        if run_vectorize_f64_2x(mut f, mut stats, mut unroll_skip_hdrs, mut cache, verify_each)? {
             any_changed = true
             maybe_verify_pass(f, verify_each, "loops:vectorize_f64_2x")?
         }
-        if run_vectorize_counted_neon(mut f, mut stats, mut vec_hdrs, mut cache, verify_each)? {
+        if run_vectorize_counted_neon(mut f, mut stats, mut unroll_skip_hdrs, mut cache, verify_each)? {
             any_changed = true
             maybe_verify_pass(f, verify_each, "loops:vectorize_counted_neon")?
         }
-        if run_runtime_unroll_4x(mut f, mut stats, vec_hdrs, mut cache, verify_each)? {
+        if run_runtime_unroll_4x(mut f, mut stats, mut unroll_skip_hdrs, mut cache, verify_each)? {
             any_changed = true
             did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:runtime_unroll_4x")?
         }
-        if run_early_exit_unroll_4x(mut f, mut stats, vec_hdrs, mut cache, verify_each)? {
+        if run_early_exit_unroll_4x(mut f, mut stats, mut unroll_skip_hdrs, mut cache, verify_each)? {
             any_changed = true
             did_unroll = true
             maybe_verify_pass(f, verify_each, "loops:early_exit_unroll_4x")?
@@ -37468,6 +37473,7 @@ priv fn run_vectorize_f64_2x_step(
             skip_hdr.push(0)
             skip_hdr.push(1)
             skip_hdr.push(1)
+            vec_hdrs.push(hdr)
             vec_hdrs.push(uhdr_new)
             stats.loops_unrolled += 1
             break true
@@ -40245,6 +40251,9 @@ priv fn run_vectorize_counted_neon_step(
         for _nb_k in 0..n_new_blks {
             skip_hdr.push(1)
         }
+        if vf <= 4 {
+            vec_hdrs.push(hdr)
+        }
         vec_hdrs.push(uhdr_new)
         stats.loops_unrolled += 1
         break true
@@ -41512,14 +41521,109 @@ priv fn vec_resolve_bundle(
 }
 
 /// 4x runtime-count unrolling with overflow-safe preheader guard and scalar epilogue for tight
-/// innermost counted loops (`<= 32` body insts, no calls, signed or unsigned `</<=` bound,
-/// constant or loop-invariant positive step). Supports both canonical 2-block while loops
-/// (`hdr -> body -> hdr, hdr -> exit`) and 1-block do-while loops (`hdr -> hdr, hdr -> exit`).
-priv fn run_runtime_unroll_4x(mut f: Func, mut stats: OptStats, vec_hdrs: Vec<u32>, mut cache: OptAnalysisCache, verify_each: bool) -> Result<bool, str> {
+/// Match `And(limit_id, Const(mask))` where `~mask` is a trailing-ones mask `(1 << k) - 1`,
+/// returning `Some((1 << k) - 1)` (the exact upper bound on `limit_id - (limit_id & mask)`).
+priv fn match_masked_limit_rem(f: Func, val_id: u32, limit_id: u32, iv_ty: Ty) -> Option<u64> {
+    let vi = val_id.to_u64()
+    if vi >= f.ops.len() || f.ops[vi] != Op.And || (f.aux[vi] != INVALID_ID && f.aux[vi] != 0) {
+        return .None
+    }
+    let a0 = f.arg0[vi]
+    let a1 = f.arg1[vi]
+    let c_id: u32 = if a0 == limit_id && f.ops[a1.to_u64()] == Op.Const {
+        a1
+    } else if a1 == limit_id && f.ops[a0.to_u64()] == Op.Const {
+        a0
+    } else {
+        return .None
+    }
+    let tmask = ty_mask(iv_ty)
+    let mask = f.consts[f.arg0[c_id.to_u64()].to_u64()] & tmask
+    let rem = (~mask) & tmask
+    if rem > 0 && rem < tmask && (rem & (rem + 1)) == 0 {
+        return .Some(rem)
+    }
+    .None
+}
+
+/// Returns true iff `hdr`'s induction variable `iv_init` is provably within `< 4` steps of
+/// `limit_id` on entry from `pre` (e.g. a scalar remainder loop whose entry edge establishes
+/// `iv_init >=u (limit_id & ~3)` or `iv_init == (limit_id & ~3)`), so 4x unrolling would emit
+/// dead code that can never execute.
+priv fn is_provably_short_tail_init(
+    f: Func,
+    pre: u32,
+    hdr: u32,
+    iv_init: u32,
+    limit_id: u32,
+    pred: ICmpPred,
+    is_signed: bool,
+    step: u64,
+    iv_ty: Ty,
+) -> bool {
+    if is_signed || step == 0 || (pred != ICmpPred.Ult && pred != ICmpPred.Ule) {
+        return false
+    }
+    if step > 0x1fff_ffff_ffff_ffff {
+        return false
+    }
+    let max_rem: u64 = if pred == ICmpPred.Ult { 3 * step } else { 3 * step - 1 }
+    if match_masked_limit_rem(f, iv_init, limit_id, iv_ty) is .Some(rem) {
+        if rem <= max_rem {
+            return true
+        }
+    }
+    // Check if the incoming preheader edge `pre -> hdr` directly proved `iv_init >=u (limit & mask)`.
+    let pi = pre.to_u64()
+    if pi < f.blocks.len() && f.blocks[pi].inst_len > 0 {
+        let pb = f.blocks[pi]
+        let pterm = (pb.inst_start + pb.inst_len - 1).to_u64()
+        if f.ops[pterm] == Op.CondBr {
+            let pt = f.arg1[pterm]
+            let pf = f.aux[pterm]
+            if pt != pf {
+                let pc = f.arg0[pterm].to_u64()
+                if pc < f.ops.len() && f.ops[pc] == Op.ICmp && f.tys[f.arg0[pc].to_u64()] == iv_ty {
+                    let ppred = icmp_pred_from_u32(f.aux[pc])
+                    let pa0 = f.arg0[pc]
+                    let pa1 = f.arg1[pc]
+                    let pbound: u32 = INVALID_ID
+                    if pf == hdr {
+                        if ppred == ICmpPred.Ult && pa0 == iv_init {
+                            pbound = pa1
+                        } else if ppred == ICmpPred.Ugt && pa1 == iv_init {
+                            pbound = pa0
+                        }
+                    } else if pt == hdr {
+                        if (ppred == ICmpPred.Uge || ppred == ICmpPred.Eq) && pa0 == iv_init {
+                            pbound = pa1
+                        } else if (ppred == ICmpPred.Ule || ppred == ICmpPred.Eq) && pa1 == iv_init {
+                            pbound = pa0
+                        }
+                    }
+                    if pbound != INVALID_ID {
+                        if match_masked_limit_rem(f, pbound, limit_id, iv_ty) is .Some(rem) {
+                            if rem <= max_rem {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Runtime 4x loop unrolling for innermost counted loops (`<= 32` body insts, no calls,
+/// signed or unsigned `</<=` bound, constant or loop-invariant positive step). Supports both
+/// canonical 2-block while loops (`hdr -> body -> hdr, hdr -> exit`) and 1-block do-while loops
+/// (`hdr -> hdr, hdr -> exit`).
+priv fn run_runtime_unroll_4x(mut f: Func, mut stats: OptStats, mut unroll_skip_hdrs: Vec<u32>, mut cache: OptAnalysisCache, verify_each: bool) -> Result<bool, str> {
     let any_unrolled = false
     let skip_hdr = Vec.filled<u8>(f.blocks.len(), 0)
-    for k in 0..vec_hdrs.len() {
-        let vh = vec_hdrs[k].to_u64()
+    for k in 0..unroll_skip_hdrs.len() {
+        let vh = unroll_skip_hdrs[k].to_u64()
         if vh < skip_hdr.len() {
             skip_hdr[vh] = 1
         }
@@ -41533,7 +41637,7 @@ priv fn run_runtime_unroll_4x(mut f: Func, mut stats: OptStats, vec_hdrs: Vec<u3
         while skip_hdr.len() < f.blocks.len() {
             skip_hdr.push(0)
         }
-        if !run_runtime_unroll_4x_step(mut f, cache.cfg, cache.loops, mut skip_hdr, mut stats) {
+        if !run_runtime_unroll_4x_step(mut f, cache.cfg, cache.loops, mut skip_hdr, mut unroll_skip_hdrs, mut stats) {
             break
         }
         any_unrolled = true
@@ -41548,6 +41652,7 @@ priv fn run_runtime_unroll_4x_step(
     cfg: CfgInfo,
     loops: Vec<NaturalLoop>,
     mut skip_hdr: Vec<u8>,
+    mut unroll_skip_hdrs: Vec<u32>,
     mut stats: OptStats,
 ) -> bool {
     // Identify innermost loops (no other loop header contained inside lp.blocks)
@@ -41892,14 +41997,20 @@ priv fn run_runtime_unroll_4x_step(
                         continue
                     }
                 }
+                if !is_signed && is_provably_short_tail_init(f, pre, hdr, iv_init, limit_id, pred, is_signed, sv, iv_ty) {
+                    continue
+                }
             }
 
             let guard_k: u64 = if !is_two_blk && cmp_uses_next { 4 } else { 3 }
+            let uhdr_new = (f.blocks.len() + 1).to_u32()
             unroll_runtime_4x_loop(mut f, hdr, body, pre, is_two_blk, iv_phi, iv_back, step_id, limit_id, pred, is_signed, step_is_const, max_step, guard_k, body_start, body_end)
             skip_hdr[hdr.to_u64()] = 1
             skip_hdr.push(0)
             skip_hdr.push(1)
             skip_hdr.push(1)
+            unroll_skip_hdrs.push(hdr)
+            unroll_skip_hdrs.push(uhdr_new)
             stats.loops_unrolled += 1
             break true
         } else {
@@ -42229,14 +42340,14 @@ priv fn unroll_runtime_4x_loop(mut f: Func, hdr: u32, body: u32, pre: u32, is_tw
 priv fn run_early_exit_unroll_4x(
     mut f: Func,
     mut stats: OptStats,
-    vec_hdrs: Vec<u32>,
+    mut unroll_skip_hdrs: Vec<u32>,
     mut cache: OptAnalysisCache,
     verify_each: bool,
 ) -> Result<bool, str> {
     let any_unrolled = false
     let skip_hdr = Vec.filled<u8>(f.blocks.len(), 0)
-    for k in 0..vec_hdrs.len() {
-        let vh = vec_hdrs[k].to_u64()
+    for k in 0..unroll_skip_hdrs.len() {
+        let vh = unroll_skip_hdrs[k].to_u64()
         if vh < skip_hdr.len() {
             skip_hdr[vh] = 1
         }
@@ -42249,7 +42360,7 @@ priv fn run_early_exit_unroll_4x(
         while skip_hdr.len() < f.blocks.len() {
             skip_hdr.push(0)
         }
-        if !run_early_exit_unroll_4x_step(mut f, cache.cfg, cache.loops, mut skip_hdr, mut stats) {
+        if !run_early_exit_unroll_4x_step(mut f, cache.cfg, cache.loops, mut skip_hdr, mut unroll_skip_hdrs, mut stats) {
             break
         }
         any_unrolled = true
@@ -42292,6 +42403,7 @@ priv fn run_early_exit_unroll_4x_step(
     cfg: CfgInfo,
     loops: Vec<NaturalLoop>,
     mut skip_hdr: Vec<u8>,
+    mut unroll_skip_hdrs: Vec<u32>,
     mut stats: OptStats,
 ) -> bool {
     let nl = loops.len()
@@ -42512,6 +42624,9 @@ priv fn run_early_exit_unroll_4x_step(
         if step_c < 1 || step_c > 16 {
             continue
         }
+        if is_provably_short_tail_init(f, pre, hdr, iv_init, limit_id, ICmpPred.Ult, false, step_c, iv_ty) {
+            continue
+        }
 
         // Validate all instructions in `body[bstart..bterm]`: allowlisted pure ops + read-only `Op.Load` only, no `hcond` uses
         let body_ok = true
@@ -42659,6 +42774,7 @@ priv fn run_early_exit_unroll_4x_step(
         }
 
         // Perform 4x early-exit unrolling!
+        let uhdr_new = (f.blocks.len() + 1).to_u32()
         unroll_early_exit_4x_loop(
             mut f,
             cfg,
@@ -42685,6 +42801,8 @@ priv fn run_early_exit_unroll_4x_step(
         for _ in 0..6 {
             skip_hdr.push(1)
         }
+        unroll_skip_hdrs.push(hdr)
+        unroll_skip_hdrs.push(uhdr_new)
         stats.loops_unrolled += 1
         return true
     }
@@ -54148,6 +54266,680 @@ pub fn run_coalesce_zero_stores(mut f: Func, mut stats: OptStats) -> bool {
     let empty_keep: Vec<u8> = []
     let empty_fwd: Vec<u32> = []
     compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut empty_fwd)
+    true
+}
+
+// ============================================================================
+// Adjacent Byte-Load Combining (`2x I8 -> I16 [LE/BE]`, `4x I8 -> I32 [LE/BE]`)
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct BytePtrKey {
+    base: u32
+    idx: u32
+    off: u64
+}
+
+@derive(Copy, Eq)
+priv struct ByteLoadLeaf {
+    load_id: u32
+    shift_bytes: u8
+    is_sext: bool
+}
+
+@derive(Copy, Eq)
+priv struct ByteCombinePlan {
+    anchor_inst: u32
+    root_or: u32
+    ptr_min: u32
+    load_ty: Ty
+    root_ty: Ty
+    reg: u32
+    is_be: bool
+    is_sext: bool
+    safe_dce: bool
+    ld_start: u32
+    ld_len: u32
+}
+
+/// Canonical pointer decomposition for adjacent byte loads:
+/// peels up to 4 hops of `PtrAdd(base, Const)` / `PtrAdd(base, Add/Sub(idx, Const))` / `Bitcast`,
+/// accumulating the wrapping 64-bit byte offset. Since 64-bit pointer addition is associative mod 2^64,
+/// `(base + (idx + c)) + k == base + (idx + (c + k))` for all `i64` `idx`.
+priv fn decompose_byte_load_ptr(f: Func, ptr_id: u32) -> BytePtrKey {
+    let base = ptr_id
+    let idx: u32 = INVALID_ID
+    let off: u64 = 0
+    let steps: u32 = 0
+    while steps < 4 {
+        let bi = base.to_u64()
+        if bi >= f.ops.len() {
+            break
+        }
+        let op = f.ops[bi]
+        if op == Op.Bitcast && f.tys[bi] == Ty.Ptr && f.tys[f.arg0[bi].to_u64()] == Ty.Ptr {
+            base = f.arg0[bi]
+            steps += 1
+            continue
+        }
+        if op != Op.PtrAdd {
+            break
+        }
+        let b = f.arg0[bi]
+        let d = f.arg1[bi]
+        let di = d.to_u64()
+        if di >= f.ops.len() {
+            break
+        }
+        if f.ops[di] == Op.Const && f.tys[di] == Ty.I64 {
+            off = wrap_add_u64(off, f.consts[f.arg0[di].to_u64()])
+            base = b
+            steps += 1
+            continue
+        }
+        if idx == INVALID_ID && f.tys[di] == Ty.I64 {
+            let dop = f.ops[di]
+            if dop == Op.Add && (f.aux[di] == INVALID_ID || f.aux[di] == 0) {
+                let da0 = f.arg0[di]
+                let da1 = f.arg1[di]
+                if f.ops[da1.to_u64()] == Op.Const {
+                    idx = da0
+                    off = wrap_add_u64(off, f.consts[f.arg0[da1.to_u64()].to_u64()])
+                    base = b
+                    steps += 1
+                    continue
+                } else if f.ops[da0.to_u64()] == Op.Const {
+                    idx = da1
+                    off = wrap_add_u64(off, f.consts[f.arg0[da0.to_u64()].to_u64()])
+                    base = b
+                    steps += 1
+                    continue
+                }
+            } else if dop == Op.Sub && (f.aux[di] == INVALID_ID || f.aux[di] == 0) {
+                let da0 = f.arg0[di]
+                let da1 = f.arg1[di]
+                if f.ops[da1.to_u64()] == Op.Const {
+                    idx = da0
+                    off = wrap_sub_u64(off, f.consts[f.arg0[da1.to_u64()].to_u64()])
+                    base = b
+                    steps += 1
+                    continue
+                }
+            }
+            idx = d
+            base = b
+            steps += 1
+            continue
+        }
+        break
+    }
+    BytePtrKey { base: base, idx: idx, off: off }
+}
+
+priv fn match_plain_ext_i8_load(f: Func, v: u32, blk_u32: u32) -> Option<(u32, bool)> {
+    let vi = v.to_u64()
+    if vi >= f.ops.len() || (f.flags[vi] & INST_DEAD) != 0 {
+        return .None
+    }
+    let op = f.ops[vi]
+    if op != Op.ZExt && op != Op.SExt {
+        return .None
+    }
+    let src = f.arg0[vi]
+    let si = src.to_u64()
+    if si >= f.ops.len() {
+        return .None
+    }
+    if f.ops[si] != Op.Load || f.tys[si] != Ty.I8 || f.inst_block[si] != blk_u32 {
+        return .None
+    }
+    if (f.flags[si] & (INST_DEAD | INST_VOLATILE | INST_ATOMIC)) != 0 {
+        return .None
+    }
+    .Some((src, op == Op.SExt))
+}
+
+priv fn match_byte_load_leaf(f: Func, v: u32, blk_u32: u32) -> Option<ByteLoadLeaf> {
+    let vi = v.to_u64()
+    if vi >= f.ops.len() || (f.flags[vi] & INST_DEAD) != 0 {
+        return .None
+    }
+    // Shift-0 byte leaf: `ZExt(load i8)` (SExt at byte 0 would pollute upper bytes!)
+    if match_plain_ext_i8_load(f, v, blk_u32) is .Some((ld, is_sext)) {
+        if !is_sext {
+            return .Some(ByteLoadLeaf { load_id: ld, shift_bytes: 0, is_sext: false })
+        }
+        return .None
+    }
+    // Shifted byte leaf: `Shl(ZExt|SExt(load i8), 8|16|24)` or `ZExt(Shl(ZExt(load i8), 8|16|24))`
+    let outer_zext = false
+    let sv = v
+    if f.ops[vi] == Op.ZExt {
+        let inner = f.arg0[vi]
+        let ity = f.tys[inner.to_u64()]
+        if ity == Ty.I16 || ity == Ty.I32 {
+            sv = inner
+            outer_zext = true
+        }
+    }
+    let svi = sv.to_u64()
+    if svi >= f.ops.len() || f.ops[svi] != Op.Shl || (f.aux[svi] != INVALID_ID && f.aux[svi] != 0) {
+        return .None
+    }
+    let sh_id = f.arg1[svi].to_u64()
+    if sh_id >= f.ops.len() || f.ops[sh_id] != Op.Const {
+        return .None
+    }
+    let sh_bits = f.consts[f.arg0[sh_id].to_u64()]
+    let sv_bw = ty_bit_width(f.tys[svi])
+    if sh_bits < 8 || sh_bits > 56 || (sh_bits & 7) != 0 || sh_bits >= sv_bw {
+        return .None
+    }
+    if match_plain_ext_i8_load(f, f.arg0[svi], blk_u32) is .Some((ld, is_sext)) {
+        if is_sext && outer_zext {
+            return .None
+        }
+        return .Some(ByteLoadLeaf {
+            load_id: ld,
+            shift_bytes: (sh_bits / 8).to_u8(),
+            is_sext: is_sext,
+        })
+    }
+    .None
+}
+
+/// Strictly conservative barrier predicate for same-block adjacent byte-load combining:
+/// rejects ANY store, atomic, fence, call, div/rem, terminator, or non-pure intrinsic
+/// (including `Memcpy`/`Memmove`/`Memset`/`Trap`/`Assume`/lifetime/TLS) between the
+/// earliest and latest constituent byte load.
+priv fn is_byte_load_combine_barrier(f: Func, idx: u64) -> bool {
+    if (f.flags[idx] & INST_DEAD) != 0 {
+        return false
+    }
+    match f.ops[idx] {
+        Op.Store | Op.AtomicRmw | Op.CmpXchg | Op.Fence | Op.Call | Op.TailCall | Op.IndirectCall | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.Br | Op.CondBr | Op.Switch | Op.Ret | Op.Unreachable => true
+        Op.Load => (f.flags[idx] & (INST_VOLATILE | INST_ATOMIC)) != 0
+        Op.Intr => intr_effects(f.arg0[idx]) != EFF_PURE
+        _ => false
+    }
+}
+
+/// Collect up to `max_leaves` (`4` or `8`) `ByteLoadLeaf`s from a same-block, same-type `Op.Or`
+/// tree rooted at `v`, recording any internal `Op.Or` node ids into `inner_ors`.
+priv fn collect_nbyte_or_leaves(
+    f: Func,
+    v: u32,
+    blk_u32: u32,
+    root_ty: Ty,
+    claimed: [u8],
+    mut leaves: Vec<ByteLoadLeaf>,
+    mut inner_ors: Vec<u32>,
+    depth: u32,
+    max_leaves: u64,
+) -> bool {
+    if depth > 8 || leaves.len() > max_leaves {
+        return false
+    }
+    let vi = v.to_u64()
+    if vi >= f.ops.len() || (f.flags[vi] & INST_DEAD) != 0 {
+        return false
+    }
+    if f.ops[vi] == Op.Or && f.tys[vi] == root_ty && f.inst_block[vi] == blk_u32 && claimed[vi] == 0 && (f.aux[vi] == INVALID_ID || f.aux[vi] == 0) {
+        if depth > 0 {
+            inner_ors.push(v)
+        }
+        if !collect_nbyte_or_leaves(f, f.arg0[vi], blk_u32, root_ty, claimed, mut leaves, mut inner_ors, depth + 1, max_leaves) {
+            return false
+        }
+        return collect_nbyte_or_leaves(f, f.arg1[vi], blk_u32, root_ty, claimed, mut leaves, mut inner_ors, depth + 1, max_leaves)
+    }
+    if leaves.len() >= max_leaves {
+        return false
+    }
+    if match_byte_load_leaf(f, v, blk_u32) is .Some(leaf) {
+        leaves.push(leaf)
+        return true
+    }
+    false
+}
+
+/// Combine adjacent same-block non-volatile, non-atomic `Load(I8)` + `ZExt`/`SExt` + `Shl` + `Or`
+/// sequences into single widened `Load(I16)` / `Load(I32)` (+ `ArchIntr.Bswap` for big-endian),
+/// and simplify `Bswap(Bswap(x)) -> x`.
+pub fn run_combine_adjacent_byte_loads(mut f: Func, mut stats: OptStats) -> bool {
+    let n = f.ops.len()
+    let nb = f.blocks.len()
+    if n < 4 || nb == 0 {
+        return false
+    }
+
+    // Zero-alloc fast-skip unless the function has >= 2 live plain `Load(I8)` + an `Op.Or`, or a `Bswap(Bswap)` pair.
+    let i8_ld_cnt: u64 = 0
+    let has_or = false
+    let bswap_id = arch_intr_to_u32(ArchIntr.Bswap)
+    let has_double_bswap = false
+    for i in 0..n {
+        let flg = f.flags[i]
+        if (flg & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[i]
+        if op == Op.Load && f.tys[i] == Ty.I8 && (flg & (INST_VOLATILE | INST_ATOMIC)) == 0 {
+            i8_ld_cnt += 1
+        } else if op == Op.Or {
+            let t = f.tys[i]
+            if t == Ty.I16 || t == Ty.I32 || t == Ty.I64 {
+                has_or = true
+            }
+        } else if op == Op.Intr && f.arg0[i] == bswap_id && f.arg1[i] == 1 {
+            let a0u = f.aux_pool[f.aux[i].to_u64()].to_u64()
+            if a0u < n && f.ops[a0u] == Op.Intr && f.arg0[a0u] == bswap_id && f.arg1[a0u] == 1 && f.tys[a0u] == f.tys[i] {
+                has_double_bswap = true
+            }
+        }
+    }
+    if (i8_ld_cnt < 2 || !has_or) && !has_double_bswap {
+        return false
+    }
+    let has_bswap = has_double_bswap
+
+    // Compute exact per-instruction use counts for profitability check (avoid duplicating loads when all have other uses).
+    let use_cnt = Vec.filled<u32>(n, 0)
+    if i8_ld_cnt >= 2 && has_or {
+        for i in 0..n {
+            if (f.flags[i] & INST_DEAD) != 0 {
+                continue
+            }
+            let op = f.ops[i]
+            match op {
+                Op.Const | Op.FConst | Op.VConst | Op.Param | Op.SlotAddr | Op.GlobalAddr | Op.TlsAddr | Op.Fence | Op.Br | Op.Unreachable => {}
+                Op.FNeg | Op.Trunc | Op.ZExt | Op.SExt | Op.FPTrunc | Op.FPExt | Op.FPToSI | Op.FPToUI | Op.SIToFP | Op.UIToFP | Op.Bitcast | Op.PtrToInt | Op.IntToPtr | Op.Load | Op.ExtractResult | Op.CondBr | Op.Switch => {
+                    let a0 = f.arg0[i].to_u64()
+                    if a0 < n { use_cnt[a0] += 1 }
+                }
+                Op.Ret => {
+                    let a0 = f.arg0[i]
+                    if a0 != INVALID_ID && a0.to_u64() < n { use_cnt[a0.to_u64()] += 1 }
+                }
+                Op.Add | Op.Sub | Op.Mul | Op.UMulHi | Op.SMulHi | Op.UDiv | Op.SDiv | Op.URem | Op.SRem | Op.And | Op.Or | Op.Xor | Op.Shl | Op.LShr | Op.AShr | Op.FAdd | Op.FSub | Op.FMul | Op.FDiv | Op.FRem | Op.ICmp | Op.FCmp | Op.Store | Op.PtrAdd | Op.VExtract | Op.AtomicRmw => {
+                    let a0 = f.arg0[i].to_u64()
+                    let a1 = f.arg1[i].to_u64()
+                    if a0 < n { use_cnt[a0] += 1 }
+                    if a1 < n { use_cnt[a1] += 1 }
+                }
+                Op.Select | Op.VInsert | Op.VShuffle | Op.CmpXchg => {
+                    let a0 = f.arg0[i].to_u64()
+                    let a1 = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    if a0 < n { use_cnt[a0] += 1 }
+                    if a1 < n { use_cnt[a1] += 1 }
+                    if op != Op.VShuffle && ax < n { use_cnt[ax] += 1 }
+                }
+                Op.Phi => {
+                    let np = f.arg0[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    for k in 0..np {
+                        let pv = f.aux_pool[ax + k * 2 + 1].to_u64()
+                        if pv < n { use_cnt[pv] += 1 }
+                    }
+                }
+                Op.Call | Op.TailCall | Op.IndirectCall | Op.Intr => {
+                    let nargs = f.arg1[i].to_u64()
+                    let ax = f.aux[i].to_u64()
+                    if op == Op.IndirectCall {
+                        let fp = f.arg0[i].to_u64()
+                        if fp < n { use_cnt[fp] += 1 }
+                    }
+                    for k in 0..nargs {
+                        let av = f.aux_pool[ax + k].to_u64()
+                        if av < n { use_cnt[av] += 1 }
+                    }
+                }
+            }
+        }
+    }
+
+    let claimed = Vec.filled<u8>(n, 0)
+    let plans: Vec<ByteCombinePlan> = []
+    let plan_lds: Vec<u32> = []
+    let mod_blk_flag = Vec.filled<u8>(nb, 0)
+    let leaves: Vec<ByteLoadLeaf> = []
+    let inner_ors: Vec<u32> = []
+    let bswap_folds: Vec<(u32, u32)> = []
+
+    for bi in 0..nb {
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        if end <= start {
+            continue
+        }
+        let b_u32 = bi.to_u32()
+        let plans_before = plans.len()
+        let folds_before = bswap_folds.len()
+
+        // Fold `Bswap(Bswap(x)) -> x` in forward order first.
+        if has_bswap {
+            for idx in start..end {
+                if (f.flags[idx] & INST_DEAD) != 0 { continue }
+                if f.ops[idx] == Op.Intr && f.arg0[idx] == bswap_id && f.arg1[idx] == 1 {
+                    let a0 = f.aux_pool[f.aux[idx].to_u64()]
+                    let a0u = a0.to_u64()
+                    if a0u < n && f.ops[a0u] == Op.Intr && f.arg0[a0u] == bswap_id && f.arg1[a0u] == 1 && f.tys[a0u] == f.tys[idx] {
+                        let orig = f.aux_pool[f.aux[a0u].to_u64()]
+                        bswap_folds.push((idx.to_u32(), orig))
+                    }
+                }
+            }
+        }
+
+        if i8_ld_cnt >= 2 && has_or {
+            // Scan block in reverse so outer 4-byte `Or` trees are matched BEFORE inner 2-byte sub-`Or`s.
+            let rev = end
+            while rev > start {
+                rev -= 1
+                let idx = rev
+                if (f.flags[idx] & INST_DEAD) != 0 || claimed[idx] != 0 {
+                    continue
+                }
+                if f.ops[idx] != Op.Or || (f.aux[idx] != INVALID_ID && f.aux[idx] != 0) {
+                    continue
+                }
+                let rty = f.tys[idx]
+                if rty != Ty.I16 && rty != Ty.I32 && rty != Ty.I64 {
+                    continue
+                }
+
+                // 1) Try 8-byte (`I64`) then 4-byte (`I32` or `I64`) combine
+                let matched = false
+                if rty == Ty.I32 || rty == Ty.I64 {
+                    let max_w: u64 = if rty == Ty.I64 { 8 } else { 4 }
+                    leaves.clear()
+                    inner_ors.clear()
+                    if collect_nbyte_or_leaves(f, idx.to_u32(), b_u32, rty, claimed.view_of(), mut leaves, mut inner_ors, 0, max_w)
+                        && (leaves.len() == 8 || leaves.len() == 4)
+                    {
+                        let w = leaves.len()
+                        let full_mask: u32 = if w == 8 { 0xFF } else { 0xF }
+                        let sh_mask: u32 = 0
+                        let sext_ok = true
+                        let top_sext = false
+                        let distinct = true
+                        for i in 0..w {
+                            let lf = leaves[i]
+                            if lf.shift_bytes.to_u64() >= w { sext_ok = false; break }
+                            sh_mask = sh_mask | (1u32 << lf.shift_bytes.to_u32())
+                            if lf.is_sext {
+                                if lf.shift_bytes.to_u64() == w - 1 { top_sext = true } else { sext_ok = false }
+                            }
+                            for j in (i + 1)..w {
+                                if leaves[j].load_id == lf.load_id { distinct = false }
+                            }
+                        }
+                        if distinct && sext_ok && sh_mask == full_mask {
+                            let keys: Vec<BytePtrKey> = Vec.with_capacity<BytePtrKey>(w)
+                            for i in 0..w {
+                                keys.push(decompose_byte_load_ptr(f, f.arg0[leaves[i].load_id.to_u64()]))
+                            }
+                            let same_base = for i in 1..w {
+                                if keys[i].base != keys[0].base || keys[i].idx != keys[0].idx {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if same_base {
+                                let min_i: u64 = w
+                                for cand in 0..w {
+                                    let omask: u32 = 0
+                                    let ok_c = true
+                                    for j in 0..w {
+                                        let d = wrap_sub_u64(keys[j].off, keys[cand].off)
+                                        if d >= w { ok_c = false; break }
+                                        omask = omask | (1u32 << d.to_u32())
+                                    }
+                                    if ok_c && omask == full_mask {
+                                        min_i = cand
+                                        break
+                                    }
+                                }
+                                if min_i < w {
+                                    let min_off = keys[min_i].off
+                                    let is_le = true
+                                    let is_be = true
+                                    for j in 0..w {
+                                        let d = wrap_sub_u64(keys[j].off, min_off)
+                                        if d != leaves[j].shift_bytes.to_u64() { is_le = false }
+                                        if d != ((w - 1) - leaves[j].shift_bytes.to_u64()) { is_be = false }
+                                    }
+                                    if is_le || is_be {
+                                        let min_pos = leaves[0].load_id.to_u64()
+                                        let max_pos = min_pos
+                                        let single_use_cnt: u32 = 0
+                                        let common_reg = f.aux[leaves[0].load_id.to_u64()]
+                                        let all_safe_dce = true
+                                        for j in 0..w {
+                                            let lp = leaves[j].load_id.to_u64()
+                                            if lp < min_pos { min_pos = lp }
+                                            if lp > max_pos { max_pos = lp }
+                                            if use_cnt[lp] <= 1 { single_use_cnt += 1 }
+                                            if f.aux[lp] != common_reg { common_reg = 0 }
+                                            if (f.flags[lp] & INST_SAFE_DCE_LOAD) == 0 { all_safe_dce = false }
+                                        }
+                                        let min_single: u32 = if w == 8 { 6 } else { 3 }
+                                        if single_use_cnt >= min_single && max_pos < idx {
+                                            let barrier = for k in (min_pos + 1)..max_pos {
+                                                if is_byte_load_combine_barrier(f, k) { break true }
+                                            } else {
+                                                false
+                                            }
+                                            if !barrier {
+                                                let ld_start = plan_lds.len().to_u32()
+                                                for j in 0..w {
+                                                    plan_lds.push(leaves[j].load_id)
+                                                }
+                                                let ptr_min = f.arg0[leaves[min_i].load_id.to_u64()]
+                                                let lty = if w == 8 { Ty.I64 } else { Ty.I32 }
+                                                plans.push(ByteCombinePlan {
+                                                    anchor_inst: max_pos.to_u32(),
+                                                    root_or: idx.to_u32(),
+                                                    ptr_min: ptr_min,
+                                                    load_ty: lty,
+                                                    root_ty: rty,
+                                                    reg: common_reg,
+                                                    is_be: is_be,
+                                                    is_sext: top_sext && rty != lty,
+                                                    safe_dce: all_safe_dce,
+                                                    ld_start: ld_start,
+                                                    ld_len: w.to_u32(),
+                                                })
+                                                claimed[idx] = 1
+                                                for oi in 0..inner_ors.len() {
+                                                    claimed[inner_ors[oi].to_u64()] = 1
+                                                }
+                                                matched = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2) Try 2-byte combine (`I16`, `I32`, or `I64`)
+                if !matched {
+                    if match_byte_load_leaf(f, f.arg0[idx], b_u32) is .Some(la) {
+                        if match_byte_load_leaf(f, f.arg1[idx], b_u32) is .Some(lb) {
+                            if la.load_id != lb.load_id
+                                && ((la.shift_bytes == 0 && lb.shift_bytes == 1 && !la.is_sext)
+                                    || (la.shift_bytes == 1 && lb.shift_bytes == 0 && !lb.is_sext))
+                            {
+                                let ka = decompose_byte_load_ptr(f, f.arg0[la.load_id.to_u64()])
+                                let kb = decompose_byte_load_ptr(f, f.arg0[lb.load_id.to_u64()])
+                                if ka.base == kb.base && ka.idx == kb.idx {
+                                    let ab_d = wrap_sub_u64(kb.off, ka.off)
+                                    let ba_d = wrap_sub_u64(ka.off, kb.off)
+                                    if ab_d == 1 || ba_d == 1 {
+                                        let lo_leaf = if ab_d == 1 { la } else { lb }
+                                        let hi_leaf = if ab_d == 1 { lb } else { la }
+                                        let is_be = lo_leaf.shift_bytes == 1
+                                        let top_sext = (if lo_leaf.shift_bytes == 1 { lo_leaf.is_sext } else { hi_leaf.is_sext }) && rty != Ty.I16
+                                        let p_a = la.load_id.to_u64()
+                                        let p_b = lb.load_id.to_u64()
+                                        let min_pos = if p_a < p_b { p_a } else { p_b }
+                                        let max_pos = if p_a > p_b { p_a } else { p_b }
+                                        let single_use_cnt: u32 = (if use_cnt[p_a] <= 1 { 1 } else { 0 }) + (if use_cnt[p_b] <= 1 { 1 } else { 0 })
+                                        if single_use_cnt >= 1 && max_pos < idx {
+                                            let barrier = for k in (min_pos + 1)..max_pos {
+                                                if is_byte_load_combine_barrier(f, k) { break true }
+                                            } else {
+                                                false
+                                            }
+                                            if !barrier {
+                                                let reg_a = f.aux[p_a]
+                                                let reg_b = f.aux[p_b]
+                                                let common_reg = if reg_a == reg_b { reg_a } else { 0 }
+                                                let all_safe_dce = (f.flags[p_a] & INST_SAFE_DCE_LOAD) != 0 && (f.flags[p_b] & INST_SAFE_DCE_LOAD) != 0
+                                                let ld_start = plan_lds.len().to_u32()
+                                                plan_lds.push(la.load_id)
+                                                plan_lds.push(lb.load_id)
+                                                plans.push(ByteCombinePlan {
+                                                    anchor_inst: max_pos.to_u32(),
+                                                    root_or: idx.to_u32(),
+                                                    ptr_min: f.arg0[lo_leaf.load_id.to_u64()],
+                                                    load_ty: Ty.I16,
+                                                    root_ty: rty,
+                                                    reg: common_reg,
+                                                    is_be: is_be,
+                                                    is_sext: top_sext,
+                                                    safe_dce: all_safe_dce,
+                                                    ld_start: ld_start,
+                                                    ld_len: 2,
+                                                })
+                                                claimed[idx] = 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if plans.len() > plans_before || bswap_folds.len() > folds_before {
+            mod_blk_flag[bi] = 1
+        }
+    }
+
+    if plans.is_empty() && bswap_folds.is_empty() {
+        return false
+    }
+
+    // Index plans by `anchor_inst` (intrusive list preserving emission order).
+    let nplans = plans.len()
+    let anchor_head = Vec.filled<u32>(n, INVALID_ID)
+    let anchor_tail = Vec.filled<u32>(n, INVALID_ID)
+    let plan_next = Vec.filled<u32>(nplans, INVALID_ID)
+    for pi in 0..nplans {
+        let a = plans[pi].anchor_inst.to_u64()
+        if anchor_head[a] == INVALID_ID {
+            anchor_head[a] = pi.to_u32()
+            anchor_tail[a] = pi.to_u32()
+        } else {
+            plan_next[anchor_tail[a].to_u64()] = pi.to_u32()
+            anchor_tail[a] = pi.to_u32()
+        }
+    }
+
+    let val_fwd = Vec.filled<u32>(n, INVALID_ID)
+    for fi in 0..bswap_folds.len() {
+        let (bid, orig) = bswap_folds[fi]
+        val_fwd[bid.to_u64()] = orig
+        f.flags[bid.to_u64()] = f.flags[bid.to_u64()] | INST_DEAD
+        stats.insts_folded += 1
+    }
+
+    let mod_blk_idx = Vec.filled<u32>(nb, INVALID_ID)
+    let mod_lists: Vec<Vec<u32>> = []
+    for bi in 0..nb {
+        if mod_blk_flag[bi] == 0 {
+            continue
+        }
+        let b = f.blocks[bi]
+        let start = b.inst_start.to_u64()
+        let end = start + b.inst_len.to_u64()
+        let b_u32 = bi.to_u32()
+        let out_list: Vec<u32> = Vec.with_capacity<u32>(b.inst_len.to_u64() + 12)
+        for idx in start..end {
+            if (f.flags[idx] & INST_DEAD) == 0 {
+                out_list.push(idx.to_u32())
+            }
+            if anchor_head[idx] != INVALID_ID {
+                let cur_p = anchor_head[idx]
+                while cur_p != INVALID_ID {
+                    let plan = plans[cur_p.to_u64()]
+                    let ld_id = raw_emit(mut f, b_u32, Op.Load, plan.load_ty, plan.ptr_min, 1, plan.reg)
+                    if plan.safe_dce {
+                        f.flags[ld_id.to_u64()] = f.flags[ld_id.to_u64()] | INST_SAFE_DCE_LOAD
+                    }
+                    // The combined wide load at `ptr_min` now covers every constituent byte's fault
+                    // semantics with zero intervening barriers, so constituent `Load(I8)`s are safe
+                    // for DCE if all their value uses become dead.
+                    let lds_s = plan.ld_start.to_u64()
+                    let lds_e = lds_s + plan.ld_len.to_u64()
+                    for li in lds_s..lds_e {
+                        let lid = plan_lds[li].to_u64()
+                        f.flags[lid] = f.flags[lid] | INST_SAFE_DCE_LOAD
+                    }
+                    out_list.push(ld_id)
+                    let res_id = ld_id
+                    if plan.is_be {
+                        let ax = f.aux_pool.len().to_u32()
+                        f.aux_pool.push(res_id)
+                        let bs = raw_emit(mut f, b_u32, Op.Intr, plan.load_ty, bswap_id, 1, ax)
+                        out_list.push(bs)
+                        res_id = bs
+                    }
+                    if plan.root_ty != plan.load_ty {
+                        let ext_op = if plan.is_sext { Op.SExt } else { Op.ZExt }
+                        let ext_id = raw_emit(mut f, b_u32, ext_op, plan.root_ty, res_id, INVALID_ID, INVALID_ID)
+                        out_list.push(ext_id)
+                        res_id = ext_id
+                    }
+                    val_fwd[plan.root_or.to_u64()] = res_id
+                    f.flags[plan.root_or.to_u64()] = f.flags[plan.root_or.to_u64()] | INST_DEAD
+                    stats.insts_folded += 1
+                    cur_p = plan_next[cur_p.to_u64()]
+                }
+            }
+        }
+        mod_blk_idx[bi] = mod_lists.len().to_u32()
+        mod_lists.push(move out_list)
+    }
+
+    while val_fwd.len() < f.ops.len() {
+        val_fwd.push(INVALID_ID)
+    }
+    // Note: plans marked `root_or` INST_DEAD during emission; filter those out of `mod_lists` too!
+    for mi in 0..mod_lists.len() {
+        let wi: u64 = 0
+        for ri in 0..mod_lists[mi].len() {
+            let iid = mod_lists[mi][ri]
+            if (f.flags[iid.to_u64()] & INST_DEAD) == 0 {
+                mod_lists[mi][wi] = iid
+                wi += 1
+            }
+        }
+        while mod_lists[mi].len() > wi {
+            let _ = mod_lists[mi].pop() catch { NotFound { .. } => 0 }
+        }
+    }
+
+    let empty_keep: Vec<u8> = []
+    compact_func_sparse(mut f, nb, mod_blk_idx, mod_lists, empty_keep, mut val_fwd)
     true
 }
 

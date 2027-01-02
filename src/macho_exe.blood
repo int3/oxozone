@@ -936,13 +936,13 @@ priv fn mexe_patch_pageoff12(
     mut out: Vec<u8>,
     file_off: u64,
     target_va: u64,
-    relax_tlv_ldr_to_add: bool,
+    relax_ldr_to_add: bool,
 ) -> Option<str> {
     let page_off = (target_va & (MEXE_ADRP_PAGE - 1)).to_u32()
     let inst = mexe_rd_u32_le(out.view_of(), file_off)
 
-    if relax_tlv_ldr_to_add && (inst & 0xffc0_0000) == 0xf940_0000 {
-        // Relax `LDR Xt, [Xn, #0]` -> `ADD Xt, Xn, #page_off` for locally defined TLV descriptors!
+    if relax_ldr_to_add && (inst & 0xffc0_0000) == 0xf940_0000 {
+        // Relax `LDR Xt, [Xn, #0]` -> `ADD Xt, Xn, #page_off` for locally defined TLV / GOT symbols.
         let rd_rn = inst & 0x03ff
         let patched = 0x9100_0000 | (page_off << 10) | rd_rn
         out.put_u32_le(file_off, patched)
@@ -1288,10 +1288,19 @@ pub fn link_compiled_units_to_macho_exe_bytes_seeded(
     let init_entries: Vec<MexeInitEntry> = []
     let seen_init_gs: Set<u32> = Set.new()
 
-    // Track per-global-symbol import / stub / GOT requirements
+    // Track per-global-symbol import / stub / GOT requirements and GOT->ADRP+ADD relaxation eligibility.
     let gs_needs_import: Vec<bool> = Vec.filled(gsyms.len(), false)
     let gs_needs_stub: Vec<bool> = Vec.filled(gsyms.len(), false)
     let gs_needs_got: Vec<bool> = Vec.filled(gsyms.len(), false)
+    let gs_has_got_ref: Vec<bool> = Vec.filled(gsyms.len(), false)
+    let gs_can_relax_got: Vec<bool> = Vec.with_capacity(gsyms.len())
+    for gi in 0..gsyms.len() {
+        let g = gsyms[gi]
+        // Relax non-TLV symbols defined inside this final image when either non-interposable
+        // OR hidden/local (`N_PEXT` / `linkonce hidden` is never dynamically interposable).
+        let is_non_exported = (g.vis is .Local) || (g.vis is .Hidden) || (g.vis is .HiddenWeakDef)
+        gs_can_relax_got.push(g.has_def && !(g.kind is .Tlv) && (is_non_exported || !(g.binding is .Interposable)))
+    }
 
     // Promote any `RoBytes`/`JumpTable` atom containing an `Abs64` fixup to `__DATA_CONST,__const`
     let atom_out_sec: Vec<u64> = Vec.filled(total_atoms_u64, MEXE_SEC_COUNT)
@@ -1373,7 +1382,31 @@ pub fn link_compiled_units_to_macho_exe_bytes_seeded(
                         if !t_def {
                             gs_needs_import[tgs.to_u64()] = true
                         }
-                        gs_needs_got[tgs.to_u64()] = true
+                        let tu = tgs.to_u64()
+                        gs_has_got_ref[tu] = true
+                        if gs_can_relax_got[tu] {
+                            let kidx = cu_atom_kind_idx(atom.kind)
+                            let fo = fix.offset.to_u64()
+                            if !(atom.kind is .Code) || fo + 4 > atom.file_size.to_u64() {
+                                gs_can_relax_got[tu] = false
+                            } else {
+                                let insn = mexe_rd_u32_le(cu.buffers[kidx].view_of(), atom.buf_off.to_u64() + fo)
+                                if fix.kind is .GotPage21 {
+                                    if (insn & 0x9f00_0000) != 0x9000_0000 {
+                                        gs_can_relax_got[tu] = false
+                                    }
+                                } else {
+                                    // Require exact 64-bit unsigned-offset `LDR Xt, [Xn, #0]` with non-SP/XZR regs.
+                                    if (insn & 0xffc0_0000) != 0xf940_0000
+                                        || (insn & 0x003f_fc00) != 0
+                                        || (insn & 0x1f) == 31
+                                        || ((insn >> 5) & 0x1f) == 31
+                                    {
+                                        gs_can_relax_got[tu] = false
+                                    }
+                                }
+                            }
+                        }
                     }
                     .Page21 | .PageOff12Add | .PageOff12Ldst => {
                         if !t_def {
@@ -1425,6 +1458,13 @@ pub fn link_compiled_units_to_macho_exe_bytes_seeded(
                 .ModInit => MEXE_SEC_COUNT
             }
             atom_out_sec[ga] = osec
+        }
+    }
+
+    // Only allocate GOT slots for symbols whose GOT references could not be relaxed to `ADRP+ADD`.
+    for gi in 0..gsyms.len() {
+        if gs_has_got_ref[gi] && !gs_can_relax_got[gi] {
+            gs_needs_got[gi] = true
         }
     }
 
@@ -2569,17 +2609,37 @@ pub fn link_compiled_units_to_macho_exe_bytes_seeded(
                         }
                     }
                     .GotPage21 => {
-                        let gidx = gs_to_got_idx[tgs].to_u64()
-                        let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
-                        if mexe_patch_adrp(mut out, patch_file, patch_va, got_va) is .Some(err) {
-                            return (DirectLinkResult.Fallback(err), [])
+                        if gs_can_relax_got[tgs] {
+                            if !gsym_placed[tgs] {
+                                return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                            }
+                            let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                            if mexe_patch_adrp(mut out, patch_file, patch_va, target_va) is .Some(err) {
+                                return (DirectLinkResult.Fallback(err), [])
+                            }
+                        } else {
+                            let gidx = gs_to_got_idx[tgs].to_u64()
+                            let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
+                            if mexe_patch_adrp(mut out, patch_file, patch_va, got_va) is .Some(err) {
+                                return (DirectLinkResult.Fallback(err), [])
+                            }
                         }
                     }
                     .GotLoad12 => {
-                        let gidx = gs_to_got_idx[tgs].to_u64()
-                        let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
-                        if mexe_patch_pageoff12(mut out, patch_file, got_va, false) is .Some(err) {
-                            return (DirectLinkResult.Fallback(err), [])
+                        if gs_can_relax_got[tgs] {
+                            if !gsym_placed[tgs] {
+                                return (DirectLinkResult.Fallback("live fixup targets unplaced symbol ${gsyms[tgs].mangled}"), [])
+                            }
+                            let target_va = mexe_add_u64_i64(gsym_va[tgs], fix.addend)
+                            if mexe_patch_pageoff12(mut out, patch_file, target_va, true) is .Some(err) {
+                                return (DirectLinkResult.Fallback(err), [])
+                            }
+                        } else {
+                            let gidx = gs_to_got_idx[tgs].to_u64()
+                            let got_va = sec_layouts[MEXE_SEC_GOT].vmaddr + gidx * 8
+                            if mexe_patch_pageoff12(mut out, patch_file, got_va, false) is .Some(err) {
+                                return (DirectLinkResult.Fallback(err), [])
+                            }
                         }
                     }
                     .TlvPage21 => {
