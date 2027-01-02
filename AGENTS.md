@@ -2,11 +2,11 @@
 
 Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), targeting AArch64 macOS first and Blood's emitted LLVM IR subset as North Star #1.
 
-**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the live report linked under [Current work](notes/README.md#current-work), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
+**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the live/latest rung report ([notes/rung17-report.md](notes/rung17-report.md), linked under [Current work](notes/README.md#current-work)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
 
 ## North Star & Scope
 
-- **Runtime North Star:** **`<= 1.00×` compiled-program runtime geomean vs. `clang -flto=thin`** (apples-to-apples ThinLTO vs. ThinLTO) across the 6-app real-world Blood macro suite (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 824 `.ll` shards, 100% exact stdout/checksum parity) while staying **`>= 7×–9×` faster to compile & link** (`<= ~4.08 s` clean compile+link wall across 824 shards) and preserving 3-stage bit-exact signed self-hosting.
+- **Runtime North Star:** **`<= 1.00×` compiled-program runtime geomean vs. `clang -flto=thin`** (apples-to-apples ThinLTO vs. ThinLTO) across the 6-app real-world Blood macro suite (`bsqlite`, `bgrep`, `bjq`, `bawk2`, `oxozone`, `compress` — 887 `.ll` shards after refreshing `oxozone` from 140 → 203 shards; 100% exact stdout/checksum parity; latest `rung17-final` checkpoint: **`1.0102×`** 6-app / **`0.9955×`** 5 unchanged apps / **`1.1235×`** 4-app untouched holdout) while staying **`>= 7×–9×` faster to compile & link** (`9.01×` geomean at `4.72 s` cold / `4.47 s` warm vs. `40.47 s` across 887 shards) and preserving 3-stage bit-exact signed self-hosting.
 - **No premature stops:** During an autonomous `/goal` run, treat **`<= 1.00×`** (not an intermediate rung or `1.05×`) as the exit condition — keep looping profile → advisor synthesis → implementation → Opus audit → verify → benchmark → `git push` until `<= 1.00×` is achieved or a verified, data-backed structural floor is reached.
 - **Vertical-integration boundary:** Do NOT build brittle backend hacks to recover frontend information that belongs in a higher-level IR (like Blood `BIR`). Invest in genuine backend, whole-program closed-world LTO/ABI/projection, register allocation, AArch64 codegen, and oracle-gated deterministic ML policies (pure-integer Q10 MLPs whose inference stays bit-exact and dependency-free).
 - **Strict holdout discipline:** Validate out-of-distribution generalization at rung checkpoints via `bench/holdout_bench.py` (`bsort`, `bdiff`, `bmd`, `btoml` — 234 shards). **NEVER profile, disassemble, inspect IR, or tune heuristics/thresholds/ML weights against the holdout apps.**
@@ -40,7 +40,7 @@ oxozone/
 ├── src/                      # Compiler & test sources: ir, llvm_parse, opt_mid, lto_thin, ml_policy,
 │                             # codegen_a64, aarch64_enc, compiled_unit, macho, macho_exe, batch, main, *_tests
 ├── ml/                       # Branch profiler runtime, 6-fold LOAO-CV trainer, weights & CV report
-├── bench/                    # macro_bench.py (6 apps, 824 shards), holdout_bench.py (4 apps, 234 shards),
+├── bench/                    # macro_bench.py (6 apps, 887 shards), holdout_bench.py (4 apps, 234 shards),
 │                             # ab_layout.py (5-seed --layout-seed A/B), render_charts.py (--update-readme / --check)
 ├── fuzz/                     # diff_fuzz.py (6-mode), op_type_matrix.py, z3_tv.py, metamorphic_test.py, cc_decode_crosscheck.py
 ├── notes/                    # Live report, historical index, research roadmap, corpus, heuristics and co-design
@@ -63,7 +63,7 @@ oxozone/
     - `python3 fuzz/op_type_matrix.py --oxo /tmp/oxo --jobs 6`
     - `python3 fuzz/z3_tv.py --oxo /tmp/oxo --seeds 80 --vec-seeds 25 --self-test`
     - `python3 fuzz/metamorphic_test.py --oxo /tmp/oxo` and `python3 fuzz/cc_decode_crosscheck.py --oxo /tmp/oxo` (when changing parser, LTO, codegen, or decoder)
-    - Pass-boundary & ThinLTO stress checks: `--verify-each --verify-alloc` (824 shards) and `--inline-fuzz-seed <N>`
+    - Pass-boundary & ThinLTO stress checks: `--verify-each --verify-alloc` (887 shards) and `--inline-fuzz-seed <N>`
     - **Self-host gate:** 3-stage bit-exact `--batch --lto thin --direct-exe --verify-alloc` self-host (`Stage 1 == Stage 2 == Stage 3`, `codesign --verify --strict`).
 - **Continuous guardrail scoreboard (`runs/guardrail_catches.jsonl`):** Whenever any automated verifier (`verify_alloc`, `--verify-each`, `cc_decode`, `diff_fuzz`, `z3_tv`, `op_type_matrix`, `metamorphic_test`, `--inline-fuzz-seed`, or 3-stage self-host) catches a real regression or newly exposed bug during development — *before* Opus audit — append a 1-line JSON entry (`date`, `base_commit`, `change`, `detector`, `severity`, `summary`, `repro_hint`) to `runs/guardrail_catches.jsonl` so we can track which guardrails earn their keep continuously.
 - **External reference repos:** Use the local LLVM checkout at `~/src/llvm-project` when comparing passes or AArch64 lowering against LLVM; if an agent needs to clone any other external repo to inspect it, clone into a scratch directory (e.g. `/tmp/`), never inside this repo.
