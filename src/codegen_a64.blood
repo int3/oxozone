@@ -719,6 +719,16 @@ priv struct Trampoline {
     id: u32
 }
 
+@derive(Copy, Eq)
+priv struct EdgeTailEntry {
+    start_off: u64
+    nwords: u32
+    eff_tgt: u32
+    word_hash: u64
+    is_cold: bool
+    next: u32
+}
+
 priv struct JumpTablePatch {
     adr_off: u64
     inline_table_off: u64 // != 0 when emitted inline (relax_cond_branches), else emitted at end of func
@@ -21905,7 +21915,7 @@ priv fn emit_paired_store(
         // Materialize V128 operands FIRST (using VSCRATCH0/1 + SCRATCH1), then `rbase` LAST into
         // SCRATCH0 so vector constant/spill materialization can never clobber `rbase`!
         let v0 = get_fpr_with_tmp(mut ec.cb, f, alloc, v0_id, VSCRATCH0, SCRATCH1)
-        let v1 = get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1)
+        let v1 = if v1_id == v0_id { v0 } else { get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1) }
         let rbase = if use_sp_rebase {
             emit_sp_addr_cached(mut ec, SCRATCH0, sp_rebase_base)
             SCRATCH0
@@ -21922,7 +21932,7 @@ priv fn emit_paired_store(
     } else if pcls == PAIR_FPR64 || pcls == PAIR_FPR32 {
         // Materialize FPR operands FIRST, then `rbase` LAST so `rbase` in SCRATCH0 is never clobbered!
         let v0 = get_fpr_with_tmp(mut ec.cb, f, alloc, v0_id, VSCRATCH0, SCRATCH1)
-        let v1 = get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1)
+        let v1 = if v1_id == v0_id { v0 } else { get_fpr_with_tmp(mut ec.cb, f, alloc, v1_id, VSCRATCH1, SCRATCH1) }
         let rbase = if use_sp_rebase {
             emit_sp_addr_cached(mut ec, SCRATCH0, sp_rebase_base)
             SCRATCH0
@@ -27694,6 +27704,7 @@ priv enum EmitBodyResult {
     Ok(Vec<u8>, Vec<PendingReloc>, Vec<(u64, u64)>, Vec<ScratchCacheHit>, Vec<(u64, u64)>)
     ShortBranchOverflow(Vec<u32>)
     CondBranchOverflow
+    TrampDedupOverflow
 }
 
 /// Emit function machine code with chosen branch relaxation modes:
@@ -27702,6 +27713,228 @@ priv enum EmitBodyResult {
 /// - `relax_cond_branches`: expand `B.cond`/`CBZ`/`CBNZ` (±1 MiB) into inverted `+2; B target` (±128 MiB)
 ///   and place `Op.Switch` jump tables inline at `ADR +16`.
 /// Checks exact AArch64 immediate bounds on every single branch & `ADR` patch; never silently truncates.
+/// Hash a contiguous slice of 32-bit AArch64 words in `bytes[start_off .. start_off + nwords*4]`.
+priv fn edge_tail_hash_words(bytes: [u8], start_off: u64, nwords: u32) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for k in 0..nwords.to_u64() {
+        let w = cc_read_u32_le(bytes, start_off + k * 4).to_u64()
+        h = ((h << 13) | (h >> 51)) ^ w ^ (w << 32) ^ (h >> 7)
+    }
+    h
+}
+
+/// True iff `moves` cannot emit any relocation, v128 constant pool entry, or branch patch,
+/// so its emitted machine-word sequence is 100% position-independent and safe to deduplicate.
+priv fn tramp_moves_pure_dedupable(f: Func, alloc: FuncAlloc, moves: [CopyMove]) -> bool {
+    if moves.is_empty() || moves.len() > 8 { return false }
+    for i in 0..moves.len() {
+        let mv = moves[i]
+        if mv.src.kind == LOC_REMAT {
+            let cls = ty_class(mv.ty)
+            if cls != CLASS_GPR { return false }
+            let vid = mv.src.sp_off.to_u64()
+            if vid >= f.ops.len() { return false }
+            if alloc.remat_slot_id[vid] == INVALID_ID
+                && alloc.remat_ptr_base[vid] == INVALID_ID
+                && f.ops[vid] != Op.Const
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Incrementally update per-trampoline caller offset bounds `[tr_min_off, tr_max_off]`,
+/// tightest signed branch range limits `(tr_max_neg_range, tr_max_pos_range)`, and jump-table caller
+/// bounds `[tr_jt_min_off, tr_jt_max_off]` from newly appended `ec.patches` and `ec.jump_tables`.
+priv fn sync_tramp_caller_ranges(
+    patches: [BranchPatch],
+    jump_tables: [JumpTablePatch],
+    nb_u32: u32,
+    ntr: u64,
+    mut scan_pos: u64,
+    mut jt_scan_pos: u64,
+    mut tr_min_off: Vec<u64>,
+    mut tr_max_off: Vec<u64>,
+    mut tr_max_neg_range: Vec<u64>,
+    mut tr_max_pos_range: Vec<u64>,
+    mut tr_jt_min_off: Vec<u64>,
+    mut tr_jt_max_off: Vec<u64>,
+) {
+    while tr_min_off.len() < ntr {
+        tr_min_off.push(std.u64.MAX)
+        tr_max_off.push(0)
+        tr_max_neg_range.push(134_217_728)
+        tr_max_pos_range.push(134_217_724)
+        tr_jt_min_off.push(std.u64.MAX)
+        tr_jt_max_off.push(0)
+    }
+    while scan_pos < patches.len() {
+        let p = patches[scan_pos]
+        scan_pos += 1
+        if p.target_blk >= nb_u32 {
+            let ti = (p.target_blk - nb_u32).to_u64()
+            if ti < ntr {
+                if p.code_off < tr_min_off[ti] { tr_min_off[ti] = p.code_off }
+                if p.code_off > tr_max_off[ti] { tr_max_off[ti] = p.code_off }
+                let (neg_lim, pos_lim): (u64, u64) = match p.kind {
+                    BranchPatchKind.Tbz(_, _, _) | BranchPatchKind.Tbnz(_, _, _) => (28_000, 28_000)
+                    BranchPatchKind.BCond(_) | BranchPatchKind.Cbz(_, _) | BranchPatchKind.Cbnz(_, _) => (950_000, 950_000)
+                    BranchPatchKind.B => (134_217_728, 134_217_724)
+                }
+                if neg_lim < tr_max_neg_range[ti] { tr_max_neg_range[ti] = neg_lim }
+                if pos_lim < tr_max_pos_range[ti] { tr_max_pos_range[ti] = pos_lim }
+            }
+        }
+    }
+    while jt_scan_pos < jump_tables.len() {
+        let jt = jump_tables[jt_scan_pos]
+        jt_scan_pos += 1
+        let ref_off: u64 = if jt.inline_table_off != 0 { jt.inline_table_off } else { jt.adr_off }
+        for k in 0..jt.targets.len() {
+            let tgt = jt.targets[k]
+            if tgt >= nb_u32 {
+                let ti = (tgt - nb_u32).to_u64()
+                if ti < ntr {
+                    if ref_off < tr_jt_min_off[ti] { tr_jt_min_off[ti] = ref_off }
+                    if ref_off > tr_jt_max_off[ti] { tr_jt_max_off[ti] = ref_off }
+                }
+            }
+        }
+    }
+}
+
+/// Emit trampoline `ti` — OR deduplicate it onto an exact word-identical already-emitted
+/// trampoline targeting the same `eff_tgt` within all callers' exact signed branch and jump-table ranges!
+/// When `enable_dedup == false`, emits the exact un-deduplicated trampoline (fallback on `TrampDedupOverflow`).
+/// Returns true iff new bytes were appended to `ec.cb`.
+priv fn emit_or_dedup_trampoline(
+    mut ec: EmitCtx,
+    f: Func,
+    alloc: FuncAlloc,
+    ti: u64,
+    tr: Trampoline,
+    eff_tgt: u32,
+    tramp_is_cold: bool,
+    enable_dedup: bool,
+    min_caller_off: u64,
+    max_caller_off: u64,
+    max_neg_range: u64,
+    max_pos_range: u64,
+    min_jt_off: u64,
+    max_jt_off: u64,
+    mut tmp_cb: CodeBuf,
+    mut pool_head: Vec<u32>,
+    mut pool: Vec<EdgeTailEntry>,
+    mut tramp_offsets: Vec<u64>,
+) -> bool {
+    sc_clear(mut ec)
+    let moves = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
+    if enable_dedup && tramp_moves_pure_dedupable(f, alloc, moves.view_of()) {
+        tmp_cb.bytes.clear()
+        let pre_rel = ec.relocs.len()
+        let pre_pat = ec.patches.len()
+        let pre_vp = ec.v128_pool.len()
+        let saved_cb = std.mem.replace(mut ec.cb, move tmp_cb)
+        emit_parallel_moves(mut ec, f, alloc, moves.view_of())
+        tmp_cb = std.mem.replace(mut ec.cb, move saved_cb)
+        assert ec.relocs.len() == pre_rel && ec.patches.len() == pre_pat && ec.v128_pool.len() == pre_vp
+        let nbytes = codebuf_len(tmp_cb)
+        if nbytes > 0 && nbytes <= 32 && (nbytes & 3) == 0 {
+            let nwords = (nbytes / 4).to_u32()
+            let tview = tmp_cb.bytes.view_of()
+            let wh = edge_tail_hash_words(tview, 0, nwords)
+            let cview = ec.cb.bytes.view_of()
+            let eu = eff_tgt.to_u64()
+            let best_off: u64 = std.u64.MAX
+            let best_dist: u64 = std.u64.MAX
+            let cur_e = pool_head[eu]
+            let has_callers = min_caller_off != std.u64.MAX
+            let has_jt_callers = min_jt_off != std.u64.MAX
+            while cur_e != INVALID_ID {
+                let ent = pool[cur_e.to_u64()]
+                cur_e = ent.next
+                if ent.nwords != nwords || ent.word_hash != wh { continue }
+                if !tramp_is_cold && ent.is_cold { continue }
+                // Exact AArch64 signed-range check against EVERY branch caller of `ti` (both directions!)
+                let max_d: u64 = if has_callers {
+                    let ok1 = if ent.start_off >= min_caller_off {
+                        (ent.start_off - min_caller_off) <= max_pos_range
+                    } else {
+                        (min_caller_off - ent.start_off) <= max_neg_range
+                    }
+                    let ok2 = if ent.start_off >= max_caller_off {
+                        (ent.start_off - max_caller_off) <= max_pos_range
+                    } else {
+                        (max_caller_off - ent.start_off) <= max_neg_range
+                    }
+                    if !ok1 || !ok2 { continue }
+                    let d1: u64 = if ent.start_off >= min_caller_off { ent.start_off - min_caller_off } else { min_caller_off - ent.start_off }
+                    let d2: u64 = if ent.start_off >= max_caller_off { ent.start_off - max_caller_off } else { max_caller_off - ent.start_off }
+                    if d1 > d2 { d1 } else { d2 }
+                } else {
+                    0
+                }
+                // Exact signed 32-bit jump-table displacement check (with >150 MiB headroom for OOL ADR table offset)
+                if has_jt_callers {
+                    let j1: u64 = if ent.start_off >= min_jt_off { ent.start_off - min_jt_off } else { min_jt_off - ent.start_off }
+                    let j2: u64 = if ent.start_off >= max_jt_off { ent.start_off - max_jt_off } else { max_jt_off - ent.start_off }
+                    let max_jd = if j1 > j2 { j1 } else { j2 }
+                    if max_jd > 1_990_000_000 { continue }
+                }
+                if max_d >= best_dist && best_off != std.u64.MAX { continue }
+                let eq = for k in 0..nwords.to_u64() {
+                    if cc_read_u32_le(cview, ent.start_off + k * 4) != cc_read_u32_le(tview, k * 4) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if eq {
+                    best_off = ent.start_off
+                    best_dist = max_d
+                }
+            }
+            if best_off != std.u64.MAX {
+                tramp_offsets[ti] = best_off
+                return false
+            }
+            let dst_off = codebuf_len(ec.cb)
+            tramp_offsets[ti] = dst_off
+            ec.cb.bytes.push_bytes(tview)
+            let b_off = codebuf_len(ec.cb)
+            emit_b(mut ec.cb, 0)
+            ec.patches.push(BranchPatch { code_off: b_off, target_blk: tr.to_blk, kind: .B })
+            let idx = pool.len().to_u32()
+            pool.push(EdgeTailEntry {
+                start_off: dst_off,
+                nwords: nwords,
+                eff_tgt: eff_tgt,
+                word_hash: wh,
+                is_cold: tramp_is_cold,
+                next: pool_head[eu],
+            })
+            pool_head[eu] = idx
+            return true
+        }
+        // Fallback if empty or > 8 insns
+        let dst_off = codebuf_len(ec.cb)
+        tramp_offsets[ti] = dst_off
+        ec.cb.bytes.push_bytes(tmp_cb.bytes.view_of())
+        let b_off = codebuf_len(ec.cb)
+        emit_b(mut ec.cb, 0)
+        ec.patches.push(BranchPatch { code_off: b_off, target_blk: tr.to_blk, kind: .B })
+        return true
+    }
+    tramp_offsets[ti] = codebuf_len(ec.cb)
+    emit_parallel_moves(mut ec, f, alloc, moves.view_of())
+    let off = codebuf_len(ec.cb)
+    emit_b(mut ec.cb, 0)
+    ec.patches.push(BranchPatch { code_off: off, target_blk: tr.to_blk, kind: .B })
+    true
+}
+
 /// Emit function machine code with chosen branch relaxation modes and optional `--verify-alloc`
 /// zero-trust `ScratchCache` emission replay verification.
 priv fn emit_func_body_relaxed_sites_checked(
@@ -27714,6 +27947,21 @@ priv fn emit_func_body_relaxed_sites_checked(
     relax_cond_branches: bool,
     relaxed_short_sites: [u8],
     verify_alloc: bool,
+) -> Result<EmitBodyResult, str> {
+    emit_func_body_relaxed_sites_dedup_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, relaxed_short_sites, verify_alloc, true)
+}
+
+priv fn emit_func_body_relaxed_sites_dedup_checked(
+    m: Module,
+    f: Func,
+    mut alloc: FuncAlloc,
+    local_syms: Set<str>,
+    tls_syms: Set<str>,
+    relax_short_branches: bool,
+    relax_cond_branches: bool,
+    relaxed_short_sites: [u8],
+    verify_alloc: bool,
+    enable_tramp_dedup: bool,
 ) -> Result<EmitBodyResult, str> {
     let nb = f.blocks.len()
     let has_ga = for i in 0..f.ops.len() {
@@ -28173,6 +28421,18 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
     }
     let tramp_offsets: Vec<u64> = []
+    let tramp_tmp_cb = codebuf_new()
+    let tail_pool_head: Vec<u32> = Vec.filled(nb, INVALID_ID)
+    let tail_pool: Vec<EdgeTailEntry> = []
+    let tr_patch_scan_pos: u64 = 0
+    let tr_jt_scan_pos: u64 = 0
+    let tr_min_off: Vec<u64> = []
+    let tr_max_off: Vec<u64> = []
+    let tr_max_neg_range: Vec<u64> = []
+    let tr_max_pos_range: Vec<u64> = []
+    let tr_jt_min_off: Vec<u64> = []
+    let tr_jt_max_off: Vec<u64> = []
+    let nb_u32_tr = nb.to_u32()
 
     let carry_in = false
     for ri in 0..rpo_len {
@@ -28187,18 +28447,48 @@ priv fn emit_func_body_relaxed_sites_checked(
             while tramp_offsets.len() < ec.trampolines.len() {
                 tramp_offsets.push(std.u64.MAX)
             }
+            sync_tramp_caller_ranges(
+                ec.patches.view_of(),
+                ec.jump_tables.view_of(),
+                nb_u32_tr,
+                ec.trampolines.len(),
+                mut tr_patch_scan_pos,
+                mut tr_jt_scan_pos,
+                mut tr_min_off,
+                mut tr_max_off,
+                mut tr_max_neg_range,
+                mut tr_max_pos_range,
+                mut tr_jt_min_off,
+                mut tr_jt_max_off,
+            )
             for ti in 0..ec.trampolines.len() {
+                if tramp_offsets[ti] != std.u64.MAX { continue }
                 let tr = ec.trampolines[ti]
                 let tu = tr.to_blk.to_u64()
                 if tu < alloc.blk_is_cold.len() && !alloc.blk_is_cold[tu] {
-                    emitted_hot_tramp = true
-                    sc_clear(mut ec)
-                    tramp_offsets[ti] = codebuf_len(ec.cb)
-                    let moves = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
-                    emit_parallel_moves(mut ec, f, alloc, moves.view_of())
-                    let off = codebuf_len(ec.cb)
-                    emit_b(mut ec.cb, 0)
-                    ec.patches.push(BranchPatch { code_off: off, target_blk: tr.to_blk, kind: .B })
+                    let eff_tgt = redir_blk[tu]
+                    if emit_or_dedup_trampoline(
+                        mut ec,
+                        f,
+                        alloc,
+                        ti,
+                        tr,
+                        eff_tgt,
+                        false,
+                        enable_tramp_dedup,
+                        tr_min_off[ti],
+                        tr_max_off[ti],
+                        tr_max_neg_range[ti],
+                        tr_max_pos_range[ti],
+                        tr_jt_min_off[ti],
+                        tr_jt_max_off[ti],
+                        mut tramp_tmp_cb,
+                        mut tail_pool_head,
+                        mut tail_pool,
+                        mut tramp_offsets,
+                    ) {
+                        emitted_hot_tramp = true
+                    }
                 }
             }
             if emitted_hot_tramp && ec.verify_alloc {
@@ -28331,7 +28621,12 @@ priv fn emit_func_body_relaxed_sites_checked(
             let delta_bytes = shared_epi_off.to_i64() - p_off.to_i64()
             assert (delta_bytes & 3) == 0
             let delta_words = delta_bytes / 4
-            assert delta_words >= -33_554_432 && delta_words <= 33_554_431
+            if delta_words < -33_554_432 || delta_words > 33_554_431 {
+                if enable_tramp_dedup {
+                    return .Ok(EmitBodyResult.TrampDedupOverflow)
+                }
+                assert false
+            }
             codebuf_patch32(mut ec.cb, p_off, enc_b(delta_words.to_i32()))
             // L1: Verify patched `B` lands exactly on `shared_epi_off` (applies to CC_STANDARD too!).
             let patched_w = cc_read_u32_le(ec.cb.bytes.view_of(), p_off)
@@ -28341,21 +28636,57 @@ priv fn emit_func_body_relaxed_sites_checked(
         }
     }
 
-    // Emit remaining edge phi-copy trampolines at end of function
+    // Emit remaining edge phi-copy trampolines at end of function (with exact word dedup!)
     while tramp_offsets.len() < ec.trampolines.len() {
         tramp_offsets.push(std.u64.MAX)
     }
-    ec.sc.enabled = false
-    for ti in 0..ec.trampolines.len() {
-        if tramp_offsets[ti] != std.u64.MAX { continue }
-        sc_clear(mut ec)
-        tramp_offsets[ti] = codebuf_len(ec.cb)
-        let tr = ec.trampolines[ti]
-        let moves = collect_edge_moves(f, alloc, tr.from_blk, tr.to_blk)
-        emit_parallel_moves(mut ec, f, alloc, moves.view_of())
-        let off = codebuf_len(ec.cb)
-        emit_b(mut ec.cb, 0)
-        ec.patches.push(BranchPatch { code_off: off, target_blk: tr.to_blk, kind: .B })
+    if !ec.trampolines.is_empty() {
+        ec.sc.enabled = false
+        sync_tramp_caller_ranges(
+            ec.patches.view_of(),
+            ec.jump_tables.view_of(),
+            nb_u32_tr,
+            ec.trampolines.len(),
+            mut tr_patch_scan_pos,
+            mut tr_jt_scan_pos,
+            mut tr_min_off,
+            mut tr_max_off,
+            mut tr_max_neg_range,
+            mut tr_max_pos_range,
+            mut tr_jt_min_off,
+            mut tr_jt_max_off,
+        )
+        for ti in 0..ec.trampolines.len() {
+            if tramp_offsets[ti] != std.u64.MAX { continue }
+            let tr = ec.trampolines[ti]
+            let tu = tr.to_blk.to_u64()
+            let fu = tr.from_blk.to_u64()
+            let eff_tgt = redir_blk[tu]
+            let eu = eff_tgt.to_u64()
+            let tr_cold = (!alloc.blk_is_cold.is_empty() && tu < alloc.blk_is_cold.len() && alloc.blk_is_cold[tu])
+                || (!alloc.blk_is_cold.is_empty() && eu < alloc.blk_is_cold.len() && alloc.blk_is_cold[eu])
+                || (!alloc.blk_is_cold.is_empty() && fu < alloc.blk_is_cold.len() && alloc.blk_is_cold[fu])
+            let _ = emit_or_dedup_trampoline(
+                mut ec,
+                f,
+                alloc,
+                ti,
+                tr,
+                eff_tgt,
+                tr_cold,
+                enable_tramp_dedup,
+                tr_min_off[ti],
+                tr_max_off[ti],
+                tr_max_neg_range[ti],
+                tr_max_pos_range[ti],
+                tr_jt_min_off[ti],
+                tr_jt_max_off[ti],
+                mut tramp_tmp_cb,
+                mut tail_pool_head,
+                mut tail_pool,
+                mut tramp_offsets,
+            )
+        }
     }
 
     // Patch all intra-function branch displacements with exact AArch64 signed-range checks:
@@ -28380,7 +28711,12 @@ priv fn emit_func_body_relaxed_sites_checked(
         let delta_words = delta_bytes / 4
         match p.kind {
             BranchPatchKind.B => {
-                assert delta_words >= -33_554_432 && delta_words <= 33_554_431
+                if delta_words < -33_554_432 || delta_words > 33_554_431 {
+                    if enable_tramp_dedup {
+                        return .Ok(EmitBodyResult.TrampDedupOverflow)
+                    }
+                    assert false
+                }
                 if !need_relax_short && !need_relax_cond {
                     codebuf_patch32(mut ec.cb, p.code_off, enc_b(delta_words.to_i32()))
                 }
@@ -28508,7 +28844,12 @@ priv fn emit_func_body_relaxed_sites_checked(
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
                     }
                     let delta_bytes = target_off.to_i64() - toff.to_i64()
-                    assert delta_bytes >= -2_147_483_648 && delta_bytes <= 2_147_483_647
+                    if delta_bytes < -2_147_483_648 || delta_bytes > 2_147_483_647 {
+                        if enable_tramp_dedup {
+                            return .Ok(EmitBodyResult.TrampDedupOverflow)
+                        }
+                        assert false
+                    }
                     codebuf_emit32(mut ec.cb, delta_bytes.to_i32().to_u32())
                 }
                 toff
@@ -28525,7 +28866,12 @@ priv fn emit_func_body_relaxed_sites_checked(
                         tramp_offsets[(tgt_id - nb_u32).to_u64()]
                     }
                     let delta_bytes = target_off.to_i64() - tbl_off.to_i64()
-                    assert delta_bytes >= -2_147_483_648 && delta_bytes <= 2_147_483_647
+                    if delta_bytes < -2_147_483_648 || delta_bytes > 2_147_483_647 {
+                        if enable_tramp_dedup {
+                            return .Ok(EmitBodyResult.TrampDedupOverflow)
+                        }
+                        assert false
+                    }
                     codebuf_patch32(mut ec.cb, tbl_off + ti * 4, delta_bytes.to_i32().to_u32())
                 }
             }
@@ -28608,7 +28954,7 @@ priv fn emit_func_body_relaxed_checked(
     verify_alloc: bool,
 ) -> Result<EmitBodyResult, str> {
     let empty_rss: Vec<u8> = []
-    emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), verify_alloc)
+    emit_func_body_relaxed_sites_dedup_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), verify_alloc, true)
 }
 
 priv fn emit_func_body_relaxed(
@@ -28621,7 +28967,16 @@ priv fn emit_func_body_relaxed(
     relax_cond_branches: bool,
 ) -> EmitBodyResult {
     let empty_rss: Vec<u8> = []
-    match emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), false) {
+    match emit_func_body_relaxed_sites_dedup_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), false, true) {
+        .Ok(EmitBodyResult.TrampDedupOverflow) => {
+            match emit_func_body_relaxed_sites_dedup_checked(m, f, mut alloc, local_syms, tls_syms, relax_short_branches, relax_cond_branches, empty_rss.view_of(), false, false) {
+                .Ok(res) => res
+                .Err(msg) => {
+                    assert msg == ""
+                    EmitBodyResult.CondBranchOverflow
+                }
+            }
+        }
         .Ok(res) => res
         .Err(msg) => {
             assert msg == ""
@@ -31664,8 +32019,10 @@ priv fn compile_func_checked_with_vpool_scratch(
     let relax_cond = f.ops.len() > 120_000
     let relax_short = relax_cond
     let relaxed_short_sites: Vec<u8> = []
-    for attempt in 0..5 {
-        let emit_res = match emit_func_body_relaxed_sites_checked(m, f, mut alloc, local_syms, tls_syms, relax_short, relax_cond, relaxed_short_sites.view_of(), opts.verify_alloc) {
+    let enable_tramp_dedup = true
+    let short_attempts: u32 = 0
+    for _attempt in 0..10 {
+        let emit_res = match emit_func_body_relaxed_sites_dedup_checked(m, f, mut alloc, local_syms, tls_syms, relax_short, relax_cond, relaxed_short_sites.view_of(), opts.verify_alloc, enable_tramp_dedup) {
             .Ok(r) => r
             .Err(msg) => return .Err(msg)
         }
@@ -31687,7 +32044,7 @@ priv fn compile_func_checked_with_vpool_scratch(
             }
             EmitBodyResult.ShortBranchOverflow(sites) => {
                 assert !relax_short
-                if attempt >= 2 || sites.is_empty() {
+                if short_attempts >= 2 || sites.is_empty() {
                     relax_short = true
                 } else {
                     for si in 0..sites.len() {
@@ -31698,11 +32055,20 @@ priv fn compile_func_checked_with_vpool_scratch(
                         relaxed_short_sites[sid] = 1
                     }
                 }
+                short_attempts += 1
             }
             EmitBodyResult.CondBranchOverflow => {
                 assert !relax_cond
                 relax_short = true
                 relax_cond = true
+            }
+            EmitBodyResult.TrampDedupOverflow => {
+                assert enable_tramp_dedup
+                enable_tramp_dedup = false
+                relax_cond = f.ops.len() > 120_000
+                relax_short = relax_cond
+                relaxed_short_sites.clear()
+                short_attempts = 0
             }
         }
     }
