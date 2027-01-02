@@ -2,7 +2,7 @@
 
 Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), targeting AArch64 macOS first and Blood's emitted LLVM IR subset as North Star #1.
 
-**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the latest rung report ([notes/rung16-report.md](notes/rung16-report.md)), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
+**Single source of truth for standing rules.** Read [notes/README.md](notes/README.md), the live report linked under [Current work](notes/README.md#current-work), [notes/heuristic-registry.md](notes/heuristic-registry.md), [docs/spec.md](docs/spec.md), and [docs/linking-lto-spec.md](docs/linking-lto-spec.md) at session start.
 
 ## North Star & Scope
 
@@ -13,11 +13,16 @@ Ultra-fast `-O3`-class optimizing compiler backend written in Blood (`0.0.26`), 
 
 ## Roadmap, `notes/`, & README Discipline
 
+- **Project memory lives in git.** Chat, agent memory and temporary files are scratch space. Neon owns the live report and roadmap updates through the existing delegation workflow. Keep only publishable decisions and evidence. Never copy private conversations, credentials, machine-specific paths or entire traces into the repo.
+- **Opening a rung.** Use the [report template](.agents/skills/architecture-review/rung-template.md). Register selected experiments in the [idea bank](notes/idea-bank.md), link the live report from the root README and [notes index](notes/README.md), then commit and push before implementation. Preserve the initial forecasts, including disagreements.
+- **During a rung.** Update the report and affected roadmap entries alongside each substantive commit. Record failed and abandoned trials too, including those with no code commit. Push these updates as work lands. For a decision-changing measurement keep the revision, workload, control, method or command, result, uncertainty and a link to small supporting data or a reproducer when needed. Separate hypotheses, sampled costs and measured gains.
+- **At close.** Record final gates, ledger labels, forecasts vs outcomes, open questions and next actions. Reconcile outstanding ideas, decisions and promises from chat and scratch files with the roadmap, [corpus](notes/benchmark-corpus.md), co-design notes and [credits](CREDITS.md). Update the notes index and keep the most recent report linked until the next opens. Publish with the checkpoint. No extra review cycle.
+- **Ideas and credit.** Follow [CONTRIBUTING.md](CONTRIBUTING.md). Assign stable IDs at intake, search earlier results and credit specific contributions, including evidence that rules out a costly approach. Link duplicates and independent extensions. Keep the bank unordered and open to ideas from outside it.
 - **Before every end-of-rung review**, all advisors (Fable, Astra and Researcher) must read the [architecture-review skill](.agents/skills/architecture-review/SKILL.md). Neon should include that path alongside the fresh evidence in the review brief. Apply the five questions during the existing review. Do not run this research in the background while Neon implements a rung.
 - **Rung-only roadmap (from Rung 9 onward):** Do NOT create nested "Wave" / "sub-wave" codes (like `K2.3c-S1`). Use **Rungs (`Rung 9`, `Rung 10`, …)** for major milestone checkpoints (`notes/rung<N>-report.md`) and plain descriptive commit titles inside each rung.
 - **Blood co-design backlog:** When Oxozone has to reconstruct a fact or undo work that Blood could handle more directly, add or update an entry in [notes/future-work.md](notes/future-work.md). Review at rung checkpoints. Record evidence, the proposed upstream change and a way to test it. Keep this work deferred while targeting LLVM parity on identical inputs.
 - **`notes/` discipline:** Keep `notes/` strictly as a chronological record of decisions, tradeoffs, and measured state (`notes/README.md`, `notes/rung<N>-report.md`, plus durable registries like `notes/heuristic-registry.md`). Never put standing agent instructions in `notes/`; if a temporary `notes/handoff-*.md` is ever created, delete it once absorbed.
-- **README & auto-chart discipline:** Keep [README.md](README.md) crisp and human-focused with **only** the logo + the two ThinLTO-only real-world charts (`docs/assets/macro_bench.png`, `docs/assets/holdout_bench.png`) and **only** `docs/spec.md` & `docs/linking-lto-spec.md` under Documentation — never re-introduce synthetic microbenchmarks or non-ThinLTO `clang -O3` bars. `bench/macro_bench.py --record` and `bench/holdout_bench.py --record` automatically refresh both PNGs and `README.md` via `bench/render_charts.py --update-readme` (check freshness anytime with `bench/render_charts.py --check`); commit the refreshed charts + `README.md` alongside checkpoint ledgers.
+- **README & auto-chart discipline:** Keep the project navigation in [README.md](README.md) outside generated benchmark regions. Limit graphics to the logo and the two ThinLTO-only real-world charts (`docs/assets/macro_bench.png`, `docs/assets/holdout_bench.png`) and **only** `docs/spec.md` & `docs/linking-lto-spec.md` under Documentation — never re-introduce synthetic microbenchmarks or non-ThinLTO `clang -O3` bars. `bench/macro_bench.py --record` and `bench/holdout_bench.py --record` automatically refresh both PNGs and `README.md` via `bench/render_charts.py --update-readme` (check freshness anytime with `bench/render_charts.py --check`); commit the refreshed charts + `README.md` alongside checkpoint ledgers.
 - **Git history & periodic pushes:** Keep history linear — **always rebase (`git pull --rebase origin master`), never create merge commits.** Run `git push origin master` after every completed, Opus-audited commit so progress stays synced on GitHub.
 
 ## Measurement & Heuristic Discipline
@@ -38,7 +43,7 @@ oxozone/
 ├── bench/                    # macro_bench.py (6 apps, 824 shards), holdout_bench.py (4 apps, 234 shards),
 │                             # ab_layout.py (5-seed --layout-seed A/B), render_charts.py (--update-readme / --check)
 ├── fuzz/                     # diff_fuzz.py (6-mode), op_type_matrix.py, z3_tv.py, metamorphic_test.py, cc_decode_crosscheck.py
-├── notes/                    # Chronological index (README.md), rung3..rung16-report.md, heuristic-registry.md, llvm-delta-map.md, future-work.md
+├── notes/                    # Live report, historical index, research roadmap, corpus, heuristics and co-design
 ├── runs/                     # Append-only index.jsonl, macro_index.jsonl, holdout_index.jsonl, audit_index.jsonl
 └── docs/                     # spec.md, linking-lto-spec.md, assets/ (logo.png & ThinLTO benchmark PNGs)
 ```

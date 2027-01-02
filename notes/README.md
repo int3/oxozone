@@ -1,10 +1,13 @@
-# Oxozone — Chronological Record & Notes Index
+# Oxozone research notebook
 
-Single chronological map of every rung, compile-time and runtime benchmarks against `clang -O3` (`opt -O3 | llc -O3`) on Apple Silicon (`arm64-apple-darwin`), and durable engineering lessons. See [runs/index.jsonl](../runs/index.jsonl) and [runs/macro_index.jsonl](../runs/macro_index.jsonl) for the exact append-only benchmark ledgers (note: entries prior to 2026-12-29 used the older `ozo_*` mode/key names before the `ozo -> oxo` / `OzoIR -> OxoIR` rename).
+## Current work
 
-> **Latest state & tunable heuristics:** Read [rung16-report.md](rung16-report.md) for the completed Rung 16 record (`dd84469..871f726`) and [heuristic-registry.md](heuristic-registry.md) for the living inventory of tunable heuristics. Standing agent/workflow rules live exclusively in [AGENTS.md](../AGENTS.md).
+**[Rung 17 · in progress](rung17-report.md)** tracks the plan, measurements and open questions. [Rung 16](rung16-report.md) is the latest completed checkpoint. The headline compares compiled programs on identical IR against `clang -O3 -flto=thin`. Older reports also include other baselines.
 
-[Future work with Blood](future-work.md) collects opportunities for language, BIR, runtime and tooling changes that could simplify Oxozone. [LLVM architectural delta map](llvm-delta-map.md) decomposes the remaining post-Rung-8/9 runtime gap vs. `clang -flto=thin` into middle-end vs. backend shares across the 6 macro apps.
+- [Research roadmap](idea-bank.md) · [Contributing ideas](../CONTRIBUTING.md) · [Credits](../CREDITS.md)
+- [Benchmark corpus and expansion](benchmark-corpus.md) · [Macro results](../runs/macro_index.jsonl) · [Holdout results](../runs/holdout_index.jsonl) · [Earlier results](../runs/index.jsonl)
+- [Heuristic registry](heuristic-registry.md) · [LLVM architecture comparison](llvm-delta-map.md) · [Blood co-design](future-work.md)
+- [Workflow and verification](../AGENTS.md) · [Guardrail catches](../runs/guardrail_catches.jsonl) · [Audit history](../runs/audit_index.jsonl)
 
 ## Chronological Timeline
 

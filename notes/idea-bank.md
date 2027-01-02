@@ -1,18 +1,111 @@
 # Oxozone idea bank
 
-An unordered set of experiments for rung reviews. A new profile can make an old idea attractive, retire it, or point outside this list. The entries describe hypotheses and tests. Their order carries no priority.
+**[Current work](README.md#current-work) · [Suggest an idea](../CONTRIBUTING.md) · [Credits](../CREDITS.md) · [Benchmark corpus](benchmark-corpus.md)**
 
-| What shows up in a fresh profile? | Experiments to revisit |
-|---|---|
-| Many unchanged IR traversals or a slow final worker | [Pass selection and repeated analysis](#pass-selection-and-repeated-analysis) |
-| Saves around small calls, register pressure or large callee frames | [Register contracts across modules](#register-contracts-across-modules) |
-| Constant modes, unused arguments, copies or reloads surviving calls | [Information across calls](#information-across-calls) |
-| Hot spill chains or missed instruction folds | [Selective backend work](#selective-backend-work) |
-| A proposed retry, or a gain concentrated in one project | [Reopening earlier experiments](#reopening-earlier-experiments) |
+This is the project's **unordered research roadmap**. It covers active work, experiments we want to try, deferred ideas and earlier results that affect future decisions. The aim is compiled programs as fast as Clang ThinLTO on identical IR, with a clean six-worker build around 4.08 seconds or less and bit-exact self-hosting. Use fresh measurements to choose the next rung. Ideas outside this list are welcome.
 
-At a checkpoint, start with a fresh profile and side-by-side disassembly on identical macro IR. Compare runtime against `clang -flto=thin` and measure clean six-worker compile and link time, including candidate discovery. Look for gains that survive interleaved runs across layout seeds. [Rung 13](rung13-report.md) left 110 ms under 4.08 s. Refresh that budget before costing a new rung.
+**Find prior work** by searching for the symptom and the mechanism. The [rung timeline](README.md#chronological-timeline) indexes earlier implementations, [compiler comparison](llvm-delta-map.md) describes architectural gaps, and [heuristic registry](heuristic-registry.md) covers tuning decisions. The historical reports remain the detailed record of individual changes. A title in this index only establishes prior work on the specific mechanism described.
 
-When an experiment runs, add a result link and a condition for reopening it. Related records cover [rung results](README.md), [heuristic batches](heuristic-registry.md), [Blood co-design](future-work.md) and [measurement and verification](../AGENTS.md).
+**Keep the record current.** Assign the next unused ID in a family. Keep it stable across rungs, including after rejection. Link the earliest public source, preferred attribution, a distinguishing test and the relevant report. A duplicate points to the earlier entry. Record useful new evidence or a materially different variant even when the broader idea is familiar. See the [credit policy](../CONTRIBUTING.md#what-happens-to-an-idea). Update entries as work lands and reconcile at every review.
+
+**States.** Proposed has a test. Investigated has evidence but needs a decision. Selected has a committed plan. Implemented has code for the stated scope. Rejected records a failed trial and a reason to reconsider. Deferred names the missing prerequisite. Implementation and measured benefit are separate.
+
+Browse by [compiler cost](#compiler-cost-and-representation), [ABI](#register-contracts-and-the-call-boundary), [inlining and LTO](#cross-module-and-inline-decisions), [backend](#backend-and-layout), [middle end](#middle-end), [evaluation](#measurement-fairness-and-policy) or [Blood proposals](#blood-co-design).
+
+The initial pass and ABI questions came from Jez, developed with Astra, Fable and Researcher in the [original bank](https://github.com/int3/oxozone/blob/0c4365e/notes/idea-bank.md). The links below identify later review proposals and results. [R17](rung17-report.md) denotes the Rung 17 opening profile and review.
+
+
+## Compiler cost and representation
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="pass-01"></a>**PASS-01** | Investigated | [Share eligibility checks](#share-cheap-eligibility-checks) | [R16](rung16-report.md) skips empty jump-threading work. Count other provably empty passes. |
+| <a id="pass-02"></a>**PASS-02** | Proposed | [Schedule repeat passes from actual edits](#schedule-repeat-passes-from-actual-edits) | Replay skipped passes to enforce identical final IR. Separate required confirming rounds. |
+| <a id="pass-03"></a>**PASS-03** | Proposed | [Revisit affected GVN and SCCP blocks](#limit-repeated-gvn-and-sccp-to-affected-blocks) | Fable proposed testing dependency closure against full reruns. Charge bookkeeping. |
+| <a id="pass-04"></a>**PASS-04** | Proposed | [Select expensive work per function](#select-expensive-work-per-function) | Compare cheap features with measured benefit, especially on the last worker. |
+| <a id="pass-05"></a>**PASS-05** | Implemented | Cache CFG, dominators and loops, reuse scratch space and compact sparsely | [R9](rung9-report.md) and [R16](rung16-report.md). Revisit persistence only if rebuilding unchanged state becomes material again. |
+| <a id="pass-06"></a>**PASS-06** | Implemented | Parallelize deterministic ThinLTO planning | [R12](rung12-report.md) and [R16](rung16-report.md). Preserve byte equality across worker counts. |
+
+## Register contracts and the call boundary
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="abi-01"></a>**ABI-01** | Proposed | [Estimate caller demand and callee pressure](#estimate-caller-demand-and-callee-pressure-together) | Compare a verified register subset with fixed conventions. Estimates can choose a contract but cannot prove it. |
+| <a id="abi-02"></a>**ABI-02** | Proposed | [Exact clobber masks and IPRA](#measure-exact-interprocedural-register-allocation-ipra) | Use final machine code to bound potential savings before changing scheduling. |
+| <a id="abi-03"></a>**ABI-03** | Proposed | [Two calling conventions for one helper](#give-mixed-use-helpers-a-second-calling-convention) | Charge both bodies and extra shuffles at mixed hot and cold sites. |
+| <a id="abi-04"></a>**ABI-04** | Investigated | [Preserve registers only where clobbered](#preserve-registers-only-on-clobbering-paths) | Researcher's parser example needs caller reallocation. Check suspension, all exits and final machine code. |
+
+## Cross-module and inline decisions
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="lto-01"></a>**LTO-01** | Proposed | [Invariant arguments and return facts](#propagate-invariant-arguments-and-return-facts-without-cloning) | Include new direct callers after devirtualization. Unknown callers veto consensus. |
+| <a id="lto-02"></a>**LTO-02** | Proposed | [Reshape internal arguments and results](#reshape-internal-arguments-and-results) | Compare with existing aggregate projection after ABI lowering. |
+| <a id="lto-03"></a>**LTO-03** | Proposed | [Byte-range effect summaries](#summarize-accessed-byte-ranges) | Test post-call forwarding with indirect alias counterexamples. |
+| <a id="lto-04"></a>**LTO-04** | Implemented | [Partial inlining of pure early exits](#inline-the-fast-path-and-share-the-slow-path) | [R16](rung16-report.md). Reopen other guard shapes only with measured fallback costs. |
+| <a id="lto-05"></a>**LTO-05** | Proposed | [Simplify globals and fold identical code](#simplify-private-global-data-and-duplicate-code) | Run separate censuses. Preserve observable addresses and profile attribution. |
+| <a id="lto-06"></a>**LTO-06** | Implemented | Reconcile compatible hints from discarded definitions | [R17](rung17-report.md). Check signature conflicts, vetoes and shard order. |
+| <a id="lto-07"></a>**LTO-07** | Implemented | Follow selected frozen imports to small leaves | [R17](rung17-report.md). Compare surviving nested calls with extra import and compile cost. |
+| <a id="lto-08"></a>**LTO-08** | Implemented | Extend hinted leaf, TLS-only and partial inline eligibility | [R17](rung17-report.md). Measure caller growth and cycles separately from leaf closure. |
+| <a id="lto-09"></a>**LTO-09** | Rejected | Callee-first order and static call-frequency ranking | [R8](rung8-report.md). Reopen with a better predictor of displaced edges. [Retry criteria](#reopening-earlier-experiments). |
+| <a id="lto-10"></a>**LTO-10** | Proposed | Keep rejection reasons and test forced inline decisions | [R15](rung15-report.md) used a decision log. Compare isolated overrides against unchanged policy before generalizing a gate. |
+
+## Backend and layout
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="be-01"></a>**BE-01** | Deferred | [Selective live-range splitting](#split-expensive-live-ranges-only-where-conflicts-are-local) | Jez's suggestion. [R13](rung13-report.md) reverted permanent call-save slots. Require localized, executed interference. |
+| <a id="be-02"></a>**BE-02** | Proposed | [Sparse machine operands on OxoIR](#expose-sparse-machine-constraints-on-oxoir) | Jez's suggestion. Count missed AArch64 post-index folds by cause first. Future x86-64 ties offer a second test. |
+| <a id="be-03"></a>**BE-03** | Rejected | Pad compact loops that cross cache lines | [CSV offset sweep](rung17-report.md#csv-loop-placement). Reopen with an independent signal for which placement matters. |
+| <a id="be-04"></a>**BE-04** | Rejected | Rotate the Zstd miss latch or bypass the match reload | [Controlled binary variants](rung17-report.md#zstd-latch-and-reload). Reopen on a different dependency chain with timing evidence. |
+| <a id="be-05"></a>**BE-05** | Proposed | Protect hot bounds, forward immediate spills and hoist masks | [R17](rung17-report.md). Classify stack traffic before changing allocation. Charge displaced values. |
+| <a id="be-06"></a>**BE-06** | Proposed | Convert pure diamonds with multiple Phi results to selects | [R17](rung17-report.md). Trace rejections first, then compare register pressure and taken branches. |
+| <a id="be-07"></a>**BE-07** | Proposed | Relax indirect addressing of local symbols and shorten epilogues | [R17](rung17-report.md). Isolate each change. Check binding, relocations, unwind state and code growth. |
+| <a id="be-08"></a>**BE-08** | Investigated | Combine adjacent bytes into `ldrh` and `rev16` | R17 bsqlite aggregation shows repeated byte assembly. Check dynamic frequency, exact access width, volatility and endianness. |
+| <a id="be-09"></a>**BE-09** | Rejected | Broad tail merging, wider rotation and two-block `ccmp` | [R12](rung12-report.md) and [retry criteria](#reopening-earlier-experiments). Compare against narrower [R16](rung16-report.md) cases. |
+
+## Middle end
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="mid-01"></a>**MID-01** | Proposed | Explain remaining small bulk-copy calls | [R17](rung17-report.md). Separate dynamic lengths from constant cases missed by existing lowering. Test overlap. |
+| <a id="mid-02"></a>**MID-02** | Proposed | Suppress unrolling for short trips or remainders | [R17](rung17-report.md). Compare known trip bounds, executed work and body growth. |
+| <a id="mid-03"></a>**MID-03** | Proposed | Hoist loads around rare calls and eliminate chained bounds tests | [R17](rung17-report.md). Prove call effects and range relations separately, including zero-trip and overflow cases. |
+| <a id="mid-04"></a>**MID-04** | Deferred | Reuse TLS addresses across calls | [R8](rung8-report.md) handles safe diamonds. Require proof of no migration on every intervening path. See BLOOD-04. |
+| <a id="mid-05"></a>**MID-05** | Implemented | Aggregate promotion, memory forwarding and cross-join load elimination | [R8](rung8-report.md), [R13](rung13-report.md) and [R16](rung16-report.md). Distinguish escaping state from failed promotion. |
+| <a id="mid-06"></a>**MID-06** | Implemented | Counted mixed-width vectorization, loop idioms and guarded LICM | [R10](rung10-report.md) and [R12](rung12-report.md). Trace rejected loop shapes before extending. |
+| <a id="mid-07"></a>**MID-07** | Implemented | Range switches, constant-Phi threading and correlated branches | [R14](rung14-report.md) through [R16](rung16-report.md). Require a proof on each rewritten edge. |
+
+## Measurement, fairness and policy
+
+| ID | State | Experiment | Source, result or next test |
+|---|---|---|---|
+| <a id="data-01"></a>**DATA-01** | Investigated | [Expand the benchmark corpus](benchmark-corpus.md) | Jez requested broader coverage. Ten projects emit IR. Validate workloads and publish assignments before profiling. |
+| <a id="ml-01"></a>**ML-01** | Deferred | [Batch policy experiments](heuristic-registry.md) | Collect counterfactual outcomes across development projects and compare against cheap rules. [Reopening criteria](#reopening-earlier-experiments). |
+| <a id="fair-01"></a>**FAIR-01** | Selected | Remove name-based trap coldness and unresolved `nofree` shortcuts | Jez requested Rung 18. Preserve ABI safeguards and derive effects from the same input facts available to Clang. [Review standard](../.agents/skills/architecture-review/SKILL.md). |
+| <a id="fair-02"></a>**FAIR-02** | Selected | Check equivalent IR under symbol renaming | Jez requested Rung 18 if cheap. Compare optimization decisions as well as output on a tiny pair. Keep ABI and reserved symbols intact. |
+
+## Blood co-design
+
+These proposals need cooperation upstream. Keep them separate from the identical-IR comparison. Each link gives the observation, proposed change and test in [future work](future-work.md).
+
+| ID | State | Upstream experiment | Source |
+|---|---|---|---|
+| <a id="blood-01"></a>**BLOOD-01** | Deferred | [Preserve multiway decisions through BIR lowering](future-work.md#preserve-multiway-decisions-through-bir-lowering) | [Co-design backlog](future-work.md) |
+| <a id="blood-02"></a>**BLOOD-02** | Deferred | [Keep aggregate fields visible and construct results in place](future-work.md#keep-aggregate-fields-visible-and-construct-results-in-place) | [Co-design backlog](future-work.md) |
+| <a id="blood-03"></a>**BLOOD-03** | Deferred | [Carry borrowing and mutation facts across calls](future-work.md#carry-borrowing-and-mutation-facts-across-calls) | [Co-design backlog](future-work.md) |
+| <a id="blood-04"></a>**BLOOD-04** | Deferred | [Prove when a task stays on the same thread](future-work.md#prove-when-a-task-stays-on-the-same-thread) | [Co-design backlog](future-work.md) |
+| <a id="blood-05"></a>**BLOOD-05** | Deferred | [Verify performance contracts and explain failures at source](future-work.md#verify-performance-contracts-and-explain-failures-at-source) | [Co-design backlog](future-work.md) |
+| <a id="blood-06"></a>**BLOOD-06** | Deferred | [Give agents actionable optimization diagnostics](future-work.md#give-agents-actionable-optimization-diagnostics) | [Co-design backlog](future-work.md) |
+| <a id="blood-07"></a>**BLOOD-07** | Deferred | [Remove spurious `cold` attribute on `std` SIMD byte scanners](future-work.md#remove-spurious-cold-attribute-on-std-simd-byte-scanners) | [Co-design backlog](future-work.md) |
+| <a id="blood-08"></a>**BLOOD-08** | Deferred | [Emit `i1` directly for SSA `bool` Phis and branch values](future-work.md#emit-i1-directly-for-ssa-bool-phis-and-branch-values) | [Co-design backlog](future-work.md) |
+| <a id="blood-09"></a>**BLOOD-09** | Deferred | [Emit `readonly` consistently on immutable `&T` parameters](future-work.md#emit-readonly-consistently-on-immutable-t-parameters) | [Co-design backlog](future-work.md) |
+| <a id="blood-10"></a>**BLOOD-10** | Deferred | [Elide dead `blood_drop_t` checks on statically known empty / non-owning values](future-work.md#elide-dead-blood_drop_t-checks-on-statically-known-empty--non-owning-values) | [Co-design backlog](future-work.md) |
+| <a id="blood-11"></a>**BLOOD-11** | Deferred | [Reduce redundant `available_externally` body duplication across shards](future-work.md#reduce-redundant-available_externally-body-duplication-across-shards) | [Co-design backlog](future-work.md) |
+
+## Experiment details
+
+At each review, start with fresh profiles and side-by-side disassembly on identical development IR. Compare against `clang -flto=thin` and measure clean six-worker compile and link time including candidate discovery. Check gains across interleaved layout seeds and refresh the budget from the [latest checkpoint](README.md#current-work).
 
 ## Pass selection and repeated analysis
 
@@ -90,7 +183,7 @@ Step 6.5 chooses one contract per definition. Count helpers whose hot callers pr
 
 ### Preserve registers only on clobbering paths
 
-In the Rung 13 `bawk2` binary, `vm_cmp_field_bytes_vs_num` saves X0–X2 and X4–X7 around `parse_awk_num_bytes` (three STPs and one STR starting at `0x100057758`). This is one unweighted site. Ordinary parsing and argument/result handling clobber all seven. Moving the parser's frame cannot remove those saves. The fast digit loop also writes X9, but appears to leave X10–X15 untouched. Try reallocating caller values into that subset and protecting it across `num_parse_slow`. Measure moving the existing FP/LR save past successful fast parsing separately.
+Recheck surviving calls after [Rung 15](rung15-report.md) before using this historical example. In the Rung 13 `bawk2` binary, `vm_cmp_field_bytes_vs_num` saves X0–X2 and X4–X7 around `parse_awk_num_bytes` (three STPs and one STR starting at `0x100057758`). This is one unweighted site. Ordinary parsing and argument/result handling clobber all seven. Moving the parser's frame cannot remove those saves. The fast digit loop also writes X9, but appears to leave X10–X15 untouched. Try reallocating caller values into that subset and protecting it across `num_parse_slow`. Measure moving the existing FP/LR save past successful fast parsing separately.
 
 Try one slow region that saves the promised subset before its first clobber and restores it on every returning exit. Reject paths that clobber earlier, re-enter with incompatible save state, or tail-call a weaker contract. Compare with existing frame shrink-wrapping and inlining. [Chow](https://www.cs.tufts.edu/~nr/cs257/archive/fred-chow/p85-chow.pdf) treats interprocedural assignment and intraprocedural save placement separately.
 
@@ -116,7 +209,7 @@ A helper that updates only a descriptor's length might leave its data pointer re
 
 ### Inline the fast path and share the slow path
 
-Compare a small guard plus straight-line success path with whole-body inlining and keeping the call. Suitable cases have an expensive fallback and few live values crossing into it. Start with a single entry and a simple exit. Charge extra parameter shuffles, duplicated checks, frame growth and lost tail calls. Reject if the fallback needs captured stack state or changes trap, drop or TLS ordering.
+[Rung 16](rung16-report.md) shipped the pure early-exit case. For other guard shapes, compare a small guard plus straight-line success path with whole-body inlining and keeping the call. Suitable cases have an expensive fallback and few live values crossing into it. Start with a single entry and a simple exit. Charge extra parameter shuffles, duplicated checks, frame growth and lost tail calls. Reject if the fallback needs captured stack state or changes trap, drop or TLS ordering.
 
 ### Simplify private global data and duplicate code
 

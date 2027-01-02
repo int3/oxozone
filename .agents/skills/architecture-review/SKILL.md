@@ -35,4 +35,10 @@ Researcher can use a focused literature or source check during the review to cha
 
 Compare the strongest alternatives with the local fix on expected runtime benefit, clean compile cost, generalization and verification risk. Separate static counts from executed costs and measured results from hypotheses. For a promising experiment, give the control, the correctness check and a result that would end the experiment.
 
+## Hand off decisions to the repository
+
+After forming an independent view, compare the live report’s opening forecasts with outcomes. Check the [roadmap](../../../notes/idea-bank.md) for duplicates, failures and missing experiments. Include relevant IDs, the contribution or source, evidence worth keeping, and any new condition that would justify a retry. Flag decisions or commitments that exist only in chat or temporary files. Preserve the distinction between a proposed experiment and one selected for implementation.
+
+Neon reconciles this handoff in the existing checkpoint and opens the next [living report](rung-template.md) before implementation, following [AGENTS.md](../../../AGENTS.md). Advisors can propose additions in their brief without editing the same files concurrently.
+
 Return a short, self-contained recommendation. Report only questions that changed the decision or exposed a useful test. A local fix can win. End the review at handoff to the next rung.
