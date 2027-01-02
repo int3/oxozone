@@ -18,9 +18,7 @@ Oxozone sets out to answer this question:
 
 > **How fast can we compile an optimized program that matches or beats LLVM `-O3` if we drop most of the abstractions, rethink the compilation model, and only focus on targeting 1–2 machine architectures?**
 
-Traditional optimizing toolchains like LLVM pay an enormous wall-clock tax for generality and modularity: stacked IRs (`LLVM IR → SelectionDAG / GlobalISel → MachineIR → MCInst`), 80–120 sequential passes over pointer-heavy object graphs, bitcode serialization for LTO, fixed C-ABI walls across separate `.o` files, and an external system linker (`ld`) + code signer (`codesign`). As LLM inference gets faster and software development shifts toward tight edit-compile-verify loops, compilation latency increasingly becomes the bottleneck.
-
-Compiler theory draws a sharp boundary between **abstractions you can collapse** and **information-flow constraints you cannot**: global optimizations (LICM, liveness and register allocation, dead-store elimination, loop fixpoints) depend on future tokens, backward dataflow, or cyclic equations, so pure streaming cannot reach `-O3`. **Oxozone's bet** is to collapse everything *except* those hard dependencies — and exploit vertical integration from parse to signed executable: **one flat Structure-of-Arrays SSA IR (`OxoIR`)**, **zero MachineIR**, **~5 fused macro-stages**, **in-memory zero-bitcode ThinLTO**, **whole-program calling-convention & aggregate-representation synthesis**, and an **in-process closed-world executable linker** that emits signed ARM64 binaries straight from compiled atoms.
+Every edit moves through the optimizer, register allocator, linker and code signer before we can run the result. By focusing on macOS arm64, we can design those components together. Oxozone explores which intermediate representations and file transfers we can eliminate while keeping the information needed for whole-program optimization.
 
 Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blood](https://github.com/anomalyco/blood) emits. This makes it easy for us to benchmark our performance against `clang -flto=thin`. Longer term, `OxoIR` is designed to be targeted directly from higher-level frontend IRs like Blood's `BIR`—bypassing LLVM IR serialization and letting language-specific facts (ownership, borrowing, effects, enum layout) flow straight into the optimizer.
 
@@ -50,48 +48,47 @@ Today, Oxozone acts as a drop-in replacement for the subset of LLVM IR that [Blo
 
 ## Architecture & Ideas Implemented
 
-Oxozone is structured around **one flat SoA SSA IR (`OxoIR`)**, a 5-stage pipeline, and **zero intermediate object files**:
+The headline benchmarks use `oxo --batch --lto thin --direct-exe`. A shard is one LLVM IR module. Here's how a batch of shards becomes a signed executable.
 
-1. **Flat Structure-of-Arrays SSA IR & Zero-Alloc Parser (`src/ir.blood`, `src/llvm_parse.blood`)**
-   - Dense `u32`-indexed parallel arrays for instructions, types, operands, and blocks (cache-friendly, zero per-node heap allocations).
-   - **Total, zero-UB semantics:** No `poison` or `undef` values; preconditions are explicit `Assume` / trap instructions, simplifying both optimization soundness and SMT validation.
-   - **Early parse-time legalization:** `i128` lowers to `(lo, hi)` SSA tuples + `UMULH`/`SMULH`; wide SIMD (`V256`/`V512`) legalizes into native AArch64 `N × V128` tuples so NEON pipelines stay in `Q` registers.
-   - **Hot/cold tier routing:** Cold functions skip the `-O3` pipeline and drop straight to baseline codegen.
+1. **Parse into [OxoIR](src/ir.blood).** The [LLVM IR reader](src/llvm_parse.blood) stores opcodes, types and operands in parallel arrays indexed by integer IDs. It splits `i128` arithmetic into pairs of 64-bit values and wide SIMD vectors into 128-bit NEON pieces. Later passes can work directly on those pieces.
+2. **Plan across shards.** The [ThinLTO planner](src/lto_thin.blood) resolves symbols, finds live definitions and chooses which calls can inline a copy, move a single-use body or specialize a helper. It also chooses private calling conventions. Before parallel code generation, it checks that caller and callee signatures agree and that moving a body leaves no other caller stranded.
+3. **Optimize each shard.** The [middle end](src/opt_mid.blood) promotes stack fields to SSA values and runs bounded rounds of simplification. Value numbering, peephole rewrites and memory forwarding share a dominator-tree walk. Passes reuse control-flow, dominator and loop information while it remains valid. Functions with loops get additional work such as invariant code motion, bounds-check elimination and counted-loop NEON vectorization.
+4. **Allocate registers and emit AArch64.** The [backend](src/codegen_a64.blood) computes liveness from SSA uses. Linear scan assigns locations, taking gaps in live ranges into account. A value that lives on the stack for most of a function can stay in a register inside a hot loop. The emitter reconciles those locations on control-flow edges and writes [instruction bytes](src/aarch64_enc.blood) directly.
+5. **Link in memory.** Each [compiled unit](src/compiled_unit.blood) contains code and data fragments, symbols and fixups. The [Mach-O linker](src/macho_exe.blood) discards unreachable fragments, resolves local references, builds thread-local storage and dynamic loader metadata, and writes an ad-hoc signed executable. This path skips intermediate `.o` files and external linker and signing processes. Object output is also available separately.
 
-2. **Fused Middle-End Super-Pass & Gated Loop Pass (`src/opt_mid.blood`)**
-   - **Blood-aware SROA, Call-Slot Forwarding & `mem2reg`:** Pre-SROA `sret %tmp → memcpy` call-slot forwarding, little-endian Blood enum tag normalization, alignment-aware `128B` copy expansion + safe dead-copy DCE, RPO non-escaping struct-copy forwarding, and vector-aware Cooper-Harvey-Kennedy SSA promotion.
-   - **Click-Cooper-style fused super-pass:** SCCP + terminal constant cleanup, fail-closed non-migrating `TlsAddr` CSE, dominator-scoped GVN + same-base constant-offset alias analysis + `desc_ro_nocap` slice-descriptor forwarding, `KnownBits` + bounded unsigned relational difference-constraint BCE in $\mathbb{Z}$, range-check folding, boolean/select-diamond jump threading, multi-Phi branchless `if_convert`, and post-fact `Assume` DCE.
-   - **O(1)-gated loop pass:** Skipped on loop-free functions; runs `memset` idiom recognition, guarded loop rotation, field LICM / loop-carried store-to-load forwarding, runtime-guarded `2×f64` NEON `FMLA.2D` vectorization, and 4× counted-loop unrolling.
-
-3. **Zero-Bitcode ThinLTO, Whole-Program ABI/Aggregate Synthesis & Direct Mach-O Linker (`src/lto_thin.blood`, `src/compiled_unit.blood`, `src/macho_exe.blood`, `src/batch.blood`)**
-   - **Binding Zero-Bitcode ThinLTO:** Parallel `fork` workers parse shards into in-memory `OxoIR`, extract live-`alloca_bytes` machine-cost summaries, plan binding `(caller, callee)` edges (`CloneInline`, `MoveInline`, bounded tiny-wrapper `Specialization`), and validate plans with a fail-closed Pre-Phase-2 Plan Gate.
-   - **Consumer-Driven Aggregate Specialization:** Propagates per-parameter byte-demand summaries backward across shards to synthesize private register-returning producer/consumer clones without inlining (e.g. `208B` `sret` → 2-register `(X0, X1)`).
-   - **Contract-First Closed-World Calling Conventions:** Assigns pre-codegen `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` contracts preserving `X9..X15` + full 128-bit `Q16..Q27` across 6,400+ functions while keeping all shards 100% parallel and deterministic.
-   - **Zero-`ld` Direct `MH_EXECUTE` Linker:** Post-codegen Atom GC, parallel reloc patching, macOS TLV synthesis, `LC_DYLD_CHAINED_FIXUPS`, `__init_offsets`, and ARMv8 hardware-SHA256 ad-hoc `LC_CODE_SIGNATURE` (zero `.o`, zero `ld`, zero `codesign`).
-
-4. **TPDE-Style 2-Sweep AArch64 Backend & Deterministic Q10 Neural Policy (`src/codegen_a64.blood`, `src/aarch64_enc.blood`, `src/ml_policy.blood`)**
-   - **Zero MachineIR:** Directly lowers `OxoIR` to AArch64 machine code in 2 sweeps.
-   - **Wimmer-Mössenböck lifetime-hole linear scan + loop-boundary region splitting:** Exact non-trap `crosses_call`, contract-aware cold-call splitting (`STP`/`LDP` & `Q`-regs), cost-aware rematerialization, fail-closed `ScratchCache` reload reuse, and dominance-validated innermost-loop region splitting via sparse overrides + unified parallel-move lowering.
-   - **Deterministic Q10 Neural Branch-Hotness Policy (`src/ml_policy.blood`):** A `2.9 KB` pure-integer Q10 fixed-point `28 → 32 → 16 → 1` MLP trained offline on 1.27B dynamic branch executions (beating Wu-Larus on 6/6 unseen apps in 6-fold leave-one-app-out CV) with 100% bit-exact determinism.
-   - **Target-specific AArch64 fusion:** Positive SP-relative spill slots, `UBFX`, masked shift fusion, `adds; b.hs` overflow-branch fusion, `CCMP`/`CINC`/`BIC`/`TST`/`EXTR`/`BSL`/`UXTL`/`XTN`/`MOVI`/`UZP`/`LDP Q`, dense O(1) jump tables, and sibling tail calls.
-
-5. **Correctness & Verification Stack (`fuzz/`, `src/*_tests.blood`)**
-   - **427 / 427 native unit, `FileCheck`-style codegen, and clang-differential tests**, plus a **1,074-case op×type differential matrix (`fuzz/op_type_matrix.py`)** verifying fail-closed or bit-exact parity across scalar, odd-width, vector, and composed-cast types under dual `0x55`/`0xAA` poisoning.
-   - **Symbolic Allocator, Pass-Boundary & Machine-Code Contract Verifiers (`--verify-each`, `--verify-alloc`, `--stress-regs 4..26`, `--inline-fuzz-seed`):** Independent liveness, frame-area disjointness, edge-move simulation, ThinLTO legality stress fuzzing, and an independent `llvm-objdump` decoder cross-check (`fuzz/cc_decode_crosscheck.py`, 511,363 AArch64 words / 268 mnemonics).
-   - **6-Mode Dual-Poisoned Differential Fuzzer (`fuzz/diff_fuzz.py`) & Metamorphic Macro-Shard Harness (`fuzz/metamorphic_test.py`):** Tests `c99`, `ir`, `lto`, `vector`, `memframe`, and `structural` CFG generators under dual `0x55`/`0xAA` poisoning + `--verify-alloc` + `--stress-regs 6`, plus block-reordering, manifest-permutation, and symbol-collision metamorphic tests on real Blood shards.
-   - **Alive2-Style Z3 SMT Translation Validator (`fuzz/z3_tv.py`):** Proves scalar, observable-trap relational bounds, lane-aware `V128` vector, and bounded-unrolled loop equivalence (`173/181` `UNSAT`, 0 counterexamples) with `31/31` negative mutation self-tests.
-   - **3-Stage Bit-Exact Signed Self-Hosting:** `Stage 1 == Stage 2 == Stage 3` identical ARM64 executable (`codesign --verify --strict` OK).
+**How we check it.** `--verify-each` checks IR between transformations. `--verify-alloc` checks allocation and emitted code. [Differential fuzzing](fuzz/diff_fuzz.py), [metamorphic tests](fuzz/metamorphic_test.py) and [bounded Z3 translation validation](fuzz/z3_tv.py) exercise different failure modes. Our self-host check requires three successive builds to produce byte-identical signed executables.
 
 ---
 
 ## What's Distinctive Here
 
-Beyond implementing classic compiler techniques with fewer abstractions, Oxozone explores four vertical-integration bets that separate-compilation toolchains struggle to do cleanly:
+### Decide what crosses a call before allocating either side
 
-- **Zero-Bitcode ThinLTO fused with a closed-world direct `MH_EXECUTE` linker:** Flat in-memory atoms from parse to signed executable — turning 824-shard macro builds from `34.6 s` (`clang -flto=thin` + `ld`) into **`3.62 s`** (`9.58×` geomean), and 234-shard holdout builds from `8.70 s` into **`0.82 s`** (`10.53×` geomean).
-- **Contract-first closed-world calling conventions ("ABI as a link-time output"):** Assigning `CC_LEAF_NARROW` and `CC_PRESERVE_MOST` register contracts (`X9..X15` + `Q16..Q27`) *before* parallel codegen — avoiding bottom-up IPRA serialization — verified mechanically by decoding the emitted AArch64 instructions.
-- **Consumer-driven whole-program aggregate specialization:** Propagating byte-demand summaries backward across shards to shrink large `sret` structs into 2-register returns *without* inlining either function.
-- **Deterministic pure-integer neural heuristics embedded directly in a self-hosting compiler:** Training a 2.9 KB Q10 fixed-point MLP on 1.27B real dynamic branch executions via Oxozone's own fast instrumentation builds, validated with 6-fold leave-one-app-out cross-validation while preserving 3-stage bit-exact self-hosting.
+LLVM's [interprocedural register allocation](https://llvm.org/doxygen/RegUsageInfoPropagate_8cpp_source.html) can use a callee's actual register allocation to refine the caller's clobber mask. Oxozone makes a binding promise **before either side generates code**. For eligible calls in a closed executable, the planner chooses among the standard ABI and three private contracts. Callers and callees in separate shards can then allocate registers in parallel. The tradeoff is that callers can rely only on the promised set, even when a particular callee leaves more registers untouched.
+
+| Private contract | Extra registers the caller can keep live | How the callee delivers |
+|---|---|---|
+| `CC_LEAF_NARROW` | `X9–X15` and full-width `Q16–Q27` | A small leaf keeps these registers out of its allocation pool. |
+| `CC_PRESERVE_MOST` | `X9–X15` and full-width `Q16–Q27` | Saves and restores the promised registers it may clobber. |
+| `CC_PRESERVE_GPRS` | `X9–X15` | Keeps the integer guarantee while avoiding the cost of saving twelve vector registers around a nested call. |
+
+### Let the consumer determine the return type
+
+LLVM's [argument promotion](https://llvm.org/doxygen/ArgumentPromotion_8cpp_source.html) can turn pointer arguments into values. Oxozone follows the consumer's byte reads back across shards to specialize both the producer and the consumer. In a [measured `bsqlite` example](notes/rung6-report.md), `win_row_view` normally wrote a 208-byte result into caller-provided memory (`sret`). Its consumer needed only bytes 96–111. The specialized producer returned those 16 bytes in `X0` and `X1`, retained all five bounds checks and needed no stack frame. Both calls stayed out of line.
+
+### Keep the link plan and program in memory
+
+[Clang ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) writes bitcode with summaries for a combined index. Oxozone keeps the parsed bodies in memory and uses the plan to authorize specific caller–callee edges. That saves a serialization round trip at the cost of holding many modules in memory. The [Rung 17 report](notes/rung17-report.md) tracks peak memory alongside build time.
+
+The backend can also leave decisions to the linker. For example, it can emit a load through the global offset table. Once the linker proves the symbol binds locally, it can rewrite eligible `ADRP + LDR` pairs to `ADRP + ADD`, removing a memory access.
+
+### Allocate directly on SSA and check the emitted bytes
+
+LLVM's [machine code generator](https://llvm.org/docs/CodeGenerator.html) represents selected instructions as `MachineInstr` objects. Oxozone attaches fusion decisions, register locations and sparse loop overrides to OxoIR instruction IDs. Once it emits bytes, it can check decisions against the actual instructions. For example, when the emitter skips a reload because a scratch register still holds the value, `--verify-alloc` decodes the intervening instructions to check that reuse. It also checks private register contracts and frame setup on slow paths. We [cross-check the decoder](fuzz/cc_decode_crosscheck.py) against `llvm-objdump`.
+
+### Use the same learned branch estimates in the planner and backend
+
+A [2.9 KB neural network](src/ml_policy.blood) estimates branch probabilities from static program features. Those estimates inform both cross-shard inlining and block layout. We train offline on branch counts from the six development apps and [evaluate by leaving one app out at a time](ml/loao_cv_report.txt). The compiler embeds the weights and uses Q10 fixed-point integer arithmetic, so inference needs no external model or profile of the program being compiled.
 
 ---
 
