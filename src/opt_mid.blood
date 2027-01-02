@@ -266,6 +266,8 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
     // Phase 3 & 4: Per-function Fused Super-Pass + Gated Loop Pass + Assume Erasure + Tail-Call Promotion
     let nf_final = m.funcs.len()
     stats.funcs_total = nf_final
+    let mod_lut_dedup: Map<str, str> = Map.new()
+    let mod_used_lut_syms = opt_collect_used_lut_syms(m)
     for fi in 0..nf_final {
         if opt_should_skip_cold_func(m, m.funcs[fi], level) {
             stats.funcs_skipped_cold += 1
@@ -304,8 +306,12 @@ pub fn optimize_module_checked(mut m: Module, level: u8, verify_each: bool) -> R
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        let r = run_final_func_opt(m, mut f, level, mut stats, verify_each)
+        let new_globals: Vec<Global> = []
+        let r = run_final_func_opt_with_luts(m, mut f, level, mut stats, verify_each, fi.to_u32(), mut new_globals, mut mod_lut_dedup, mut mod_used_lut_syms, true)
         m.funcs[fi] = f
+        for g in move new_globals {
+            m.globals.push(move g)
+        }
         r?
     }
 
@@ -479,11 +485,77 @@ priv fn opt_scratch_fill_u8(mut v: Vec<u8>, n: u64, val: u8) {
     v.resize_u8(n, val)
 }
 
+/// Collect mangled names of any pre-existing module symbols in the `__oxo.swlut.*` namespace
+/// (globals, functions, signatures, global relocations, and referenced symbols) so generated
+/// lookup-table globals can NEVER collide with or overwrite an existing symbol in the module.
+priv fn opt_collect_used_lut_syms(m: Module) -> Set<str> {
+    let used: Set<str> = Set.new()
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        let gm = mach_mangle_name(g.name)
+        if gm.starts_with("___oxo.swlut.") {
+            let _ = used.insert(move gm)
+        }
+        for ri in 0..g.init_relocs.len() {
+            let rel = g.init_relocs[ri]
+            let rm = mach_mangle_name(rel.sym)
+            if rm.starts_with("___oxo.swlut.") {
+                let _ = used.insert(move rm)
+            }
+            if !rel.minus_sym.is_empty() {
+                let mm = mach_mangle_name(rel.minus_sym)
+                if mm.starts_with("___oxo.swlut.") {
+                    let _ = used.insert(move mm)
+                }
+            }
+        }
+    }
+    for fi in 0..m.funcs.len() {
+        let f = m.funcs[fi]
+        let fm = mach_mangle_name(f.name)
+        if fm.starts_with("___oxo.swlut.") {
+            let _ = used.insert(move fm)
+        }
+        for si in 0..f.sym_names.len() {
+            let sm = mach_mangle_name(f.sym_names[si])
+            if sm.starts_with("___oxo.swlut.") {
+                let _ = used.insert(move sm)
+            }
+        }
+    }
+    for si in 0..m.sigs.len() {
+        let sm = mach_mangle_name(m.sigs[si].name)
+        if sm.starts_with("___oxo.swlut.") {
+            let _ = used.insert(move sm)
+        }
+    }
+    used
+}
+
 /// Shared final per-function optimization pipeline (used by `optimize_module_with_stats`,
 /// `optimize_module_thin_lto`, and `optimize_func`, NOT ThinLTO Phase 1.5 `opt_preopt_func_light`).
 priv fn run_final_func_opt(m: Module, mut f: Func, level: u8, mut stats: OptStats, verify_each: bool) -> Result<(), str> {
     let cache = opt_cache_new()
-    run_final_func_opt_cached(m, mut f, level, mut stats, mut cache, verify_each)
+    let dummy_globals: Vec<Global> = []
+    let dummy_dedup: Map<str, str> = Map.new()
+    let dummy_used: Set<str> = Set.new()
+    run_final_func_opt_with_luts_cached(m, mut f, level, mut stats, mut cache, verify_each, 0, mut dummy_globals, mut dummy_dedup, mut dummy_used, false)
+}
+
+priv fn run_final_func_opt_with_luts(
+    m: Module,
+    mut f: Func,
+    level: u8,
+    mut stats: OptStats,
+    verify_each: bool,
+    func_idx: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+    allow_lut_globals: bool,
+) -> Result<(), str> {
+    let cache = opt_cache_new()
+    run_final_func_opt_with_luts_cached(m, mut f, level, mut stats, mut cache, verify_each, func_idx, mut out_globals, mut lut_dedup, mut used_lut_syms, allow_lut_globals)
 }
 
 priv fn opt_should_skip_cold_func(m: Module, f: Func, level: u8) -> bool {
@@ -507,12 +579,58 @@ priv fn run_final_func_opt_cached(
     mut cache: OptAnalysisCache,
     verify_each: bool,
 ) -> Result<(), str> {
+    let dummy_globals: Vec<Global> = []
+    let dummy_dedup: Map<str, str> = Map.new()
+    let dummy_used: Set<str> = Set.new()
+    run_final_func_opt_with_luts_cached(m, mut f, level, mut stats, mut cache, verify_each, 0, mut dummy_globals, mut dummy_dedup, mut dummy_used, false)
+}
+
+priv fn run_final_func_opt_with_luts_cached(
+    m: Module,
+    mut f: Func,
+    level: u8,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+    func_idx: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+    allow_lut_globals: bool,
+) -> Result<(), str> {
+    let lut_seq: u32 = 0
     let max_rounds: u32 = if f.is_cold { 2 } else if level >= 3 { 4 } else if level == 2 { 3 } else { 1 }
-    let last_changed = run_super_pass_cached(m, mut f, max_rounds, mut stats, mut cache, verify_each)?
+    let last_changed = run_super_pass_with_luts_cached(
+        m,
+        mut f,
+        max_rounds,
+        mut stats,
+        mut cache,
+        verify_each,
+        func_idx,
+        mut lut_seq,
+        mut out_globals,
+        mut lut_dedup,
+        mut used_lut_syms,
+        allow_lut_globals && level >= 2,
+    )?
     if level >= 2 && f.has_loops {
         let loop_changed = run_optimize_loops_cached(m, mut f, level >= 3, mut stats, mut cache, verify_each)?
         if loop_changed {
-            last_changed = run_super_pass_cached(m, mut f, 2, mut stats, mut cache, verify_each)?
+            last_changed = run_super_pass_with_luts_cached(
+                m,
+                mut f,
+                2,
+                mut stats,
+                mut cache,
+                verify_each,
+                func_idx,
+                mut lut_seq,
+                mut out_globals,
+                mut lut_dedup,
+                mut used_lut_syms,
+                allow_lut_globals,
+            )?
         }
     }
     if last_changed {
@@ -535,6 +653,12 @@ priv fn run_final_func_opt_cached(
             maybe_verify_pass(f, verify_each, "fold_cmp_chain_to_switch")?
             let _ = run_dce_cached(m, mut f, mut stats, mut cache)
             maybe_verify_pass(f, verify_each, "fold_cmp_chain_to_switch:dce")?
+            if run_switch_lut_pass_cached(mut f, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms, allow_lut_globals, mut stats, mut cache, verify_each)? {
+                maybe_verify_pass(f, verify_each, "post_fold_switch_lut")?
+                let _ = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
+                let _ = run_dce_cached(m, mut f, mut stats, mut cache)
+                maybe_verify_pass(f, verify_each, "post_fold_switch_lut:cleanup")?
+            }
         }
         if run_fold_subs_branches_cached(mut f, mut stats, mut cache, verify_each)? {
             maybe_verify_pass(f, verify_each, "fold_subs_branches")?
@@ -881,6 +1005,8 @@ pub fn optimize_module_thin_lto_checked(
     }
 
     // Phase 3 & 4: Per-function Fused Super-Pass + Gated Loop Pass (skip AvailableExternally!)
+    let mod_lut_dedup: Map<str, str> = Map.new()
+    let mod_used_lut_syms = opt_collect_used_lut_syms(m)
     for fi in 0..nf {
         if m.funcs[fi].linkage == Linkage.AvailableExternally {
             continue
@@ -922,8 +1048,24 @@ pub fn optimize_module_thin_lto_checked(
         }
         stats.funcs_opt += 1
         let f = std.mem.replace(mut m.funcs[fi], func_new(""))
-        let r = run_final_func_opt_cached(m, mut f, level, mut stats, mut worker_cache, verify_each)
+        let new_globals: Vec<Global> = []
+        let r = run_final_func_opt_with_luts_cached(
+            m,
+            mut f,
+            level,
+            mut stats,
+            mut worker_cache,
+            verify_each,
+            fi.to_u32(),
+            mut new_globals,
+            mut mod_lut_dedup,
+            mut mod_used_lut_syms,
+            true,
+        )
         m.funcs[fi] = f
+        for g in move new_globals {
+            m.globals.push(move g)
+        }
         r?
     }
 
@@ -9717,6 +9859,178 @@ priv fn strip_module_lto_call_flags(mut m: Module) {
     }
 }
 
+/// Returns true iff `f` contains any non-dead call instruction (including `Op.FRem`, which lowers
+/// to `_fmod`/`_fmodf`) inside ANY CFG cycle (reducible natural loop OR irreducible multi-entry cycle).
+priv fn opt_func_has_loop_call(f: Func) -> bool {
+    if !f.has_loops || f.blocks.is_empty() {
+        return false
+    }
+    let nb = f.blocks.len()
+    let has_call_blk: Vec<u8> = []
+    let any_call = false
+    for idx in 0..f.ops.len() {
+        if (f.flags[idx] & INST_DEAD) != 0 {
+            continue
+        }
+        let op = f.ops[idx]
+        if op == Op.Call || op == Op.TailCall || op == Op.IndirectCall || op == Op.FRem {
+            let bi = f.inst_block[idx].to_u64()
+            if bi < nb {
+                if !any_call {
+                    has_call_blk = Vec.filled<u8>(nb, 0)
+                    any_call = true
+                }
+                has_call_blk[bi] = 1
+            }
+        }
+    }
+    if !any_call {
+        return false
+    }
+    // A block `src` lies on a CFG cycle (natural or irreducible) iff `src` can reach `src` in >= 1 step.
+    let vis: Vec<u32> = Vec.filled<u32>(nb, 0)
+    let stack: Vec<u32> = []
+    let stamp: u32 = 0
+    for src in 0..nb {
+        if has_call_blk[src] == 0 {
+            continue
+        }
+        stamp += 1
+        stack.clear()
+        let sb = f.blocks[src]
+        if sb.inst_len == 0 {
+            continue
+        }
+        let sterm = (sb.inst_start + sb.inst_len - 1).to_u64()
+        let sop = f.ops[sterm]
+        if sop == Op.Br {
+            let t = f.arg0[sterm].to_u64()
+            if t == src {
+                return true
+            }
+            if t < nb && vis[t] != stamp {
+                vis[t] = stamp
+                stack.push(t.to_u32())
+            }
+        } else if sop == Op.CondBr {
+            let t0 = f.arg1[sterm].to_u64()
+            let t1 = f.aux[sterm].to_u64()
+            if t0 == src || t1 == src {
+                return true
+            }
+            if t0 < nb && vis[t0] != stamp {
+                vis[t0] = stamp
+                stack.push(t0.to_u32())
+            }
+            if t1 < nb && vis[t1] != stamp {
+                vis[t1] = stamp
+                stack.push(t1.to_u32())
+            }
+        } else if sop == Op.Switch {
+            let def_b = f.arg1[sterm].to_u64()
+            if def_b == src {
+                return true
+            }
+            if def_b < nb && vis[def_b] != stamp {
+                vis[def_b] = stamp
+                stack.push(def_b.to_u32())
+            }
+            let ax = f.aux[sterm].to_u64()
+            let nc = f.aux_pool[ax].to_u64()
+            for k in 0..nc {
+                let tk = f.aux_pool[ax + 1 + k * 2 + 1].to_u64()
+                if tk == src {
+                    return true
+                }
+                if tk < nb && vis[tk] != stamp {
+                    vis[tk] = stamp
+                    stack.push(tk.to_u32())
+                }
+            }
+        }
+        while !stack.is_empty() {
+            let cur = (stack.pop() catch { NotFound { .. } => 0 }).to_u64()
+            let cb = f.blocks[cur]
+            if cb.inst_len == 0 {
+                continue
+            }
+            let cterm = (cb.inst_start + cb.inst_len - 1).to_u64()
+            let cop = f.ops[cterm]
+            if cop == Op.Br {
+                let t = f.arg0[cterm].to_u64()
+                if t == src {
+                    return true
+                }
+                if t < nb && vis[t] != stamp {
+                    vis[t] = stamp
+                    stack.push(t.to_u32())
+                }
+            } else if cop == Op.CondBr {
+                let t0 = f.arg1[cterm].to_u64()
+                let t1 = f.aux[cterm].to_u64()
+                if t0 == src || t1 == src {
+                    return true
+                }
+                if t0 < nb && vis[t0] != stamp {
+                    vis[t0] = stamp
+                    stack.push(t0.to_u32())
+                }
+                if t1 < nb && vis[t1] != stamp {
+                    vis[t1] = stamp
+                    stack.push(t1.to_u32())
+                }
+            } else if cop == Op.Switch {
+                let def_b = f.arg1[cterm].to_u64()
+                if def_b == src {
+                    return true
+                }
+                if def_b < nb && vis[def_b] != stamp {
+                    vis[def_b] = stamp
+                    stack.push(def_b.to_u32())
+                }
+                let ax = f.aux[cterm].to_u64()
+                let nc = f.aux_pool[ax].to_u64()
+                for k in 0..nc {
+                    let tk = f.aux_pool[ax + 1 + k * 2 + 1].to_u64()
+                    if tk == src {
+                        return true
+                    }
+                    if tk < nb && vis[tk] != stamp {
+                        vis[tk] = stamp
+                        stack.push(tk.to_u32())
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// General structural rule (Rung 18 Bet 1B): allow small `inlinehint`/`alwaysinline`
+/// call-free-loop helpers (`<= 64` eff_ops, `alloca_bytes == 0`, `hot_returning_calls <= 3`, non-sret,
+/// non-`returns_twice`) when the callsite passes a constant scalar argument feeding a callee
+/// branch/cmp/select/switch (`has_const_br_arg`), enabling branch pruning and loop-idiom
+/// (`memset`/dead-fill) folding without hijacking partial-inlining of call-bearing drop loops.
+priv fn opt_is_small_const_loop_hint(
+    callee: Func,
+    c_cost: OptFuncCost,
+    eff_c: u64,
+    is_hint: bool,
+    is_always: bool,
+    has_const_br_arg: bool,
+    callee_has_rt: bool,
+) -> bool {
+    (is_hint || is_always)
+        && callee.has_loops
+        && !callee_has_rt
+        && eff_c <= 64
+        && c_cost.alloca_bytes == 0
+        && c_cost.hot_returning_calls <= 3
+        && !c_cost.has_sret
+        && has_const_br_arg
+        && !opt_func_has_loop_call(callee)
+}
+
 /// Unconditional Tier 0 `alwaysinline` gate (`exempt_growth = true`):
 /// ONLY genuinely small `alwaysinline` helpers (`<= 100` eff_ops), tightened to `<= 64`
 /// (unless pure 0-call drop/helper) in huge callers (`>= 6000`) or high-fanout callees (`> 16` sites).
@@ -10176,7 +10490,8 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     let ok_huge_loop_always = in_loop && is_always && (clink != Linkage.AvailableExternally || c_cost.hot_returning_calls == 0) && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls == 0) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                     let ok_huge_loop_tiny_wrap = in_loop && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && !caller_is_rec[cidx]
                     let ok_huge_loop_pure_leaf = in_loop && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 64
-                    if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf {
+                    let ok_huge_const_loop_hint = opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
+                    if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf || ok_huge_const_loop_hint {
                         elig = true
                         prio = 3
                         let p8 = (init_eff * 8) / 100
@@ -10188,10 +10503,11 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     let ok_tiny_hint = (is_hint || is_always) && eff_c <= 24 && c_cost.hot_returning_calls <= 1
                     let ok_small_hint_leaf = is_hint && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 72
                     let ok_loop_hint = in_loop && (is_hint || is_always) && eff_c <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                    let ok_const_loop_hint = opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
                     let ok_zero_small = c_cost.hot_returning_calls == 0 && eff_c <= (if in_loop { if (has_const_br_arg || has_slot_arg) && !m.funcs[cidx].has_loops { 96 } else { 80 } } else { 55 })
-                    if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small || ok_small_hint_leaf {
+                    if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_const_loop_hint || ok_zero_small || ok_small_hint_leaf {
                         elig = true
-                        prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
+                        prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_const_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
                         cand_cap = if ok_loop_leaf {
                             let p25 = (init_eff * 25) / 100
                             if p25 > large_loop_cap { p25 } else { large_loop_cap }
@@ -10212,6 +10528,7 @@ priv fn inline_module_checked(mut m: Module, mut stats: OptStats, verify_each: b
                     || (eff_c <= 120 && c_cost.hot_returning_calls <= 2)
                     || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && eff_c <= 160 && call_sites[cidx] <= 12)
                     || (c_cost.has_sret && eff_c <= 80 && !m.funcs[cidx].has_loops && c_cost.hot_returning_calls <= 4)
+                    || opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
                 ) {
                     elig = true
                     prio = 2
@@ -11076,7 +11393,8 @@ priv fn inline_module_with_hints_checked(
                         let ok_huge_loop_always = in_loop && is_always && !is_no_clone && eff_c <= 100 && (call_sites[cidx] <= 4 || c_cost.hot_returning_calls <= 1) && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0
                         let ok_huge_loop_tiny_wrap = in_loop && !is_no_clone && eff_c <= 24 && c_cost.hot_returning_calls <= 1 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && fn_is_rec[cidx] == 0
                         let ok_huge_loop_pure_leaf = in_loop && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 64
-                        if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf {
+                        let ok_huge_const_loop_hint = !is_no_clone && opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
+                        if ok_huge_loop_always || ok_huge_loop_tiny_wrap || ok_huge_loop_pure_leaf || ok_huge_const_loop_hint {
                             elig = true
                             prio = 3
                             let p8 = (init_eff * 8) / 100
@@ -11089,10 +11407,11 @@ priv fn inline_module_with_hints_checked(
                             && (eff_c <= 24 || (eff_c <= 36 && !m.funcs[cidx].has_loops && call_sites[cidx] <= 8))
                         let ok_small_hint_leaf = is_hint && !is_no_clone && c_cost.hot_returning_calls == 0 && !m.funcs[cidx].has_loops && c_cost.alloca_bytes == 0 && eff_c <= 72
                         let ok_loop_hint = in_loop && (is_hint || is_always) && !is_no_clone && eff_c <= 160 && c_cost.hot_returning_calls <= 2 && (!m.funcs[cidx].has_loops || c_cost.hot_returning_calls == 0)
+                        let ok_const_loop_hint = !is_no_clone && opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
                         let ok_zero_small = !is_no_clone && c_cost.hot_returning_calls == 0 && eff_c <= (if in_loop { if (has_const_br_arg || has_slot_arg) && !m.funcs[cidx].has_loops { 96 } else { 80 } } else { 55 })
-                        if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_zero_small || ok_small_hint_leaf {
+                        if ok_loop_leaf || ok_tiny_hint || ok_loop_hint || ok_const_loop_hint || ok_zero_small || ok_small_hint_leaf {
                             elig = true
-                            prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
+                            prio = if ok_loop_leaf || ok_tiny_hint { 3 } else if ok_loop_hint || ok_const_loop_hint || ok_small_hint_leaf { 2 } else { 1 }
                             cand_cap = if ok_loop_leaf {
                                 let p25 = (init_eff * 25) / 100
                                 if p25 > large_loop_cap { p25 } else { large_loop_cap }
@@ -11115,6 +11434,7 @@ priv fn inline_module_with_hints_checked(
                             || (init_eff <= 48 && !m.funcs[fi].has_loops && !m.funcs[cidx].has_loops && c_cost.alloca_bytes <= 16 && eff_c <= 80 && c_cost.hot_returning_calls <= 3)
                             || (c_cost.hot_returning_calls == 0 && c_cost.alloca_bytes == 0 && eff_c <= 160 && call_sites[cidx] <= 12)
                             || (c_cost.has_sret && eff_c <= 80 && !m.funcs[cidx].has_loops && c_cost.hot_returning_calls <= 4)
+                            || opt_is_small_const_loop_hint(m.funcs[cidx], c_cost, eff_c, is_hint, is_always, has_const_br_arg, fn_has_rt[cidx] != 0)
                         ) {
                             elig = true
                             prio = 2
@@ -13609,6 +13929,27 @@ priv fn run_super_pass_cached(
     mut cache: OptAnalysisCache,
     verify_each: bool,
 ) -> Result<bool, str> {
+    let lut_seq: u32 = 0
+    let dummy_globals: Vec<Global> = []
+    let dummy_dedup: Map<str, str> = Map.new()
+    let dummy_used: Set<str> = Set.new()
+    run_super_pass_with_luts_cached(m, mut f, max_rounds, mut stats, mut cache, verify_each, 0, mut lut_seq, mut dummy_globals, mut dummy_dedup, mut dummy_used, false)
+}
+
+priv fn run_super_pass_with_luts_cached(
+    m: Module,
+    mut f: Func,
+    max_rounds: u32,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+    func_idx: u32,
+    mut lut_seq: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+    allow_lut_globals: bool,
+) -> Result<bool, str> {
     if f.blocks.is_empty() || f.ops.is_empty() {
         return .Ok(false)
     }
@@ -13734,6 +14075,16 @@ priv fn run_super_pass_cached(
             changed = true
         }
         maybe_verify_pass(f, verify_each, "super:cfg_cleanup")?
+        if allow_lut_globals {
+            let sw_lut_ch = run_switch_lut_pass_cached(mut f, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms, true, mut stats, mut cache, verify_each)?
+            if sw_lut_ch {
+                changed = true
+                cfg_ch = true
+                maybe_verify_pass(f, verify_each, "super:switch_lut")?
+                let _ = run_cfg_cleanup_cached(mut f, true, mut stats, mut cache, verify_each)?
+                maybe_verify_pass(f, verify_each, "super:switch_lut_cfg")?
+            }
+        }
         let sroa_ch = false
         if !sroa_rerun_done && !f.slots.is_empty() && (mm_ch || lcf_ch || cso_ch || sce_ch) {
             sroa_rerun_done = true
@@ -26658,8 +27009,12 @@ priv fn is_pure_unreachable_blk(f: Func, b: u32) -> bool {
     true
 }
 
+priv fn is_const_switch_res_ty(ty: Ty) -> bool {
+    ty == Ty.Bool || ty == Ty.I8 || ty == Ty.I16 || ty == Ty.I32 || ty == Ty.I64
+}
+
 /// Check if block `b` contains ONLY side-effect-free pure metadata/constants (no Phis, no calls/traps)
-/// and ends with single-value `Op.Ret(Const)` of integer type `I8/I16/I32/I64`.
+/// and ends with single-value `Op.Ret(Const)` of integer/bool type `Bool/I8/I16/I32/I64`.
 /// Returns `.Some((rty, masked_val))`.
 priv fn match_pure_ret_int_const_blk(f: Func, b: u32) -> Option<(Ty, u64)> {
     let blk = f.blocks[b.to_u64()]
@@ -26674,7 +27029,7 @@ priv fn match_pure_ret_int_const_blk(f: Func, b: u32) -> Option<(Ty, u64)> {
     let ru = ra0.to_u64()
     if f.ops[ru] != Op.Const { return .None }
     let rty = f.tys[ru]
-    if rty != Ty.I8 && rty != Ty.I16 && rty != Ty.I32 && rty != Ty.I64 { return .None }
+    if !is_const_switch_res_ty(rty) { return .None }
     for idx in start..term {
         let op = f.ops[idx]
         let ok = op == Op.Const || op == Op.FConst || op == Op.VConst
@@ -26730,32 +27085,714 @@ priv fn match_empty_br_blk_from(f: Func, mut cfg: CfgInfo, h: u32, b: u32) -> Op
     .Some(dst)
 }
 
-/// Lookup constant incoming value from predecessor `pred` in single `Phi` `pid`.
+/// Lookup constant incoming value from predecessor `pred` in `Phi` `pid`.
+/// Supports multi-edge switch predecessors as long as every entry for `pred` carries the identical constant.
 priv fn phi_const_from_pred(f: Func, pid: u64, pred: u32, rty: Ty) -> Option<u64> {
+    let np = f.arg0[pid].to_u64()
+    let ax = f.aux[pid].to_u64()
+    let found_val: u64 = 0
+    let cnt: u32 = 0
+    for k in 0..np {
+        if f.aux_pool[ax + k * 2] == pred {
+            let v = f.aux_pool[ax + k * 2 + 1]
+            if v == INVALID_ID { return .None }
+            let vu = v.to_u64()
+            if f.ops[vu] != Op.Const { return .None }
+            let mv = mask_val(f.consts[f.arg0[vu].to_u64()], rty)
+            if cnt == 0 {
+                found_val = mv
+            } else if mv != found_val {
+                return .None
+            }
+            cnt += 1
+        }
+    }
+    if cnt == 0 { return .None }
+    .Some(found_val)
+}
+
+/// Lookup any (constant or non-constant) incoming value from predecessor `pred` in `Phi` `pid`.
+/// Returns `.Some(val_id)` iff `pred` appears at least once and every entry for `pred` carries the same value ID.
+priv fn phi_any_from_pred(f: Func, pid: u64, pred: u32) -> Option<u32> {
     let np = f.arg0[pid].to_u64()
     let ax = f.aux[pid].to_u64()
     let found: u32 = INVALID_ID
     let cnt: u32 = 0
     for k in 0..np {
         if f.aux_pool[ax + k * 2] == pred {
-            found = f.aux_pool[ax + k * 2 + 1]
+            let v = f.aux_pool[ax + k * 2 + 1]
+            if v == INVALID_ID { return .None }
+            if cnt == 0 {
+                found = v
+            } else if v != found {
+                return .None
+            }
             cnt += 1
         }
     }
-    if cnt != 1 || found == INVALID_ID { return .None }
-    let fu = found.to_u64()
-    if f.ops[fu] != Op.Const { return .None }
-    .Some(mask_val(f.consts[f.arg0[fu].to_u64()], rty))
+    if cnt == 0 || found == INVALID_ID { return .None }
+    .Some(found)
 }
 
-/// Fold dense small `Op.Switch(x, def_blk, cases)` (`2..=8` cases, integer `x` of `I8/I16/I32/I64`)
-/// whose cases satisfy an affine law `r_i == b`, `r_i == b + c_i`, or `r_i == b - c_i` (mod `2^w`):
-/// - Form A: all cases end in `Ret Const(r_i)`.
-/// - Form B: all cases are empty `Br J` blocks feeding a single integer `Phi` in `J` with `Const(r_i)`.
-/// - If `def_blk` is `Op.Unreachable` (NEVER `Trap`!): emit branchless arithmetic + `Ret`/`Br J`.
-/// - If `def_blk` is a reachable constant block AND cases form a contiguous dense range `[lo, hi]`:
-///   emit `in_range = (x - lo) u<= (hi - lo)` + `Select(in_range, affine_val, r_def)`.
+@derive(Copy, Eq)
+priv struct SwResultPlan {
+    kind: u8        // 0=none, 1=const, 2=affine(b+k*idx or b+k*x), 3=bitmask2, 4=shift(c<<(s*idx)), 5=packed64, 6=lut
+    rty: Ty
+    c0: u64         // const / affine b / bitmask v0 / shift base_c / packed64
+    c1: u64         // affine k (signed i64 cast_unsigned) / bitmask v1 / shift step s / packed64 stride
+    mask64: u64     // bitmask for kind==3
+    use_raw_x: bool // for kind==2 with k==±1 and DEF_UNREACH
+    lut_elem_ty: Ty // for kind==6
+    lut_sext: bool  // for kind==6
+}
+
+priv fn sw_plan_none(rty: Ty) -> SwResultPlan {
+    SwResultPlan {
+        kind: 0,
+        rty: rty,
+        c0: 0,
+        c1: 0,
+        mask64: 0,
+        use_raw_x: false,
+        lut_elem_ty: rty,
+        lut_sext: false,
+    }
+}
+
+priv fn sw_emit(
+    mut f: Func,
+    mut val_fwd: Vec<u32>,
+    mut dst_insts: Vec<u32>,
+    blk: u32,
+    op: Op,
+    ty: Ty,
+    a0: u32,
+    a1: u32,
+    ax: u32,
+) -> u32 {
+    let id = raw_emit(mut f, blk, op, ty, a0, a1, ax)
+    val_fwd.push(INVALID_ID)
+    dst_insts.push(id)
+    id
+}
+
+priv fn sw_emit_const(
+    mut f: Func,
+    mut val_fwd: Vec<u32>,
+    mut dst_insts: Vec<u32>,
+    blk: u32,
+    ty: Ty,
+    val: u64,
+) -> u32 {
+    let ci = func_add_const(mut f, mask_val(val, ty))
+    sw_emit(mut f, mut val_fwd, mut dst_insts, blk, Op.Const, ty, ci, INVALID_ID, INVALID_ID)
+}
+
+/// Choose the lowest-cost sound replacement plan for a single constant-result switch output
+/// following LLVM `SwitchReplacement`'s hierarchy:
+///   1. Constant (`kind=1`)
+///   2. Affine `b + k * idx` (`kind=2`, `k in {±1, ±2, ±4, ±8, 16}`)
+///   3. 2-Value Bit-Test `(mask64 >> idx) & 1` (`kind=3`, always handles `Ty.Bool`)
+///   4. Power-of-2 Shift `c << (s * idx)` (`kind=4`, `s in {1, 2, 3, 4}`)
+///   5. Packed 64-Bit Constant `(packed >> (idx * stride)) & mask` (`kind=5`, zero memory load!)
+///   6. Guarded Read-Only Lookup Table (`kind=6`, element-width shrunk `I8/I16/I32/I64`)
+/// `def_kind`: `0 = DEF_UNREACH`, `1 = DEF_CONST`, `2 = DEF_FALLBACK`.
+priv fn choose_sw_result_plan(
+    rty: Ty,
+    xty: Ty,
+    keys: [u64],
+    vals: [u64],
+    base_k: u64,
+    span: u64,
+    has_holes: bool,
+    def_kind: u8,
+    r_def: u64,
+    allow_lut: bool,
+) -> SwResultPlan {
+    let ncases = keys.len()
+    let rw = ty_bit_width(rty)
+
+    // Build dense table when span <= 63
+    let dense_ok = span <= 63
+    let tbl_len: u64 = if dense_ok { span + 1 } else { 0 }
+    let tbl: Vec<u64> = if dense_ok { Vec.filled<u64>(tbl_len, if def_kind == 1 { r_def } else { 0 }) } else { [] }
+    let defined: Vec<u8> = if dense_ok { Vec.filled<u8>(tbl_len, if def_kind == 1 { 1 } else { 0 }) } else { [] }
+    if dense_ok {
+        for k in 0..ncases {
+            let off = mask_val(wrap_sub_u64(keys[k], base_k), xty)
+            if off < tbl_len {
+                tbl[off] = vals[k]
+                defined[off] = 1
+            }
+        }
+    }
+
+    // Tier 0: All-equal constant (respecting holes filled with `r_def` when `def_kind == 1`).
+    // When all non-default cases map to ONE constant and there are interior holes with a different
+    // constant default, this is a single-target sparse set-membership switch: leave it for
+    // `codegen_a64`'s dedicated single-target `LSRV + AND #1 + CCMP` bitmask lowering!
+    let all_eq = for k in 1..ncases {
+        if vals[k] != vals[0] { break false }
+    } else {
+        true
+    }
+    if all_eq {
+        if has_holes && def_kind == 1 && vals[0] != r_def {
+            return sw_plan_none(rty)
+        }
+        return SwResultPlan {
+            kind: 1,
+            rty: rty,
+            c0: vals[0],
+            c1: 0,
+            mask64: 0,
+            use_raw_x: false,
+            lut_elem_ty: rty,
+            lut_sext: false,
+        }
+    }
+
+    // Tier 1: Affine law (`b + k * x` for `k = ±1` even on non-dense `DEF_UNREACH`,
+    // and `b + k * idx` for `k in {1, -1, 2, 4, 8, 16, -2, -4, -8}` on dense `span <= 63`).
+    if rty != Ty.Bool {
+        // 1a. Classic raw-`x` affine (`b + x` / `b - x`) when `def_kind == 0` (or contiguous non-wrapping)
+        if !has_holes || def_kind == 0 {
+            let k0_r = mask_val(keys[0], rty)
+            let b_plus = mask_val(wrap_sub_u64(vals[0], k0_r), rty)
+            let ok_plus = for k in 1..ncases {
+                let kk_r = mask_val(keys[k], rty)
+                if mask_val(wrap_add_u64(b_plus, kk_r), rty) != vals[k] { break false }
+            } else {
+                true
+            }
+            if ok_plus {
+                return SwResultPlan {
+                    kind: 2,
+                    rty: rty,
+                    c0: b_plus,
+                    c1: 1,
+                    mask64: 0,
+                    use_raw_x: true,
+                    lut_elem_ty: rty,
+                    lut_sext: false,
+                }
+            }
+            let b_minus = mask_val(wrap_add_u64(vals[0], k0_r), rty)
+            let ok_minus = for k in 1..ncases {
+                let kk_r = mask_val(keys[k], rty)
+                if mask_val(wrap_sub_u64(b_minus, kk_r), rty) != vals[k] { break false }
+            } else {
+                true
+            }
+            if ok_minus {
+                return SwResultPlan {
+                    kind: 2,
+                    rty: rty,
+                    c0: b_minus,
+                    c1: std.i64.cast_unsigned(-1i64),
+                    mask64: 0,
+                    use_raw_x: true,
+                    lut_elem_ty: rty,
+                    lut_sext: false,
+                }
+            }
+        }
+        // 1b. Dense idx-based affine `b + k * idx` (also catches wrapping signed keys and power-of-2 strides!)
+        if dense_ok {
+            let first_i: u64 = 0
+            while first_i < tbl_len && defined[first_i] == 0 {
+                first_i += 1
+            }
+            if first_i < tbl_len {
+                let ks: [i64; 8] = [1, -1, 2, 4, 8, 16, -2, -4]
+                for ki in 0..8 {
+                    let kv = ks[ki]
+                    let ku = std.i64.cast_unsigned(kv)
+                    let term0 = mask_val(wrap_mul_u64(ku, first_i), rty)
+                    let b_aff = mask_val(wrap_sub_u64(tbl[first_i], term0), rty)
+                    let ok_aff = for i in 0..tbl_len {
+                        if defined[i] == 0 { continue }
+                        let pred_v = mask_val(wrap_add_u64(b_aff, wrap_mul_u64(ku, i)), rty)
+                        if pred_v != tbl[i] { break false }
+                    } else {
+                        true
+                    }
+                    if ok_aff {
+                        return SwResultPlan {
+                            kind: 2,
+                            rty: rty,
+                            c0: b_aff,
+                            c1: ku,
+                            mask64: 0,
+                            use_raw_x: false,
+                            lut_elem_ty: rty,
+                            lut_sext: false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !dense_ok {
+        return sw_plan_none(rty)
+    }
+
+    // Tier 2: 2-Value Bit-Test `(mask64 >> idx) & 1` (handles ALL dense `Ty.Bool` & 2-value switches!)
+    let v0: u64 = 0
+    let v1: u64 = 0
+    let n_distinct: u32 = 0
+    for i in 0..tbl_len {
+        if defined[i] == 0 { continue }
+        let tv = tbl[i]
+        if n_distinct == 0 {
+            v0 = tv
+            n_distinct = 1
+        } else if tv == v0 {
+            // already seen
+        } else if n_distinct == 1 {
+            v1 = tv
+            n_distinct = 2
+        } else if tv != v1 {
+            n_distinct = 3
+            break
+        }
+    }
+    if n_distinct == 2 {
+        if v0 > v1 {
+            let tmp = v0
+            v0 = v1
+            v1 = tmp
+        }
+        let m64: u64 = 0
+        for i in 0..tbl_len {
+            if defined[i] != 0 && tbl[i] == v1 {
+                m64 = m64 | (1u64 << i)
+            }
+        }
+        return SwResultPlan {
+            kind: 3,
+            rty: rty,
+            c0: v0,
+            c1: v1,
+            mask64: m64,
+            use_raw_x: false,
+            lut_elem_ty: rty,
+            lut_sext: false,
+        }
+    }
+
+    if rty == Ty.Bool {
+        return sw_plan_none(rty)
+    }
+
+    // Tier 3: Power-of-2 shift `base_c << (s * idx)` (strictly `span * s < rw` so zero shift UB!)
+    let first_def: u64 = 0
+    while first_def < tbl_len && defined[first_def] == 0 {
+        first_def += 1
+    }
+    if first_def < tbl_len {
+        let steps: [u64; 4] = [1, 2, 3, 4]
+        for si in 0..4 {
+            let s = steps[si]
+            if span * s >= rw { continue }
+            let sh0 = first_def * s
+            let v_first = tbl[first_def]
+            if v_first == 0 { continue }
+            if sh0 > 0 && (v_first & ((1u64 << sh0) - 1)) != 0 { continue }
+            let base_c = v_first >> sh0
+            if base_c == 0 { continue }
+            let ok_sh = for i in 0..tbl_len {
+                if defined[i] == 0 { continue }
+                let exp = mask_val(base_c << (i * s), rty)
+                if exp != tbl[i] { break false }
+            } else {
+                true
+            }
+            if ok_sh {
+                return SwResultPlan {
+                    kind: 4,
+                    rty: rty,
+                    c0: base_c,
+                    c1: s,
+                    mask64: 0,
+                    use_raw_x: false,
+                    lut_elem_ty: rty,
+                    lut_sext: false,
+                }
+            }
+        }
+    }
+
+    // Tier 4: Packed 64-Bit Constant `(packed >> (idx * stride)) & mask` (ZERO memory load!)
+    // Require `ncases >= 3` (or `def_kind != 2`) so 2-case fallback switches aren't over-engineered.
+    if ncases >= 3 || def_kind != 2 {
+        let max_v: u64 = 0
+        for i in 0..tbl_len {
+            if defined[i] != 0 && tbl[i] > max_v {
+                max_v = tbl[i]
+            }
+        }
+        if max_v < (1u64 << 32) {
+            let min_bits: u64 = 1
+            while min_bits < 32 && max_v >= (1u64 << min_bits) {
+                min_bits += 1
+            }
+            // Prefer power-of-2 strides first (`1, 2, 4, 8, 16`), then compact non-pow2 strides (`3..12`).
+            let strides: [u64; 12] = [1, 2, 4, 8, 16, 3, 5, 6, 7, 9, 10, 12]
+            for sti in 0..12 {
+                let st = strides[sti]
+                if st >= min_bits && tbl_len * st <= 64 {
+                    let packed: u64 = 0
+                    for i in 0..tbl_len {
+                        if defined[i] != 0 {
+                            packed = packed | (tbl[i] << (i * st))
+                        }
+                    }
+                    return SwResultPlan {
+                        kind: 5,
+                        rty: rty,
+                        c0: packed,
+                        c1: st,
+                        mask64: 0,
+                        use_raw_x: false,
+                        lut_elem_ty: rty,
+                        lut_sext: false,
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 5: Guarded Read-Only Lookup Table (`SwitchToLookupTable`)
+    if allow_lut && ncases >= 3 && (span <= 15 || ncases * 10 >= tbl_len * 4) {
+        // Choose smallest lossless element width (`I8` / `I16` / `I32` / `I64`)
+        let elem_ty = rty
+        let use_sext = false
+        if rw > 8 {
+            let fit_u8 = true
+            let fit_s8 = true
+            let fit_u16 = true
+            let fit_s16 = true
+            let fit_u32 = true
+            let fit_s32 = true
+            for i in 0..tbl_len {
+                if defined[i] == 0 { continue }
+                let u = tbl[i]
+                let sv = sext_val(u, rty)
+                if u >= 256 { fit_u8 = false }
+                if sv < -128 || sv > 127 { fit_s8 = false }
+                if u >= 65536 { fit_u16 = false }
+                if sv < -32768 || sv > 32767 { fit_s16 = false }
+                if u >= 0x1_0000_0000u64 { fit_u32 = false }
+                if sv < -2147483648 || sv > 2147483647 { fit_s32 = false }
+            }
+            if fit_u8 {
+                elem_ty = Ty.I8
+                use_sext = false
+            } else if fit_s8 {
+                elem_ty = Ty.I8
+                use_sext = true
+            } else if rw > 16 && fit_u16 {
+                elem_ty = Ty.I16
+                use_sext = false
+            } else if rw > 16 && fit_s16 {
+                elem_ty = Ty.I16
+                use_sext = true
+            } else if rw > 32 && fit_u32 {
+                elem_ty = Ty.I32
+                use_sext = false
+            } else if rw > 32 && fit_s32 {
+                elem_ty = Ty.I32
+                use_sext = true
+            }
+        }
+        return SwResultPlan {
+            kind: 6,
+            rty: rty,
+            c0: 0,
+            c1: 0,
+            mask64: 0,
+            use_raw_x: false,
+            lut_elem_ty: elem_ty,
+            lut_sext: use_sext,
+        }
+    }
+
+    sw_plan_none(rty)
+}
+
+/// Emit the IR computing a single `SwResultPlan` inside block `emit_blk`.
+/// `safe_idx64` is guaranteed `<= span <= 63` (either guarded by `CondBr`, masked by `Select`, or `DEF_UNREACH`).
+priv fn emit_sw_plan_val(
+    mut f: Func,
+    mut val_fwd: Vec<u32>,
+    mut dst_insts: Vec<u32>,
+    emit_blk: u32,
+    plan: SwResultPlan,
+    x: u32,
+    xty: Ty,
+    idx_xty: u32,
+    safe_idx64: u32,
+    keys: [u64],
+    vals: [u64],
+    base_k: u64,
+    span: u64,
+    def_kind: u8,
+    r_def: u64,
+    func_idx: u32,
+    mut lut_seq: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+) -> u32 {
+    let rty = plan.rty
+    let xw = ty_bit_width(xty)
+    let rw = ty_bit_width(rty)
+
+    if plan.kind == 1 {
+        return sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c0)
+    }
+
+    if plan.kind == 2 {
+        let src_v: u32 = if plan.use_raw_x { x } else { idx_xty }
+        let xv: u32 = if xw < rw {
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.ZExt, rty, src_v, INVALID_ID, 0)
+        } else if xw > rw {
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Trunc, rty, src_v, INVALID_ID, 0)
+        } else {
+            src_v
+        }
+        let kv = std.u64.cast_signed(plan.c1)
+        let abs_k: u64 = if kv < 0 { std.i64.cast_unsigned(-kv) } else { plan.c1 }
+        let scaled: u32 = if abs_k == 1 {
+            xv
+        } else {
+            let sh_amt: u64 = if abs_k == 2 { 1 } else if abs_k == 4 { 2 } else if abs_k == 8 { 3 } else { 4 }
+            let csh = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, sh_amt)
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Shl, rty, xv, csh, 0)
+        }
+        if kv > 0 {
+            if plan.c0 == 0 {
+                return scaled
+            }
+            let cb = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c0)
+            return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Add, rty, scaled, cb, 0)
+        } else {
+            let cb = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c0)
+            return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Sub, rty, cb, scaled, 0)
+        }
+    }
+
+    if plan.kind == 3 {
+        let cm = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, plan.mask64)
+        let sh = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.LShr, Ty.I64, cm, safe_idx64, 0)
+        let c1 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, 1)
+        let bit = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.And, Ty.I64, sh, c1, 0)
+        if rty == Ty.Bool {
+            let c0 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, 0)
+            return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.ICmp, Ty.Bool, bit, c0, icmp_pred_to_u32(ICmpPred.Ne))
+        }
+        if plan.c0 == 0 && plan.c1 == 1 {
+            if rty == Ty.I64 {
+                return bit
+            }
+            return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Trunc, rty, bit, INVALID_ID, 0)
+        }
+        let c0 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, 0)
+        let is_v1 = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.ICmp, Ty.Bool, bit, c0, icmp_pred_to_u32(ICmpPred.Ne))
+        let cv1 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c1)
+        let cv0 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c0)
+        return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Select, rty, is_v1, cv1, cv0)
+    }
+
+    if plan.kind == 4 {
+        let idx_r: u32 = if rw == 64 {
+            safe_idx64
+        } else {
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Trunc, rty, safe_idx64, INVALID_ID, 0)
+        }
+        let s = plan.c1
+        let sh_r: u32 = if s == 1 {
+            idx_r
+        } else if s == 2 || s == 4 {
+            let cs = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, if s == 2 { 1 } else { 2 })
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Shl, rty, idx_r, cs, 0)
+        } else {
+            let cs = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, s)
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Mul, rty, idx_r, cs, 0)
+        }
+        let cbase = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, rty, plan.c0)
+        return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Shl, rty, cbase, sh_r, 0)
+    }
+
+    if plan.kind == 5 {
+        let st = plan.c1
+        let sh64: u32 = if st == 1 {
+            safe_idx64
+        } else if st == 2 || st == 4 || st == 8 || st == 16 {
+            let l2: u64 = if st == 2 { 1 } else if st == 4 { 2 } else if st == 8 { 3 } else { 4 }
+            let cl2 = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, l2)
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Shl, Ty.I64, safe_idx64, cl2, 0)
+        } else {
+            let cst = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, st)
+            sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Mul, Ty.I64, safe_idx64, cst, 0)
+        }
+        let cp = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, plan.c0)
+        let shifted = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.LShr, Ty.I64, cp, sh64, 0)
+        let msk = (1u64 << st) - 1
+        let cm = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, msk)
+        let masked = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.And, Ty.I64, shifted, cm, 0)
+        if rty == Ty.I64 {
+            return masked
+        }
+        return sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Trunc, rty, masked, INVALID_ID, 0)
+    }
+
+    // Tier 5 (kind == 6): Guarded Read-Only Lookup Table in `__TEXT,__const`!
+    let tbl_len = span + 1
+    let tbl = Vec.filled<u64>(tbl_len, if def_kind == 1 { r_def } else { 0 })
+    for k in 0..keys.len() {
+        let off = mask_val(wrap_sub_u64(keys[k], base_k), xty)
+        if off < tbl_len {
+            tbl[off] = vals[k]
+        }
+    }
+    let elem_ty = plan.lut_elem_ty
+    let elem_bytes = ty_bit_width(elem_ty) / 8
+    let init_bytes: Vec<u8> = Vec.with_capacity(tbl_len * elem_bytes)
+    let key_buf = std.bytes.Bytes.with_capacity(4 + tbl_len * elem_bytes * 2)
+    key_buf.push_byte((elem_bytes + 48).to_u8())
+    key_buf.push_byte(58)
+    let hex_digits: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    for i in 0..tbl_len {
+        let ev = mask_val(tbl[i], elem_ty)
+        for bi in 0..elem_bytes {
+            let b = ((ev >> (bi * 8)) & 0xFF).to_u8()
+            init_bytes.push(b)
+            key_buf.push_byte(hex_digits[(b >> 4).to_u64()])
+            key_buf.push_byte(hex_digits[(b & 15).to_u64()])
+        }
+    }
+    let dkey = std.text.from_utf8_lossy(key_buf.view_of())
+    let gname = if lut_dedup.lookup(dkey) is .Some(existing_name) {
+        existing_name
+    } else {
+        let fresh = "__oxo.swlut.${func_idx}.${lut_seq}"
+        lut_seq += 1
+        while used_lut_syms.contains(mach_mangle_name(fresh)) {
+            fresh = "__oxo.swlut.${func_idx}.${lut_seq}"
+            lut_seq += 1
+        }
+        let _ = used_lut_syms.insert(mach_mangle_name(fresh))
+        lut_dedup.insert(dkey, fresh.clone())
+        out_globals.push(Global {
+            name: fresh.clone(),
+            linkage: Linkage.Internal,
+            is_hidden: true,
+            is_const: true,
+            is_tls: false,
+            is_extern: false,
+            is_zeroinit: false,
+            section: "",
+            align: elem_bytes.to_u32(),
+            size: init_bytes.len(),
+            init_bytes: init_bytes,
+            init_relocs: [],
+        })
+        fresh
+    }
+    let sid = func_add_sym(mut f, gname)
+    let gaddr = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.GlobalAddr, Ty.Ptr, sid, INVALID_ID, INVALID_ID)
+    let byte_off: u32 = if elem_bytes == 1 {
+        safe_idx64
+    } else {
+        let sh_b: u64 = if elem_bytes == 2 { 1 } else if elem_bytes == 4 { 2 } else { 3 }
+        let csh = sw_emit_const(mut f, mut val_fwd, mut dst_insts, emit_blk, Ty.I64, sh_b)
+        sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Shl, Ty.I64, safe_idx64, csh, 0)
+    }
+    let ptr = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.PtrAdd, Ty.Ptr, gaddr, byte_off, INVALID_ID)
+    let ld = sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.Load, elem_ty, ptr, elem_bytes.to_u32(), INVALID_ID)
+    f.flags[ld.to_u64()] = INST_INVARIANT | INST_SAFE_DCE_LOAD
+    f.regions[ld.to_u64()] = REGION_RODATA
+    if elem_ty == rty {
+        return ld
+    }
+    if plan.lut_sext {
+        sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.SExt, rty, ld, INVALID_ID, 0)
+    } else {
+        sw_emit(mut f, mut val_fwd, mut dst_insts, emit_blk, Op.ZExt, rty, ld, INVALID_ID, 0)
+    }
+}
+
+/// Wrapper preserving the existing CFG-cleanup no-table switch folding entry point.
 priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStats) -> bool {
+    let lut_seq: u32 = 0
+    let dummy_globals: Vec<Global> = []
+    let dummy_dedup: Map<str, str> = Map.new()
+    let dummy_used: Set<str> = Set.new()
+    try_replace_const_switch(mut f, mut cfg, mut stats, 0, mut lut_seq, mut dummy_globals, mut dummy_dedup, mut dummy_used, false)
+}
+
+/// Fast-gated pass that replaces constant-result `Op.Switch` instructions using the full
+/// no-table + guarded read-only lookup-table hierarchy (`SwitchToLookupTable`).
+priv fn run_switch_lut_pass_cached(
+    mut f: Func,
+    func_idx: u32,
+    mut lut_seq: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+    allow_lut_globals: bool,
+    mut stats: OptStats,
+    mut cache: OptAnalysisCache,
+    verify_each: bool,
+) -> Result<bool, str> {
+    let has_sw = for bi in 0..f.blocks.len() {
+        let b = f.blocks[bi]
+        if b.inst_len > 0 && f.ops[(b.inst_start + b.inst_len - 1).to_u64()] == Op.Switch {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_sw {
+        return .Ok(false)
+    }
+    let any_ch = false
+    for _iter in 0..32 {
+        opt_cache_ensure_cfg_light(f, mut cache, verify_each, "switch_lut")?
+        if !try_replace_const_switch(mut f, mut cache.cfg, mut stats, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms, allow_lut_globals) {
+            break
+        }
+        any_ch = true
+        opt_cache_invalidate(mut cache)
+        maybe_verify_pass(f, verify_each, "switch_lut:step")?
+    }
+    .Ok(any_ch)
+}
+
+/// Constant-Result Switch Replacement (`MID-07`):
+/// Replaces `Op.Switch(x, def_blk, cases)` (`2..=64` cases, integer `x` of `I8/I16/I32/I64`)
+/// whose cases produce constant integer/bool results (Form A: `Ret Const`, Form B: `Br J` with 1 or 2 Phis)
+/// using:
+///   1. Zero-memory-load forms first: Constant, Affine (`b + k*idx`), 2-Value Bit-Test, Power-of-2 Shift,
+///      and Packed 64-Bit Constant (`(packed >> (idx * stride)) & mask`).
+///   2. Guarded Read-Only Lookup Table (`SwitchToLookupTable`, `Linkage.Internal` `is_const: true` in `__TEXT,__const`).
+/// Handles exact cyclic-minimum unsigned range checks (zero signed/wrapping bugs!), interior holes
+/// (filled with `r_def` for constant defaults or guarded with a 64-bit `valid_mask` for side-effecting defaults),
+/// shared case targets, direct-to-join edges, and 2-Phi joins.
+priv fn try_replace_const_switch(
+    mut f: Func,
+    mut cfg: CfgInfo,
+    mut stats: OptStats,
+    func_idx: u32,
+    mut lut_seq: u32,
+    mut out_globals: Vec<Global>,
+    mut lut_dedup: Map<str, str>,
+    mut used_lut_syms: Set<str>,
+    allow_lut_globals: bool,
+) -> bool {
     let nb_cur = f.blocks.len()
     for ri in 0..cfg.rpo.len() {
         let h = cfg.rpo[ri]
@@ -26771,15 +27808,13 @@ priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStat
         if xty != Ty.I8 && xty != Ty.I16 && xty != Ty.I32 && xty != Ty.I64 { continue }
         let ax = f.aux[term].to_u64()
         let ncases = f.aux_pool[ax].to_u64()
-        if ncases < 2 || ncases > 8 { continue }
+        if ncases < 2 || ncases > 64 { continue }
         if def_blk == h || def_blk == 0 { continue }
 
-        // Collect distinct masked case keys & targets
-        let keys: Vec<u64> = []
-        let tgts: Vec<u32> = []
+        // Collect distinct masked case keys & targets (shared targets ARE allowed!)
+        let keys: Vec<u64> = Vec.with_capacity(ncases)
+        let tgts: Vec<u32> = Vec.with_capacity(ncases)
         let dup_or_bad = false
-        let lo: u64 = std.u64.MAX
-        let hi_k: u64 = 0
         for k in 0..ncases {
             let cidx = f.aux_pool[ax + 1 + k * 2]
             let tgt = f.aux_pool[ax + 1 + k * 2 + 1]
@@ -26795,28 +27830,56 @@ priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStat
                 }
             }
             if dup_or_bad { break }
-            if ck < lo { lo = ck }
-            if ck > hi_k { hi_k = ck }
             keys.push(ck)
             tgts.push(tgt)
         }
         if dup_or_bad { continue }
-        let is_contiguous = hi_k >= lo && (hi_k - lo) == (ncases - 1)
 
-        // Try Form A (direct `Ret Const(r_i)`) first, then Form B (`Br J` + single Phi)
-        let matched_form: u8 = 0 // 1 = Form A (Ret), 2 = Form B (Br J)
-        let rty: Ty = Ty.Void
-        let rvals: Vec<u64> = []
-        let def_is_unreach = false
-        let r_def: u64 = 0
+        // Find minimum cyclic unsigned span on Z / 2^xw (handles signed & wrapping keys with zero wrap bugs!)
+        let sorted_k: Vec<u64> = Vec.with_capacity(ncases)
+        for k in 0..ncases {
+            sorted_k.push(keys[k])
+        }
+        sorted_k.sort()
+        let base_k = sorted_k[0]
+        let span = sorted_k[ncases - 1] - sorted_k[0]
+        for k in 1..ncases {
+            let cand_span = mask_val(wrap_sub_u64(sorted_k[k - 1], sorted_k[k]), xty)
+            if cand_span < span {
+                span = cand_span
+                base_k = sorted_k[k]
+            }
+        }
+        let has_holes = span >= ncases
+        let valid_mask: u64 = 0
+        if span <= 63 {
+            for k in 0..ncases {
+                let off = mask_val(wrap_sub_u64(keys[k], base_k), xty)
+                valid_mask = valid_mask | (1u64 << off)
+            }
+        }
+
+        // Match Form A (`Ret Const`) or Form B (`Br J` + 1 or 2 integer/bool Phis)
+        let matched_form: u8 = 0 // 1 = Form A, 2 = Form B
+        let def_kind: u8 = 2     // 0 = DEF_UNREACH, 1 = DEF_CONST, 2 = DEF_FALLBACK
+        let nres: u64 = 0
+        let rty0: Ty = Ty.Void
+        let rty1: Ty = Ty.Void
+        let rvals0: Vec<u64> = []
+        let rvals1: Vec<u64> = []
+        let rdef0: u64 = 0
+        let rdef1: u64 = 0
         let join_blk: u32 = INVALID_ID
-        let join_phi: u64 = 0
-        let def_is_join_direct = false
+        let phi0: u64 = 0
+        let phi1: u64 = 0
+        let old_h_val0: u32 = INVALID_ID
+        let old_h_val1: u32 = INVALID_ID
 
-        // --- Check Form A ---
+        // --- Check Form A (all cases end in pure `Ret Const`) ---
         if match_pure_ret_int_const_blk(f, tgts[0]) is .Some((rt0, rv0)) {
             let ok_a = true
-            let tmp_r: Vec<u64> = [rv0]
+            let tmp_r: Vec<u64> = Vec.with_capacity(ncases)
+            tmp_r.push(rv0)
             for k in 1..ncases {
                 if match_pure_ret_int_const_blk(f, tgts[k]) is .Some((rtk, rvk)) {
                     if rtk != rt0 {
@@ -26830,100 +27893,157 @@ priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStat
                 }
             }
             if ok_a {
+                matched_form = 1
+                nres = 1
+                rty0 = rt0
+                rvals0 = tmp_r
                 if is_pure_unreachable_blk(f, def_blk) {
-                    matched_form = 1
-                    rty = rt0
-                    rvals = tmp_r
-                    def_is_unreach = true
-                } else if is_contiguous {
-                    if match_pure_ret_int_const_blk(f, def_blk) is .Some((rtd, rvd)) {
-                        if rtd == rt0 {
-                            matched_form = 1
-                            rty = rt0
-                            rvals = tmp_r
-                            def_is_unreach = false
-                            r_def = rvd
-                        }
+                    def_kind = 0
+                } else if match_pure_ret_int_const_blk(f, def_blk) is .Some((rtd, rvd)) {
+                    if rtd == rt0 {
+                        def_kind = 1
+                        rdef0 = rvd
+                    } else {
+                        def_kind = 2
                     }
+                } else {
+                    def_kind = 2
                 }
             }
         }
 
-        // --- Check Form B (`Br J` + single integer Phi in J) ---
+        // --- Check Form B (all cases reach common join `J` with 1 or 2 integer/bool Phis) ---
         if matched_form == 0 {
-            if match_empty_br_blk_from(f, mut cfg, h, tgts[0]) is .Some(j0) {
-                if j0 != h && j0 != 0 {
-                    let jb = f.blocks[j0.to_u64()]
-                    let jstart = jb.inst_start.to_u64()
-                    let jend = jstart + jb.inst_len.to_u64()
-                    let phi_cnt: u64 = 0
-                    let phi_idx: u64 = 0
-                    for jx in jstart..jend {
-                        if f.ops[jx] == Op.Phi {
-                            phi_cnt += 1
-                            phi_idx = jx
+            // Find candidate join block from case targets (preferring a non-direct `Br J` case first)
+            let cand_j: u32 = INVALID_ID
+            for k in 0..ncases {
+                if match_empty_br_blk_from(f, mut cfg, h, tgts[k]) is .Some(jk) {
+                    cand_j = jk
+                    break
+                }
+            }
+            if cand_j != INVALID_ID && cand_j != h && cand_j != 0 {
+                let jb = f.blocks[cand_j.to_u64()]
+                let jstart = jb.inst_start.to_u64()
+                let jend = jstart + jb.inst_len.to_u64()
+                let phi_cnt: u64 = 0
+                let p0_id: u64 = 0
+                let p1_id: u64 = 0
+                for jx in jstart..jend {
+                    if f.ops[jx] == Op.Phi {
+                        if phi_cnt == 0 {
+                            p0_id = jx
+                        } else if phi_cnt == 1 {
+                            p1_id = jx
                         }
+                        phi_cnt += 1
                     }
-                    let has_single_phi = phi_cnt == 1
-                    if has_single_phi {
-                        let pt = f.tys[phi_idx]
-                        if pt == Ty.I8 || pt == Ty.I16 || pt == Ty.I32 || pt == Ty.I64 {
-                            let ok_b = true
-                            let tmp_r: Vec<u64> = []
-                            for k in 0..ncases {
-                                if match_empty_br_blk_from(f, mut cfg, h, tgts[k]) is .Some(jk) {
-                                    if jk != j0 {
-                                        ok_b = false
-                                        break
-                                    }
-                                    if phi_const_from_pred(f, phi_idx, tgts[k], pt) is .Some(rvk) {
-                                        tmp_r.push(rvk)
-                                    } else {
-                                        ok_b = false
-                                        break
-                                    }
+                }
+                if phi_cnt == 1 || phi_cnt == 2 {
+                    let pt0 = f.tys[p0_id]
+                    let pt1 = if phi_cnt == 2 { f.tys[p1_id] } else { Ty.Void }
+                    if is_const_switch_res_ty(pt0) && (phi_cnt == 1 || is_const_switch_res_ty(pt1)) {
+                        let ok_b = true
+                        let tmp0: Vec<u64> = Vec.with_capacity(ncases)
+                        let tmp1: Vec<u64> = if phi_cnt == 2 { Vec.with_capacity(ncases) } else { [] }
+                        for k in 0..ncases {
+                            let tk = tgts[k]
+                            let pred_k: u32 = if tk == cand_j {
+                                h
+                            } else if match_empty_br_blk_from(f, mut cfg, h, tk) is .Some(jk) {
+                                if jk != cand_j {
+                                    ok_b = false
+                                    break
+                                }
+                                tk
+                            } else {
+                                ok_b = false
+                                break
+                            }
+                            if phi_const_from_pred(f, p0_id, pred_k, pt0) is .Some(v0k) {
+                                tmp0.push(v0k)
+                            } else {
+                                ok_b = false
+                                break
+                            }
+                            if phi_cnt == 2 {
+                                if phi_const_from_pred(f, p1_id, pred_k, pt1) is .Some(v1k) {
+                                    tmp1.push(v1k)
                                 } else {
                                     ok_b = false
                                     break
                                 }
                             }
-                            if ok_b {
-                                let h_is_pred_j = cfg_is_pred(cfg, h, j0)
-                                if !h_is_pred_j && def_blk != j0 && is_pure_unreachable_blk(f, def_blk) {
-                                    matched_form = 2
-                                    rty = pt
-                                    rvals = tmp_r
-                                    def_is_unreach = true
-                                    join_blk = j0
-                                    join_phi = phi_idx
-                                } else if is_contiguous {
-                                    if def_blk == j0 {
-                                        if phi_const_from_pred(f, phi_idx, h, pt) is .Some(rvd) {
-                                            matched_form = 2
-                                            rty = pt
-                                            rvals = tmp_r
-                                            def_is_unreach = false
-                                            r_def = rvd
-                                            join_blk = j0
-                                            join_phi = phi_idx
-                                            def_is_join_direct = true
+                        }
+                        if ok_b {
+                            let h_is_pred_j = cfg_is_pred(cfg, h, cand_j)
+                            let def_ok = true
+                            let dk: u8 = 2
+                            let d0: u64 = 0
+                            let d1: u64 = 0
+                            let oh0: u32 = INVALID_ID
+                            let oh1: u32 = INVALID_ID
+                            if def_blk == cand_j {
+                                if phi_any_from_pred(f, p0_id, h) is .Some(hv0) {
+                                    oh0 = hv0
+                                } else {
+                                    def_ok = false
+                                }
+                                if phi_cnt == 2 {
+                                    if phi_any_from_pred(f, p1_id, h) is .Some(hv1) {
+                                        oh1 = hv1
+                                    } else {
+                                        def_ok = false
+                                    }
+                                }
+                                if def_ok {
+                                    if phi_const_from_pred(f, p0_id, h, pt0) is .Some(cv0) {
+                                        if phi_cnt == 1 {
+                                            dk = 1
+                                            d0 = cv0
+                                        } else if phi_const_from_pred(f, p1_id, h, pt1) is .Some(cv1) {
+                                            dk = 1
+                                            d0 = cv0
+                                            d1 = cv1
                                         }
-                                    } else if !h_is_pred_j {
-                                        if match_empty_br_blk_from(f, mut cfg, h, def_blk) is .Some(jd) {
-                                            if jd == j0 {
-                                                if phi_const_from_pred(f, phi_idx, def_blk, pt) is .Some(rvd) {
-                                                    matched_form = 2
-                                                    rty = pt
-                                                    rvals = tmp_r
-                                                    def_is_unreach = false
-                                                    r_def = rvd
-                                                    join_blk = j0
-                                                    join_phi = phi_idx
-                                                }
+                                    }
+                                }
+                            } else if !h_is_pred_j && is_pure_unreachable_blk(f, def_blk) {
+                                dk = 0
+                            } else if !h_is_pred_j {
+                                if match_empty_br_blk_from(f, mut cfg, h, def_blk) is .Some(jd) {
+                                    if jd == cand_j {
+                                        if phi_const_from_pred(f, p0_id, def_blk, pt0) is .Some(cv0) {
+                                            if phi_cnt == 1 {
+                                                dk = 1
+                                                d0 = cv0
+                                            } else if phi_const_from_pred(f, p1_id, def_blk, pt1) is .Some(cv1) {
+                                                dk = 1
+                                                d0 = cv0
+                                                d1 = cv1
                                             }
                                         }
                                     }
                                 }
+                            }
+                            // If `h` had a direct edge to `cand_j` via some case `tk == cand_j` while
+                            // `def_blk != cand_j`, we MUST drop `[*, h]` from `cand_j`'s Phi cleanly;
+                            // verify that `h` wasn't ALSO branching to `cand_j` for another reason (impossible for Switch!).
+                            if def_ok {
+                                matched_form = 2
+                                def_kind = dk
+                                nres = phi_cnt
+                                rty0 = pt0
+                                rty1 = pt1
+                                rvals0 = tmp0
+                                rvals1 = tmp1
+                                rdef0 = d0
+                                rdef1 = d1
+                                join_blk = cand_j
+                                phi0 = p0_id
+                                phi1 = p1_id
+                                old_h_val0 = oh0
+                                old_h_val1 = oh1
                             }
                         }
                     }
@@ -26933,47 +28053,33 @@ priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStat
 
         if matched_form == 0 { continue }
 
-        // Check affine law: a == 0 (all equal), a == +1 (r_i == b + c_i), or a == -1 (r_i == b - c_i) in rty
-        let law_kind: u8 = 0 // 1 = const (a=0), 2 = add (a=+1), 3 = sub (a=-1)
-        let law_b: u64 = 0
+        // Gate fallback-default switches: need dense `span <= 63` and `ncases >= 3` (or contiguous 2-case)
+        if def_kind == 2 && (span > 63 || (ncases < 3 && has_holes)) { continue }
+        if def_kind == 1 && span > 63 { continue }
+        if def_kind == 1 && has_holes && ncases < 3 { continue }
 
-        let all_eq = for k in 1..ncases {
-            if rvals[k] != rvals[0] { break false }
+        let plan0 = choose_sw_result_plan(rty0, xty, keys.view_of(), rvals0.view_of(), base_k, span, has_holes, def_kind, rdef0, allow_lut_globals)
+        if plan0.kind == 0 { continue }
+        let plan1 = if nres == 2 {
+            choose_sw_result_plan(rty1, xty, keys.view_of(), rvals1.view_of(), base_k, span, has_holes, def_kind, rdef1, allow_lut_globals)
         } else {
-            true
+            sw_plan_none(Ty.Void)
         }
-        if all_eq {
-            law_kind = 1
-            law_b = rvals[0]
-        } else {
-            let k0_r = mask_val(keys[0], rty)
-            let b_plus = mask_val(wrap_sub_u64(rvals[0], k0_r), rty)
-            let ok_plus = for k in 1..ncases {
-                let kk_r = mask_val(keys[k], rty)
-                if mask_val(wrap_add_u64(b_plus, kk_r), rty) != rvals[k] { break false }
-            } else {
-                true
-            }
-            if ok_plus {
-                law_kind = 2
-                law_b = b_plus
-            } else {
-                let b_minus = mask_val(wrap_add_u64(rvals[0], k0_r), rty)
-                let ok_minus = for k in 1..ncases {
-                    let kk_r = mask_val(keys[k], rty)
-                    if mask_val(wrap_sub_u64(b_minus, kk_r), rty) != rvals[k] { break false }
-                } else {
-                    true
-                }
-                if ok_minus {
-                    law_kind = 3
-                    law_b = b_minus
-                }
-            }
-        }
-        if law_kind == 0 { continue }
+        if nres == 2 && plan1.kind == 0 { continue }
 
-        // Rewrite block `h`!
+        // Determine whether we need a guarded `CondBr(hit, fast_blk, def_blk)` split:
+        // - Always for `DEF_FALLBACK` (`def_kind == 2`) so side effects / non-const default execute cleanly.
+        // - Always for `DEF_CONST` (`def_kind == 1`) when any result uses a memory LUT (`kind == 6`) so OOB loads NEVER execute!
+        // - NEVER for `DEF_UNREACH` (`def_kind == 0`) or pure-ALU `DEF_CONST` (100% branchless!).
+        let any_lut = plan0.kind == 6 || (nres == 2 && plan1.kind == 6)
+        let needs_def_branch = (def_kind == 2) || (def_kind == 1 && any_lut)
+        let any_needs_idx64 = (plan0.kind >= 3) || (nres == 2 && plan1.kind >= 3)
+        let any_needs_idx = needs_def_branch || (def_kind == 1)
+            || any_needs_idx64
+            || (plan0.kind == 2 && !plan0.use_raw_x)
+            || (nres == 2 && plan1.kind == 2 && !plan1.use_raw_x)
+
+        // Rewrite block `h` (and optionally new `fast_blk`)!
         let blk_insts = extract_blk_insts(f)
         let blk_keep = Vec.filled<u8>(nb_cur, 0)
         for rki in 0..cfg.rpo.len() {
@@ -26981,133 +28087,176 @@ priv fn try_fold_affine_switch(mut f: Func, mut cfg: CfgInfo, mut stats: OptStat
         }
         let val_fwd = Vec.filled<u32>(f.ops.len(), INVALID_ID)
 
-        // Drop old `Op.Switch` terminator
-        let old_term = blk_insts[hi][blk_insts[hi].len() - 1]
+        let h_insts = std.mem.replace(mut blk_insts[hi], [])
+        let old_term = h_insts[h_insts.len() - 1]
         f.flags[old_term.to_u64()] = f.flags[old_term.to_u64()] | INST_DEAD
-        let _ = blk_insts[hi].pop() catch { NotFound { .. } => 0 }
+        let _ = h_insts.pop() catch { NotFound { .. } => 0 }
 
-        // Helper closure-free constant emitter into block `h`
-        let xw = ty_bit_width(xty)
-        let rw = ty_bit_width(rty)
-        let xv: u32 = x
-        if law_kind != 1 {
-            if xw < rw {
-                let z = raw_emit(mut f, h, Op.ZExt, rty, x, INVALID_ID, 0)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(z)
-                xv = z
-            } else if xw > rw {
-                let tr = raw_emit(mut f, h, Op.Trunc, rty, x, INVALID_ID, 0)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(tr)
-                xv = tr
-            }
+        // Compute exact unsigned `idx = (x - base_k)` in `xty` if needed
+        let idx_xty: u32 = x
+        if any_needs_idx && base_k != 0 {
+            let cb = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, xty, base_k)
+            idx_xty = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Sub, xty, x, cb, 0)
         }
 
-        let affine_val: u32 = if law_kind == 1 {
-            let ci = func_add_const(mut f, law_b)
-            let c = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(c)
-            c
-        } else if law_kind == 2 {
-            if law_b == 0 {
-                xv
+        let in_range: u32 = INVALID_ID
+        if def_kind != 0 {
+            let cspan = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, xty, span)
+            in_range = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.ICmp, Ty.Bool, idx_xty, cspan, icmp_pred_to_u32(ICmpPred.Ule))
+        }
+
+        let idx64_h: u32 = INVALID_ID
+        let need_hole_chk = def_kind == 2 && has_holes
+        if any_needs_idx64 || need_hole_chk {
+            idx64_h = if xty == Ty.I64 {
+                idx_xty
             } else {
-                let ci = func_add_const(mut f, law_b)
-                let cb = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(cb)
-                let add_id = raw_emit(mut f, h, Op.Add, rty, xv, cb, 0)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(add_id)
-                add_id
+                sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.ZExt, Ty.I64, idx_xty, INVALID_ID, 0)
             }
-        } else {
-            let ci = func_add_const(mut f, law_b)
-            let cb = raw_emit(mut f, h, Op.Const, rty, ci, INVALID_ID, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(cb)
-            let sub_id = raw_emit(mut f, h, Op.Sub, rty, cb, xv, 0)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(sub_id)
-            sub_id
         }
 
-        let final_val: u32 = if def_is_unreach || (law_kind == 1 && law_b == r_def) {
-            affine_val
-        } else {
-            // Range check in `xty`: `in_range = (x - lo) u<= (hi_k - lo)`
-            let span = hi_k - lo
-            let cmp_lhs: u32 = if lo == 0 {
-                x
+        let res0_val: u32 = INVALID_ID
+        let res1_val: u32 = INVALID_ID
+        let emit_pred_blk: u32 = h
+
+        if needs_def_branch {
+            let fast_idx64: u32 = idx64_h
+            let hit: u32 = if need_hole_chk {
+                let c0 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, Ty.I64, 0)
+                let sidx = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Select, Ty.I64, in_range, idx64_h, c0)
+                fast_idx64 = sidx
+                let cvm = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, Ty.I64, valid_mask)
+                let sh = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.LShr, Ty.I64, cvm, sidx, 0)
+                let c1 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, Ty.I64, 1)
+                let bit = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.And, Ty.I64, sh, c1, 0)
+                let ok_bit = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.ICmp, Ty.Bool, bit, c0, icmp_pred_to_u32(ICmpPred.Ne))
+                sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.And, Ty.Bool, in_range, ok_bit, 0)
             } else {
-                let clo_i = func_add_const(mut f, lo)
-                let clo = raw_emit(mut f, h, Op.Const, xty, clo_i, INVALID_ID, INVALID_ID)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(clo)
-                let sub_x = raw_emit(mut f, h, Op.Sub, xty, x, clo, 0)
-                val_fwd.push(INVALID_ID)
-                blk_insts[hi].push(sub_x)
-                sub_x
+                // Clamp `fast_idx64` for pure-ALU `fast_blk` so downstream if-conversion can NEVER
+                // speculate a variable shift with an out-of-range shift count on a fallback input.
+                if !any_lut && any_needs_idx64 {
+                    let c0 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, Ty.I64, 0)
+                    fast_idx64 = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Select, Ty.I64, in_range, idx64_h, c0)
+                }
+                in_range
             }
-            let cspan_i = func_add_const(mut f, span)
-            let cspan = raw_emit(mut f, h, Op.Const, xty, cspan_i, INVALID_ID, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(cspan)
-            let in_range = raw_emit(mut f, h, Op.ICmp, Ty.Bool, cmp_lhs, cspan, icmp_pred_to_u32(ICmpPred.Ule))
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(in_range)
+            let fast_blk = f.blocks.len().to_u32()
+            let _ = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.CondBr, Ty.Void, hit, fast_blk, def_blk)
+            blk_insts[hi] = h_insts
 
-            let cdef_i = func_add_const(mut f, r_def)
-            let cdef = raw_emit(mut f, h, Op.Const, rty, cdef_i, INVALID_ID, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(cdef)
-            let sel = raw_emit(mut f, h, Op.Select, rty, in_range, affine_val, cdef)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(sel)
-            sel
-        }
-
-        if matched_form == 1 {
-            let new_ret = raw_emit(mut f, h, Op.Ret, Ty.Void, final_val, 1, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(new_ret)
+            let fast_insts: Vec<u32> = []
+            res0_val = emit_sw_plan_val(
+                mut f, mut val_fwd, mut fast_insts, fast_blk, plan0, x, xty, idx_xty, fast_idx64,
+                keys.view_of(), rvals0.view_of(), base_k, span, def_kind, rdef0, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms,
+            )
+            if nres == 2 {
+                res1_val = emit_sw_plan_val(
+                    mut f, mut val_fwd, mut fast_insts, fast_blk, plan1, x, xty, idx_xty, fast_idx64,
+                    keys.view_of(), rvals1.view_of(), base_k, span, def_kind, rdef1, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms,
+                )
+            }
+            if matched_form == 1 {
+                let _ = sw_emit(mut f, mut val_fwd, mut fast_insts, fast_blk, Op.Ret, Ty.Void, res0_val, 1, INVALID_ID)
+            } else {
+                let _ = sw_emit(mut f, mut val_fwd, mut fast_insts, fast_blk, Op.Br, Ty.Void, join_blk, INVALID_ID, INVALID_ID)
+            }
+            f.blocks.push(Block {
+                inst_start: 0,
+                inst_len: 0,
+                succ0: INVALID_ID,
+                succ1: INVALID_ID,
+                loop_depth: hb.loop_depth,
+                is_loop_hdr: false,
+                is_cold: hb.is_cold,
+            })
+            blk_insts.push(fast_insts)
+            blk_keep.push(1)
+            emit_pred_blk = fast_blk
         } else {
-            // Form B: drop empty case blocks (and def_blk if it was an empty Br J block), update J's Phi, emit `Br J`!
-            for k in 0..ncases {
-                blk_keep[tgts[k].to_u64()] = 0
+            // Branchless path inside `h`: clamp `safe_idx64` to `0` when out-of-range (`def_kind == 1`) so ZERO shift UB!
+            let safe_idx64: u32 = if any_needs_idx64 && def_kind == 1 {
+                let c0 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, Ty.I64, 0)
+                sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Select, Ty.I64, in_range, idx64_h, c0)
+            } else {
+                idx64_h
             }
-            if !def_is_unreach && !def_is_join_direct {
-                blk_keep[def_blk.to_u64()] = 0
+            let fast0 = emit_sw_plan_val(
+                mut f, mut val_fwd, mut h_insts, h, plan0, x, xty, idx_xty, safe_idx64,
+                keys.view_of(), rvals0.view_of(), base_k, span, def_kind, rdef0, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms,
+            )
+            res0_val = if def_kind == 0 || (plan0.kind == 1 && plan0.c0 == rdef0) {
+                fast0
+            } else {
+                let cdef0 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, rty0, rdef0)
+                sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Select, rty0, in_range, fast0, cdef0)
             }
-            let np = f.arg0[join_phi].to_u64()
-            let pax = f.aux[join_phi].to_u64()
-            let nax = f.aux_pool.len().to_u32()
-            let new_np: u32 = 0
-            for j in 0..np {
-                let pb = f.aux_pool[pax + j * 2]
-                let pv = f.aux_pool[pax + j * 2 + 1]
-                if pb != h && blk_keep[pb.to_u64()] != 0 {
-                    f.aux_pool.push(pb)
-                    f.aux_pool.push(pv)
-                    new_np += 1
+            if nres == 2 {
+                let fast1 = emit_sw_plan_val(
+                    mut f, mut val_fwd, mut h_insts, h, plan1, x, xty, idx_xty, safe_idx64,
+                    keys.view_of(), rvals1.view_of(), base_k, span, def_kind, rdef1, func_idx, mut lut_seq, mut out_globals, mut lut_dedup, mut used_lut_syms,
+                )
+                res1_val = if def_kind == 0 || (plan1.kind == 1 && plan1.c0 == rdef1) {
+                    fast1
+                } else {
+                    let cdef1 = sw_emit_const(mut f, mut val_fwd, mut h_insts, h, rty1, rdef1)
+                    sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Select, rty1, in_range, fast1, cdef1)
                 }
             }
-            if new_np == 0 {
-                // `h` is now the sole predecessor of `J` -> fold Phi directly!
-                val_fwd[join_phi] = final_val
-                f.flags[join_phi] = f.flags[join_phi] | INST_DEAD
+            if matched_form == 1 {
+                let _ = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Ret, Ty.Void, res0_val, 1, INVALID_ID)
             } else {
-                f.aux_pool.push(h)
-                f.aux_pool.push(final_val)
-                new_np += 1
-                f.arg0[join_phi] = new_np
-                f.aux[join_phi] = nax
+                let _ = sw_emit(mut f, mut val_fwd, mut h_insts, h, Op.Br, Ty.Void, join_blk, INVALID_ID, INVALID_ID)
             }
-            let new_br = raw_emit(mut f, h, Op.Br, Ty.Void, join_blk, INVALID_ID, INVALID_ID)
-            val_fwd.push(INVALID_ID)
-            blk_insts[hi].push(new_br)
+            blk_insts[hi] = h_insts
+            emit_pred_blk = h
+        }
+
+        if matched_form == 2 {
+            // Drop empty case blocks (NEVER drop `join_blk`, and NEVER drop `def_blk` when `needs_def_branch`!).
+            for k in 0..ncases {
+                let tk = tgts[k]
+                if tk != join_blk && !(needs_def_branch && tk == def_blk) {
+                    blk_keep[tk.to_u64()] = 0
+                }
+            }
+            if !needs_def_branch && def_kind == 1 && def_blk != join_blk {
+                blk_keep[def_blk.to_u64()] = 0
+            }
+
+            // Update 1 or 2 Phis in `join_blk`
+            for pi in 0..nres {
+                let jphi = if pi == 0 { phi0 } else { phi1 }
+                let rval = if pi == 0 { res0_val } else { res1_val }
+                let ohv = if pi == 0 { old_h_val0 } else { old_h_val1 }
+                let np = f.arg0[jphi].to_u64()
+                let pax = f.aux[jphi].to_u64()
+                let nax = f.aux_pool.len().to_u32()
+                let new_np: u32 = 0
+                for j in 0..np {
+                    let pb = f.aux_pool[pax + j * 2]
+                    let pv = f.aux_pool[pax + j * 2 + 1]
+                    if pb != h && blk_keep[pb.to_u64()] != 0 {
+                        f.aux_pool.push(pb)
+                        f.aux_pool.push(pv)
+                        new_np += 1
+                    }
+                }
+                if needs_def_branch && def_blk == join_blk {
+                    f.aux_pool.push(h)
+                    f.aux_pool.push(ohv)
+                    new_np += 1
+                }
+                if new_np == 0 {
+                    val_fwd[jphi] = rval
+                    f.flags[jphi] = f.flags[jphi] | INST_DEAD
+                } else {
+                    f.aux_pool.push(emit_pred_blk)
+                    f.aux_pool.push(rval)
+                    new_np += 1
+                    f.arg0[jphi] = new_np
+                    f.aux[jphi] = nax
+                }
+            }
         }
 
         let old_nb = f.blocks.len()
