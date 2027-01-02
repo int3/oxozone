@@ -17,6 +17,16 @@ Form an initial view independently before debating the proposed bets. Identify t
 4. **Boundaries.** What changes if a decision moves across a pass, function, module, linker or language boundary? Account for information gained, lost parallelism and new correctness obligations. Keep Blood co-design proposals in [future-work.md](../../../notes/future-work.md) while comparing compilers on identical IR.
 5. **Specialization.** Which costs come from supporting requirements Oxozone does not have? State the target, ABI or closed-world guarantee that permits a simpler design and what happens when it is absent.
 
+## Fair comparison with LLVM
+
+Apply this standard to optimizations proposed for the headline comparison on identical LLVM IR.
+
+- **Correctness.** Justify the transformation using LLVM IR semantics, the target architecture or a documented ABI guarantee. Prove any closed-world assumptions from the linked inputs and link mode.
+- **Language independence.** The same rule should fire on equivalent IR from another frontend. Check whether renaming ordinary user symbols would change the decision. A Blood runtime name alone cannot establish an optimization fact.
+- **Equal information.** Use only input facts available to Clang in the comparison. Record ideas requiring extra BIR knowledge or private runtime promises in [future-work.md](../../../notes/future-work.md) for separate evaluation.
+
+Blood can suggest a general optimization. For example, folding equality tests into a switch qualifies when the comparisons and control flow prove the rewrite. Inferring a callee's effects from a Blood naming convention fails the standard.
+
 ## Decide what is worth testing
 
 Distinguish a failed implementation from the underlying idea. For example, Rung 13 reverted permanent call-save slots with selective splitting. Reopen splitting only with evidence for a different opportunity, such as frequent reloads on a call-free path with one localized conflict.
