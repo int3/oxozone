@@ -4999,6 +4999,9 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
     // 1. Count SSA uses, max loop depth, non-fusible loop const uses, and loop-weighted use counts.
     let use_count: Vec<u32> = Vec.filled(n, 0)
     let max_loop_depth: Vec<u8> = Vec.filled(n, 0)
+    let has_hot_use: Vec<bool> = Vec.filled(n, false)
+    let has_non_call_use: Vec<bool> = Vec.filled(n, false)
+    let p2i_ga_list: Vec<u32> = []
     let val_weight = std.mem.replace(mut sc.val_weight, [])
     ra_fill_u64(mut val_weight, n, 0)
     let val_phi_bonus = std.mem.replace(mut sc.val_phi_bonus, [])
@@ -5038,6 +5041,10 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
                             has_back = true
                         }
                         use_count[pv] += 1
+                        has_non_call_use[pv] = true
+                        if !is_cold_blk[bi] && !ml_cold_blk[bi] && !is_cold_blk[pbu] && !ml_cold_blk[pbu] {
+                            has_hot_use[pv] = true
+                        }
                         let pd: u8 = if is_cold_blk[pbu] { 0 } else { blk_loop_depth[pbu] }
                         let eff_d = if pd > bd { pd } else { bd }
                         if eff_d > max_loop_depth[pv] { max_loop_depth[pv] = eff_d }
@@ -5058,11 +5065,26 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
                     }
                 }
             } else {
+                let is_p2i_ga = op == Op.PtrToInt && f.tys[idx] == Ty.I64 && f.ops[f.arg0[idx].to_u64()] == Op.GlobalAddr
+                if is_p2i_ga {
+                    p2i_ga_list.push(idx.to_u32())
+                }
+                let blk_is_hot = !is_cold_blk[bi] && !ml_cold_blk[bi]
+                let is_call_op = op == Op.Call || op == Op.TailCall || op == Op.IndirectCall
                 tmp_uses.clear()
                 collect_inst_uses(f, idx, mut tmp_uses)
                 for k in 0..tmp_uses.len() {
                     let u = tmp_uses[k].to_u64()
                     use_count[u] += 1
+                    if !is_p2i_ga {
+                        if blk_is_hot {
+                            has_hot_use[u] = true
+                        }
+                        // For IndirectCall, operand 0 is the callee pointer (not a call arg).
+                        if !is_call_op || (op == Op.IndirectCall && k == 0) {
+                            has_non_call_use[u] = true
+                        }
+                    }
                     if bd > max_loop_depth[u] { max_loop_depth[u] = bd }
                     val_weight[u] += bmult
                 }
@@ -5163,6 +5185,18 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
             }
         }
     }
+    // Propagate hot & non-call uses from `PtrToInt(GlobalAddr) : I64` back to its `GlobalAddr`
+    // operand only when the `PtrToInt` itself has hot / non-call uses.
+    for pk in 0..p2i_ga_list.len() {
+        let p_idx = p2i_ga_list[pk].to_u64()
+        let ga_u = f.arg0[p_idx].to_u64()
+        if has_hot_use[p_idx] {
+            has_hot_use[ga_u] = true
+        }
+        if has_non_call_use[p_idx] {
+            has_non_call_use[ga_u] = true
+        }
+    }
 
     // 1b. Identify all rematerializable stack-slot addresses (`SlotAddr` and chained `PtrAdd(slot_ptr, Const)`),
     // rematerializable constants, and multi-use `PtrAdd(base, small_const)` feeding only Load/Store/PtrAdd!
@@ -5213,8 +5247,22 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
             } else if op == Op.GlobalAddr {
                 let sname = f.sym_names[f.arg0[idx].to_u64()]
                 if !tls_syms.contains(sname) {
-                    remat_fallback[idx] = true
-                    remat_cost[idx] = if local_syms.contains(sname) { 2 } else { 3 }
+                    if !has_hot_use[idx] || !has_non_call_use[idx] {
+                        always_remat[idx] = true
+                        locs[idx] = loc_remat(idx.to_u32())
+                    } else {
+                        remat_fallback[idx] = true
+                        remat_cost[idx] = if local_syms.contains(sname) { 2 } else { 3 }
+                    }
+                }
+            } else if op == Op.PtrToInt && f.tys[idx] == Ty.I64 {
+                let src_u = f.arg0[idx].to_u64()
+                if f.ops[src_u] == Op.GlobalAddr {
+                    let sname = f.sym_names[f.arg0[src_u].to_u64()]
+                    if !tls_syms.contains(sname) && (!has_hot_use[idx] || !has_non_call_use[idx]) {
+                        always_remat[idx] = true
+                        locs[idx] = loc_remat(idx.to_u32())
+                    }
                 }
             } else if op == Op.VConst && f.tys[idx] == Ty.V128 {
                 let vi = f.arg0[idx].to_u64()
@@ -12337,7 +12385,7 @@ priv fn allocate_func_with_opts_scratch(m: Module, f: Func, local_syms: Set<str>
                                 for k in (idx + 1)..end {
                                     if fused_skip[k] { continue }
                                     let kop = f.ops[k]
-                                    if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr)
+                                    if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr || kop == Op.PtrToInt)
                                         && (locs[k].kind == LOC_NONE || locs[k].kind == LOC_REMAT) {
                                         continue
                                     }
@@ -12655,6 +12703,12 @@ priv fn sw_val_loc_is_clean(
             if op == Op.GlobalAddr && !tls_syms.contains(f.sym_names[f.arg0[vu].to_u64()]) {
                 return true
             }
+            if op == Op.PtrToInt && f.tys[vu] == Ty.I64 {
+                let ga = f.arg0[vu].to_u64()
+                if ga < f.ops.len() && f.ops[ga] == Op.GlobalAddr && !tls_syms.contains(f.sym_names[f.arg0[ga].to_u64()]) {
+                    return true
+                }
+            }
             return false
         }
         return false
@@ -12816,7 +12870,7 @@ priv fn sw_block_is_clean(
         }
         // Pure zero-code defs (e.g. entry-hoisted `Op.SlotAddr` with `LOC_REMAT`/`LOC_NONE`, `LifetimeStart`)
         // emit 0 instructions inside `bi`; any use inside `F` is caught by the operand check below!
-        if inst_emits_zero_code(f, alloc, idx) {
+        if inst_emits_zero_code_in_block(f, alloc, bi, idx) {
             continue
         }
         if f.tys[idx] == Ty.V256 { return false }
@@ -13309,7 +13363,7 @@ priv fn compute_local_gpr_borrows(
             if alloc.fused_skip[idx] || er_producer[idx] != INVALID_ID { continue }
             let is_br = is_borrow_segment_breaker(f, tls_syms, idx)
             if is_br && !(clean_condbr && idx + 1 == end) { continue }
-            if inst_emits_zero_code(f, alloc, idx) { continue }
+            if inst_emits_zero_code_in_block(f, alloc, bi_u32, idx) { continue }
             if !is_br && f.tys[idx] != Ty.Void && !prod_only_er[idx] && ty_class(f.tys[idx]) == CLASS_GPR {
                 let dloc_p = loc_in_block(alloc, bi_u32, idx.to_u32())
                 if dloc_p.kind == LOC_SPILL && dloc_p.sp_off >= 0 && dloc_p.sp_off <= SC_ADDR_TRACK_MAX {
@@ -13382,7 +13436,7 @@ priv fn compute_local_gpr_borrows(
                 inst_busy[li] = busy_mask
                 continue
             }
-            if inst_emits_zero_code(f, alloc, idx_b) {
+            if inst_emits_zero_code_in_block(f, alloc, bi_u32, idx_b) {
                 inst_busy[li] = busy_mask
                 continue
             }
@@ -13472,7 +13526,7 @@ priv fn compute_local_gpr_borrows(
             cands.clear()
             for idx in seg_lo..seg_hi {
                 if alloc.fused_skip[idx] || er_producer[idx] != INVALID_ID { continue }
-                if inst_emits_zero_code(f, alloc, idx) { continue }
+                if inst_emits_zero_code_in_block(f, alloc, bi_u32, idx) { continue }
                 let idx_u32 = idx.to_u32()
                 let is_trailing_cb = clean_condbr && idx + 1 == end
                 // Record effective uses at `idx` FIRST (before seeding `idx` as its own def).
@@ -13638,6 +13692,11 @@ priv fn emit_remat_gpr(mut ec: EmitCtx, f: Func, alloc: FuncAlloc, val: u32, rd:
         }
     } else if op == Op.GlobalAddr {
         let sname = f.sym_names[f.arg0[idx].to_u64()]
+        assert !ec.tls_syms.contains(sname)
+        emit_sym_addr(mut ec, rd, sname, ec.local_syms, ec.tls_syms)
+    } else if op == Op.PtrToInt && f.tys[idx] == Ty.I64 && f.ops[f.arg0[idx].to_u64()] == Op.GlobalAddr {
+        let ga = f.arg0[idx].to_u64()
+        let sname = f.sym_names[f.arg0[ga].to_u64()]
         assert !ec.tls_syms.contains(sname)
         emit_sym_addr(mut ec, rd, sname, ec.local_syms, ec.tls_syms)
     } else {
@@ -14806,15 +14865,35 @@ priv fn op_is_int_select(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
 }
 
 /// True iff instruction `idx` emits 0 machine instructions (pure metadata / skipped remat / dead).
+/// Caller MUST have active block region overrides applied in `alloc.locs` (i.e. inside `emit_block`).
 priv fn inst_emits_zero_code(f: Func, alloc: FuncAlloc, idx: u64) -> bool {
     let op = f.ops[idx]
     match op {
         Op.Param | Op.Phi | Op.ExtractResult => true
-        Op.Const | Op.VConst | Op.SlotAddr | Op.PtrAdd | Op.GlobalAddr => {
+        Op.Const | Op.VConst | Op.SlotAddr | Op.PtrAdd | Op.GlobalAddr | Op.PtrToInt => {
             let lk = alloc.locs[idx].kind
             lk != LOC_REG && lk != LOC_SPILL
         }
         Op.FConst => alloc.locs[idx].kind == LOC_NONE
+        Op.Intr => {
+            let intr = arch_intr_from_u32(f.arg0[idx])
+            intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume
+        }
+        _ => false
+    }
+}
+
+/// Region-aware version of `inst_emits_zero_code` for callers outside `emit_block`
+/// (where `alloc.locs` holds home locations rather than H3c loop-region overrides).
+priv fn inst_emits_zero_code_in_block(f: Func, alloc: FuncAlloc, blk: u32, idx: u64) -> bool {
+    let op = f.ops[idx]
+    match op {
+        Op.Param | Op.Phi | Op.ExtractResult => true
+        Op.Const | Op.VConst | Op.SlotAddr | Op.PtrAdd | Op.GlobalAddr | Op.PtrToInt => {
+            let lk = loc_in_block(alloc, blk, idx.to_u32()).kind
+            lk != LOC_REG && lk != LOC_SPILL
+        }
+        Op.FConst => loc_in_block(alloc, blk, idx.to_u32()).kind == LOC_NONE
         Op.Intr => {
             let intr = arch_intr_from_u32(f.arg0[idx])
             intr == ArchIntr.LifetimeStart || intr == ArchIntr.LifetimeEnd || intr == ArchIntr.Assume
@@ -15855,6 +15934,15 @@ priv fn verify_val_loc(f: Func, alloc: FuncAlloc, tls_syms: Set<str>, max_cs_byt
             let sname = f.sym_names[f.arg0[vu].to_u64()]
             if !tls_syms.contains(sname) {
                 return .Ok(())
+            }
+        }
+        if op == Op.PtrToInt && ty == Ty.I64 {
+            let ga = f.arg0[vu].to_u64()
+            if ga < f.ops.len() && f.ops[ga] == Op.GlobalAddr {
+                let sname = f.sym_names[f.arg0[ga].to_u64()]
+                if !tls_syms.contains(sname) {
+                    return .Ok(())
+                }
             }
         }
         return .Err("val %v${val} is not legally rematerializable")
@@ -17155,7 +17243,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
             while idx_v > start {
                 idx_v -= 1
                 let li = idx_v - start
-                if f.ops[idx_v] == Op.Phi || alloc.fused_skip[idx_v] || er_producer[idx_v] != INVALID_ID || inst_emits_zero_code(f, alloc, idx_v) {
+                if f.ops[idx_v] == Op.Phi || alloc.fused_skip[idx_v] || er_producer[idx_v] != INVALID_ID || inst_emits_zero_code_in_block(f, alloc, bi_u32, idx_v) {
                     v_busy[li] = busy_m
                     continue
                 }
@@ -17259,7 +17347,7 @@ pub fn verify_alloc(m: Module, f: Func, alloc: FuncAlloc) -> Result<(), str> {
                 }
                 if is_def_start {
                     if f.ops[bf] == Op.Intr || has_er_children[bf] || er_producer[bf] != INVALID_ID
-                        || alloc.fused_skip[bf] || inst_emits_zero_code(f, alloc, bf)
+                        || alloc.fused_skip[bf] || inst_emits_zero_code_in_block(f, alloc, bi_u32, bf)
                         || f.tys[bf] == Ty.Void || prod_only_er[bf] {
                         return .Err("borrow[${k}]: invalid def-start borrow at %v${bf} in bb${bi}")
                     }
@@ -21900,7 +21988,7 @@ priv fn try_find_mem_pair(
             continue
         }
         let kop = f.ops[k]
-        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr)
+        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr || kop == Op.PtrToInt)
             && (alloc.locs[k].kind == LOC_NONE || alloc.locs[k].kind == LOC_REMAT) {
             continue
         }
@@ -22081,7 +22169,7 @@ priv fn try_find_post_index_ptradd(
             break
         }
         let kop = f.ops[k]
-        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.GlobalAddr)
+        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.GlobalAddr || kop == Op.PtrToInt)
             && (alloc.locs[k].kind == LOC_NONE || alloc.locs[k].kind == LOC_REMAT) {
             continue
         }
@@ -22176,7 +22264,7 @@ priv fn try_find_subs_flag_consumer(
             continue
         }
         let kop = f.ops[k]
-        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr)
+        if (kop == Op.Const || kop == Op.FConst || kop == Op.VConst || kop == Op.SlotAddr || kop == Op.PtrAdd || kop == Op.GlobalAddr || kop == Op.PtrToInt)
             && (alloc.locs[k].kind == LOC_NONE || alloc.locs[k].kind == LOC_REMAT) {
             continue
         }
@@ -22430,7 +22518,7 @@ priv fn block_pure_jump_target(f: Func, alloc: FuncAlloc, blk: u32) -> u32 {
         return INVALID_ID
     }
     for idx in start..term {
-        if !alloc.fused_skip[idx] && !inst_emits_zero_code(f, alloc, idx) {
+        if !alloc.fused_skip[idx] && !inst_emits_zero_code_in_block(f, alloc, blk, idx) {
             return INVALID_ID
         }
     }
@@ -24582,7 +24670,8 @@ priv fn emit_block(
                 commit_fpr(mut ec.cb, f, alloc, id, vd)
             }
             Op.PtrToInt => {
-                if alloc.locs[idx].kind == LOC_NONE { continue }
+                let lk = alloc.locs[idx].kind
+                if lk != LOC_REG && lk != LOC_SPILL { continue }
                 let sty = f.tys[a0.to_u64()]
                 assert sty == Ty.Ptr && ty_is_scalar_int(ty)
                 if ty == Ty.I64 && alloc.locs[idx].kind == LOC_SPILL && alloc.locs[idx] == alloc.locs[a0.to_u64()] {
@@ -27051,6 +27140,68 @@ priv fn emit_block(
 
                 let dmoves = collect_edge_moves_unsunk(f, alloc, sink_entry_pred, blk, def_blk)
                 let def_is_ft = def_blk == next_blk || def_blk == eff_next_blk
+
+                // Rung 16 Bet 3D: Zero-false-positive-ASCII 128-bit (`key & 127`) bitmask pre-filter for
+                // hot sparse switches (`span > 63`). Splits cases into low/high 64-bit halves by bit 6
+                // (`key & 64`), selects the half via `tst wKey, #64; csel`, shifts by `key & 63` via
+                // `lsr`, and `tbz #0, default`. Zero false positives on all 128 ASCII bytes (0..127),
+                // and falls through to exact dispatch on any hit (100% sound for all I8/I16/I32/I64 keys!).
+                let bloom_def_target: u32 = INVALID_ID
+                if alloc.blk_loop_depth[blk.to_u64()] > 0
+                    && !alloc.blk_is_cold[blk.to_u64()]
+                    && ncases >= 4
+                    && vty != Ty.Bool
+                    && rv < 31
+                    && rv != SCRATCH0
+                    && rv != SCRATCH1
+                {
+                    let b_non_def: u64 = 0
+                    let b_min: u64 = std.u64.MAX
+                    let b_max: u64 = 0
+                    let b_mask_lo: u64 = 0
+                    let b_mask_hi: u64 = 0
+                    for k in 0..ncases {
+                        let tgt = f.aux_pool[ax.to_u64() + 1 + k * 2 + 1]
+                        if tgt == def_blk { continue }
+                        let cidx = f.aux_pool[ax.to_u64() + 1 + k * 2]
+                        let raw_c = f.consts[cidx.to_u64()]
+                        let cval: u64 = match vty {
+                            Ty.I8 => raw_c & 0xFF
+                            Ty.I16 => raw_c & 0xFFFF
+                            Ty.I32 => raw_c & 0xFFFF_FFFF
+                            _ => raw_c
+                        }
+                        b_non_def += 1
+                        if cval < b_min { b_min = cval }
+                        if cval > b_max { b_max = cval }
+                        if (cval & 64) == 0 {
+                            b_mask_lo = b_mask_lo | (1u64 << (cval & 63))
+                        } else {
+                            b_mask_hi = b_mask_hi | (1u64 << (cval & 63))
+                        }
+                    }
+                    if b_non_def >= 4 && b_max >= b_min && (b_max - b_min) > 63 && b_mask_lo != 0 && b_mask_hi != 0 {
+                        let pop_lo = popcount_u32((b_mask_lo & 0xFFFF_FFFF).to_u32()) + popcount_u32((b_mask_lo >> 32).to_u32())
+                        let pop_hi = popcount_u32((b_mask_hi & 0xFFFF_FFFF).to_u32()) + popcount_u32((b_mask_hi >> 32).to_u32())
+                        let cost_tot = const_mat_cost(true, b_mask_lo).to_u64() + const_mat_cost(true, b_mask_hi).to_u64()
+                        if pop_lo + pop_hi <= 16 && cost_tot <= 4 {
+                            if encode_logical_imm(false, 64) is .Some(enc64) {
+                                bloom_def_target = if dmoves.is_empty() {
+                                    def_blk
+                                } else {
+                                    alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
+                                }
+                                emit_mov_imm64_smart(mut ec.cb, SCRATCH0, b_mask_lo)
+                                emit_mov_imm64_smart(mut ec.cb, SCRATCH1, b_mask_hi)
+                                emit_ands_imm(mut ec.cb, false, XZR, rv, enc64)
+                                emit_csel(mut ec.cb, true, SCRATCH1, SCRATCH1, SCRATCH0, Cond.Ne)
+                                emit_lsrv(mut ec.cb, true, SCRATCH1, SCRATCH1, rv)
+                                emit_tbz_target(mut ec, SCRATCH1, 0, bloom_def_target)
+                            }
+                        }
+                    }
+                }
+
                 // Range-merged & balanced binary-search `Switch` lowering (`ncases >= 3`, non-Bool):
                 // 1. Sort distinct non-default cases and collapse contiguous same-target runs `>= 3` into
                 //    `sub tmp, rv, #lo; cmp tmp, #(hi-lo); b.ls tgt` (2-3 insns instead of `hi-lo+1` compares).
@@ -27137,6 +27288,8 @@ priv fn emit_block(
                             // Only allocate a default trampoline when the root actually splits (non-rightmost leaves branch to it).
                             let def_target: u32 = if !want_tree || dmoves.is_empty() {
                                 def_blk
+                            } else if bloom_def_target != INVALID_ID {
+                                bloom_def_target
                             } else {
                                 alloc_trampoline(mut ec, f, alloc, nb, blk, def_blk, dmoves.view_of())
                             }
@@ -27721,7 +27874,7 @@ priv fn emit_func_body_relaxed_sites_checked(
         let b_body_ok = true
         for k in b_start..b_term {
             if k == c2 { continue }
-            if !inst_emits_zero_code(f, alloc, k) {
+            if !inst_emits_zero_code_in_block(f, alloc, b_blk, k) {
                 b_body_ok = false
                 break
             }
@@ -27833,6 +27986,22 @@ priv fn emit_func_body_relaxed_sites_checked(
         if !prev_can_reach_m {
             skip_jump_blk[ri] = true
             is_skipped_blk[mu] = true
+        }
+    }
+    if verify_alloc {
+        for ri in 0..rpo_len {
+            if !skip_jump_blk[ri] { continue }
+            let sb_u32 = alloc.rpo[ri]
+            let sb = f.blocks[sb_u32.to_u64()]
+            if sb.inst_len <= 1 { continue }
+            let s_start = sb.inst_start.to_u64()
+            let s_term = s_start + sb.inst_len.to_u64() - 1
+            for k in s_start..s_term {
+                if alloc.fused_skip[k] { continue }
+                if !inst_emits_zero_code_in_block(f, alloc, sb_u32, k) {
+                    return .Err("skip_jump_blk: skipped bb${sb_u32} defines live non-zero-code %v${k}")
+                }
+            }
         }
     }
 
