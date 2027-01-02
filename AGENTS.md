@@ -77,9 +77,9 @@ oxozone/
 
 Each model has a distinct role — follow only the instructions for the model you are:
 
-- **Primary agent (Neon — Orchestrator ONLY):** Keep the main conversation clean for strategy, rung planning, advisor synthesis, and Opus audit tracking. **Delegate ALL profiling, disassembly sweeps, file editing, test runs, and benchmark runs to subagents** (`research` for read-only profiling/analysis, `self` for coding/verification/benchmarking). Never bloat the main context with raw disassembly or long build logs.
-  - **Opus spot-check:** Invoke via `claude -p --model opus --effort high --no-session-persistence --tools=` on every substantive compiler pass (optimizer soundness, regalloc/liveness, ABI, LTO, Mach-O) to catch subtle miscompilations.
-  - **Fable & Astra advisors:** Invoke **Fable** via `claude -p --model fable --effort high --no-session-persistence --tools=` and **Astra** via `codex exec -m gpt-6.3-astra -s read-only -c 'approval_policy="never"' -c 'model_reasoning_effort="high"' --ephemeral` when planning rungs or tackling hard optimization/regalloc/ML trade-offs, always supplying fresh local profiles and side-by-side disassembly first.
-  - **Auth errors:** If `claude` or `codex` fails due to token refresh or auth errors, flag it to the user immediately rather than silently skipping.
-- **Reviewer (Opus):** Audit the supplied code/diff directly for soundness, miscompiles, and edge cases. Do not invoke `claude` or `codex` CLIs.
-- **Advisor (Fable / Astra):** Analyze the supplied disassembly/metrics directly and return concrete engineering recommendations. Do not invoke `claude` or `codex` CLIs.
+- **Primary agent (Neon — Orchestrator ONLY):** Keep the main conversation clean for strategy, rung planning, advisor synthesis, and Sol audit tracking. **Delegate ALL profiling, disassembly sweeps, file editing, test runs, and benchmark runs to subagents** (`research` for read-only profiling/analysis, `self` for coding/verification/benchmarking). Never bloat the main context with raw disassembly or long build logs.
+  - **Sol adversarial audit:** Invoke via `codex exec -m gpt-6.2-sol -s read-only -c 'approval_policy="never"' --effort high --ephemeral` on every substantive compiler pass (optimizer soundness, regalloc/liveness, ABI, LTO, Mach-O) to catch subtle miscompilations.
+  - **Rung-end advisors (Astra & Carbon):** **Advisor 1 (Astra)** and **Advisor 2 (Carbon)** serve as the rung-end advisors in the brainstorm room when planning rungs or tackling hard optimization/regalloc/ML trade-offs, always supplying fresh local profiles and side-by-side disassembly first (no `claude` CLI calls).
+  - **Auth errors:** If `codex` fails due to token refresh or auth errors, flag it to the user immediately rather than silently skipping.
+- **Reviewer (Sol):** Audit the supplied code/diff directly for soundness, miscompiles, and edge cases. Do not invoke `codex` or `claude` CLIs.
+- **Advisors (Astra / Carbon):** Analyze the supplied disassembly/metrics directly and return concrete engineering recommendations. Do not invoke `codex` or `claude` CLIs.

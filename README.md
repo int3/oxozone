@@ -10,7 +10,7 @@
 
 ---
 
-**[Current work · Rung 17](notes/rung17-report.md)** · [Research roadmap](notes/idea-bank.md) · [Benchmark corpus](notes/benchmark-corpus.md) · [Contribute an idea](CONTRIBUTING.md) · [Credits](CREDITS.md)
+**[Current work · Rung 18](notes/rung18-report.md)** · [Research roadmap](notes/idea-bank.md) · [Benchmark corpus](notes/benchmark-corpus.md) · [Contribute an idea](CONTRIBUTING.md) · [Credits](CREDITS.md)
 
 ## Motivation
 

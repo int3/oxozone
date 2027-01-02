@@ -12,7 +12,7 @@ This is the project's **unordered research roadmap**. It covers active work, exp
 
 Browse by [compiler cost](#compiler-cost-and-representation), [ABI](#register-contracts-and-the-call-boundary), [inlining and LTO](#cross-module-and-inline-decisions), [backend](#backend-and-layout), [middle end](#middle-end), [evaluation](#measurement-fairness-and-policy) or [Blood proposals](#blood-co-design).
 
-The initial pass and ABI questions came from Jez, developed with Astra, Fable and Researcher in the [original bank](https://github.com/int3/oxozone/blob/0c4365e/notes/idea-bank.md). The links below identify later review proposals and results. [R17](rung17-report.md) denotes the Rung 17 opening profile and review.
+The initial pass and ABI questions came from Jez, developed with Astra, Fable and Researcher in the [original bank](https://github.com/int3/oxozone/blob/0c4365e/notes/idea-bank.md). The links below identify later review proposals and results. [R17](rung17-report.md) and [R18](rung18-report.md) denote the Rung 17 and Rung 18 profiles, reviews and checkpoints.
 
 
 ## Compiler cost and representation
@@ -25,6 +25,7 @@ The initial pass and ABI questions came from Jez, developed with Astra, Fable an
 | <a id="pass-04"></a>**PASS-04** | Proposed | [Select expensive work per function](#select-expensive-work-per-function) | Compare cheap features with measured benefit, especially on the last worker. |
 | <a id="pass-05"></a>**PASS-05** | Implemented | Cache CFG, dominators and loops, reuse scratch space and compact sparsely | [R9](rung9-report.md) and [R16](rung16-report.md). Revisit persistence only if rebuilding unchanged state becomes material again. |
 | <a id="pass-06"></a>**PASS-06** | Implemented | Parallelize deterministic ThinLTO planning | [R12](rung12-report.md) and [R16](rung16-report.md). Preserve byte equality across worker counts. |
+| <a id="pass-07"></a>**PASS-07** | Selected | Lazy Step 8 body materialization in ThinLTO | [R18](rung18-report.md). Keep deduplicated `bundle_templates` across Step 8 and materialize per-shard imports lazily in `lto_phase2_one` to cut 203-shard `oxozone` peak RSS (`626 MiB → <500 MiB`) bit-exactly. |
 
 ## Register contracts and the call boundary
 
@@ -44,11 +45,11 @@ The initial pass and ABI questions came from Jez, developed with Astra, Fable an
 | <a id="lto-03"></a>**LTO-03** | Proposed | [Byte-range effect summaries](#summarize-accessed-byte-ranges) | Test post-call forwarding with indirect alias counterexamples. |
 | <a id="lto-04"></a>**LTO-04** | Implemented | [Partial inlining of pure early exits](#inline-the-fast-path-and-share-the-slow-path) | [R16](rung16-report.md). Reopen other guard shapes only with measured fallback costs. |
 | <a id="lto-05"></a>**LTO-05** | Proposed | [Simplify globals and fold identical code](#simplify-private-global-data-and-duplicate-code) | Run separate censuses. Preserve observable addresses and profile attribution. |
-| <a id="lto-06"></a>**LTO-06** | Implemented | Reconcile compatible hints from discarded definitions | [R17](rung17-report.md). Check signature conflicts, vetoes and shard order. |
-| <a id="lto-07"></a>**LTO-07** | Implemented | Follow selected frozen imports to small leaves | [R17](rung17-report.md). Compare surviving nested calls with extra import and compile cost. |
-| <a id="lto-08"></a>**LTO-08** | Implemented | Extend hinted leaf, TLS-only and partial inline eligibility | [R17](rung17-report.md). Measure caller growth and cycles separately from leaf closure. |
+| <a id="lto-06"></a>**LTO-06** | Implemented | Reconcile compatible hints from discarded definitions | [R17](rung17-report.md) (`32b6cd4`). Order-invariant `AvailableExternally` hint union with unconditional `noinline`/`optnone`/`naked`/`cold` conflict veto and ABI signature check. |
+| <a id="lto-07"></a>**LTO-07** | Implemented | Follow selected frozen imports to small leaves | [R17](rung17-report.md) (`32b6cd4`). Bounded 2-hop / `4,096`-op Step 6c.5 selected-graph closure (`brotli.decode.text 1.194× → 1.042×`); unconstrained `alwaysinline` expansion retired after Bet 1 ablation. |
+| <a id="lto-08"></a>**LTO-08** | Implemented | Extend hinted leaf, TLS-only and partial inline eligibility | [R17](rung17-report.md) (`32b6cd4`). Partial-inlining `hrc <= 2`, cold-caller TLS-only leaves, and Tier-1 hinted leaf `<= 32`. |
 | <a id="lto-09"></a>**LTO-09** | Rejected | Callee-first order and static call-frequency ranking | [R8](rung8-report.md). Reopen with a better predictor of displaced edges. [Retry criteria](#reopening-earlier-experiments). |
-| <a id="lto-10"></a>**LTO-10** | Proposed | Keep rejection reasons and test forced inline decisions | [R15](rung15-report.md) used a decision log. Compare isolated overrides against unchanged policy before generalizing a gate. |
+| <a id="lto-10"></a>**LTO-10** | Selected | Keep rejection reasons and test forced-edge counterfactuals | [R15](rung15-report.md), [R18](rung18-report.md). Compare isolated forced-edge overrides before generalizing unhinted tiny-helper / single-caller gates; account for Astra's `gvn_push_entry_ex` correction (`gvn_push_entry` is a thin wrapper forwarding to `gvn_push_entry_ex`). |
 
 ## Backend and layout
 
@@ -58,23 +59,25 @@ The initial pass and ABI questions came from Jez, developed with Astra, Fable an
 | <a id="be-02"></a>**BE-02** | Proposed | [Sparse machine operands on OxoIR](#expose-sparse-machine-constraints-on-oxoir) | Jez's suggestion. Count missed AArch64 post-index folds by cause first. Future x86-64 ties offer a second test. |
 | <a id="be-03"></a>**BE-03** | Rejected | Pad compact loops that cross cache lines | [CSV offset sweep](rung17-report.md#csv-loop-placement). Reopen with an independent signal for which placement matters. |
 | <a id="be-04"></a>**BE-04** | Rejected | Rotate the Zstd miss latch or bypass the match reload | [Controlled binary variants](rung17-report.md#zstd-latch-and-reload). Reopen on a different dependency chain with timing evidence. |
-| <a id="be-05"></a>**BE-05** | Proposed | Protect hot bounds, forward immediate spills and hoist masks | [R17](rung17-report.md). Classify stack traffic before changing allocation. Charge displaced values. |
-| <a id="be-06"></a>**BE-06** | Proposed | Convert pure diamonds with multiple Phi results to selects | [R17](rung17-report.md). Trace rejections first, then compare register pressure and taken branches. |
-| <a id="be-07"></a>**BE-07** | Proposed | Relax indirect addressing of local symbols and shorten epilogues | [R17](rung17-report.md). Isolate each change. Check binding, relocations, unwind state and code growth. |
-| <a id="be-08"></a>**BE-08** | Investigated | Combine adjacent bytes into `ldrh` and `rev16` | R17 bsqlite aggregation shows repeated byte assembly. Check dynamic frequency, exact access width, volatility and endianness. |
+| <a id="be-05"></a>**BE-05** | Selected | Direct unary reloads, live-GPR spill forwarding and hot-bound priority | [R17](rung17-report.md) (`bba65c8`) shipped direct unary spill/remat reloads (`get_gpr_or_xzr_into`) and `Op.Switch` `ScratchCache` while retiring H3c spine-block expansion after ablation. [R18](rung18-report.md) targets live-GPR spill forwarding in `ScratchCache` and ablation-gated loop-invariant spill priority. |
+| <a id="be-06"></a>**BE-06** | Rejected | Convert pure diamonds with multiple Phi results to wider `csel` cascades | [R17](rung17-report.md) Bet 3 ablation. Widening diamond speculation raised register pressure and wasted work without net multi-seed cycle wins; keep `spec_cost <= 6` / `Phis <= 6` guardrails. |
+| <a id="be-07"></a>**BE-07** | Implemented | Relax indirect addressing of local symbols (`GOT → ADRP+ADD`) | [R17](rung17-report.md) (`3bf6b9c`). Link-time non-TLV local GOT relaxation and empty-GOT elision in `macho_exe`. Epilogue shortening deferred unless profiled hot. |
+| <a id="be-08"></a>**BE-08** | Implemented | Combine adjacent bytes into widened loads and `rev16` | [R17](rung17-report.md) (`3bf6b9c`). Same-block adjacent `Load(I8)+Shl+Or → Load(I16/I32/I64)+Bswap` with conservative barrier guards and single-insn AArch64 `REV16`. |
 | <a id="be-09"></a>**BE-09** | Rejected | Broad tail merging, wider rotation and two-block `ccmp` | [R12](rung12-report.md) and [retry criteria](#reopening-earlier-experiments). Compare against narrower [R16](rung16-report.md) cases. |
+| <a id="be-10"></a>**BE-10** | Selected | Deduplicate and tighten Phi-copy edge-split trampolines | [R18](rung18-report.md). Fold duplicate 1-insn Phi-copy trampolines (`bsqlite.resume_range_many`, `oxozone.run_mem2reg_cached`) and 2-branch latches (`b.eq exit; b top`). |
 
 ## Middle end
 
 | ID | State | Experiment | Source, result or next test |
 |---|---|---|---|
-| <a id="mid-01"></a>**MID-01** | Proposed | Explain remaining small bulk-copy calls | [R17](rung17-report.md). Separate dynamic lengths from constant cases missed by existing lowering. Test overlap. |
-| <a id="mid-02"></a>**MID-02** | Proposed | Suppress unrolling for short trips or remainders | [R17](rung17-report.md). Compare known trip bounds, executed work and body growth. |
-| <a id="mid-03"></a>**MID-03** | Proposed | Hoist loads around rare calls and eliminate chained bounds tests | [R17](rung17-report.md). Prove call effects and range relations separately, including zero-trip and overflow cases. |
+| <a id="mid-01"></a>**MID-01** | Rejected | Explain remaining small constant bulk-copy calls | [R18](rung18-report.md) opening profile (answering Fable). Disassembly of the top 15 `_platform_memmove` callsites on 203-shard `oxozone` and `bsqlite` proved `0.00M` dynamic cycles on constant `<=64B` copies (100% dynamic-size or `832B`; `_platform_memmove` is `-0.64M` OX win). Reopen only if a workload exhibits hot missed constant-size copies. |
+| <a id="mid-02"></a>**MID-02** | Implemented | Suppress unrolling for short trips or remainders | [R17](rung17-report.md) (`3bf6b9c`) shipped shared `unroll_skip_hdrs` + `is_provably_short_tail_init` masked-limit suppression. [R18](rung18-report.md) extends to post-vectorization remainders (`buf_alloc_zeroed_buf_aligned`) and statically short `<=7`-iter loops (`fast_agg_collect_with_key`). |
+| <a id="mid-03"></a>**MID-03** | Implemented | Cold-aware loop load/store promotion and inliner coldness propagation | [R17](rung17-report.md) (`bba65c8`) preserved `Block.is_cold` through inlining and lifted `run_lslf_step`'s budget to `16` when no hot opaque call is present (`bsqlite -3.18%`, `bdiff -5.4%`). Chained bounds-test proofs remain open separately. |
 | <a id="mid-04"></a>**MID-04** | Deferred | Reuse TLS addresses across calls | [R8](rung8-report.md) handles safe diamonds. Require proof of no migration on every intervening path. See BLOOD-04. |
 | <a id="mid-05"></a>**MID-05** | Implemented | Aggregate promotion, memory forwarding and cross-join load elimination | [R8](rung8-report.md), [R13](rung13-report.md) and [R16](rung16-report.md). Distinguish escaping state from failed promotion. |
 | <a id="mid-06"></a>**MID-06** | Implemented | Counted mixed-width vectorization, loop idioms and guarded LICM | [R10](rung10-report.md) and [R12](rung12-report.md). Trace rejected loop shapes before extending. |
-| <a id="mid-07"></a>**MID-07** | Implemented | Range switches, constant-Phi threading and correlated branches | [R14](rung14-report.md) through [R16](rung16-report.md). Require a proof on each rewritten edge. |
+| <a id="mid-07"></a>**MID-07** | Selected | Range switches, constant-Phi threading, correlated branches, and constant-result switch lookup tables | [R14](rung14-report.md)–[R16](rung16-report.md) shipped range switches, constant-Phi threading and correlated branches. [R18](rung18-report.md) adds constant-result switch replacement (`SwitchToLookupTable`) to eliminate mispredicting jump tables (`run_known_bits_with_cfg`, `sccp_eval_inst`). |
+| <a id="mid-08"></a>**MID-08** | Selected | Uniform nonzero vector fill and loop-invariant vector-zero hoisting | [R18](rung18-report.md). Lower uniform nonzero `u32`/`u64` fill loops (`opt_scratch_fill_u32`, `0xffffffff`) to NEON vector fill / `memset`, and hoist `movi.2d #0` out of vector loops (`buf_alloc_zeroed_buf_aligned`). |
 
 ## Measurement, fairness and policy
 
@@ -82,8 +85,8 @@ The initial pass and ABI questions came from Jez, developed with Astra, Fable an
 |---|---|---|---|
 | <a id="data-01"></a>**DATA-01** | Investigated | [Expand the benchmark corpus](benchmark-corpus.md) | Jez requested broader coverage. Ten projects emit IR. Validate workloads and publish assignments before profiling. |
 | <a id="ml-01"></a>**ML-01** | Deferred | [Batch policy experiments](heuristic-registry.md) | Collect counterfactual outcomes across development projects and compare against cheap rules. [Reopening criteria](#reopening-earlier-experiments). |
-| <a id="fair-01"></a>**FAIR-01** | Selected | Remove name-based trap coldness and unresolved `nofree` shortcuts | Jez requested Rung 18. Preserve ABI safeguards and derive effects from the same input facts available to Clang. [Review standard](../.agents/skills/architecture-review/SKILL.md). |
-| <a id="fair-02"></a>**FAIR-02** | Selected | Check equivalent IR under symbol renaming | Jez requested Rung 18 if cheap. Compare optimization decisions as well as output on a tiny pair. Keep ABI and reserved symbols intact. |
+| <a id="fair-01"></a>**FAIR-01** | Implemented | Remove name-based trap coldness and unresolved `nofree` shortcuts | Jez requested Rung 18 opening ([R18](rung18-report.md) Bet 0). Removed `__blood_rt_trap` / `__blood_trap_*` shortcuts from `src/ir.blood` and `src/opt_mid.blood`, keeping ABI safeguards (`opt_is_forbidden_contract_name`, `__blood_blame` section handling) intact. [Review standard](../.agents/skills/architecture-review/SKILL.md). |
+| <a id="fair-02"></a>**FAIR-02** | Implemented | Check equivalent IR under symbol renaming | Jez requested Rung 18 opening ([R18](rung18-report.md) Bet 0). Added `rung18_bet0_fairness_renamed_symbol_identical_opt_decisions` in `src/opt_mid_tests.blood` checking identical `OptStats`, pre-opt coldness/cost analyses, `Sig.effects`, and post-opt block/instruction op sequences across renamed trap symbols. |
 
 ## Blood co-design
 

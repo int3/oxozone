@@ -6,8 +6,10 @@
 
 | Suite | Membership | Use |
 |---|---|---|
-| [Macro](../bench/macro_bench.py) | bsqlite, bgrep, bjq, bawk2, oxozone, compress · 824 shards | Development, profiling and the six-app headline. [Recorded runs](../runs/macro_index.jsonl) |
-| [Holdout](../bench/holdout_bench.py) | bsort, bdiff, bmd, btoml · 234 shards | Black-box checkpoint runs only. Never inspect IR, profile, disassemble or tune against these apps. [Recorded runs](../runs/holdout_index.jsonl) |
+| [Macro](../bench/macro_bench.py) | bsqlite (210), bgrep (160), bjq (150), bawk2 (118), oxozone (203), compress (46) · **887 shards** | Development, profiling and the six-app headline. [Recorded runs](../runs/macro_index.jsonl) |
+| [Holdout](../bench/holdout_bench.py) | bsort (55), bdiff (56), bmd (57), btoml (66) · **234 shards** | Black-box checkpoint runs only. Never inspect IR, profile, disassemble or tune against these apps. [Recorded runs](../runs/holdout_index.jsonl) |
+
+**Rung 17 macro corpus refresh (`824 → 887` shards):** During Rung 17, the cached `oxozone` self-host benchmark IR was refreshed from **140 shards** to **203 shards** (`+63` shards, `manifest_sha256: 8958cb5b8adb715da8ec83c200292b6d17d7dc2897671fab4dca73b182ee9f2f`). Both `oxozone_clang_thin` and `oxozone_oxo_thin` compile this exact manifest, so every comparison remains 100% identical-IR apples-to-apples; the five unchanged macro apps (`684` shards) are tracked alongside the 6-app headline for historical continuity.
 
 Both compilers receive identical LLVM IR. Require exact output or checksum parity before timing. Keep compile and link time separate from program runtime. See [workflow and gates](../AGENTS.md) for commands and the compute lock.
 

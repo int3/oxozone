@@ -2,7 +2,7 @@
 
 ## Current work
 
-**[Rung 17](rung17-report.md)** is the latest completed checkpoint (`32b6cd4..bba65c8`, `rung17-final`: `1.0102×` 6-app macro / `0.9955×` on the 5 unchanged apps, `1.1235×` untouched holdout). The headline compares compiled programs on identical IR against `clang -O3 -flto=thin`. Older reports also include other baselines.
+**[Rung 18](rung18-report.md)** is **in progress** (opening from [`rung17-final`](rung17-report.md) @ `bba65c8`: `1.0102×` 6-app macro / `0.9955×` on the 5 unchanged apps, `1.1235×` untouched holdout, 887 macro shards). The headline compares compiled programs on identical IR against `clang -O3 -flto=thin`. Older reports also include other baselines.
 
 - [Research roadmap](idea-bank.md) · [Contributing ideas](../CONTRIBUTING.md) · [Credits](../CREDITS.md)
 - [Benchmark corpus and expansion](benchmark-corpus.md) · [Macro results](../runs/macro_index.jsonl) · [Holdout results](../runs/holdout_index.jsonl) · [Earlier results](../runs/index.jsonl)
